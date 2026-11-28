@@ -58,6 +58,7 @@ let mesh = HostFunction::new(|_, _| HostValue::TypedArray(TypedArray::from_f32(&
 | `translate: { functions, promises }` | `Translate { functions, promises }` |
 | `Host.functionMarker` (`functions: "mark"`) | `HostValue::FunctionMarker`, `Data::FunctionMarker` |
 | an `AbortSignal` | dropping the future or the `Program` |
+| `psychoscript/globals.d.ts` | `psychoscript::GLOBALS_DTS` (includes the Rust-only typed arrays) |
 
 ## Differences from the TypeScript implementation
 
