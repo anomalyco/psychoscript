@@ -50,7 +50,8 @@ let mesh = HostFunction::new(|_, _| HostValue::TypedArray(TypedArray::from_f32(&
 | `Host.fn`, `Host.durableFn`, `Host.namespace` | `HostFunction`, `DurableFunction`, `Namespace` |
 | `Host.fail`, `Host.missing` | `Failure::new`, `Failure::missing` |
 | `properties` of `Host.fn`, `Host.durableFn` | `HostFunction::properties`, `DurableFunction::properties` |
-| `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_async`, `program`, `compile`, `resume`/`resume_bytes` |
+| `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_with`/`execute_async`, `program`, `compile`/`compile_with`, `resume`/`resume_bytes` |
+| `CompileOptions { typescript }`, `ProgramOptions { typescript }` | `CompileOptions::typescript`, `ProgramOptions::typescript` |
 | `toBytes`, `fromBytes` | `to_bytes`, `from_bytes` |
 | `limits.timeoutMs`, `limits.maxOutputBytes` | `Limits::timeout_ms`, `Limits::max_output_bytes` |
 | a host tag's `strings.raw` | `Call::raw_strings` |
@@ -105,7 +106,7 @@ After a change to the TypeScript reference, regenerate the recordings and commit
 them pass:
 
 ```sh
-bun conformance/generate.ts && bun conformance/host.ts && bun conformance/boundary.ts && bun conformance/streaming.ts
+bun conformance/generate.ts && bun conformance/host.ts && bun conformance/boundary.ts && bun conformance/streaming.ts && bun conformance/typescript.ts
 bun conformance/date-locale.ts # the Date locale matrix, its expected output and its differences from ICU4X
 bun conformance/number-locale.ts # the same for Number and BigInt toLocaleString
 ```
@@ -117,8 +118,8 @@ reference, never from hand:
 
 - `conformance/cases/*.js` → `.json` (`generate.ts`), replayed by `bench/tests/conformance.rs`, also in round-trip mode,
   which saves and restores every run at each host stop and loop slice.
-- `conformance/host.json` (`host.ts`), `boundary.json` (`boundary.ts`) and `streaming.json` (`streaming.ts`), replayed
-  by `crates/psychoscript/tests/`.
+- `conformance/host.json` (`host.ts`), `boundary.json` (`boundary.ts`), `streaming.json` (`streaming.ts`) and
+  `typescript.json` (`typescript.ts`), replayed by `crates/psychoscript/tests/`.
 - Rust-only features have no reference: their expected results are written in Rust's own tests
   (`crates/psychoscript/tests/heap.rs`, `clock.rs`, `typed.rs`, `host_recording.rs`, `value_depth.rs`; the programs
   of `tests/cases/*.js` also run in round-trip mode).
@@ -132,6 +133,10 @@ workflow. The cases marked `@platform "linux"` depend on the system libm and are
 Known differences:
 
 - A saved state resumes only in the implementation and build that saved it: the snapshot formats differ.
+- In TypeScript mode, Rust also refuses what oxc's own TypeScript checks refuse, as a `ParseError`: a class member
+  declared twice, a required parameter after an optional one, `abstract` in a class that isn't, a second declaration
+  of a `declare`d name or a type alias. The reference skips types without checking them and runs these; `tsc`
+  reports them all.
 - Date's `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` format any locale and `Intl.DateTimeFormat`
   options through ICU4X rather than the host ICU4C: the common cases — and every error kind and message — match, and
   the rest render ICU4X's closest output. The differences are recorded by `conformance/date-locale.ts` in

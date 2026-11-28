@@ -37,6 +37,7 @@ pub struct Compiled(Arc<CompiledProgram>);
 
 struct CompiledProgram {
     code: Arc<str>,
+    typescript: bool,
     program: Program,
     atoms: Strings,
 }
@@ -82,11 +83,12 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 }
 
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
+pub fn compile_program(code: &str, typescript: bool) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
+    let program = compile(code, typescript, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
+        typescript,
         program,
         atoms,
     })))
@@ -113,15 +115,15 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
 /// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
 /// the wasm stack.
-pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
+pub fn compile(code: &str, typescript: bool, atoms: &mut Strings) -> Result<Program, CompileError> {
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
     let need = match fits(code.len()) {
         true => 0,
-        false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
+        false => nesting::bound(code, typescript).saturating_mul(COMPILE_STACK_PER_LEVEL),
     };
     if need <= RUN_STACK_BUDGET {
-        return compiler::compile(code, atoms);
+        return compiler::compile(code, typescript, atoms);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -137,7 +139,7 @@ pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError>
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(need.saturating_add(THREAD_STACK_BASE))
-                .spawn_scoped(s, || compiler::compile(code, atoms))
+                .spawn_scoped(s, || compiler::compile(code, typescript, atoms))
                 .map_err(|_| CompileError {
                     kind: DiagnosticKind::ExecutionFailure,
                     message:
@@ -182,12 +184,17 @@ pub fn start(
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let (code, mut program, atoms) = match code {
-        Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
+    let (code, typescript, mut program, atoms) = match code {
+        Code::Compiled(c) => (
+            c.0.code.clone(),
+            c.0.typescript,
+            c.0.program.clone(),
+            c.0.atoms.clone(),
+        ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms) {
-                Ok(p) => (Arc::from(code), p, atoms),
+            match compile(code, options.typescript, &mut atoms) {
+                Ok(p) => (Arc::from(code), options.typescript, p, atoms),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
             }
         }
@@ -216,7 +223,7 @@ pub fn start(
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.load(program);
-    Ok(Box::new(Running::new(vm, code)))
+    Ok(Box::new(Running::new(vm, code, typescript)))
 }
 
 /// A fresh run for a saved program: compiled and set up with the saved limits and no bindings, ready to be filled in.
@@ -230,8 +237,9 @@ pub fn start_for_resume(
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
+    let typescript = restored.typescript;
     let mut atoms = Strings::fresh();
-    let mut program = compile(&code, &mut atoms).map_err(|_| {
+    let mut program = compile(&code, typescript, &mut atoms).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
         )
@@ -259,7 +267,7 @@ pub fn start_for_resume(
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.load(program);
     Ok(Resumed {
-        running: Box::new(Running::new(vm, code)),
+        running: Box::new(Running::new(vm, code, typescript)),
         bytecode,
     })
 }
