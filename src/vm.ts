@@ -3458,9 +3458,11 @@ export const warmupSource = (wide: boolean) =>
 // process running many programs those slices stay slow. There the warm-up also runs method calls with an object
 // `this`, writes, getters, classes (a subclass too), destructuring and a mix of value types, first in each round: JSC
 // records kinds of values only while `exec` runs in its baseline tier, about the first 500 to 6,000 instructions, inside
-// round one. No arithmetic on fractions: JSC would compile every arithmetic arm for them, and integer code (most
-// programs) would then run ~25% slower. V8 has no such problem, and on V8 these cost ~15% on tight loops and ~15 ms at
-// startup. `test/warmup-coverage.test.ts` checks they cover `exec`.
+// round one. Little arithmetic on fractions: with it in every arithmetic arm JSC compiles them all for fractions, and
+// integer code (most programs) runs ~25% slower. Only ADD and `%` get one: the mix loop turns `sum` into a string,
+// and the rounds' `% 1000003` then into NaN. Without that, a later program's fraction can leave the compiled loop at
+// every slice. V8 has no such problem, and on V8 these cost ~15% on tight loops and ~15 ms at startup.
+// `test/warmup-coverage.test.ts` checks they cover `exec`.
 const WIDE_SETUP = [
   "  class Point { constructor(x) { this.x = x } get() { return this.x } }",
   "  class Point3 extends Point { get() { return super.get() + 1 } }",
@@ -3478,6 +3480,8 @@ const WIDE_ROUND = [
   "    const list = [3, 1, 2]",
   "    list[0] = count + fns[1]()",
   "    list[0] += 1",
+  "    const sparse = new Array(2)",
+  "    sparse[1] = r",
   "    const [first = 0, ...others] = list",
   '    sum += first + others.length + (pt?.n ?? 0) + (pt.missing?.x ?? 1) + (typeof undeclaredWarmupName === "undefined" ? 1 : 0)',
   '    for (const v of mix) { const o = { v }; if (!v) sum++; sum += (pass(v) === v ? 1 : 0) + (o.v === [v][0] ? 1 : 0) + (v ? 1 : 0) + typeof v }',
