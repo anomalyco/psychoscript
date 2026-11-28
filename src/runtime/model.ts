@@ -8,11 +8,18 @@ import type { ErrorObj, Value } from "./objects.js"
  */
 export type DiagnosticKind = string
 
+/** A 1-based source location; `module` is present for linked-module programs. */
+export type Location = {
+  readonly module?: string
+  readonly line: number
+  readonly column: number
+}
+
 /** A program's failure or warning, as plain data. */
 export type Diagnostic = {
   readonly kind: DiagnosticKind
   readonly message: string
-  readonly location?: { readonly line: number; readonly column: number }
+  readonly location?: Location
   readonly suggestions?: ReadonlyArray<string>
 }
 
@@ -119,11 +126,12 @@ export const supportedSyntaxMessage =
   "This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols."
 
 // Acorn lines are 1-based and its columns are 0-based. Diagnostics use 1-based columns of the submitted source.
-export const sourceLocation = (node: AstNode): { readonly line: number; readonly column: number } => ({
+export const sourceLocation = (node: AstNode, module?: string): Location => ({
+  ...(module !== undefined ? { module } : {}),
   line: node.loc?.start.line ?? 1,
   column: (node.loc?.start.column ?? 0) + 1,
 })
 
-/** A location as the `stack` line a diagnostic's message ends with, `\n    at <program>:line:col`; none without one. */
-export const formatLocation = (location?: { readonly line: number; readonly column: number }): string =>
-  location ? `\n    at <program>:${location.line}:${location.column}` : ""
+/** A location as the `stack` line a diagnostic's message ends with, `\n    at <module>:line:col`; none without one. */
+export const formatLocation = (location?: Location): string =>
+  location ? `\n    at ${location.module ?? "<program>"}:${location.line}:${location.column}` : ""

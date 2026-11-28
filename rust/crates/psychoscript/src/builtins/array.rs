@@ -436,10 +436,9 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
     let proto = vm.protos[at].clone();
     let fp = vm.realm.async_function_proto;
     // Its `fields` hold where the program called it, where its failures point (see `Vm::locate`).
-    let origin = vm
-        .call_location()
-        .filter(|s| s.is_program())
-        .map_or(Value::Undef, |s| Value::Num(s.offset() as f64));
+    let origin = vm.call_location().map_or(Value::Undef, |s| {
+        Value::Num((((s.source() as u64) << 32) | s.offset() as u64) as f64)
+    });
     let f = vm.alloc(Obj::new(
         Some(fp),
         Kind::Closure(Box::new(Closure {

@@ -27,8 +27,9 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
 
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
-    /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out, and with
-    /// `Runtime::program_lines` those in the host's lines. Then, as V8's async stack traces, `at async` lines for the
+    /// `<anonymous>`), the program's or a module's own without one, each at the site it is at. Native and internal
+    /// frames are left out, with `Runtime::program_lines` those in the host's lines, and host-marked module frames
+    /// when at least one other frame is shown. Then, as V8's async stack traces, `at async` lines for the
     /// async functions (and the program) awaiting the one the stack started in, each at its `await`.
     pub(crate) fn stack_trace(&mut self) -> String {
         self.stack_trace_at(None, 0, None)
@@ -44,6 +45,22 @@ impl Vm {
         top_source: u32,
         settled: Option<Id>,
     ) -> String {
+        let program = self.format_stack_at(top, top_source, settled, true);
+        if !program.is_empty() {
+            return program;
+        }
+        self.format_stack_at(top, top_source, settled, false)
+    }
+
+    /// `stack_trace_at`, leaving out host-marked module frames with `skip_host`.
+    fn format_stack_at(
+        &mut self,
+        top: Option<u32>,
+        top_source: u32,
+        settled: Option<Id>,
+        skip_host: bool,
+    ) -> String {
+        let hidden = |vm: &Self, source: u32| skip_host && vm.is_host_source(source);
         let mut trace = String::new();
         let mut shown = 0;
         // The coroutine whose promise the async walk follows.
@@ -55,14 +72,17 @@ impl Vm {
                         break;
                     }
                     let f = &self.frames[i];
-                    let site = self.frame_site(f);
+                    let site = self.frame_site(f, skip_host);
                     let Some(site) = site else { continue };
                     let source = f.func.source();
                     if shown == 0
                         && let Some(top) = top
                         && (source != top_source || !self.frame_encloses(i, top))
                     {
-                        return self.stack_line(top, None, top_source);
+                        return match hidden(self, top_source) {
+                            true => String::new(),
+                            false => self.stack_line(top, None, top_source),
+                        };
                     }
                     let at = if shown == 0 {
                         top.unwrap_or(site)
@@ -84,7 +104,7 @@ impl Vm {
                     && func.source() == top_source
                     && func.pos.get(pc.wrapping_sub(2)) == Some(&top)
                 {
-                    if func.source() != 0 || self.in_program(top) {
+                    if !hidden(self, top_source) && self.in_program(top_source, top) {
                         let name = self.name_of(&func, callee);
                         trace.push_str(&self.stack_line_as(
                             top,
@@ -110,7 +130,9 @@ impl Vm {
                 break;
             };
             if let Some(&site) = func.pos.get(pc.wrapping_sub(1))
-                && (func.source() != 0 || self.in_program(site))
+                && !func.is_internal
+                && !hidden(self, func.source())
+                && self.in_program(func.source(), site)
             {
                 let name = self.name_of(&func, callee);
                 trace.push_str(&self.stack_line_as(site, name.as_deref(), true, func.source()));
@@ -118,19 +140,25 @@ impl Vm {
             }
         }
         match top {
-            Some(top) if shown == 0 => self.stack_line(top, None, top_source),
+            Some(top) if shown == 0 && !hidden(self, top_source) => {
+                self.stack_line(top, None, top_source)
+            }
             _ => trace,
         }
     }
 
-    /// A frame's site for `stack`: none for a native frame, built-in code, an implicit constructor, or the host's
-    /// lines.
-    fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
-        if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
+    /// A frame's site for `stack`: none for a native frame, internal or built-in code, an implicit constructor, a
+    /// host-marked module (with `skip_host`), or the host's lines.
+    fn frame_site(&self, f: &crate::vm::Frame, skip_host: bool) -> Option<u32> {
+        if matches!(f.kind, FrameKind::Native(..)) || f.func.is_internal || f.func.implicit {
+            return None;
+        }
+        let source = f.func.source();
+        if skip_host && self.is_host_source(source) {
             return None;
         }
         let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
-        (f.func.source() != 0 || self.in_program(site)).then_some(site)
+        self.in_program(source, site).then_some(site)
     }
 
     /// Whether a failure at `top` happened in frame `i`: at the instruction it is at, or a part of it, or the call an
@@ -376,6 +404,7 @@ impl Vm {
         let source = f.func.source();
         let offset = match f.kind {
             FrameKind::Native(..) => None,
+            _ if f.func.is_internal => None,
             _ => f.func.pos.get(f.pc.saturating_sub(1)).copied(),
         };
         let line = offset

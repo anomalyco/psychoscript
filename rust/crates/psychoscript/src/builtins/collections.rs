@@ -555,17 +555,12 @@ fn rejected(vm: &mut Vm, e: Value) -> Value {
 /// Points a failure a combinator rejects with at the combinator's call, as the reference's would be when thrown.
 fn locate_call(vm: &mut Vm, e: &Value) {
     if let Value::Obj(id) = *e
-        && let Some(caller) = vm
-            .frames
-            .iter()
-            .rev()
-            .find(|f| !matches!(f.kind, crate::vm::FrameKind::Native(..)))
+        && let Some(site) = vm.call_location()
         && let Kind::Error(Some(f)) = &mut vm.heap[id as usize].kind
         && f.offset.is_none()
-        && let Some(offset) = caller.func.pos.get(caller.pc.saturating_sub(1)).copied()
     {
-        f.offset = Some(offset);
-        f.source = caller.func.source();
+        f.offset = Some(site.offset());
+        f.source = site.source();
     }
 }
 

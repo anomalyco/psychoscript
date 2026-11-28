@@ -42,8 +42,14 @@ pub enum Op {
     SetUpval(u32),
     GetGlobal(u32),
     TypeofGlobal(u32),
+    /// Global lookup in a host-marked source: reads internal host globals over public globals.
+    GetHostGlobal(u32),
+    /// `typeof` on a global in a host-marked source.
+    TypeofHostGlobal(u32),
     ThrowConst(Atom),
     ThrowRef(Atom),
+    /// Seals the module namespace object on top of the stack (non-writable, non-configurable, non-extensible) and pops it.
+    SealModule,
     /// Throws a `TypeError` with a constant message, for syntax that is only rejected when it runs.
     ThrowType(u32),
     /// Throws the `UnsupportedSyntax` `SyntaxError` for the syntax whose ESTree node type is the string constant: the
@@ -291,11 +297,14 @@ pub enum Capture {
 pub const CLASS_BASE: u8 = 1;
 pub const CLASS_DERIVED: u8 = 2;
 
-/// Per-module source metadata attached to [`FuncProto`]s compiled as named modules.
+/// Per-module source metadata: a named module loaded into a session (`CompiledModule`) or one source of a linked
+/// program (`Sources`), indexed by [`FuncProto::source`] from `1`.
 #[derive(Clone, Debug)]
 pub struct ModuleSource {
     pub name: Arc<str>,
     pub code: Arc<str>,
+    /// A host-marked linked source: errors locate at the nearest non-host frame and internal globals are visible.
+    pub host: bool,
 }
 
 /// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`
@@ -374,7 +383,7 @@ pub(crate) fn rebase_op(
             *i = next;
         }
         // Global slot index
-        Op::GetGlobal(i) | Op::TypeofGlobal(i) => {
+        Op::GetGlobal(i) | Op::TypeofGlobal(i) | Op::GetHostGlobal(i) | Op::TypeofHostGlobal(i) => {
             let Some(next) = i.checked_add(global_base) else {
                 return false;
             };
@@ -407,6 +416,7 @@ pub(crate) fn rebase_op(
         | Op::DefineClassField(a, _) => *a = remap_atom(*a),
         // Instructions carrying no table indices or atoms
         Op::Nop
+        | Op::SealModule
         | Op::Pop
         | Op::Dup
         | Op::Dup2
@@ -547,8 +557,11 @@ pub struct FuncProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_program: bool,
-    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
+    /// Top-level body of a synchronous [`CompiledModule`](crate::CompiledModule) or of a linked module: formats
+    /// without a function name in stacks.
     pub(crate) is_module_entry: bool,
+    /// Compiler-synthesized internal code (linked-module runner or live export getter): omitted from stacks and sites.
+    pub is_internal: bool,
     /// A class constructor: `CLASS_BASE` or `CLASS_DERIVED`, else 0. Only `new` may call it.
     pub class: u8,
     /// An arrow that reads its method's home object (`super`): it takes it when it is made.
@@ -641,13 +654,16 @@ pub struct Program {
     pub consts: Vec<crate::value::Value>,
     /// The BigInt constants, by their index in `consts`, which holds them once the program loads (`Vm::load_bigints`).
     pub bigints: Vec<(u32, num_bigint::BigInt)>,
-    /// Global names referenced by `GetGlobal`, by slot.
+    /// Global names referenced by `GetGlobal` / `GetHostGlobal`, by slot.
     pub globals: Vec<Atom>,
     /// The strings of each tagged template site, for `Template`.
     pub templates: Vec<TemplateSite>,
     /// Whether it names `constructor`, through which it may reach a built-in constructor without its global (see
     /// `builtins::ensure_program`).
     pub names_constructor: bool,
+    /// The linked modules' sources, in `FuncProto::source` order from `1` (empty for single-source programs); they
+    /// start the VM's loaded sources (`Vm::loaded_code`).
+    pub sources: Vec<Arc<ModuleSource>>,
 }
 
 /// A tagged template's text: each part cooked (`None` for an invalid escape) and raw, as string constants.

@@ -325,6 +325,14 @@ pub struct Vm {
     pub(crate) program: Option<(u32, u32)>,
     /// The host's locale provider (`Runtime::locale`), not saved with the run.
     pub(crate) locale: Option<std::sync::Arc<dyn crate::locale::LocaleProvider>>,
+    /// How many sources at the start of `loaded_code` the program's own linked modules are (`0` for a single
+    /// source): what a snapshot recompiles from its header rather than replays.
+    pub(crate) module_count: u32,
+    /// Host-source globals table (parallel to `globals`, merging `internal_global_map` over `global_map`); empty
+    /// when no linked source is host-marked.
+    pub host_globals: Vec<Value>,
+    /// Host-internal globals map (visible only to host-marked sources).
+    pub internal_global_map: FxHashMap<Atom, Value>,
     /// Set while a built-in called from bytecode or a convert frame's rerun runs: a conversion that calls the
     /// program is then restarted instead of made inline (see `conversion.rs`).
     pub(crate) convert_ok: bool,
@@ -514,6 +522,9 @@ impl Vm {
             code: std::sync::Arc::from(""),
             program: None,
             locale: None,
+            module_count: 0,
+            host_globals: Vec::new(),
+            internal_global_map: FxHashMap::default(),
             convert_ok: false,
             convert_req: None,
             replay: VecDeque::new(),
@@ -557,11 +568,36 @@ impl Vm {
         self.templates = program.templates;
         self.consts = program.consts;
         self.protos = program.protos;
+        self.module_count = program.sources.len() as u32;
+        let host_sources = program.sources.iter().any(|s| s.host);
+        if !program.sources.is_empty() {
+            self.loaded_code = Some(Box::new(LoadedCodeState {
+                sources: program.sources,
+                loads: Vec::new(),
+            }));
+        }
         self.globals = program
             .globals
             .iter()
             .map(|a| self.global_map.get(a).cloned().unwrap_or(Value::Uninit))
             .collect();
+        self.host_globals = if !host_sources {
+            Vec::new()
+        } else if self.internal_global_map.is_empty() {
+            self.globals.clone()
+        } else {
+            program
+                .globals
+                .iter()
+                .map(|a| {
+                    self.internal_global_map
+                        .get(a)
+                        .or_else(|| self.global_map.get(a))
+                        .cloned()
+                        .unwrap_or(Value::Uninit)
+                })
+                .collect()
+        };
         self.global_names = program.globals;
         let (gp, next) = (self.realm.generator_proto, self.names.next);
         if let Value::Obj(f) = self.get_obj(gp, next) {
@@ -596,27 +632,17 @@ impl Vm {
     pub(crate) fn call_site_code(
         &self,
         site: Option<crate::bytecode::CallSite>,
-    ) -> Option<(u32, Arc<str>)> {
+    ) -> Option<(u32, Arc<str>, Option<Arc<str>>)> {
         let s = site?;
-        let code = if s.is_program() {
-            self.code.clone()
-        } else {
-            self.module_source_code_arc(s.source())
-        };
-        Some((s.offset(), code))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn module_source_code_arc(&self, source: u32) -> Arc<str> {
-        match self
-            .loaded_code
-            .as_deref()
-            .and_then(|m| m.sources.get(source as usize - 1))
-        {
-            Some(src) => src.code.clone(),
-            None => self.code.clone(),
+        if s.is_program() {
+            return Some((s.offset(), self.code.clone(), None));
         }
+        let m = self.module_source(s.source());
+        Some((
+            s.offset(),
+            m.map_or_else(|| self.code.clone(), |m| m.code.clone()),
+            m.map(|m| m.name.clone()),
+        ))
     }
 
     /// Distinct named module sources loaded into this VM (empty for single-file runs).
@@ -939,6 +965,29 @@ impl Vm {
             self.protos.push(Arc::new(p));
         }
         true
+    }
+
+    /// The loaded or linked module `source` names; `None` for the program (`0`).
+    fn module_source(&self, source: u32) -> Option<&Arc<crate::bytecode::ModuleSource>> {
+        self.module_sources().get((source as usize).checked_sub(1)?)
+    }
+
+    /// The name of module `source`; `None` for the program (`0`).
+    pub(crate) fn source_name(&self, source: u32) -> Option<&str> {
+        self.module_source(source).map(|s| &*s.name)
+    }
+
+    /// Whether `source` is a host-marked linked source.
+    pub(crate) fn is_host_source(&self, source: u32) -> bool {
+        source != 0 && self.module_source(source).is_some_and(|s| s.host)
+    }
+
+    pub(crate) fn caller_is_host(&self) -> bool {
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| !matches!(f.kind, FrameKind::Native(..)) && !f.func.is_internal)
+            .is_some_and(|f| self.is_host_source(f.func.source()))
     }
 
     // ---------- allocation ----------
@@ -2381,49 +2430,58 @@ impl Vm {
         self.call_location().map(crate::bytecode::CallSite::offset)
     }
 
-    /// The source site (byte offset and module source index) of the innermost non-native call.
+    /// The source site (byte offset and module source index) of the innermost non-native call, or, when that is in
+    /// the host's code (outside `Runtime::program_lines` or in a host-marked module), of the nearest frame of the
+    /// program.
     #[inline]
     pub(crate) fn call_location(&self) -> Option<crate::bytecode::CallSite> {
         let frame = self
             .frames
             .iter()
             .rev()
-            .find(|f| !matches!(f.kind, FrameKind::Native(..)))?;
+            .find(|f| !matches!(f.kind, FrameKind::Native(..)) && !f.func.is_internal)?;
         let offset = frame.func.pos.get(frame.pc.wrapping_sub(1)).copied()?;
-        if self.program.is_none() {
-            return Some(crate::bytecode::CallSite::from_tag(
-                frame.func.source_tag,
-                offset,
-            ));
+        let own = crate::bytecode::CallSite::from_tag(frame.func.source_tag, offset);
+        if self.program.is_none() && self.module_count == 0 {
+            return Some(own);
         }
-        Some(self.call_location_with_program(frame.func.source(), offset))
+        Some(self.call_location_with_program(own))
     }
 
     #[cold]
     #[inline(never)]
-    fn call_location_with_program(&self, source: u32, offset: u32) -> crate::bytecode::CallSite {
-        let offset = if source == 0 && !self.in_program(offset) {
-            self.program_site().unwrap_or(offset)
-        } else {
-            offset
-        };
-        crate::bytecode::CallSite::new(offset, source)
+    fn call_location_with_program(
+        &self,
+        own: crate::bytecode::CallSite,
+    ) -> crate::bytecode::CallSite {
+        match self.in_program(own.source(), own.offset()) {
+            true => own,
+            false => self.program_site().unwrap_or(own),
+        }
     }
 
-    /// Whether `offset` is in the program's own lines (`Runtime::program_lines`; every offset without them).
-    pub(crate) fn in_program(&self, offset: u32) -> bool {
-        self.program
-            .is_none_or(|(start, end)| (start..end).contains(&offset))
+    /// Whether `offset` of `source` is the program's own: in `Runtime::program_lines` for the program (`0`),
+    /// outside a host-marked source for a module.
+    pub(crate) fn in_program(&self, source: u32, offset: u32) -> bool {
+        match source {
+            0 => self
+                .program
+                .is_none_or(|(start, end)| (start..end).contains(&offset)),
+            _ => !self.is_host_source(source),
+        }
     }
 
-    /// The site of the innermost frame on the stack that is in the program's own lines.
-    fn program_site(&self) -> Option<u32> {
+    /// The site of the innermost frame on the stack that is the program's own.
+    fn program_site(&self) -> Option<crate::bytecode::CallSite> {
         self.frames
             .iter()
             .rev()
-            .filter(|f| !matches!(f.kind, FrameKind::Native(..)) && f.func.source() == 0)
-            .filter_map(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied())
-            .find(|&o| self.in_program(o))
+            .filter(|f| !matches!(f.kind, FrameKind::Native(..)) && !f.func.is_internal)
+            .filter_map(|f| {
+                let o = f.func.pos.get(f.pc.wrapping_sub(1)).copied()?;
+                Some(crate::bytecode::CallSite::from_tag(f.func.source_tag, o))
+            })
+            .find(|s| self.in_program(s.source(), s.offset()))
     }
 
     #[cold]
@@ -2570,22 +2628,23 @@ impl Vm {
     /// Fills in the source location of a failure raised by the instruction before `pc`.
     #[inline(never)]
     fn locate(&mut self, e: &Value, func: &FuncProto, pc: usize) {
-        // An error the program made, thrown in the host's code (`Runtime::program_lines`): a failure at the nearest
-        // frame of the program, as an error the VM raises there is.
-        if self.program.is_some()
-            && func.source() == 0
+        // An error the program made, thrown in host code (`Runtime::program_lines` or a host-marked module): a failure
+        // at the nearest frame of the program, as an error the VM raises there is.
+        if (self.program.is_some() || self.is_host_source(func.source()))
+            && !func.is_internal
             && let Value::Obj(id) = *e
             && matches!(self.heap[id as usize].kind, Kind::Error(None))
-            && (func.pos.get(pc.saturating_sub(1))).is_some_and(|&o| !self.in_program(o))
+            && (func.pos.get(pc.saturating_sub(1)))
+                .is_some_and(|&o| !self.in_program(func.source(), o))
             && let Some(p) = self.program_site()
         {
             let (_, message) = crate::convert::error_parts(self, id);
-            let trace = Some(self.stack_trace_at(Some(p), 0, None));
+            let trace = Some(self.stack_trace_at(Some(p.offset()), p.source(), None));
             self.heap[id as usize].kind = Kind::Error(Some(Box::new(Failure {
                 kind: DiagnosticKind::ExecutionFailure,
                 message,
-                offset: Some(p),
-                source: 0,
+                offset: Some(p.offset()),
+                source: p.source(),
                 site: Default::default(),
                 host: false,
                 trace,
@@ -2604,7 +2663,11 @@ impl Vm {
             )
         {
             let at = pc.saturating_sub(1);
-            f.offset = func.site(at, f.site).or_else(|| func.pos.get(at).copied());
+            f.offset = if func.is_internal {
+                None
+            } else {
+                func.site(at, f.site).or_else(|| func.pos.get(at).copied())
+            };
             if f.offset.is_some() {
                 f.source = func.source();
             }
@@ -2619,21 +2682,22 @@ impl Vm {
                 && let Some(Value::Obj(c)) =
                     self.stack.get(fr.base.wrapping_sub(2)).map(|s| s.get())
                 && let Kind::Closure(c) = &self.heap[c as usize].kind
-                && let Value::Num(o) = c.fields
+                && let Value::Num(packed) = c.fields
                 && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
             {
-                f.offset = Some(o as u32);
-                f.source = 0;
+                let bits = packed as u64;
+                f.source = (bits >> 32) as u32;
+                f.offset = Some(bits as u32);
             }
             // Raised in the host's code: at the nearest frame of the program.
             if let Kind::Error(Some(f)) = &self.heap[*id as usize].kind
-                && f.source == 0
                 && let Some(o) = f.offset
-                && !self.in_program(o)
+                && !self.in_program(f.source, o)
                 && let Some(p) = self.program_site()
                 && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
             {
-                f.offset = Some(p);
+                f.source = p.source();
+                f.offset = Some(p.offset());
             }
             let Kind::Error(Some(f)) = &self.heap[*id as usize].kind else {
                 return;
@@ -4027,13 +4091,44 @@ impl Vm {
                         let t = self.static_str(t);
                         self.push(t);
                     }
+                    Op::GetHostGlobal(g) => {
+                        let v = self.host_globals[g as usize];
+                        if let Value::Uninit = v {
+                            let name = self.protos_global_name(g);
+                            throw!(self.reference_error(&format!("Unknown identifier '{name}'.")));
+                        }
+                        self.push(v);
+                    }
+                    Op::TypeofHostGlobal(g) => {
+                        let v = self.host_globals[g as usize];
+                        let t = if let Value::Uninit = v {
+                            "undefined"
+                        } else {
+                            self.type_of(&v)
+                        };
+                        let t = self.static_str(t);
+                        self.push(t);
+                    }
                     Op::ThrowConst(name) => {
                         let n = self.atoms.text(name).to_owned();
                         throw!(self.type_error(&format!("Cannot assign to constant '{n}'.")));
                     }
                     Op::ThrowRef(name) => {
                         let n = self.atoms.text(name).to_owned();
+                        let known = self.global_map.contains_key(&name)
+                            || crate::host::has_host_global(self, &n)
+                            || (self.is_host_source(func.source())
+                                && (self.internal_global_map.contains_key(&name)
+                                    || crate::host::has_internal_global(self, &n)));
+                        if known {
+                            throw!(self.type_error(&format!("Cannot assign to constant '{n}'.")));
+                        }
                         throw!(self.reference_error(&format!("Unknown identifier '{n}'.")));
+                    }
+                    Op::SealModule => {
+                        if let Value::Obj(id) = self.pop() {
+                            self.heap[id as usize].flags |= FROZEN | SEALED | NON_EXTENSIBLE;
+                        }
                     }
                     Op::ThrowType(msg) => {
                         let m = match self.consts[msg as usize] {

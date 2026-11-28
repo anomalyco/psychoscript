@@ -21,6 +21,7 @@ import {
   referenceError,
   syntaxError,
   Throw,
+  ToStringTagSymbol,
   typeError,
 } from "./runtime/model.js"
 import {
@@ -36,6 +37,7 @@ import {
   lookup,
   coerceToString,
   define,
+  ErrorObj,
   Fn,
   frozen,
   GeneratorObj,
@@ -96,7 +98,7 @@ import {
   Push,
   Resume,
 } from "./runtime/signals.js"
-import { Source, sourceOf } from "./runtime/source.js"
+import { inHostSource, Source, sourceOf } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
 import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
@@ -303,6 +305,8 @@ export class Vm {
   sliceStart = -1
   sliced = false
   outcome: Completion | undefined = undefined
+  /** Entry module name when running a linked-module program; undefined for a single-source program. */
+  entryModule: string | undefined = undefined
   /** Round-trip test mode (task C): slice after this many fuel ticks, so the run is saved and restored all through. */
   tripEvery = 0
   /** The runtime's `limits.maxValueDepth`: how deep the result and `JSON.stringify` copy. */
@@ -368,6 +372,44 @@ export class Vm {
     frame.origin = undefined
     frame.counted = true
     this.depth = 1
+    this.frames.push(frame)
+  }
+
+  /** Queues a linked-module program: runs each module once in dependency order and returns the entry's value. */
+  startLinked(
+    entry: string,
+    modules: ReadonlyArray<{ readonly source: Source; readonly codes: ReadonlyArray<Code> | RangeError }>,
+  ): void {
+    if (!warmed) warmupVm(this)
+    this.entryModule = entry
+    const bodies: Array<Value> = []
+    const namespaces: Array<Value> = []
+    for (const mod of modules) {
+      this.ctx.sources.set(mod.source.id, mod.source)
+      if (mod.codes instanceof RangeError) {
+        this.outcome = abrupt(mod.codes)
+        return
+      }
+      this.sourceCodes.set(mod.source.id, mod.codes)
+      bodies.push(new Fn(this.ctx.builtins.Function, mod.codes[0]!, EMPTY_CELLS))
+      const ns = new Obj(null)
+      define(ns, ToStringTagSymbol, "Module", { writable: false, enumerable: false, configurable: false })
+      namespaces.push(ns)
+    }
+    const runner = internalCode("$vmRunModules")
+    const frame = this.acquire(runner)
+    frame.fn = null
+    frame.cells = EMPTY_CELLS
+    frame.regs[0] = new Arr(this.ctx.builtins.Array, bodies)
+    frame.regs[1] = new Arr(this.ctx.builtins.Array, namespaces)
+    frame.pc = 0
+    frame.sp = runner.locals
+    frame.thisValue = undefined
+    frame.args = undefined
+    frame.mode = Mode.PROGRAM
+    frame.origin = undefined
+    frame.counted = false
+    this.depth = 0
     this.frames.push(frame)
   }
 
@@ -546,16 +588,36 @@ export class Vm {
    * boundary's own walk raises (copying out the result) has no location: the call that
    * crosses reports it.
    */
-  currentSite(): AstNode | undefined {
+  private findSite(allowHostFallback: boolean): AstNode | undefined {
+    let hostFallback: AstNode | undefined
     for (let i = this.frames.length - 1; i >= 0; i--) {
       const f = this.frames[i]!
       if ((f.code.flags & CodeFlags.INTERNAL) === 0) {
-        return f.code.siteAt(f.pc)
+        const site = f.code.siteAt(f.pc)
+        if ((f.code.flags & CodeFlags.HOST) === 0) return site
+        if (allowHostFallback) hostFallback ??= site
+        continue
       }
       if (f.mode === Mode.BOUNDARY_OUT || f.mode === Mode.REJECT_ONLY) return undefined
-      if (f.origin !== undefined) return f.origin
+      if (f.origin !== undefined) {
+        if (!inHostSource(f.origin)) return f.origin
+        if (allowHostFallback) hostFallback ??= f.origin
+      }
     }
-    return undefined
+    return hostFallback
+  }
+
+  private programSite(): AstNode | undefined {
+    return this.findSite(false)
+  }
+
+  currentSite(): AstNode | undefined {
+    return this.findSite(true)
+  }
+
+  private callSite(frame: Frame, pc: number): AstNode | undefined {
+    if ((frame.code.flags & CodeFlags.HOST) !== 0) return this.programSite() ?? frame.code.siteAt(pc)
+    return callSiteOf(frame, pc)
   }
 
   /**
@@ -564,58 +626,66 @@ export class Vm {
    * After them, as V8's async stack traces, `at async` lines for the async functions (and the program) awaiting the
    * one the stack started in, each at its `await`. With `settled`, the promise a failure at `top` settles while the
    * program is elsewhere, the stack starts at the frame awaiting it instead, when that frame awaits the call at `top`.
+   * Host-marked module frames are omitted whenever at least one non-host frame exists.
    */
   stackTrace(top?: AstNode, settled?: PromiseObj): string {
-    let trace = ""
-    let shown = 0
-    const add = (frame: Frame, site: AstNode | undefined, async: boolean) => {
-      const code = frame.code
-      if (shown >= 10 || (code.flags & CodeFlags.INTERNAL) !== 0 || !site?.loc) return
-      const name = frame.fn ? peek(frame.fn, "name") : undefined
-      trace += stackFrame(
-        site,
-        (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
-        async,
-      )
-      shown++
-    }
-    // The frame awaiting `promise`; none, ending the walk, for state a forged snapshot left malformed.
-    const awaiter = (promise: unknown) => {
-      if (!(promise instanceof PromiseObj) || !Array.isArray(promise.reactions)) return undefined
-      for (const reaction of promise.reactions as Array<Reaction | undefined>) {
-        if (reaction?.kind !== "await") continue
-        const frame: unknown = Array.isArray(reaction.frames) ? reaction.frames[0] : undefined
-        return frame instanceof Frame ? frame : undefined
+    const format = (skipHost: boolean): string => {
+      let trace = ""
+      let shown = 0
+      const add = (frame: Frame, site: AstNode | undefined, async: boolean) => {
+        const code = frame.code
+        if (shown >= 10 || (code.flags & CodeFlags.INTERNAL) !== 0 || !site?.loc) return
+        if (skipHost && (code.flags & CodeFlags.HOST) !== 0) return
+        const name = frame.fn ? peek(frame.fn, "name") : undefined
+        trace += stackFrame(
+          site,
+          (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
+          async,
+        )
+        shown++
       }
-      return undefined
-    }
-    let root: Frame | undefined
-    if (settled === undefined) {
-      for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
-        const frame = this.frames[i]!
-        const site = frame.code.siteAt(frame.pc)
-        // A failure from elsewhere, such as a promise rejected in another function and awaited here, has only its
-        // own line: the frames on the stack are not where it happened.
-        if (shown === 0 && top?.loc && (frame.code.flags & CodeFlags.INTERNAL) === 0 && !encloses(frame, site, top))
-          return stackFrame(top)
-        add(frame, shown === 0 && top?.loc ? top : site, false)
+      // The frame awaiting `promise`; none, ending the walk, for state a forged snapshot left malformed.
+      const awaiter = (promise: unknown) => {
+        if (!(promise instanceof PromiseObj) || !Array.isArray(promise.reactions)) return undefined
+        for (const reaction of promise.reactions as Array<Reaction | undefined>) {
+          if (reaction?.kind !== "await") continue
+          const frame: unknown = Array.isArray(reaction.frames) ? reaction.frames[0] : undefined
+          return frame instanceof Frame ? frame : undefined
+        }
+        return undefined
       }
-      root = this.frames[0]
-    } else {
-      const frame = awaiter(settled)
-      const node = frame && this.scheduler.parked.get(frame)?.node
-      if (frame !== undefined && node?.type === "AwaitExpression" && (node as AwaitExpression).argument === top) {
-        add(frame, top, false)
-        root = frame
+      let root: Frame | undefined
+      if (settled === undefined) {
+        for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
+          const frame = this.frames[i]!
+          if ((frame.code.flags & CodeFlags.INTERNAL) !== 0) continue
+          if (skipHost && (frame.code.flags & CodeFlags.HOST) !== 0) continue
+          const site = frame.code.siteAt(frame.pc)
+          // A failure from elsewhere, such as a promise rejected in another function and awaited here, has only its
+          // own line: the frames on the stack are not where it happened.
+          if (shown === 0 && top?.loc && !encloses(frame, site, top))
+            return skipHost && inHostSource(top) ? "" : stackFrame(top)
+          add(frame, shown === 0 && top?.loc ? top : site, false)
+        }
+        root = this.frames[0]
+      } else {
+        const frame = awaiter(settled)
+        const node = frame && this.scheduler.parked.get(frame)?.node
+        if (frame !== undefined && node?.type === "AwaitExpression" && (node as AwaitExpression).argument === top) {
+          add(frame, top, false)
+          root = frame
+        }
       }
+      // Bounded, as a forged snapshot could make the awaiting frames a cycle.
+      const settles = (frame: Frame) => frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY
+      for (let hops = 0; shown < 10 && hops < 100 && root !== undefined && settles(root); hops++) {
+        root = awaiter((root.target as Resolving).promise)
+        if (root !== undefined) add(root, this.scheduler.parked.get(root)?.node, true)
+      }
+      return shown === 0 && top?.loc && !(skipHost && inHostSource(top)) ? stackFrame(top) : trace
     }
-    // Bounded, as a forged snapshot could make the awaiting frames a cycle.
-    const settles = (frame: Frame) => frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY
-    for (let hops = 0; shown < 10 && hops < 100 && root !== undefined && settles(root); hops++) {
-      root = awaiter((root.target as Resolving).promise)
-      if (root !== undefined) add(root, this.scheduler.parked.get(root)?.node, true)
-    }
-    return shown === 0 && top?.loc ? stackFrame(top) : trace
+    const program = format(true)
+    return program.length > 0 ? program : format(false)
   }
 
   private exec(): number {
@@ -774,7 +844,7 @@ export class Vm {
           case 19: {
             // Op.GET_GLOBAL
             const name = consts[w >>> 16] as string
-            if ((w & 0xff00) === 0) {
+            if ((w & 0xff00) === 0 && (fcode.flags & CodeFlags.HOST) === 0) {
               const binding = globalScope.get(name)
               if (binding !== undefined) {
                 regs[sp++] = binding.value
@@ -1651,6 +1721,17 @@ export class Vm {
   private execThrow(frame: Frame, val: Value, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
+    if ((frame.code.flags & CodeFlags.HOST) !== 0 && val instanceof ErrorObj && val.failure === undefined) {
+      const site = this.programSite()
+      if (site !== undefined) {
+        const name = peek(val, "name")
+        const message = peek(val, "message")
+        const type = typeof name === "string" && isErrorType(name) ? name : "Error"
+        const failure = new PendingThrow(type, typeof message === "string" ? message : "", site)
+        failure.trace = this.stackTrace(site)
+        val.failure = failure
+      }
+    }
     throw new Throw(val)
   }
 
@@ -1710,7 +1791,10 @@ export class Vm {
 
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
-    const binding = this.ctx.globalScope.get(name)
+    const isHost = (fcode.flags & CodeFlags.HOST) !== 0
+    const binding = isHost
+      ? (this.ctx.internalGlobalScope.get(name) ?? this.ctx.globalScope.get(name))
+      : this.ctx.globalScope.get(name)
     if (mode === 2) {
       frame.pc = pc
       frame.sp = sp - 1
@@ -2623,11 +2707,12 @@ export class Vm {
   private execImport(frame: Frame, kind: number, k: number, pc: number, sp: number): number {
     const fcode = frame.code
     const siteNode = fcode.siteAt(pc)
+    const isHost = (fcode.flags & CodeFlags.HOST) !== 0
     if (kind === ImportKind.DYNAMIC) {
       const specifier = frame.regs[sp - 1] as string
       const promise = capability(this.ctx, siteNode)
       try {
-        promise.resolve(this.ctx.namespace(specifier, siteNode))
+        promise.resolve(this.ctx.namespace(specifier, siteNode, isHost))
       } catch (err) {
         if (!(err instanceof PendingThrow)) throw err
         promise.reject(err)
@@ -2637,14 +2722,14 @@ export class Vm {
     }
     const site = fcode.consts[k] as ImportSite
     if (kind === ImportKind.SIDE_EFFECT) {
-      this.ctx.module(site.specifier, siteNode)
+      this.ctx.module(site.specifier, siteNode, isHost)
       return sp
     }
     if (kind === ImportKind.DEFAULT) {
-      frame.regs[sp] = this.ctx.module(site.specifier, siteNode)
+      frame.regs[sp] = this.ctx.module(site.specifier, siteNode, isHost)
       return sp + 1
     }
-    const ns = this.ctx.namespace(site.specifier, siteNode)
+    const ns = this.ctx.namespace(site.specifier, siteNode, isHost)
     if (kind === ImportKind.NAMESPACE) {
       frame.regs[sp] = ns
       return sp + 1
@@ -2881,7 +2966,7 @@ export class Vm {
               : (regs.slice(base, sp) as Array<Value>)
       frame.pc = pc
       frame.sp = base - 2
-      const site = callee.wantsSite ? callSiteOf(frame, pc) : undefined
+      const site = callee.wantsSite ? this.callSite(frame, pc) : undefined
       const res = callee.call(thisVal, args, site)
       if (this.tripEvery === 0) this.fuel -= NATIVE_FUEL
       if (
@@ -2894,11 +2979,11 @@ export class Vm {
         frame.sp = base - 1
         return 0
       }
-      return this.settleNativeResult(frame, res, callee, thisVal, args, false, site ?? callSiteOf(frame, pc), pc)
+      return this.settleNativeResult(frame, res, callee, thisVal, args, false, site ?? this.callSite(frame, pc), pc)
     }
     const args = regs.slice(base, sp) as Array<Value>
     frame.sp = base - 2
-    return this.invokeCallable(frame, callee, thisVal, args, callSiteOf(frame, pc), pc)
+    return this.invokeCallable(frame, callee, thisVal, args, this.callSite(frame, pc), pc)
   }
 
   /**
@@ -2990,7 +3075,8 @@ export class Vm {
       return this.hostResult(callerFrame, result)
     }
 
-    const callNode = site as { readonly callee?: Expression } | undefined
+    // The call's own callee names it: a host source's call is located at the program's frame, whose callee is another.
+    const callNode = callSiteOf(callerFrame, pc) as { readonly callee?: Expression } | undefined
     throw notAFunction(callNode?.callee, site ?? this.currentSite())
   }
 
