@@ -22,6 +22,20 @@ describe("portable", () => {
     }
   })
 
+  test("Buffer is psychoscript's own, so a host without one gives programs the same Buffer", async () => {
+    const host = globalThis as { Buffer?: unknown }
+    const saved = host.Buffer
+    try {
+      delete host.Buffer
+      const result = await Runtime.make().execute(
+        'const b = Buffer.from("héllo"); return [b.toString("base64"), b.toString("latin1"), Buffer.from("6869", "hex").toString()]',
+      )
+      expect(result.ok ? result.value : result.error).toEqual(["aMOpbGxv", "hÃ©llo", "hi"])
+    } finally {
+      host.Buffer = saved
+    }
+  })
+
   test("a program reaches no page, Node or Bun globals, and no way to make code", async () => {
     const names = ["window", "document", "self", "globalThis", "fetch", "localStorage", "XMLHttpRequest", "process",
       "Bun", "Deno", "global", "eval", "setTimeout"]

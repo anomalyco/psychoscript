@@ -7,8 +7,7 @@ import { parse } from "acorn"
 
 const root = path.join(import.meta.dir, "..", "src")
 const nodeOnly = new Set(["process", "Bun", "Deno", "require", "__dirname", "__filename", "setImmediate", "Buffer"])
-// Its global is installed only where the host has a Buffer (runtime/globals.ts).
-const allowed = new Set(["stdlib/buffer.ts: Buffer"])
+const allowed = new Set<string>()
 const transpiler = new Bun.Transpiler({ loader: "ts" })
 
 test("src imports only its own files, acorn and effect, and touches Node-only globals only behind typeof", async () => {

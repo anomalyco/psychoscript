@@ -1,6 +1,7 @@
 /**
  * The JavaScript engine running psychoscript, as a speed hint: it picks the program the VM warms its main loop with,
- * once per process, and nothing else. Never base a security decision on it.
+ * once per process, and which of two equal ways Buffer builds latin1 text (stdlib/encoding.ts), and nothing else.
+ * Never base a security decision on it.
  */
 export type Engine = "jsc" | "v8" | "spidermonkey"
 

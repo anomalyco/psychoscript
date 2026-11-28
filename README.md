@@ -18,7 +18,7 @@ bun add psychoscript
 Requires Node ≥ 24 or Bun ≥ 1.4, or a browser: Chrome and Edge ≥ 140, Firefox ≥ 134, Safari ≥ 18.2 (for
 `Promise.withResolvers`, `Uint8Array` base64 and hex, and `RegExp.escape`; a program calling `Math.sumPrecise` needs
 Chrome 147, Firefox 137 or Safari 26.2). In a browser the page must be a secure context (HTTPS or `localhost`), since
-each run gets its id from `crypto.randomUUID`, and programs get no `Buffer`. The API is Promise-based and has no
+each run gets its id from `crypto.randomUUID`. Programs get the same `Buffer` there as on Node and Bun. The API is Promise-based and has no
 dependency on Effect; `psychoscript/effect` offers the same API over [Effect](https://effect.website) (see
 [Using Effect](#using-effect)).
 
