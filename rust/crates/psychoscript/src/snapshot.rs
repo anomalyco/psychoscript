@@ -614,6 +614,9 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
+    if let Some(n) = limits.max_regex_pattern_length {
+        header["limits"]["maxRegexPatternLength"] = json!(n);
+    }
     // What the run spent besides its active time, in microseconds, so that a resume goes on from it (`cpu::Carried`):
     // a round trip makes one, which would lose a stretch rounded to milliseconds.
     let us = |d: std::time::Duration| json!(d.as_micros() as u64);
@@ -2665,6 +2668,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         hosts: string(field(header, "hosts")?)?,
         limits: Limits {
             timeout_ms: opt("timeoutMs")?,
+            max_regex_pattern_length: limits
+                .get("maxRegexPatternLength")
+                .and_then(J::as_u64)
+                .map(|n| n as usize),
             max_output_bytes: opt("maxOutputBytes")?.map(|n| n as usize),
             max_heap_bytes: limits.get("maxHeapBytes").and_then(J::as_u64),
             slice_ms: limits.get("sliceMs").and_then(J::as_u64),
