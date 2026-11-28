@@ -187,11 +187,16 @@ fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagno
         e.message,
         frame_line_for(name.unwrap_or("<program>"), location)
     );
+    let suggestions = if e.kind == DiagnosticKind::UnsupportedSyntax {
+        vec![crate::compiler::SUPPORTED_SYNTAX.into()]
+    } else {
+        Vec::new()
+    };
     Diagnostic {
         kind: e.kind,
         message: message.into(),
         location,
-        suggestions: Vec::new(),
+        suggestions,
     }
 }
 

@@ -46,9 +46,6 @@ pub enum Op {
     ThrowRef(Atom),
     /// Throws a `TypeError` with a constant message, for syntax that is only rejected when it runs.
     ThrowType(u32),
-    /// Throws the `UnsupportedSyntax` `SyntaxError` for the syntax whose ESTree node type is the string constant: the
-    /// reference compiles unsupported syntax to a throw where it stands, so code that never reaches it still runs.
-    ThrowUnsupported(u32),
     /// Throws a `SyntaxError` with a constant message, for syntax that is only rejected when it runs.
     ThrowSyntax(u32),
     /// Throws a `RangeError` with a constant message: a BigInt literal past the size cap.
@@ -364,7 +361,6 @@ pub(crate) fn rebase_op(
         // Constant pool index
         Op::Const(i)
         | Op::ThrowType(i)
-        | Op::ThrowUnsupported(i)
         | Op::ThrowSyntax(i)
         | Op::ThrowRange(i)
         | Op::ThrowReference(i) => {
