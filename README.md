@@ -259,7 +259,8 @@ program. There is no separate memory or step-count limit: bound runs with `timeo
 Chrome) or `"spidermonkey"` (Firefox). It is only a speed hint. The first run in a process warms the VM's main loop up
 with a short program, a wider one on JavaScriptCore and SpiderMonkey so a process that runs many different programs
 stays fast, a smaller one on V8, which doesn't need it. The first runtime made with `engine` decides; without one, the
-engine is guessed from the layout of `Error.stack`, and an unrecognized engine gets the wider warm-up.
+engine comes from the host: Bun is JavaScriptCore, Node and Deno are V8, and elsewhere (a browser) it is guessed from
+the layout of `Error.stack`. An unrecognized engine gets the wider warm-up.
 
 ## Security model
 

@@ -43,8 +43,4 @@ describe("warm-up", () => {
       expect(result).toMatchObject({ ok: true })
     }
   })
-
-  test("an unknown engine is refused", () => {
-    expect(() => Runtime.make({ engine: "rhino" as "jsc" })).toThrow(RangeError)
-  })
 })

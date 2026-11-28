@@ -49,7 +49,8 @@ export type Options<G extends Globals = Globals> = {
   /**
    * The JavaScript engine running psychoscript: `"jsc"` (Bun, Safari), `"v8"` (Node, Chrome) or `"spidermonkey"`
    * (Firefox). Only a speed hint: it picks the program that warms the VM up when the process's first run starts, so
-   * the first runtime made with it decides. Detected from `Error.stack`'s layout when no runtime gives it.
+   * the first runtime made with it decides. Without one: `"jsc"` on Bun, `"v8"` on Node and Deno, and elsewhere a
+   * guess from `Error.stack`'s layout.
    */
   readonly engine?: Engine | undefined
 }
