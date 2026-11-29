@@ -304,6 +304,7 @@ pub fn new_storage(vm: &mut Vm, data: Vec<u8>) -> Id {
     if let Some(m) = vm.heap_meter.as_deref_mut() {
         m.debt += data.len() as u64;
     }
+    let _ = vm.ok_work(data.len());
     vm.alloc(Obj::new(None, Kind::Storage(data)))
 }
 
@@ -727,6 +728,7 @@ pub fn json_value(vm: &mut Vm, id: Id, boundary: bool) -> Res {
     let o = vm.new_object();
     for i in 0..len {
         let v = b.value(vm, i).unwrap_or(Value::Undef);
+        vm.check_work(1)?;
         let k = vm.atoms.intern(&i.to_string());
         vm.define(o, k, v);
     }
@@ -1012,7 +1014,7 @@ pub(super) fn collect(
         // `$Length`, then a back-edge per index read.
         fuel::native(vm);
         for _ in &values {
-            fuel::step(vm);
+            fuel::step(vm)?;
         }
         let Some((f, this_arg)) = mapper else {
             return convert(vm, &values, into);
@@ -1052,8 +1054,9 @@ fn array_like_values(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     if n > MAX_ARRAY_LEN as f64 {
         return Err(vm.range_error("Invalid array length"));
     }
-    let mut values = Vec::with_capacity(n as usize);
+    let mut values = Vec::with_capacity((n as usize).min(Vm::NATIVE_WORK_CHUNK));
     for i in 0..n as usize {
+        vm.check_work(1)?;
         values.push(vm.get_elem(v, &Value::Num(i as f64))?);
     }
     Ok(values)
@@ -1094,6 +1097,7 @@ fn convert(vm: &mut Vm, values: &[Value], into: Sink) -> Res {
     }
     let mut data = Vec::with_capacity(values.len());
     for v in values {
+        vm.check_work(1)?;
         data.push(super::builtin_number(vm, v)?);
     }
     collected(vm, &data, into)
@@ -1213,7 +1217,7 @@ impl ForOf for Collect {
                 {
                     *v = r.get();
                 }
-                fuel::step(vm);
+                fuel::step(vm)?;
                 collect_map(vm, fr, k + 1)
             }
             Input::Threw(e) => Err(e),
@@ -1257,6 +1261,7 @@ fn uint8_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         );
     }
     let n = typed_length(vm, &source)?;
+    vm.check_work(n)?;
     Ok(new_bytes(vm, vec![0; n], false))
 }
 
@@ -1323,9 +1328,18 @@ fn uint8_from_base64(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         )?;
         Ok((url, last))
     })?;
-    match from_base64(vm.text(s), url, last) {
-        Some(d) => Ok(new_bytes(vm, d, false)),
-        None => Err(vm.syntax_error("Uint8Array.fromBase64: the string is not valid base64.")),
+    let mut read = Base64Read::default();
+    loop {
+        match from_base64(vm.text(s), url, last, &mut read) {
+            Some(true) => return Ok(new_bytes(vm, read.out, false)),
+            // More to read: the time limits are checked between two steps.
+            Some(false) => vm.check_work(BASE64_STEP)?,
+            None => {
+                return Err(
+                    vm.syntax_error("Uint8Array.fromBase64: the string is not valid base64.")
+                );
+            }
+        }
     }
 }
 
@@ -1366,31 +1380,49 @@ fn base64_option(
 
 /// FromBase64 of the base64 proposal: `url` picks the alphabet, `last` the last chunk's handling (0 loose, 1 strict,
 /// 2 stop-before-partial). `None` for a SyntaxError.
-fn from_base64(text: &str, url: bool, last: usize) -> Option<Vec<u8>> {
-    let units: Vec<char> = text.chars().collect();
-    let ws = |c: char| matches!(c, '\t' | '\n' | '\u{c}' | '\r' | ' ');
+/// How much text `from_base64` reads in one step: a megabyte takes milliseconds, and a string can be many.
+const BASE64_STEP: usize = 1 << 16;
+
+/// A `from_base64` under way: where it is in the text, the sextets of its open chunk, and the bytes so far.
+#[derive(Default)]
+struct Base64Read {
+    at: usize,
+    chunk: Vec<u32>,
+    out: Vec<u8>,
+}
+
+/// Reads `BASE64_STEP` more of `text` into `read`: `Some(true)` at its end, with the bytes in `read.out`,
+/// `Some(false)` with more to read, `None` for text that is not base64.
+fn from_base64(text: &str, url: bool, last: usize, read: &mut Base64Read) -> Option<bool> {
+    // Bytes, not characters: every character base64 allows is ASCII, and no byte of another is.
+    let units = text.as_bytes();
+    let ws = |c: u8| matches!(c, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
     let skip = |mut i: usize| {
         while i < units.len() && ws(units[i]) {
             i += 1;
         }
         i
     };
-    let mut out = Vec::new();
-    let mut chunk: Vec<u32> = Vec::with_capacity(4);
-    let mut i = 0;
+    let Base64Read { at, chunk, out } = read;
+    let stop = at.saturating_add(BASE64_STEP);
+    let mut i = *at;
     loop {
         i = skip(i);
         if i == units.len() {
             if !chunk.is_empty() {
                 match last {
-                    2 => return Some(out),
-                    0 if chunk.len() > 1 => decode_chunk(&chunk, false, &mut out)?,
+                    2 => return Some(true),
+                    0 if chunk.len() > 1 => decode_chunk(chunk, false, out)?,
                     _ => return None,
                 }
             }
-            return Some(out);
+            return Some(true);
         }
-        let c = units[i];
+        if i >= stop {
+            *at = i;
+            return Some(false);
+        }
+        let c = units[i] as char;
         i += 1;
         if c == '=' {
             if chunk.len() < 2 {
@@ -1399,17 +1431,17 @@ fn from_base64(text: &str, url: bool, last: usize) -> Option<Vec<u8>> {
             i = skip(i);
             if chunk.len() == 2 {
                 if i == units.len() {
-                    return (last == 2).then_some(out);
+                    return (last == 2).then_some(true);
                 }
-                if units[i] == '=' {
+                if units[i] == b'=' {
                     i = skip(i + 1);
                 }
             }
             if i < units.len() {
                 return None;
             }
-            decode_chunk(&chunk, last == 1, &mut out)?;
-            return Some(out);
+            decode_chunk(chunk, last == 1, out)?;
+            return Some(true);
         }
         let c = match (url, c) {
             (true, '+' | '/') | (false, '-' | '_') => return None,
@@ -1419,7 +1451,7 @@ fn from_base64(text: &str, url: bool, last: usize) -> Option<Vec<u8>> {
         };
         chunk.push(b64_value(c, Some(false))?);
         if chunk.len() == 4 {
-            decode_chunk(&chunk, false, &mut out)?;
+            decode_chunk(chunk, false, out)?;
             chunk.clear();
         }
     }
@@ -1490,6 +1522,7 @@ fn range(vm: &mut Vm, id: Id, args: &[Value]) -> Result<(usize, usize), Value> {
 fn u_slice(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_bytes(vm, &this, "slice")?;
     let (s, e) = range(vm, id, args)?;
+    vm.check_work(e - s)?;
     // New bytes of the receiver's kind: a Buffer's are a Buffer.
     let b = bytes_ref(vm, id);
     let (data, buffer) = (b.view(s, e, false).to_vec(vm), b.buffer);
@@ -1532,8 +1565,9 @@ fn u_fill(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let s = rel_index(vm, &arg(args, 1), len, 0)?;
     let e = rel_index(vm, &arg(args, 2), len, len)?;
     let b = bytes_ref(vm, id);
-    for i in s..e {
-        b.put(vm, i, v);
+    if e > s {
+        vm.check_work(e - s)?;
+        b.data_mut(vm)[s..e].fill(v);
     }
     Ok(this)
 }
@@ -1541,11 +1575,8 @@ fn u_fill(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 fn u_reverse(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = this_bytes(vm, &this, "reverse")?;
     let b = bytes_ref(vm, id);
-    let mut data = b.to_vec(vm);
-    data.reverse();
-    for (i, v) in data.into_iter().enumerate() {
-        b.put(vm, i, v);
-    }
+    vm.check_work(b.len)?;
+    b.data_mut(vm).reverse();
     Ok(this)
 }
 
@@ -1558,11 +1589,10 @@ fn u_sort(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let list: Vec<Value> = data.iter().map(|b| Value::Num(*b as f64)).collect();
         return super::array::sort_with(vm, callee, this, list, cmp, 0, super::array::SORT_BYTES);
     }
+    vm.check_work(data.len())?;
     data.sort_unstable();
     let b = bytes_ref(vm, id);
-    for (i, v) in data.into_iter().enumerate() {
-        b.put(vm, i, v);
-    }
+    b.data_mut(vm).copy_from_slice(&data);
     Ok(this)
 }
 
@@ -1571,6 +1601,7 @@ fn u_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let mut data = bytes_ref(vm, id).to_vec(vm);
     let cmp = arg(args, 0);
     if matches!(cmp, Value::Undef) {
+        vm.check_work(data.len())?;
         data.sort_unstable();
         return Ok(new_bytes(vm, data, false));
     }
@@ -1582,6 +1613,7 @@ fn u_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn u_to_reversed(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = this_bytes(vm, &this, "toReversed")?;
+    vm.check_work(len_of(vm, id))?;
     let mut data = bytes_ref(vm, id).to_vec(vm);
     data.reverse();
     Ok(new_bytes(vm, data, false))
@@ -1613,6 +1645,7 @@ fn u_copy_within(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let end = rel_index(vm, &arg(args, 2), len, len)?;
     let count = end.saturating_sub(from).min(len - to);
     if count > 0 {
+        vm.check_work(count)?;
         let b = bytes_ref(vm, id);
         let start = b.start;
         storage_mut(vm, b.store).copy_within(start + from..start + from + count, start + to);
@@ -1646,6 +1679,7 @@ fn u_index_of(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let x = search_value(&arg(args, 0));
     let len = len_of(vm, id);
     let from = rel_index(vm, &arg(args, 1), len, 0)?;
+    vm.check_work(len.saturating_sub(from))?;
     let data = bytes_ref(vm, id).to_vec(vm);
     Ok(Value::Num(
         (from..len)
@@ -1665,10 +1699,11 @@ fn u_last_index_of(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         let n = super::builtin_integer(vm, &args[1])?;
         if n < 0.0 { len + n } else { n.min(len - 1.0) }
     };
-    let data = bytes_ref(vm, id).to_vec(vm);
     if from < 0.0 {
         return Ok(Value::Num(-1.0));
     }
+    vm.check_work(from as usize + 1)?;
+    let data = bytes_ref(vm, id).to_vec(vm);
     Ok(Value::Num(
         (0..=from as usize)
             .rev()
@@ -1683,6 +1718,7 @@ fn u_includes(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let x = search_value(&arg(args, 0));
     let len = len_of(vm, id);
     let from = rel_index(vm, &arg(args, 1), len, 0)?;
+    vm.check_work(len.saturating_sub(from))?;
     let data = bytes_ref(vm, id).to_vec(vm);
     Ok(Value::Bool((from..len).any(|i| data[i] as f64 == x)))
 }
@@ -1701,16 +1737,30 @@ fn u_join(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             vm.text(s).to_owned()
         }
     };
-    let out = join_bytes(&bytes_ref(vm, id).to_vec(vm), &sep);
-    if out.len() > MAX_STRING_LEN {
-        return Err(vm.range_error("Invalid string length"));
-    }
+    let out = join_bytes_checked(vm, &bytes_ref(vm, id).to_vec(vm), &sep)?;
     Ok(vm.string_val(out))
+}
+
+fn join_bytes_checked(vm: &mut Vm, data: &[u8], sep: &str) -> Result<String, Value> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (i, &b) in data.iter().enumerate() {
+        let before = out.len();
+        if i > 0 {
+            out.push_str(sep);
+        }
+        let _ = write!(out, "{b}");
+        if out.len() > MAX_STRING_LEN {
+            return Err(vm.range_error("Invalid string length"));
+        }
+        vm.check_work((out.len() - before).max(1))?;
+    }
+    Ok(out)
 }
 
 fn u_to_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = this_bytes(vm, &this, "toString")?;
-    let out = join_bytes(&bytes_ref(vm, id).to_vec(vm), ",");
+    let out = join_bytes_checked(vm, &bytes_ref(vm, id).to_vec(vm), ",")?;
     Ok(vm.string_val(out))
 }
 
@@ -1730,13 +1780,17 @@ fn u_to_base64(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         };
         Ok((url, !omit))
     })?;
-    let out = base64_encode(&bytes_ref(vm, id).to_vec(vm), url, pad);
+    let data = bytes_ref(vm, id).to_vec(vm);
+    vm.check_work(data.len())?;
+    let out = base64_encode(&data, url, pad);
     Ok(vm.string_val(out))
 }
 
 fn u_to_hex(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = this_bytes(vm, &this, "toHex")?;
-    let out = hex_encode(&bytes_ref(vm, id).to_vec(vm));
+    let data = bytes_ref(vm, id).to_vec(vm);
+    vm.check_work(data.len())?;
+    let out = hex_encode(&data);
     Ok(vm.string_val(out))
 }
 
@@ -2069,7 +2123,7 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                 vm.bytecode_builtin();
                 return Ok(Step::Done(done));
             }
-            fuel::step(vm);
+            fuel::step(vm)?;
             k += 1;
         }
         Input::Threw(e) => return Err(e),
@@ -2257,7 +2311,7 @@ fn reduce_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         Input::Start | Input::Finished(_) => {}
         Input::Returned(r) => {
             fr.set_slot(vm, RED_ACC, r);
-            fuel::step(vm);
+            fuel::step(vm)?;
         }
         Input::Threw(e) => return Err(e),
     }
@@ -2308,6 +2362,7 @@ fn encoder_encode(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         Value::Undef => String::new(),
         v => {
             let s = vm.string_of(&v)?;
+            vm.check_work(vm.text(s).len())?;
             crate::strings::host_text(vm.text(s)).into_owned()
         }
     };
@@ -2327,6 +2382,7 @@ fn encoder_encode_into(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res 
     // As many whole characters as fit, each counted in the UTF-16 code units it was.
     let (mut read, mut out) = (0, Vec::with_capacity(b.len.min(text.len())));
     for c in text.chars() {
+        vm.check_work(1)?;
         if out.len() + c.len_utf8() > b.len {
             break;
         }
@@ -2514,6 +2570,7 @@ fn decoder_decode(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Err(vm.type_error("TextDecoder.decode: the input is not valid utf-8."));
     }
     let part = &bytes[..end.min(bytes.len())];
+    vm.check_work(part.len())?;
     let text = if fatal {
         match std::str::from_utf8(part) {
             Ok(s) => s.to_owned(),
@@ -2544,8 +2601,10 @@ fn global_atob(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         return Err(vm.type_error("atob requires 1 argument (a string)"));
     }
     let s = vm.string_of(&args[0])?;
+    vm.check_work(vm.text(s).len())?;
     match base64_decode(vm.text(s)) {
         Some(d) => {
+            vm.check_work(d.len())?;
             let out: String = d.into_iter().map(char::from).collect();
             Ok(vm.string_val(out))
         }
@@ -2558,13 +2617,16 @@ fn global_btoa(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         return Err(vm.type_error("btoa requires 1 argument (a string)"));
     }
     let s = vm.string_of(&args[0])?;
-    let mut data = Vec::new();
-    for c in vm.text(s).chars() {
+    let text = vm.text(s).to_owned();
+    let mut data = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        vm.check_work(1)?;
         if c as u32 > 0xff {
             return Err(vm.type_error("The string contains invalid characters."));
         }
         data.push(c as u8);
     }
+    vm.check_work(data.len())?;
     let out = base64_encode(&data, false, true);
     Ok(vm.string_val(out))
 }
