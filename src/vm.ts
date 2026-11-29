@@ -1,7 +1,7 @@
-import { parse, type Expression, type MemberExpression, type NewExpression } from "acorn"
+import { parse, type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
-import { isHostStackOverflow, locate, materialize, stackFrame } from "./runtime/errors.js"
+import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
 import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_SPARSE_ARRAY_LENGTH } from "./runtime/limits.js"
@@ -92,7 +92,7 @@ import {
 } from "./runtime/signals.js"
 import { Source } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
-import type { HostCall, Stop } from "./scheduler.js"
+import type { HostCall, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
@@ -543,24 +543,51 @@ export class Vm {
     return undefined
   }
 
-  /** The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`. */
-  stackTrace(): string {
+  /**
+   * The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`.
+   * `top`, where a failure is located, stands for the innermost frame's site, or is the only line with no frame.
+   * After them, as V8's async stack traces, `at async` lines for the async functions (and the program) awaiting the
+   * one the stack started in, each at its `await`. With `settled`, the promise a failure at `top` settles while the
+   * program is elsewhere, the stack starts at the frame awaiting it instead, when that frame awaits the call at `top`.
+   */
+  stackTrace(top?: AstNode, settled?: PromiseObj): string {
     let trace = ""
     let shown = 0
-    for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
-      const frame = this.frames[i]!
+    const add = (frame: Frame, site: AstNode | undefined, async: boolean) => {
       const code = frame.code
-      if ((code.flags & CodeFlags.INTERNAL) !== 0) continue
-      const site = code.siteAt(frame.pc)
-      if (!site?.loc) continue
+      if (shown >= 10 || (code.flags & CodeFlags.INTERNAL) !== 0 || !site?.loc) return
       const name = frame.fn ? peek(frame.fn, "name") : undefined
       trace += stackFrame(
         site,
         (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
+        async,
       )
       shown++
     }
-    return trace
+    const awaiter = (promise: PromiseObj) => {
+      for (const reaction of promise.reactions) if (reaction.kind === "await") return reaction.frames[0]
+      return undefined
+    }
+    let root: Frame | undefined
+    if (settled === undefined) {
+      for (let i = this.frames.length - 1; i >= 0; i--) {
+        const frame = this.frames[i]!
+        add(frame, shown === 0 && top?.loc ? top : frame.code.siteAt(frame.pc), false)
+      }
+      root = this.frames[0]
+    } else {
+      const frame = awaiter(settled)
+      const node = frame && this.scheduler.parked.get(frame)?.node
+      if (frame !== undefined && node?.type === "AwaitExpression" && (node as AwaitExpression).argument === top) {
+        add(frame, top, false)
+        root = frame
+      }
+    }
+    while (shown < 10 && root !== undefined && (root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY)) {
+      root = awaiter((root.target as Resolving).promise)
+      if (root !== undefined) add(root, this.scheduler.parked.get(root)?.node, true)
+    }
+    return shown === 0 && top?.loc ? stackFrame(top) : trace
   }
 
   private exec(): number {
@@ -2441,6 +2468,7 @@ export class Vm {
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
     const interrupted = rawError instanceof Interruption
     const error = interrupted ? rawError : locate(rawError, this.currentSite())
+    if (!interrupted) traceFailure(error, (node) => this.stackTrace(node))
     this.redo = undefined
 
     if (this.frames.length === 0) {
