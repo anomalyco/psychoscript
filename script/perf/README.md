@@ -27,6 +27,9 @@ generators read with for await.
 input: ordered regex rules applied to a word list, 3D vector helpers built on map/reduce, a hash-mixing loop over
 plain arrays, and recursive backtracking (9 queens, a subset sum).
 
+`strCalls`, `mathCalls` and `textScan` time calls to built-in methods on strings and numbers: a loop of string
+methods, a loop of Math calls, and parsing generated lines with trim, startsWith, slice and indexOf.
+
 ## Running
 
 ```sh

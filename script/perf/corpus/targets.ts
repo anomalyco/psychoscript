@@ -141,6 +141,29 @@ const subset = (i, left, picked) => {
   return subset(i + 1, left - nums[i], [...picked, nums[i]]) ?? subset(i + 1, left, picked)
 }
 return [queens(9), subset(0, 301, [])]`,
+  // Built-in method calls on strings and numbers: a hot loop of each, and line parsing as agent-style programs do it.
+  strCalls: selfCases.strCalls,
+  mathCalls: selfCases.mathCalls,
+  textScan: `// Parse generated config-like lines: trim, prefix checks, split at "=", and a few aggregates.
+const lines = []
+for (let i = 0; i < 4000; i++) lines.push((i % 3 === 0 ? "  # note " : i % 3 === 1 ? "key" + i + " = " : "- item ") + "value_" + (i * 7) + "  ")
+let keys = 0, notes = 0, items = 0, total = 0, longest = 0, shortest = Infinity
+for (let round = 0; round < 5; round++) {
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (line.startsWith("#")) { notes++; continue }
+    if (line.startsWith("- ")) { items++; total += line.slice(2).length; continue }
+    const eq = line.indexOf("=")
+    if (eq > 0) {
+      const k = line.slice(0, eq).trim(), v = line.slice(eq + 1).trim()
+      if (k.endsWith("7") || v.includes("_1")) keys++
+      longest = Math.max(longest, v.length)
+      shortest = Math.min(shortest, k.length)
+      total += v.charCodeAt(0) + k.toUpperCase().length
+    }
+  }
+}
+return [keys, notes, items, total, longest, shortest]`,
   agent: agents[0]!,
   empty: "return 1",
 }
