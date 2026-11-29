@@ -169,6 +169,12 @@ describe("a run's own state never reaches the next run", () => {
   }
 })
 
+test("a run of native callback loops (sort, map, filter, groupBy...) hands on its built-ins, untouched", async () => {
+  const attack = "const rows = Array.from({ length: 50 }, (_, i) => ({ i, k: (i * 7) % 11 })); const sorted = rows.toSorted((a, b) => a.k - b.k || a.i - b.i); rows.sort((a, b) => b.i - a.i); const m = sorted.map((r) => r.i).filter((i) => i % 2).flatMap((i) => [i, i]); const g = Object.groupBy(rows, (r) => r.k % 3); new Map([[1, 2]]).forEach((v) => v); return [m.reduce((a, b) => a + b, 0), m.some((x) => x > 40), m.every((x) => x >= 0), m.find((x) => x > 10), m.findLast((x) => x < 10), Object.keys(g).length, Array.from('abc', (c) => c.toUpperCase()).join('')]"
+  // In round-trip mode the loops' slices restore the run into a new runtime, which is never handed on.
+  expect(await pair(attack)).toEqual({ ok: true, handedOn: process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1" })
+})
+
 describe("a run that can't vouch for its built-ins keeps them", () => {
   test("a failed run, with or without a change", async () => {
     expect(await pair("throw new Error('x')")).toEqual({ ok: false, handedOn: false })
@@ -330,8 +336,12 @@ test("a finished program holds only its outcome, not the runtime a later run is 
   const first = rt.program("return mine()")
   expect(await first.run()).toMatchObject({ ok: true, value: "mine" })
   expect(await rt.execute("mine(); throw new Error('b')")).toMatchObject({ ok: false })
-  await Bun.sleep(0)
-  Bun.gc(true)
+  // A later run, so nothing holds the failed run as the most recent one.
+  expect(await rt.execute("return 1")).toMatchObject({ ok: true })
+  for (let i = 0; i < 3; i++) {
+    await Bun.sleep(1)
+    Bun.gc(true)
+  }
   expect(closures[1]!.deref()).toBeUndefined()
   // The finished program still answers a suspend with its outcome.
   expect(await first.suspend()).toMatchObject({ ok: true, value: "mine" })
