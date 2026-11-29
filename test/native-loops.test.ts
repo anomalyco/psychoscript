@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Host, Runtime, SnapshotError, toBytes } from "../src/index.js"
+import { createBuiltins } from "../src/runtime/intrinsics.js"
+import { Interpreter } from "../src/runtime/interpreter.js"
+import { parseVmSource } from "./run.js"
 
 // The native callback loops (Op.EACH behind map, filter, forEach, reduce, some, every, the find methods, flatMap,
 // Array.from of an array, Map and Set forEach, and sort's merges) keep the security model: program code runs only as VM
@@ -86,6 +89,21 @@ describe("the newer loops keep JS semantics", () => {
     expect(await value("return [[1, [2, [3]]].flatMap((x) => x), [1, 2].flatMap((x) => [x, x * 10]), [1, 2].flatMap((x) => [, x]), [1].flatMap(() => 'ab')]")).toEqual([[1, 2, [3]], [1, 10, 2, 20], [1, 2], ["ab"]])
   })
 
+  test("flatMap copies a big array result in bounded steps, and caps only what it appends", async () => {
+    // A copy is a step per few thousand elements, so a run slices (and can time out) in the middle of one.
+    const vm = new Interpreter<never>({ builtins: createBuiltins() }).vm
+    const parsed = parseVmSource("const big = new Array(1_000_000).fill(1); return [1].flatMap(() => big).length")
+    if (!parsed.ok) throw new Error(parsed.error.message)
+    vm.start(parsed.source)
+    vm.tripEvery = 1000
+    let slices = 0
+    for (let stop = vm.run(); stop.kind !== "done"; stop = vm.run()) slices++
+    expect(slices).toBeGreaterThan(100)
+    expect(await value("return [1, 2].flatMap((x, i) => (i === 0 ? [10] : new Array(10_000_000)))")).toEqual([10])
+    const timed = await Runtime.make({ limits: { timeoutMs: 50 } }).execute("const big = new Array(10_000_000).fill(1); for (;;) [1].flatMap(() => big)")
+    expect(timed).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+  })
+
   test("Array.from of an array reads its length live and a hole as undefined", async () => {
     expect(await value("const a = [1, 2]; return Array.from(a, (x, i) => { if (i === 0) a.push(3); return x })")).toEqual([1, 2, 3])
     expect(await value("return Array.from([0, , 2], (x, i) => [x === undefined, i])")).toEqual([[false, 0], [true, 1], [false, 2]])
@@ -168,16 +186,18 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
         const regs = saved.records[(frame.f[4] as [string, number])[1]]!.v
         // While its callback runs, the window's last slot (the callback's result) is not on the stack.
         const start = (frame.f[3] as number) - (at < frames.length - 1 ? size - 1 : size)
-        return { saved, regs, start }
+        return { saved, regs, start, frame }
       }
       program = runtime.resume(bytes)
     }
     throw new Error(`never suspended inside ${name}`)
   }
 
+  // With a timeout, so a forged state that makes one native step run on fails the test instead of stalling it.
+  const limited = Runtime.make({ globals, limits: { timeoutMs: 2000 } })
   const resumed = async (saved: Saved) => {
     try {
-      return await runtime.resume(new TextEncoder().encode(JSON.stringify(saved))).run()
+      return await limited.resume(new TextEncoder().encode(JSON.stringify(saved))).run()
     } catch (caught) {
       return caught
     }
@@ -260,4 +280,71 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
       expect(outcome).toBeInstanceOf(SnapshotError)
     }
   }, 60_000)
+test("forged merges are refused: an empty half, shared arrays", async () => {
+    const cases: Array<(window: { regs: Array<unknown>; start: number; saved: Saved }) => void> = [
+      ({ regs, start, saved }) => {
+        const array = saved.records[(regs[start + 1] as [string, number])[1]]!
+        const merges = saved.records[(array.f[0] as [string, number])[1]]!.v
+        merges.length = 0
+        for (let i = 0; i < 50_000; i++) merges.push(0, 0, 10_000)
+        const merged = saved.records[(regs[start + 6] as [string, number])[1]]!
+        saved.records[(merged.f[0] as [string, number])[1]]!.v.length = 0
+        regs[start + 3] = -3
+        regs[start + 7] = 0
+      },
+      ({ regs, start }) => (regs[start + 6] = regs[start]),
+      ({ regs, start }) => (regs[start + 1] = regs[start]),
+    ]
+    for (const change of cases) {
+      const window = await suspendedIn(sortCode, "sortWith", 9)
+      change(window)
+      expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
+    }
+  }, 60_000)
+
+  test("a forged table cursor is refused", async () => {
+    const code = "const m = new Map(Array.from({ length: 20000 }, (_, i) => [i, i])); let n = 0; for (let r = 0; r < 400; r++) m.forEach((v) => { n += v }); return n"
+    const cases: Array<(position: Array<unknown>) => void> = [
+      (position) => (position[0] = 1.5),
+      (position) => (position[0] = "0"),
+      (position) => (position[0] = -5),
+      (position) => (position[0] = 1e9),
+      (position) => (position[1] = "no"),
+      (position) => (position[4] = 42),
+    ]
+    for (const change of cases) {
+      const window = await suspendedIn(code, "collectionForEach", 6)
+      const position = window.saved.records.find((record) => record.t === "Position")!
+      change(position.f)
+      expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
+    }
+  }, 60_000)
+
+  test("a forged array window is refused: index past the end, a backward step, the window over locals, wrong types", async () => {
+    const findCode = "const xs = Array.from({ length: 20000 }, (_, i) => i); let n = 0; for (let r = 0; r < 400; r++) n += xs.findIndex((x) => x === 19999 - r); return n"
+    const filterCode = "const xs = Array.from({ length: 20000 }, (_, i) => i); let n = 0; for (let r = 0; r < 400; r++) n += xs.filter((x) => x > r).length; return n"
+    const cases: Array<[string, string, (window: { regs: Array<unknown>; start: number; frame: Saved["records"][number] }) => void]> = [
+      [findCode, "findItem", ({ regs, start }) => ((regs[start + 4] = 20000), (regs[start + 8] = 1))],
+      [filterCode, "filterItems", ({ regs, start }) => ((regs[start + 4] = 20000), (regs[start + 8] = 1))],
+      [mapCode, "mapItems", ({ regs, start }) => (regs[start + 5] = -1)],
+      [filterCode, "filterItems", ({ regs, start }) => (regs[start + 5] = -1)],
+      [mapCode, "mapItems", ({ regs, start }) => (regs[start] = 5)],
+      [mapCode, "mapItems", ({ regs, start }) => (regs[start + 1] = 5)],
+      [
+        mapCode,
+        "mapItems",
+        ({ regs, start, frame }) => {
+          // The window one slot lower: its first value would be the frame's last local.
+          regs.splice(start, 1)
+          frame.f[3] = (frame.f[3] as number) - 1
+        },
+      ],
+    ]
+    for (const [code, name, change] of cases) {
+      const window = await suspendedIn(code, name, 10)
+      change(window)
+      expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
+    }
+  }, 120_000)
 })
+
