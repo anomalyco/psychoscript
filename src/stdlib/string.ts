@@ -106,6 +106,245 @@ type Match = { readonly match: string; readonly offset: number; readonly args: A
 const collatorOptions = ["usage", "localeMatcher", "collation", "numeric", "caseFirst", "sensitivity", "ignorePunctuation"]
 const collatorFlags = new Set(["numeric", "ignorePunctuation"])
 
+// Coerce arguments like native JS; opaque runtime references still reject.
+const strOf = (name: string, index: number, arg: Value): string => coerceToString(requireDataArgument(name, index, arg))
+const numOf = (name: string, index: number, arg: Value): number => coerceToNumber(requireDataArgument(name, index, arg))
+const optNumOf = (name: string, index: number, arg: Value): number | undefined =>
+  arg === undefined ? undefined : numOf(name, index, arg)
+const optStrOf = (name: string, index: number, arg: Value): string | undefined =>
+  arg === undefined ? undefined : strOf(name, index, arg)
+const str = (name: string, args: Array<Value>, index: number): string => strOf(name, index, args[index])
+const num = (name: string, args: Array<Value>, index: number): number => numOf(name, index, args[index])
+const optNum = (name: string, args: Array<Value>, index: number): number | undefined =>
+  optNumOf(name, index, args[index])
+const optStr = (name: string, args: Array<Value>, index: number): string | undefined =>
+  optStrOf(name, index, args[index])
+// ToPrimitive in spec order: the receiver, then the arguments the method consumes, one hint per position; the
+// rest pass through as they are.
+const simple = (
+  name: string,
+  length: number,
+  op: (value: string, args: Array<Value>) => NativeResult,
+  hints: ReadonlyArray<Hint> = [],
+): Method => {
+  const allHints: ReadonlyArray<Hint> = ["string", ...hints]
+  return [
+    name,
+    length,
+    (thisValue, args) => {
+      if (thisValue === null || thisValue === undefined) {
+        throw typeError(`String.prototype.${name} called on null or undefined.`)
+      }
+      // Primitives convert as they are: what withPrimitives would do, without its arrays.
+      if (typeof thisValue === "string" && primitiveHead(args, hints.length)) {
+        conversions.count++
+        return op(thisValue, args)
+      }
+      if (hints.length === 0) {
+        return withPrimitives(allHints, [thisValue], ([value]) => op(coerceToString(value), args))
+      }
+      return withPrimitives(
+        allHints,
+        [thisValue, ...args.slice(0, hints.length)],
+        ([value, ...primitives]) => op(coerceToString(value), [...primitives, ...args.slice(hints.length)]),
+      )
+    },
+  ]
+}
+// A method that reads at most two arguments and returns a primitive, as `simple`, with a fast entry: a string
+// receiver and primitives where it converts need no conversions, so the VM calls it with the arguments in place.
+const direct = (
+  name: string,
+  length: number,
+  op: (value: string, a: Value, b: Value) => Value,
+  hints: ReadonlyArray<Hint> = [],
+): Method => {
+  const call = simple(name, length, (value, args) => op(value, args[0], args[1]), hints)[2]
+  const converts = hints.length
+  const fast: NativeFast = (thisValue, a, b) =>
+    typeof thisValue === "string" && (converts < 1 || !(a instanceof Obj)) && (converts < 2 || !(b instanceof Obj))
+      ? op(thisValue, a, b)
+      : NOT_FAST
+  return [name, length, call, fast]
+}
+// includes, startsWith, and endsWith reject a RegExp before converting their search string and position.
+const searching = (
+  name: string,
+  op: (value: string, search: string, position: number | undefined) => boolean,
+): Method => {
+  const fast: NativeFast = (thisValue, a, b) =>
+    typeof thisValue === "string" && !(a instanceof Obj) && !(b instanceof Obj)
+      ? op(thisValue, strOf(name, 0, a), optNumOf(name, 1, b))
+      : NOT_FAST
+  const call = simple(name, 1, (value, args) => {
+    if (args[0] instanceof RegExpObj) {
+      throw typeError(
+        `String.${name} cannot take a regular expression; use regex.test(string) or String.search instead.`,
+      )
+    }
+    if (primitiveHead(args, 2)) {
+      conversions.count++
+      return op(value, str(name, args, 0), optNum(name, args, 1))
+    }
+    return withPrimitives(["string", "number"], args.slice(0, 2), (primitives) =>
+      op(value, str(name, primitives, 0), optNum(name, primitives, 1)),
+    )
+  })[2]
+  return [name, 1, call, fast]
+}
+// match, matchAll, and search read a RegExp as is and convert anything else to its pattern text.
+const withPattern = (args: Array<Value>, op: (pattern: Value) => Value) =>
+  args[0] instanceof RegExpObj ? op(args[0]) : withPrimitives("string", [args[0]], ([text]) => op(text))
+
+// The methods that need nothing from a runtime, in their places among the others: made once, so every runtime's
+// natives share their bodies.
+let shared: { readonly head: Array<Method>; readonly middle: Array<Method>; readonly tail: Array<Method> } | undefined
+
+const sharedMethods = () =>
+  (shared ??= {
+    head: [
+      simple("toString", 0, (value) => value),
+      simple("valueOf", 0, (value) => value),
+      direct("toLowerCase", 0, (value) => value.toLowerCase()),
+      direct("toUpperCase", 0, (value) => value.toUpperCase()),
+      simple("toLocaleLowerCase", 0, (value) => value.toLowerCase()),
+      simple("toLocaleUpperCase", 0, (value) => value.toUpperCase()),
+      direct("trim", 0, (value) => value.trim()),
+      direct("trimStart", 0, (value) => value.trimStart()),
+      direct("trimLeft", 0, (value) => value.trimStart()),
+      direct("trimEnd", 0, (value) => value.trimEnd()),
+      direct("trimRight", 0, (value) => value.trimEnd()),
+      simple("localeCompare", 1, (value, args) => {
+        const that = str("localeCompare", args, 0)
+        if (args[1] === undefined && args[2] === undefined) return value.localeCompare(that)
+        const locales = args[1]
+        const options = args[2]
+        if (locales === null || options === null) {
+          throw typeError("String.localeCompare cannot take null locales or options; pass undefined for the defaults.")
+        }
+        return withReads(() => {
+          // The host collator reads a locale list and these options; objects among them convert to strings first.
+          const length = locales instanceof Obj ? Math.max(0, coerceToInteger(get(locales, "length"))) : 0
+          checkArrayLength(length)
+          const list = locales instanceof Obj ? Array.from({ length }, (_, index) => get(locales, index)) : undefined
+          const read = options instanceof Obj ? collatorOptions.map((key) => get(options, key)) : []
+          const flags = read.map((option, index) =>
+            collatorFlags.has(collatorOptions[index]!) && option instanceof Obj ? true : option,
+          )
+          return withPrimitives("string", [...(list ?? []), ...flags], (primitives) => {
+            const hostLocales = list === undefined ? locales : primitives.slice(0, list.length)
+            const hostOptions =
+              options instanceof Obj
+                ? Object.fromEntries(collatorOptions.map((key, index) => [key, primitives[(list?.length ?? 0) + index]]))
+                : options
+            try {
+              return value.localeCompare(that, hostLocales as string | Array<string>, hostOptions as Intl.CollatorOptions)
+            } catch (error) {
+              if (error instanceof RangeError) throw rangeError(`String.localeCompare: ${error.message}`)
+              if (error instanceof TypeError) throw typeError(`String.localeCompare: ${error.message}`)
+              throw error
+            }
+          })
+        })
+      }, ["string"]),
+      simple(
+        "normalize",
+        0,
+        (value, args) => {
+          const form = optStr("normalize", args, 0)
+          try {
+            return value.normalize(form)
+          } catch {
+            throw rangeError(
+              `String.normalize expects the form "NFC", "NFD", "NFKC", or "NFKD" (got ${JSON.stringify(form)}).`,
+            )
+          }
+        },
+        ["string"],
+      ),
+    ],
+    middle: [
+      direct("slice", 2, (value, a, b) => value.slice(optNumOf("slice", 0, a), optNumOf("slice", 1, b)), [
+        "number",
+        "number",
+      ]),
+      searching("includes", (value, search, position) => value.includes(search, position)),
+      searching("startsWith", (value, search, position) => value.startsWith(search, position)),
+      searching("endsWith", (value, search, position) => value.endsWith(search, position)),
+      direct("indexOf", 1, (value, a, b) => value.indexOf(strOf("indexOf", 0, a), optNumOf("indexOf", 1, b)), [
+        "string",
+        "number",
+      ]),
+      direct(
+        "lastIndexOf",
+        1,
+        (value, a, b) => value.lastIndexOf(strOf("lastIndexOf", 0, a), optNumOf("lastIndexOf", 1, b)),
+        ["string", "number"],
+      ),
+    ],
+    tail: [
+      simple("search", 1, (value, args) =>
+        withPattern(args, (arg) => withHostRegex(arg, "search", "", (regex) => value.search(regex))),
+      ),
+      direct(
+        "repeat",
+        1,
+        (value, a) => {
+          const count = numOf("repeat", 0, a)
+          if (!Number.isFinite(count) || count < 0) {
+            throw rangeError("String.repeat expects a finite non-negative count.")
+          }
+          checkStringLength(value.length * count)
+          return value.repeat(count)
+        },
+        ["number"],
+      ),
+      direct(
+        "padStart",
+        1,
+        (value, a, b) => {
+          const length = numOf("padStart", 0, a)
+          checkStringLength(length)
+          return value.padStart(length, optStrOf("padStart", 1, b))
+        },
+        ["number", "string"],
+      ),
+      direct(
+        "padEnd",
+        1,
+        (value, a, b) => {
+          const length = numOf("padEnd", 0, a)
+          checkStringLength(length)
+          return value.padEnd(length, optStrOf("padEnd", 1, b))
+        },
+        ["number", "string"],
+      ),
+      direct("charAt", 1, (value, a) => value.charAt(optNumOf("charAt", 0, a) ?? 0), ["number"]),
+      direct("at", 1, (value, a) => value.at(optNumOf("at", 0, a) ?? 0), ["number"]),
+      direct(
+        "substring",
+        2,
+        (value, a, b) => value.substring(optNumOf("substring", 0, a) ?? 0, optNumOf("substring", 1, b)),
+        ["number", "number"],
+      ),
+      direct("substr", 2, (value, a, b) => value.substr(optNumOf("substr", 0, a) ?? 0, optNumOf("substr", 1, b)), [
+        "number",
+        "number",
+      ]),
+      simple("isWellFormed", 0, (value) => value.isWellFormed()),
+      simple("toWellFormed", 0, (value) => value.toWellFormed()),
+      direct("charCodeAt", 1, (value, a) => value.charCodeAt(optNumOf("charCodeAt", 0, a) ?? 0), ["number"]),
+      direct("codePointAt", 1, (value, a) => value.codePointAt(optNumOf("codePointAt", 0, a) ?? 0), ["number"]),
+      simple("concat", 1, (value, args) =>
+        withPrimitives("string", args, (parts) => {
+          const joined = value.concat(...parts.map((_, index) => str("concat", parts, index)))
+          checkStringLength(joined.length)
+          return joined
+        }),
+      ),
+    ],
+  })
+
 export const stringGlobal = <R>(ctx: Interpreter<R>) => {
   const builtins = ctx.builtins
   const string = constructor(builtins, builtins.String, {
@@ -158,95 +397,6 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
     }
     return coerceToString(thisValue)
   }
-  // Coerce arguments like native JS; opaque runtime references still reject.
-  const strOf = (name: string, index: number, arg: Value): string => coerceToString(requireDataArgument(name, index, arg))
-  const numOf = (name: string, index: number, arg: Value): number => coerceToNumber(requireDataArgument(name, index, arg))
-  const optNumOf = (name: string, index: number, arg: Value): number | undefined =>
-    arg === undefined ? undefined : numOf(name, index, arg)
-  const optStrOf = (name: string, index: number, arg: Value): string | undefined =>
-    arg === undefined ? undefined : strOf(name, index, arg)
-  const str = (name: string, args: Array<Value>, index: number): string => strOf(name, index, args[index])
-  const num = (name: string, args: Array<Value>, index: number): number => numOf(name, index, args[index])
-  const optNum = (name: string, args: Array<Value>, index: number): number | undefined =>
-    optNumOf(name, index, args[index])
-  const optStr = (name: string, args: Array<Value>, index: number): string | undefined =>
-    optStrOf(name, index, args[index])
-  // ToPrimitive in spec order: the receiver, then the arguments the method consumes, one hint per position; the
-  // rest pass through as they are.
-  const simple = (
-    name: string,
-    length: number,
-    op: (value: string, args: Array<Value>) => NativeResult,
-    hints: ReadonlyArray<Hint> = [],
-  ): Method => {
-    const allHints: ReadonlyArray<Hint> = ["string", ...hints]
-    return [
-      name,
-      length,
-      (thisValue, args) => {
-        if (thisValue === null || thisValue === undefined) {
-          throw typeError(`String.prototype.${name} called on null or undefined.`)
-        }
-        // Primitives convert as they are: what withPrimitives would do, without its arrays.
-        if (typeof thisValue === "string" && primitiveHead(args, hints.length)) {
-          conversions.count++
-          return op(thisValue, args)
-        }
-        if (hints.length === 0) {
-          return withPrimitives(allHints, [thisValue], ([value]) => op(coerceToString(value), args))
-        }
-        return withPrimitives(
-          allHints,
-          [thisValue, ...args.slice(0, hints.length)],
-          ([value, ...primitives]) => op(coerceToString(value), [...primitives, ...args.slice(hints.length)]),
-        )
-      },
-    ]
-  }
-  // A method that reads at most two arguments and returns a primitive, as `simple`, with a fast entry: a string
-  // receiver and primitives where it converts need no conversions, so the VM calls it with the arguments in place.
-  const direct = (
-    name: string,
-    length: number,
-    op: (value: string, a: Value, b: Value) => Value,
-    hints: ReadonlyArray<Hint> = [],
-  ): Method => {
-    const call = simple(name, length, (value, args) => op(value, args[0], args[1]), hints)[2]
-    const converts = hints.length
-    const fast: NativeFast = (thisValue, a, b) =>
-      typeof thisValue === "string" && (converts < 1 || !(a instanceof Obj)) && (converts < 2 || !(b instanceof Obj))
-        ? op(thisValue, a, b)
-        : NOT_FAST
-    return [name, length, call, fast]
-  }
-  // includes, startsWith, and endsWith reject a RegExp before converting their search string and position.
-  const searching = (
-    name: string,
-    op: (value: string, search: string, position: number | undefined) => boolean,
-  ): Method => {
-    const fast: NativeFast = (thisValue, a, b) =>
-      typeof thisValue === "string" && !(a instanceof Obj) && !(b instanceof Obj)
-        ? op(thisValue, strOf(name, 0, a), optNumOf(name, 1, b))
-        : NOT_FAST
-    const call = simple(name, 1, (value, args) => {
-      if (args[0] instanceof RegExpObj) {
-        throw typeError(
-          `String.${name} cannot take a regular expression; use regex.test(string) or String.search instead.`,
-        )
-      }
-      if (primitiveHead(args, 2)) {
-        conversions.count++
-        return op(value, str(name, args, 0), optNum(name, args, 1))
-      }
-      return withPrimitives(["string", "number"], args.slice(0, 2), (primitives) =>
-        op(value, str(name, primitives, 0), optNum(name, primitives, 1)),
-      )
-    })[2]
-    return [name, 1, call, fast]
-  }
-  // match, matchAll, and search read a RegExp as is and convert anything else to its pattern text.
-  const withPattern = (args: Array<Value>, op: (pattern: Value) => Value) =>
-    args[0] instanceof RegExpObj ? op(args[0]) : withPrimitives("string", [args[0]], ([text]) => op(text))
   const replace = (name: "replace" | "replaceAll") =>
     simple(name, 2, (value, args) => {
       const pattern = args[0]
@@ -278,66 +428,9 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
       )
     })
 
+  const common = sharedMethods()
   methods(builtins, builtins.String, [
-    simple("toString", 0, (value) => value),
-    simple("valueOf", 0, (value) => value),
-    direct("toLowerCase", 0, (value) => value.toLowerCase()),
-    direct("toUpperCase", 0, (value) => value.toUpperCase()),
-    simple("toLocaleLowerCase", 0, (value) => value.toLowerCase()),
-    simple("toLocaleUpperCase", 0, (value) => value.toUpperCase()),
-    direct("trim", 0, (value) => value.trim()),
-    direct("trimStart", 0, (value) => value.trimStart()),
-    direct("trimLeft", 0, (value) => value.trimStart()),
-    direct("trimEnd", 0, (value) => value.trimEnd()),
-    direct("trimRight", 0, (value) => value.trimEnd()),
-    simple("localeCompare", 1, (value, args) => {
-      const that = str("localeCompare", args, 0)
-      if (args[1] === undefined && args[2] === undefined) return value.localeCompare(that)
-      const locales = args[1]
-      const options = args[2]
-      if (locales === null || options === null) {
-        throw typeError("String.localeCompare cannot take null locales or options; pass undefined for the defaults.")
-      }
-      return withReads(() => {
-        // The host collator reads a locale list and these options; objects among them convert to strings first.
-        const length = locales instanceof Obj ? Math.max(0, coerceToInteger(get(locales, "length"))) : 0
-        checkArrayLength(length)
-        const list = locales instanceof Obj ? Array.from({ length }, (_, index) => get(locales, index)) : undefined
-        const read = options instanceof Obj ? collatorOptions.map((key) => get(options, key)) : []
-        const flags = read.map((option, index) =>
-          collatorFlags.has(collatorOptions[index]!) && option instanceof Obj ? true : option,
-        )
-        return withPrimitives("string", [...(list ?? []), ...flags], (primitives) => {
-          const hostLocales = list === undefined ? locales : primitives.slice(0, list.length)
-          const hostOptions =
-            options instanceof Obj
-              ? Object.fromEntries(collatorOptions.map((key, index) => [key, primitives[(list?.length ?? 0) + index]]))
-              : options
-          try {
-            return value.localeCompare(that, hostLocales as string | Array<string>, hostOptions as Intl.CollatorOptions)
-          } catch (error) {
-            if (error instanceof RangeError) throw rangeError(`String.localeCompare: ${error.message}`)
-            if (error instanceof TypeError) throw typeError(`String.localeCompare: ${error.message}`)
-            throw error
-          }
-        })
-      })
-    }, ["string"]),
-    simple(
-      "normalize",
-      0,
-      (value, args) => {
-        const form = optStr("normalize", args, 0)
-        try {
-          return value.normalize(form)
-        } catch {
-          throw rangeError(
-            `String.normalize expects the form "NFC", "NFD", "NFKC", or "NFKD" (got ${JSON.stringify(form)}).`,
-          )
-        }
-      },
-      ["string"],
-    ),
+    ...common.head,
     simple("split", 2, (value, args) => {
       const separator = args[0]
       // A RegExp separator is used as is; the limit converts before a plain separator does, as in the spec.
@@ -361,23 +454,7 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
         },
       )
     }),
-    direct("slice", 2, (value, a, b) => value.slice(optNumOf("slice", 0, a), optNumOf("slice", 1, b)), [
-      "number",
-      "number",
-    ]),
-    searching("includes", (value, search, position) => value.includes(search, position)),
-    searching("startsWith", (value, search, position) => value.startsWith(search, position)),
-    searching("endsWith", (value, search, position) => value.endsWith(search, position)),
-    direct("indexOf", 1, (value, a, b) => value.indexOf(strOf("indexOf", 0, a), optNumOf("indexOf", 1, b)), [
-      "string",
-      "number",
-    ]),
-    direct(
-      "lastIndexOf",
-      1,
-      (value, a, b) => value.lastIndexOf(strOf("lastIndexOf", 0, a), optNumOf("lastIndexOf", 1, b)),
-      ["string", "number"],
-    ),
+    ...common.middle,
     replace("replace"),
     replace("replaceAll"),
     simple("match", 1, (value, args) =>
@@ -408,65 +485,7 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
         }),
       ),
     ),
-    simple("search", 1, (value, args) =>
-      withPattern(args, (arg) => withHostRegex(arg, "search", "", (regex) => value.search(regex))),
-    ),
-    direct(
-      "repeat",
-      1,
-      (value, a) => {
-        const count = numOf("repeat", 0, a)
-        if (!Number.isFinite(count) || count < 0) {
-          throw rangeError("String.repeat expects a finite non-negative count.")
-        }
-        checkStringLength(value.length * count)
-        return value.repeat(count)
-      },
-      ["number"],
-    ),
-    direct(
-      "padStart",
-      1,
-      (value, a, b) => {
-        const length = numOf("padStart", 0, a)
-        checkStringLength(length)
-        return value.padStart(length, optStrOf("padStart", 1, b))
-      },
-      ["number", "string"],
-    ),
-    direct(
-      "padEnd",
-      1,
-      (value, a, b) => {
-        const length = numOf("padEnd", 0, a)
-        checkStringLength(length)
-        return value.padEnd(length, optStrOf("padEnd", 1, b))
-      },
-      ["number", "string"],
-    ),
-    direct("charAt", 1, (value, a) => value.charAt(optNumOf("charAt", 0, a) ?? 0), ["number"]),
-    direct("at", 1, (value, a) => value.at(optNumOf("at", 0, a) ?? 0), ["number"]),
-    direct(
-      "substring",
-      2,
-      (value, a, b) => value.substring(optNumOf("substring", 0, a) ?? 0, optNumOf("substring", 1, b)),
-      ["number", "number"],
-    ),
-    direct("substr", 2, (value, a, b) => value.substr(optNumOf("substr", 0, a) ?? 0, optNumOf("substr", 1, b)), [
-      "number",
-      "number",
-    ]),
-    simple("isWellFormed", 0, (value) => value.isWellFormed()),
-    simple("toWellFormed", 0, (value) => value.toWellFormed()),
-    direct("charCodeAt", 1, (value, a) => value.charCodeAt(optNumOf("charCodeAt", 0, a) ?? 0), ["number"]),
-    direct("codePointAt", 1, (value, a) => value.codePointAt(optNumOf("codePointAt", 0, a) ?? 0), ["number"]),
-    simple("concat", 1, (value, args) =>
-      withPrimitives("string", args, (parts) => {
-        const joined = value.concat(...parts.map((_, index) => str("concat", parts, index)))
-        checkStringLength(joined.length)
-        return joined
-      }),
-    ),
+    ...common.tail,
   ])
   define(
     builtins.String,
