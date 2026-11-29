@@ -42,6 +42,7 @@ import {
   IteratorObj,
   Native,
   NOT_FAST,
+  StackSlot,
   type NativeResult,
   Obj,
   Position,
@@ -95,7 +96,7 @@ import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
 import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./async.js"
-import type { Code } from "./code.js"
+import { type Code, nameId } from "./code.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { compileSource } from "./compiler/compile.js"
 import {
@@ -269,6 +270,8 @@ export class Vm {
   readonly sourceCodes = new Map<string, ReadonlyArray<Code>>()
   readonly templates = new Map<string, Arr>()
   readonly intrinsics = new Map<string, unknown>()
+  /** What `builtinRead` read, by intrinsic id and `nameId`. Never saved: a restored run starts without it. */
+  private readonly builtinReads: Array<Array<Value> | undefined> = []
   readonly scheduler: VmScheduler
   /** Host calls: queued, running, completed, and the blocking one the job on the stack waits on. */
   readonly hosts: HostCalls
@@ -749,7 +752,7 @@ export class Vm {
             }
             frame.pc = pc
             frame.sp = sp
-            sp = this.execGetProp(frame, o, key, mode, pc, sp)
+            sp = this.execGetProp(frame, o, key, w >>> 16, mode, pc, sp)
             if (sp < 0) {
               if (sp === GETTER_ENTERED) continue outer
               return sp === GETTER_FUEL ? 1 : 2
@@ -2274,22 +2277,65 @@ export class Vm {
   }
 
   // A named member read (`o.key`; mode 1 a method read, 2 a destructured property): the new sp, or a getter code.
-  private execGetProp(frame: Frame, o: Value, key: string, mode: number, pc: number, sp: number): number {
+  private execGetProp(frame: Frame, o: Value, key: string, bx: number, mode: number, pc: number, sp: number): number {
     const regs = frame.regs
     if (mode !== 2 && o instanceof Obj && !(o instanceof PromiseObj)) {
       const v = key === "length" && o instanceof Arr ? o.items.length : this.readObjProp(o, key, o, frame.code, pc)
       if (v instanceof GetterCall) return this.enterGetter(frame, v.getter, o, sp - 1, mode, pc)
       return writeRead(regs, sp - 1, mode, o, v)
     }
-    if (mode !== 2 && typeof o === "string") {
-      const v = key === "length" ? o.length : this.readObjProp(this.ctx.builtins.String, key, o, frame.code, pc)
-      if (v instanceof GetterCall) return this.enterGetter(frame, v.getter, o, sp - 1, mode, pc)
-      return writeRead(regs, sp - 1, mode, o, v)
+    if (mode !== 2 && typeof o === "string") return this.execGetString(frame, o, key, bx, mode, pc, sp)
+    if (mode !== 2 && typeof o === "number") {
+      const cached = this.builtinRead(this.ctx.builtins.Number, key, frame.code, bx)
+      if (cached !== undefined) return writeRead(regs, sp - 1, mode, o, cached)
     }
     if (o instanceof HostNamespace) {
       return writeRead(regs, sp - 1, mode, undefined, new HostNamespace(o.root, [...o.path, key]))
     }
     return this.readMember(frame, sp - 1, mode, o, key, frame.code.siteAt(pc)!, pc)
+  }
+
+  // A string's property: its length, or what `String.prototype` has, through `builtinRead` for a built-in method.
+  private execGetString(
+    frame: Frame,
+    o: string,
+    key: string,
+    bx: number,
+    mode: number,
+    pc: number,
+    sp: number,
+  ): number {
+    const regs = frame.regs
+    if (key === "length") return writeRead(regs, sp - 1, mode, o, o.length)
+    const builtins = this.ctx.builtins
+    const cached = this.builtinRead(builtins.String, key, frame.code, bx)
+    const v = cached !== undefined ? cached : this.readObjProp(builtins.String, key, o, frame.code, pc)
+    if (v instanceof GetterCall) return this.enterGetter(frame, v.getter, o, sp - 1, mode, pc)
+    return writeRead(regs, sp - 1, mode, o, v)
+  }
+
+  /**
+   * `holder`'s own data property `key` (the name `code` has at constant `bx`) while `holder` is an intrinsic as the
+   * runtime made it, from `builtinReads`: a write to a property of an intrinsic, a deletion, a redefinition or a new
+   * prototype marks it changed (`changed`), so what was read for it then is what a lookup finds now. Undefined when
+   * the read takes the usual path.
+   */
+  private builtinRead(holder: Obj, key: string, code: Code, bx: number): Value | undefined {
+    const id = holder.intrinsic
+    if (id <= 0) return undefined
+    const name = code.names[bx]!
+    if (name > 0) {
+      const v = this.builtinReads[id]?.[name]
+      if (v !== undefined) return v
+    }
+    if (!this.ctx.intrinsics.isStatic(holder)) return undefined
+    const slot = holder.props.get(key)
+    if (slot === undefined || !("value" in slot) || slot instanceof StackSlot || slot.value === undefined) {
+      return undefined
+    }
+    const at = name > 0 ? name : (code.names[bx] = nameId(key))
+    ;(this.builtinReads[id] ??= [])[at] = slot.value
+    return slot.value
   }
 
   // A computed member read (`o[key]`), as `execGetProp`; `GETTER_ENTERED` also when the key converts in the prelude.
@@ -2490,7 +2536,8 @@ export class Vm {
       if (fast !== undefined && n <= 2) {
         frame.pc = pc
         frame.sp = base - 2
-        const res = fast(thisVal, n > 0 ? (regs[base] as Value) : undefined, n > 1 ? (regs[base + 1] as Value) : undefined, n)
+        const a = n > 0 ? (regs[base] as Value) : undefined
+        const res = fast(thisVal, a, n > 1 ? (regs[base + 1] as Value) : undefined, n)
         if (res !== NOT_FAST) {
           if (this.tripEvery === 0) this.fuel -= NATIVE_FUEL
           regs[base - 2] = res
@@ -3048,7 +3095,7 @@ export class Vm {
       case Op.GET_ELEM: {
         const r =
           op === Op.GET_PROP
-            ? this.execGetProp(frame, regs[sp - 1] as Value, consts[bx] as string, a, pc, sp)
+            ? this.execGetProp(frame, regs[sp - 1] as Value, consts[bx] as string, bx, a, pc, sp)
             : this.execGetElem(frame, regs[sp - 2] as Value, regs[sp - 1] as Value, a, pc, sp)
         if (r < 0) return r === GETTER_ENTERED ? -1 : r === GETTER_FUEL ? -3 : -4
         frame.sp = r

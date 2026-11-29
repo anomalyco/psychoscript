@@ -43,6 +43,11 @@ export class Code {
   readonly textStart: number
   readonly textEnd: number
   readonly sourceObj: Source | undefined
+  /**
+   * Per constant, its `nameId` once a VM has looked it up as the name of a built-in, else 0. It follows from the
+   * constant alone, so code shared by runtimes can hold it; what a VM read for the name stays in that VM.
+   */
+  readonly names: Int32Array
 
   constructor(init: {
     readonly source: SourceRef
@@ -89,6 +94,7 @@ export class Code {
     this.textStart = init.textStart ?? -1
     this.textEnd = init.textEnd ?? -1
     this.sourceObj = init.sourceObj
+    this.names = new Int32Array(consts.length)
   }
 
   /** The function's source text, as it was written; undefined when it has none, such as compiler-made code. */
@@ -130,6 +136,17 @@ export class Code {
   }
 }
 
+// Built-in names numbered once per process, so a VM can keep what it read for one in an array (see `Code.names`):
+// the intrinsics' own keys and the internal code's intrinsic names, a set the build fixes.
+const nameIds = new Map<string, number>()
+
+export const nameId = (name: string): number => {
+  const id = nameIds.get(name)
+  if (id !== undefined) return id
+  nameIds.set(name, nameIds.size + 1)
+  return nameIds.size
+}
+
 // The fields of a `Code` that are packed words.
 const words = ["code", "captures", "handlers", "finallies", "finallyOffsets", "sites"] as const
 
@@ -137,7 +154,7 @@ export type CodeJson = { readonly [field: string]: unknown }
 
 /** Code as JSON, for bytecode compiled ahead of time: every field but the source tree, which `codeFromJson` is given. */
 export const codeToJson = (code: Code): CodeJson => {
-  const { sourceObj: _, ...fields } = code
+  const { sourceObj: _, names: _names, ...fields } = code
   return { ...fields, ...Object.fromEntries(words.map((field) => [field, [...code[field]]])) }
 }
 
