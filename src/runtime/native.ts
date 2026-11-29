@@ -7,6 +7,7 @@ import {
   hidden,
   Native,
   type NativeCall,
+  type NativeFast,
   type NativeOptions,
   Obj,
   positionIterator,
@@ -23,10 +24,12 @@ export const native = (builtins: Builtins, options: NativeOptions): Native => ne
 export const fn = (builtins: Builtins, name: string, length: number, impl: Impl): Native =>
   native(builtins, { name, length, call: impl })
 
-export type Method = readonly [name: string, length: number, impl: Impl]
+export type Method = readonly [name: string, length: number, impl: Impl, fast?: NativeFast]
 
 export const methods = (builtins: Builtins, target: Obj, table: ReadonlyArray<Method>): void => {
-  for (const [name, length, impl] of table) define(target, name, fn(builtins, name, length, impl), hidden)
+  for (const [name, length, call, fast] of table) {
+    define(target, name, native(builtins, { name, length, call, fast }), hidden)
+  }
 }
 
 /** `keys`, `values`, and `entries`: built-in iterators over the receiver `self` checks. */

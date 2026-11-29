@@ -217,7 +217,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "ErrorObj", ctor: ErrorObj, fields: ["failure"], obj: true, constants: { tag: "Error" } },
   { name: "Arguments", ctor: Arguments, fields: [], obj: true, constants: { tag: "Arguments" } },
   // Only named natives are saved (by name); an unnamed one is a host function, saved as `LostNative`.
-  { name: "Native", ctor: Native, fields: [], skip: ["length", "call", "construct", "callback"], obj: true },
+  { name: "Native", ctor: Native, fields: [], skip: ["length", "call", "fast", "construct", "callback"], obj: true },
   {
     name: "BoundFn",
     ctor: BoundFn,

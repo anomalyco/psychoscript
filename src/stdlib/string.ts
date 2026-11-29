@@ -14,7 +14,9 @@ import {
   coerceToInteger,
   coerceToNumber,
   coerceToString,
+  type NativeFast,
   type NativeResult,
+  NOT_FAST,
   type Value,
 } from "../runtime/objects.js"
 import { containsOpaqueReference, typeofValue } from "../runtime/references.js"
@@ -157,14 +159,18 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
     return coerceToString(thisValue)
   }
   // Coerce arguments like native JS; opaque runtime references still reject.
-  const str = (name: string, args: Array<Value>, index: number): string =>
-    coerceToString(requireDataArgument(name, index, args[index]))
-  const num = (name: string, args: Array<Value>, index: number): number =>
-    coerceToNumber(requireDataArgument(name, index, args[index]))
+  const strOf = (name: string, index: number, arg: Value): string => coerceToString(requireDataArgument(name, index, arg))
+  const numOf = (name: string, index: number, arg: Value): number => coerceToNumber(requireDataArgument(name, index, arg))
+  const optNumOf = (name: string, index: number, arg: Value): number | undefined =>
+    arg === undefined ? undefined : numOf(name, index, arg)
+  const optStrOf = (name: string, index: number, arg: Value): string | undefined =>
+    arg === undefined ? undefined : strOf(name, index, arg)
+  const str = (name: string, args: Array<Value>, index: number): string => strOf(name, index, args[index])
+  const num = (name: string, args: Array<Value>, index: number): number => numOf(name, index, args[index])
   const optNum = (name: string, args: Array<Value>, index: number): number | undefined =>
-    args[index] === undefined ? undefined : num(name, args, index)
+    optNumOf(name, index, args[index])
   const optStr = (name: string, args: Array<Value>, index: number): string | undefined =>
-    args[index] === undefined ? undefined : str(name, args, index)
+    optStrOf(name, index, args[index])
   // ToPrimitive in spec order: the receiver, then the arguments the method consumes, one hint per position; the
   // rest pass through as they are.
   const simple = (
@@ -197,9 +203,32 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
       },
     ]
   }
+  // A method that reads at most two arguments and returns a primitive, as `simple`, with a fast entry: a string
+  // receiver and primitives where it converts need no conversions, so the VM calls it with the arguments in place.
+  const direct = (
+    name: string,
+    length: number,
+    op: (value: string, a: Value, b: Value) => Value,
+    hints: ReadonlyArray<Hint> = [],
+  ): Method => {
+    const call = simple(name, length, (value, args) => op(value, args[0], args[1]), hints)[2]
+    const converts = hints.length
+    const fast: NativeFast = (thisValue, a, b) =>
+      typeof thisValue === "string" && (converts < 1 || !(a instanceof Obj)) && (converts < 2 || !(b instanceof Obj))
+        ? op(thisValue, a, b)
+        : NOT_FAST
+    return [name, length, call, fast]
+  }
   // includes, startsWith, and endsWith reject a RegExp before converting their search string and position.
-  const searching = (name: string, op: (value: string, search: string, position: number | undefined) => boolean) =>
-    simple(name, 1, (value, args) => {
+  const searching = (
+    name: string,
+    op: (value: string, search: string, position: number | undefined) => boolean,
+  ): Method => {
+    const fast: NativeFast = (thisValue, a, b) =>
+      typeof thisValue === "string" && !(a instanceof Obj) && !(b instanceof Obj)
+        ? op(thisValue, strOf(name, 0, a), optNumOf(name, 1, b))
+        : NOT_FAST
+    const call = simple(name, 1, (value, args) => {
       if (args[0] instanceof RegExpObj) {
         throw typeError(
           `String.${name} cannot take a regular expression; use regex.test(string) or String.search instead.`,
@@ -212,7 +241,9 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
       return withPrimitives(["string", "number"], args.slice(0, 2), (primitives) =>
         op(value, str(name, primitives, 0), optNum(name, primitives, 1)),
       )
-    })
+    })[2]
+    return [name, 1, call, fast]
+  }
   // match, matchAll, and search read a RegExp as is and convert anything else to its pattern text.
   const withPattern = (args: Array<Value>, op: (pattern: Value) => Value) =>
     args[0] instanceof RegExpObj ? op(args[0]) : withPrimitives("string", [args[0]], ([text]) => op(text))
@@ -250,15 +281,15 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
   methods(builtins, builtins.String, [
     simple("toString", 0, (value) => value),
     simple("valueOf", 0, (value) => value),
-    simple("toLowerCase", 0, (value) => value.toLowerCase()),
-    simple("toUpperCase", 0, (value) => value.toUpperCase()),
+    direct("toLowerCase", 0, (value) => value.toLowerCase()),
+    direct("toUpperCase", 0, (value) => value.toUpperCase()),
     simple("toLocaleLowerCase", 0, (value) => value.toLowerCase()),
     simple("toLocaleUpperCase", 0, (value) => value.toUpperCase()),
-    simple("trim", 0, (value) => value.trim()),
-    simple("trimStart", 0, (value) => value.trimStart()),
-    simple("trimLeft", 0, (value) => value.trimStart()),
-    simple("trimEnd", 0, (value) => value.trimEnd()),
-    simple("trimRight", 0, (value) => value.trimEnd()),
+    direct("trim", 0, (value) => value.trim()),
+    direct("trimStart", 0, (value) => value.trimStart()),
+    direct("trimLeft", 0, (value) => value.trimStart()),
+    direct("trimEnd", 0, (value) => value.trimEnd()),
+    direct("trimRight", 0, (value) => value.trimEnd()),
     simple("localeCompare", 1, (value, args) => {
       const that = str("localeCompare", args, 0)
       if (args[1] === undefined && args[2] === undefined) return value.localeCompare(that)
@@ -330,21 +361,21 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
         },
       )
     }),
-    simple("slice", 2, (value, args) => value.slice(optNum("slice", args, 0), optNum("slice", args, 1)), [
+    direct("slice", 2, (value, a, b) => value.slice(optNumOf("slice", 0, a), optNumOf("slice", 1, b)), [
       "number",
       "number",
     ]),
     searching("includes", (value, search, position) => value.includes(search, position)),
     searching("startsWith", (value, search, position) => value.startsWith(search, position)),
     searching("endsWith", (value, search, position) => value.endsWith(search, position)),
-    simple("indexOf", 1, (value, args) => value.indexOf(str("indexOf", args, 0), optNum("indexOf", args, 1)), [
+    direct("indexOf", 1, (value, a, b) => value.indexOf(strOf("indexOf", 0, a), optNumOf("indexOf", 1, b)), [
       "string",
       "number",
     ]),
-    simple(
+    direct(
       "lastIndexOf",
       1,
-      (value, args) => value.lastIndexOf(str("lastIndexOf", args, 0), optNum("lastIndexOf", args, 1)),
+      (value, a, b) => value.lastIndexOf(strOf("lastIndexOf", 0, a), optNumOf("lastIndexOf", 1, b)),
       ["string", "number"],
     ),
     replace("replace"),
@@ -380,11 +411,11 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
     simple("search", 1, (value, args) =>
       withPattern(args, (arg) => withHostRegex(arg, "search", "", (regex) => value.search(regex))),
     ),
-    simple(
+    direct(
       "repeat",
       1,
-      (value, args) => {
-        const count = num("repeat", args, 0)
+      (value, a) => {
+        const count = numOf("repeat", 0, a)
         if (!Number.isFinite(count) || count < 0) {
           throw rangeError("String.repeat expects a finite non-negative count.")
         }
@@ -393,42 +424,42 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
       },
       ["number"],
     ),
-    simple(
+    direct(
       "padStart",
       1,
-      (value, args) => {
-        const length = num("padStart", args, 0)
+      (value, a, b) => {
+        const length = numOf("padStart", 0, a)
         checkStringLength(length)
-        return value.padStart(length, optStr("padStart", args, 1))
+        return value.padStart(length, optStrOf("padStart", 1, b))
       },
       ["number", "string"],
     ),
-    simple(
+    direct(
       "padEnd",
       1,
-      (value, args) => {
-        const length = num("padEnd", args, 0)
+      (value, a, b) => {
+        const length = numOf("padEnd", 0, a)
         checkStringLength(length)
-        return value.padEnd(length, optStr("padEnd", args, 1))
+        return value.padEnd(length, optStrOf("padEnd", 1, b))
       },
       ["number", "string"],
     ),
-    simple("charAt", 1, (value, args) => value.charAt(optNum("charAt", args, 0) ?? 0), ["number"]),
-    simple("at", 1, (value, args) => value.at(optNum("at", args, 0) ?? 0), ["number"]),
-    simple(
+    direct("charAt", 1, (value, a) => value.charAt(optNumOf("charAt", 0, a) ?? 0), ["number"]),
+    direct("at", 1, (value, a) => value.at(optNumOf("at", 0, a) ?? 0), ["number"]),
+    direct(
       "substring",
       2,
-      (value, args) => value.substring(optNum("substring", args, 0) ?? 0, optNum("substring", args, 1)),
+      (value, a, b) => value.substring(optNumOf("substring", 0, a) ?? 0, optNumOf("substring", 1, b)),
       ["number", "number"],
     ),
-    simple("substr", 2, (value, args) => value.substr(optNum("substr", args, 0) ?? 0, optNum("substr", args, 1)), [
+    direct("substr", 2, (value, a, b) => value.substr(optNumOf("substr", 0, a) ?? 0, optNumOf("substr", 1, b)), [
       "number",
       "number",
     ]),
     simple("isWellFormed", 0, (value) => value.isWellFormed()),
     simple("toWellFormed", 0, (value) => value.toWellFormed()),
-    simple("charCodeAt", 1, (value, args) => value.charCodeAt(optNum("charCodeAt", args, 0) ?? 0), ["number"]),
-    simple("codePointAt", 1, (value, args) => value.codePointAt(optNum("codePointAt", args, 0) ?? 0), ["number"]),
+    direct("charCodeAt", 1, (value, a) => value.charCodeAt(optNumOf("charCodeAt", 0, a) ?? 0), ["number"]),
+    direct("codePointAt", 1, (value, a) => value.codePointAt(optNumOf("codePointAt", 0, a) ?? 0), ["number"]),
     simple("concat", 1, (value, args) =>
       withPrimitives("string", args, (parts) => {
         const joined = value.concat(...parts.map((_, index) => str("concat", parts, index)))

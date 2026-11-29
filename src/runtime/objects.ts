@@ -438,6 +438,13 @@ export type NativeResult = Value | Push | Resume | Invoke | Convert | Prefetch
 /** `site` is the call running the built-in, where a failure it reports later (a rejection) is located. */
 export type NativeCall = (thisValue: Value, args: Array<Value>, site: AstNode | undefined) => NativeResult
 export type NativeConstruct = (args: Array<Value>, newTarget: Callable, site: AstNode | undefined) => NativeResult
+/**
+ * A native's entry for a call with at most two arguments, taken in place (`argc` says how many were passed): the same
+ * value `call` gives for them, or `NOT_FAST` before doing anything when it can't answer without `call` (an argument
+ * needs a conversion, say). It throws what `call` would and never returns a signal.
+ */
+export type NativeFast = (thisValue: Value, a: Value, b: Value, argc: number) => Value | typeof NOT_FAST
+export const NOT_FAST: unique symbol = Symbol("not fast")
 
 export type NativeOptions = {
   /**
@@ -448,6 +455,7 @@ export type NativeOptions = {
   readonly name: string
   readonly length?: number
   readonly call: NativeCall
+  readonly fast?: NativeFast
   /** `new name(...)`; without it the function is not a constructor. */
   readonly construct?: NativeConstruct
   /** Whether callback sites (array methods, replacers, promise reactions) admit this function. Defaults to true. */
@@ -481,6 +489,7 @@ export abstract class Builtin extends Callable {
 
 export class Native extends Builtin {
   readonly call: NativeCall
+  readonly fast: NativeFast | undefined
   readonly construct: NativeConstruct | undefined
   readonly callback: boolean
   /** Whether a call passes the call site: `call` takes one, or the native isn't admitted at callback sites. */
@@ -493,6 +502,7 @@ export class Native extends Builtin {
     super(proto, options.name, options.length ?? 0)
     nativeRule.observe?.(this)
     this.call = options.call
+    this.fast = options.fast
     this.construct = options.construct
     this.callback = options.callback ?? true
     this.wantsSite = !this.callback || options.call.length >= 3

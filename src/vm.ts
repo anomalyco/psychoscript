@@ -41,6 +41,7 @@ import {
   HostNamespace,
   IteratorObj,
   Native,
+  NOT_FAST,
   type NativeResult,
   Obj,
   Position,
@@ -2485,6 +2486,18 @@ export class Vm {
     const callee = regs[base - 1] as Value
     const thisVal = regs[base - 2] as Value
     if (callee instanceof Native) {
+      const fast = callee.fast
+      if (fast !== undefined && n <= 2) {
+        frame.pc = pc
+        frame.sp = base - 2
+        const res = fast(thisVal, n > 0 ? (regs[base] as Value) : undefined, n > 1 ? (regs[base + 1] as Value) : undefined, n)
+        if (res !== NOT_FAST) {
+          if (this.tripEvery === 0) this.fuel -= NATIVE_FUEL
+          regs[base - 2] = res
+          frame.sp = base - 1
+          return 0
+        }
+      }
       conversions.count = 0
       const args =
         n === 0

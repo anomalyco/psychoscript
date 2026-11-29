@@ -1,5 +1,5 @@
 import { constants, type Method, methods } from "../runtime/native.js"
-import { Obj, coerceToNumber } from "../runtime/objects.js"
+import { Obj, coerceToNumber, type NativeFast, NOT_FAST } from "../runtime/objects.js"
 import { conversions, withPrimitives } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 
@@ -8,6 +8,7 @@ export const mathGlobal = <R>(ctx: Interpreter<R>) => {
   const math = new Obj(builtins.Object)
   // Convert only the arguments a method consumes; like JS, extras are ignored
   // (so built-ins work as callbacks receiving (element, index, array)).
+  // Each has a fast entry for number arguments, which need no conversions: the VM calls it with them in place.
   const unary = (name: string, op: (a: number) => number): Method => [
     name,
     1,
@@ -19,6 +20,7 @@ export const mathGlobal = <R>(ctx: Interpreter<R>) => {
       }
       return withPrimitives("number", [a], ([a]) => op(coerceToNumber(a)))
     },
+    (_, a) => (typeof a === "number" ? op(a) : NOT_FAST),
   ]
   const binary = (name: string, op: (a: number, b: number) => number): Method => [
     name,
@@ -32,12 +34,28 @@ export const mathGlobal = <R>(ctx: Interpreter<R>) => {
       }
       return withPrimitives("number", [a, b], ([a, b]) => op(coerceToNumber(a), coerceToNumber(b)))
     },
+    (_, a, b) => (typeof a === "number" && typeof b === "number" ? op(a, b) : NOT_FAST),
   ]
-  const variadic = (name: string, op: (...values: Array<number>) => number): Method => [
-    name,
-    2,
-    (_, args) => withPrimitives("number", args, (values) => op(...values.map(coerceToNumber))),
-  ]
+  const variadic = (name: string, op: (...values: Array<number>) => number): Method => {
+    const fast: NativeFast = (_, a, b, argc) => {
+      if (argc === 0) return op()
+      if (typeof a !== "number") return NOT_FAST
+      if (argc === 1) return op(a)
+      return typeof b === "number" ? op(a, b) : NOT_FAST
+    }
+    return [
+      name,
+      2,
+      (_, args) => {
+        if (args.every((value) => typeof value === "number")) {
+          conversions.count++
+          return op(...(args as Array<number>))
+        }
+        return withPrimitives("number", args, (values) => op(...values.map(coerceToNumber)))
+      },
+      fast,
+    ]
+  }
   constants(math, {
     PI: Math.PI,
     E: Math.E,
