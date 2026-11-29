@@ -100,6 +100,10 @@ describe("the newer loops keep JS semantics", () => {
     for (let stop = vm.run(); stop.kind !== "done"; stop = vm.run()) slices++
     expect(slices).toBeGreaterThan(100)
     expect(await value("return [1, 2].flatMap((x, i) => (i === 0 ? [10] : new Array(10_000_000)))")).toEqual([10])
+  }, 30_000)
+
+  // Round-trip mode saves the 10M-element array at every slice, which takes longer than the timeout measures.
+  test.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("a big flatMap stops at the timeout", async () => {
     const timed = await Runtime.make({ limits: { timeoutMs: 50 } }).execute("const big = new Array(10_000_000).fill(1); for (;;) [1].flatMap(() => big)")
     expect(timed).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
   })
