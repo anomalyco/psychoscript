@@ -275,8 +275,9 @@ keeps its own, and the next run gets new ones. Everything else (globals, binding
 imported modules, promises, host calls) is made again for every run, so a run sees nothing of an earlier one. A runtime
 keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` makes new built-ins for every run.
 
-Runs of the same source text share its parse and bytecode, as runs of one `runtime.compile` result do: the last 64
-texts up to 100,000 characters are kept, for the whole process.
+Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
+`runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
+that compiled. A text that failed to compile is compiled again next time.
 
 ## Security model
 

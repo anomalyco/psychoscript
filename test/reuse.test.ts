@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Host } from "../src/host-function.js"
+import { Runtime } from "../src/runtime.js"
 import { compileProgram, finishExecution, makeProgram, resumeProgram, reuseRule, type Setup, startProgram } from "../src/runtime/execute.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
@@ -83,7 +84,7 @@ test("the probe runs", () => {
   expect(expected).toMatchObject({ ok: true, logs: ["probe", "a: 1", "[warn] No such label 't' for console.timeEnd()", "  indented?"] })
 })
 
-type Pair = { readonly handedOn: boolean }
+type Pair = { readonly ok: boolean; readonly handedOn: boolean }
 
 /** Runs `attack` and then the probe on one runtime, and checks the probe. Returns whether A's built-ins were handed on. */
 const pair = async (attack: string, options: { readonly bindings?: Record<string, string> } = {}): Promise<Pair> => {
@@ -91,17 +92,18 @@ const pair = async (attack: string, options: { readonly bindings?: Record<string
   await rt.run("return 1")
   const before = rt.idle()[0]!
   expect(before).toBeInstanceOf(Interpreter)
-  await rt.run(attack, options.bindings).catch(() => undefined)
+  const result = await rt.run(attack, options.bindings)
   const handedOn = rt.idle()[0] === before
   if (handedOn) expect(digestDifference(fresh, realmDigest(before))).toBeUndefined()
   expect(await rt.run(probe)).toEqual(expected)
-  return { handedOn }
+  return { ok: result.ok, handedOn }
 }
 
 describe("a run's built-ins are handed on only when it changed none of them", () => {
   const changes: Record<string, string> = {
     "Object.prototype": "Object.prototype.polluted = 1",
-    "__proto__ write": "({}).__proto__.polluted = 1",
+    "a prototype reached through getPrototypeOf": "Object.getPrototypeOf({}).polluted = 1; Object.getPrototypeOf(Object.getPrototypeOf([])).other = 2",
+    "a prototype reached through an instance's constructor": "[].constructor.prototype.polluted = 1",
     "Array.prototype": "Array.prototype.polluted = 1",
     "Array.prototype element": "Array.prototype[0] = 1",
     "Array.prototype push": "Array.prototype.push(1, 2)",
@@ -131,14 +133,14 @@ describe("a run's built-ins are handed on only when it changed none of them", ()
     "a native's own property": "Math.max.cache = {}",
     "a statics": "Object.polluted = 1; Array.from = () => []",
     "RegExp.prototype": "RegExp.prototype.exec = () => null",
-    "setPrototypeOf": "Object.setPrototypeOf(Array.prototype, null)",
     "a class field through a constructor's return": "class B { constructor() { return Array.prototype } } class C extends B { polluted = 1 }; new C()",
     "a required module": "require('crypto').leak = 1",
     "a module's member": "require('buffer').Buffer.leak = 1",
   }
   for (const [name, attack] of Object.entries(changes)) {
     test(name, async () => {
-      expect(await pair(attack)).toEqual({ handedOn: false })
+      // The attack itself succeeds: its built-ins are dropped because it changed them, not because it failed.
+      expect(await pair(attack)).toEqual({ ok: true, handedOn: false })
     })
   }
 })
@@ -162,15 +164,24 @@ describe("a run's own state never reaches the next run", () => {
   }
   for (const [name, [attack, bindings]] of Object.entries(leaks)) {
     test(name, async () => {
-      expect(await pair(attack, { bindings })).toEqual({ handedOn: true })
+      expect(await pair(attack, { bindings })).toEqual({ ok: true, handedOn: true })
     })
   }
 })
 
 describe("a run that can't vouch for its built-ins keeps them", () => {
   test("a failed run, with or without a change", async () => {
-    expect(await pair("throw new Error('x')")).toEqual({ handedOn: false })
-    expect(await pair("Object.prototype.polluted = 1; throw new Error('x')")).toEqual({ handedOn: false })
+    expect(await pair("throw new Error('x')")).toEqual({ ok: false, handedOn: false })
+    expect(await pair("Object.prototype.polluted = 1; throw new Error('x')")).toEqual({ ok: false, handedOn: false })
+  })
+
+  test.each([
+    ["setPrototypeOf", "Object.setPrototypeOf(Array.prototype, null)"],
+    ["a __proto__ chain write", "({}).__proto__.polluted = 1"],
+    ["Reflect", "Reflect.set(Object.prototype, 'polluted', 1)"],
+    ["globalThis", "globalThis.polluted = 1"],
+  ])("an unsupported operation (%s) fails the run", async (_, attack) => {
+    expect(await pair(attack)).toEqual({ ok: false, handedOn: false })
   })
 
   test("a run that returned with host work running, which ends later", async () => {
@@ -306,6 +317,26 @@ test("the intrinsics hold their state only in what `changed` marks", () => {
   expect(ctx.clean).toBe(true)
 })
 
+test("a finished program holds only its outcome, not the runtime a later run is using", async () => {
+  // Each run's host globals hold a closure of their own; a later run that fails keeps its runtime, with them in it.
+  const closures: Array<WeakRef<object>> = []
+  const rt = Runtime.make({
+    globals: () => {
+      const closure = () => "mine"
+      closures.push(new WeakRef(closure))
+      return { mine: Host.fn(closure) }
+    },
+  })
+  const first = rt.program("return mine()")
+  expect(await first.run()).toMatchObject({ ok: true, value: "mine" })
+  expect(await rt.execute("mine(); throw new Error('b')")).toMatchObject({ ok: false })
+  await Bun.sleep(0)
+  Bun.gc(true)
+  expect(closures[1]!.deref()).toBeUndefined()
+  // The finished program still answers a suspend with its outcome.
+  expect(await first.suspend()).toMatchObject({ ok: true, value: "mine" })
+})
+
 describe("the same text compiles once", () => {
   test("a run of repeated text gives what its first run gave", async () => {
     const rt = runtime()
@@ -324,5 +355,30 @@ describe("the same text compiles once", () => {
     for (let n = 1; n <= 64; n++) compileProgram(text(n))
     expect((compileProgram(text(0)) as typeof first).compiled).not.toBe(first.compiled)
     expect(compileProgram("return (")).toMatchObject({ ok: false })
+  })
+
+  test("one cache, with one limit, holds compiled sources", async () => {
+    const sources: Array<WeakRef<object>> = []
+    const compile = (text: string) => {
+      const compiled = compileProgram(text)
+      if (!compiled.ok) throw new Error("expected a program")
+      sources.push(new WeakRef(compiled.compiled.source))
+    }
+    for (let n = 0; n < 64; n++) compile(`return ${n} // one cache`)
+    compile(`return 1 // ${"x".repeat(100_001)}`)
+    await Bun.sleep(0)
+    Bun.gc(true)
+    expect(sources.filter((source) => source.deref() !== undefined).length).toBeLessThanOrEqual(64)
+    expect(sources[64]!.deref()).toBeUndefined()
+  })
+
+  test("a compile that failed is compiled again next time", () => {
+    // Nested deeper than the compiler's host stack: a RangeError, which may not happen on another try.
+    const text = `const f = () => f; f${"()".repeat(45_000)}; return 1`
+    const first = compileProgram(text)
+    if (!first.ok) throw new Error("expected a program")
+    expect(first.compiled.codes).toBeInstanceOf(RangeError)
+    const again = compileProgram(text)
+    expect(again.ok && again.compiled).not.toBe(first.compiled)
   })
 })

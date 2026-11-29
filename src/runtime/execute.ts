@@ -42,7 +42,10 @@ export type RunOptions = {
  */
 export const makeProgram = <R>(start: () => Running<R>) => {
   let claimed = false
-  const started = Promise.withResolvers<Running<R>>()
+  // The run while it runs; once it ended, only its outcome, so a kept handle holds nothing a later run uses.
+  let current: Running<R> | undefined
+  let ended: Promise<Outcome> | undefined
+  const started = Promise.withResolvers<void>()
   started.promise.catch(() => {})
   return {
     run: async (options?: RunOptions): Promise<Outcome> => {
@@ -53,12 +56,20 @@ export const makeProgram = <R>(start: () => Running<R>) => {
         started.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
         throw running.error
       }
-      started.resolve(running.value)
-      return running.value.run(options)
+      current = running.value
+      started.resolve()
+      const outcome = current.run(options)
+      outcome.catch(() => {})
+      try {
+        return await outcome
+      } finally {
+        ended = outcome
+        current = undefined
+      }
     },
     suspend: (maxBytes?: number): Promise<Outcome> => {
       checkMaxBytes(maxBytes)
-      return started.promise.then((running) => running.suspend(maxBytes))
+      return started.promise.then(() => current?.suspend(maxBytes) ?? ended!)
     },
   }
 }
@@ -176,15 +187,17 @@ export const compileProgram = (
   const parsed = parseProgram(code)
   if (!parsed.ok) return parsed
   const compiled = new Compiled(code, parsed.source, compileCodes(parsed.source))
-  if (code.length <= MAX_COMPILED_TEXT) {
+  // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
+  if (code.length <= MAX_COMPILED_TEXT && !(compiled.codes instanceof RangeError)) {
     if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
     compiledTexts.set(code, compiled)
   }
   return { ok: true, compiled }
 }
 
-// Programs compiled recently, by text, most recent last: a `Compiled` is never changed, so runs of the same text share
-// its parse and bytecode, as runs of one `runtime.compile` result do.
+// Programs compiled recently, by text, most recent last: the one cache of program sources, used by runs and restores.
+// A `Compiled` is never changed, so runs of the same text share its parse and bytecode, as runs of one
+// `runtime.compile` result do.
 const compiledTexts = new Map<string, Compiled>()
 const MAX_COMPILED_TEXTS = 64
 const MAX_COMPILED_TEXT = 100_000
@@ -242,19 +255,13 @@ export const resumeProgram = <R>(
   }
 }
 
-// Sources restored recently, by text: the AST is never changed, so runs restored from the same program share it.
-const restoredSources = new Map<string, Source>()
-
+// A saved source comes from the same cache as a program's, so runs restored from the same program share its parse.
 const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
   vm.restore(saved, {
     parse: (code) => {
-      const known = restoredSources.get(code)
-      if (known !== undefined) return known
-      const parsed = parseProgram(code)
-      if (!parsed.ok) throw new SnapshotError(`A saved source no longer parses: ${parsed.error.message}`)
-      if (restoredSources.size >= 16) restoredSources.delete(restoredSources.keys().next().value!)
-      restoredSources.set(code, parsed.source)
-      return parsed.source
+      const compiled = compileProgram(code)
+      if (!compiled.ok) throw new SnapshotError(`A saved source no longer parses: ${compiled.error.message}`)
+      return compiled.compiled.source
     },
     interruption: () => new Interruption(),
   })
