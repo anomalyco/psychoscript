@@ -56,6 +56,18 @@ describe("built-in method reads", () => {
     ).toEqual([1, "[0]", "0.3", 1, "[1]", "1.3", 2, "[2]", "2.3", "max", "json", "fixed 1.25", 5])
   })
 
+  test("computed keys on primitives read the key they name", async () => {
+    expect(
+      await value(`
+        const out = []
+        const keys = ["toFixed", "toString", "slice", "at"]
+        for (let i = 0; i < 3; i++) out.push((1.5).toFixed(1), "abc".slice(1))
+        for (const k of keys) out.push(typeof (1.5)[k], typeof "abc"[k])
+        out.push((1.5)["toString"](), "abc"["at"](-1))
+        return out`),
+    ).toEqual(["1.5", "bc", "1.5", "bc", "1.5", "bc", "function", "undefined", "function", "function", "undefined", "function", "undefined", "function", "1.5", "c"])
+  })
+
   test("a method taken off its built-in or called with another receiver", async () => {
     expect(
       await value(`
