@@ -97,8 +97,7 @@ export class IntrinsicNames {
     return this.values.filter((value) => !unchanged(value))
   }
 
-  /** Whether `value` is one of the intrinsics every runtime makes, not one of the host's. */
-  isStatic(value: Obj): boolean {
+  private isStatic(value: Obj): boolean {
     const id = Math.abs(value.intrinsic) - 1
     return id >= 0 && id < this.made.length && this.made[id] === value
   }

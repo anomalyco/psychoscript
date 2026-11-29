@@ -140,6 +140,9 @@ export class Code {
 // the intrinsics' own keys and the internal code's intrinsic names, a set the build fixes.
 const nameIds = new Map<string, number>()
 
+/** As many slots as there are names so far (index 0 is never a name), each undefined: no holes for a VM's reads. */
+export const nameSlots = <T>(): Array<T | undefined> => new Array<T | undefined>(nameIds.size + 1).fill(undefined)
+
 export const nameId = (name: string): number => {
   const id = nameIds.get(name)
   if (id !== undefined) return id

@@ -50,7 +50,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "builtinReads", "fuel", "sliceStart", "tripEvery", "redo"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "stringReads", "numberReads", "intrinsicValues", "fuel", "sliceStart", "tripEvery", "redo"],
       reset: restoreStack,
     },
     {

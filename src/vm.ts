@@ -96,7 +96,7 @@ import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
 import { registerAsyncIntrinsics, type SettlingTarget, VmScheduler } from "./async.js"
-import { type Code, nameId } from "./code.js"
+import { type Code, nameId, nameSlots } from "./code.js"
 import { type CaptureOptions, captureVm, type RestoreOptions, restoreVm } from "./snapshot.js"
 import { compileSource } from "./compiler/compile.js"
 import {
@@ -270,8 +270,11 @@ export class Vm {
   readonly sourceCodes = new Map<string, ReadonlyArray<Code>>()
   readonly templates = new Map<string, Arr>()
   readonly intrinsics = new Map<string, unknown>()
-  /** What `builtinRead` read, by intrinsic id and `nameId`. Never saved: a restored run starts without it. */
-  private readonly builtinReads: Array<Array<Value> | undefined> = []
+  /** What `builtinRead` read from `String.prototype` and `Number.prototype`, by `nameId`. Never saved. */
+  private stringReads: Array<Value> | undefined = undefined
+  private numberReads: Array<Value> | undefined = undefined
+  /** What `GET_INTRINSIC` found, by `nameId`. Never saved. */
+  private readonly intrinsicValues = nameSlots<unknown>()
   readonly scheduler: VmScheduler
   /** Host calls: queued, running, completed, and the blocking one the job on the stack waits on. */
   readonly hosts: HostCalls
@@ -318,6 +321,19 @@ export class Vm {
     if (p !== undefined) return p
     if (this.intrinsics.size === 0) this.initIntrinsics()
     return this.intrinsics.get(name)
+  }
+
+  // `GET_INTRINSIC` of the name `code` has at constant `bx`: what it found is kept by `nameId`, as it never changes.
+  private intrinsicAt(code: Code, bx: number): unknown {
+    const v = this.intrinsicValues[code.names[bx]!]
+    return v !== undefined ? v : this.loadIntrinsic(code, bx)
+  }
+
+  private loadIntrinsic(code: Code, bx: number): unknown {
+    const name = code.consts[bx] as string
+    const v = this.getIntrinsic(name)
+    if (v !== undefined) this.intrinsicValues[code.names[bx] ||= nameId(name)] = v
+    return v
   }
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
@@ -722,7 +738,7 @@ export class Vm {
             continue
           }
           case 20: // Op.GET_INTRINSIC
-            regs[sp++] = this.getIntrinsic(consts[w >>> 16] as string)
+            regs[sp++] = this.intrinsicAt(fcode, w >>> 16)
             pc++
             continue
           case 21: // Op.ARGS
@@ -2286,7 +2302,8 @@ export class Vm {
     }
     if (mode !== 2 && typeof o === "string") return this.execGetString(frame, o, key, bx, mode, pc, sp)
     if (mode !== 2 && typeof o === "number") {
-      const cached = this.builtinRead(this.ctx.builtins.Number, key, frame.code, bx)
+      const reads = (this.numberReads ??= nameSlots<Value>())
+      const cached = this.builtinRead(this.ctx.builtins.Number, reads, key, frame.code, bx)
       if (cached !== undefined) return writeRead(regs, sp - 1, mode, o, cached)
     }
     if (o instanceof HostNamespace) {
@@ -2308,33 +2325,28 @@ export class Vm {
     const regs = frame.regs
     if (key === "length") return writeRead(regs, sp - 1, mode, o, o.length)
     const builtins = this.ctx.builtins
-    const cached = this.builtinRead(builtins.String, key, frame.code, bx)
+    const cached = this.builtinRead(builtins.String, (this.stringReads ??= nameSlots<Value>()), key, frame.code, bx)
     const v = cached !== undefined ? cached : this.readObjProp(builtins.String, key, o, frame.code, pc)
     if (v instanceof GetterCall) return this.enterGetter(frame, v.getter, o, sp - 1, mode, pc)
     return writeRead(regs, sp - 1, mode, o, v)
   }
 
   /**
-   * `holder`'s own data property `key` (the name `code` has at constant `bx`) while `holder` is an intrinsic as the
-   * runtime made it, from `builtinReads`: a write to a property of an intrinsic, a deletion, a redefinition or a new
-   * prototype marks it changed (`changed`), so what was read for it then is what a lookup finds now. Undefined when
-   * the read takes the usual path.
+   * `holder`'s own data property `key` (the name `code` has at constant `bx`) while `holder` is as the runtime made
+   * it, kept in `reads`: a write to a property of an intrinsic, a deletion, a redefinition or a new prototype marks it
+   * changed (`changed`), so what was read from it then is what a lookup finds now. Undefined when the read takes the
+   * usual path.
    */
-  private builtinRead(holder: Obj, key: string, code: Code, bx: number): Value | undefined {
-    const id = holder.intrinsic
-    if (id <= 0) return undefined
+  private builtinRead(holder: Obj, reads: Array<Value>, key: string, code: Code, bx: number): Value | undefined {
+    if (holder.intrinsic <= 0) return undefined
     const name = code.names[bx]!
-    if (name > 0) {
-      const v = this.builtinReads[id]?.[name]
-      if (v !== undefined) return v
-    }
-    if (!this.ctx.intrinsics.isStatic(holder)) return undefined
+    const v = reads[name]
+    if (v !== undefined) return v
     const slot = holder.props.get(key)
     if (slot === undefined || !("value" in slot) || slot instanceof StackSlot || slot.value === undefined) {
       return undefined
     }
-    const at = name > 0 ? name : (code.names[bx] = nameId(key))
-    ;(this.builtinReads[id] ??= [])[at] = slot.value
+    reads[name > 0 ? name : (code.names[bx] = nameId(key))] = slot.value
     return slot.value
   }
 
@@ -3074,7 +3086,7 @@ export class Vm {
         frame.sp = sp + 1
         return pc + 1
       case Op.GET_INTRINSIC:
-        regs[sp++] = this.getIntrinsic(consts[bx] as string)
+        regs[sp++] = this.intrinsicAt(fcode, bx)
         frame.sp = sp
         return pc + 1
       case Op.ARGS:
