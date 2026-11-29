@@ -376,8 +376,11 @@ describe("the same text compiles once", () => {
     }
     for (let n = 0; n < 64; n++) compile(`return ${n} // one cache`)
     compile(`return 1 // ${"x".repeat(100_001)}`)
-    await Bun.sleep(0)
-    Bun.gc(true)
+    // A few collections a tick apart: a reference left on the stack or in a register can hold one object for a moment.
+    for (let i = 0; i < 3; i++) {
+      await Bun.sleep(1)
+      Bun.gc(true)
+    }
     expect(sources.filter((source) => source.deref() !== undefined).length).toBeLessThanOrEqual(64)
     expect(sources[64]!.deref()).toBeUndefined()
   })
