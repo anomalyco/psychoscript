@@ -1195,12 +1195,28 @@ export class Vm {
               }
               continue
             }
-            break
+            if (this.execIterStepSlow(frame, rec as CustomIter, w >>> 16, pc, sp)) continue outer
+            sp = frame.sp
+            pc = frame.pc
+            continue
           }
+          case 77: // Op.ITER_RESULT
+            pc = this.execIterResult(frame, (w >>> 8) & 0xff, w >>> 16, pc, sp)
+            if (pc < 0) continue outer
+            sp = frame.sp
+            continue
           case 78: // Op.ITER_CLOSE
             pc = this.execIterClose(frame, (w >>> 8) & 0xff, w >>> 16, pc, sp)
             if (pc < 0) continue outer
             sp = frame.sp
+            continue
+          case 81: // Op.GENERATOR_START
+            this.onGeneratorStart(frame, pc, sp)
+            continue outer
+          case 82: // Op.YIELD
+            if (this.onYield(frame, pc, sp)) continue outer
+            sp = frame.sp
+            pc = frame.pc
             continue
           case 83: // Op.RESUME
             if (ld(regs, sp - 1) === 0) {
@@ -1214,6 +1230,20 @@ export class Vm {
           case 84: // Op.AWAIT
             this.onAwait(frame, (w >>> 8) & 0xff, pc, sp)
             continue outer
+          case 85: // Op.YSTAR
+            frame.pc = pc
+            frame.sp = sp
+            pc = this.onYstar(frame, (w >>> 8) & 0xff, w >>> 16, pc, sp)
+            if (pc < 0) continue outer
+            sp = frame.sp
+            continue
+          case 86: // Op.YSTAR_RESULT
+            frame.pc = pc
+            frame.sp = sp
+            pc = this.onYstarResult(frame, (w >>> 8) & 0xff, w >>> 16, pc, sp)
+            if (pc < 0) continue outer
+            sp = frame.sp
+            continue
         }
         // Rare instructions and the slow paths of the others (an arm `break`s with the stack as the instruction found it)
         // share this one call. JSC compiles `exec` from the arms it has seen run, and leaves the compiled loop for the
@@ -1278,6 +1308,22 @@ export class Vm {
 
   private execForIn(fcode: Code, val: Value, pc: number): Position {
     return new Position(forInKeys(this.ctx, val, fcode.siteAt(pc)!), "values", this.ctx.builtins.Array)
+  }
+
+  private onGeneratorStart(frame: Frame, pc: number, sp: number): void {
+    execGeneratorStart(this, frame, pc, sp)
+  }
+
+  private onYield(frame: Frame, pc: number, sp: number): boolean {
+    return execYield(this, frame, pc, sp)
+  }
+
+  private onYstar(frame: Frame, slot: number, bx: number, pc: number, sp: number): number {
+    return execYstar(this, frame, slot, bx, pc, sp)
+  }
+
+  private onYstarResult(frame: Frame, slot: number, bx: number, pc: number, sp: number): number {
+    return execYstarResult(this, frame, slot, bx, pc, sp)
   }
 
   private onResume(frame: Frame, bx: number, pc: number, sp: number): number {
@@ -3486,6 +3532,13 @@ const WIDE_ROUND = [
   '    sum += first + others.length + (pt?.n ?? 0) + (pt.missing?.x ?? 1) + (typeof undeclaredWarmupName === "undefined" ? 1 : 0)',
   '    for (const v of mix) { const o = { v }; if (!v) sum++; sum += (pass(v) === v ? 1 : 0) + (o.v === [v][0] ? 1 : 0) + (v ? 1 : 0) + typeof v }',
   "    for (const x of range(3)) if (x === 1) break",
+  "    const custom = { [Symbol.iterator]() { let n = 0; return { next: () => ({ done: n >= 2, value: n++ }) } } }",
+  "    const both = function* () { yield* range(2); yield* custom }",
+  "    for (const x of both()) sum += x",
+  "    const agen = async function* () { yield 1; yield 2 }",
+  "    for await (const x of agen()) sum += x",
+  "    const ag = agen()",
+  "    await Promise.all([ag.next(), ag.next()])",
   '    const byKey = { get g() { return r } }; byKey["k" + (r % 2)] = byKey.g + byKey["g"]',
   "    pt.n++; list[0]++; pt.m?.(); pt.n ||= 1; sum += `<${typeof r}>`.length",
   "    const firstOver = (xs) => { for (const x of xs) if (x > 0) return x; return 0 }",
