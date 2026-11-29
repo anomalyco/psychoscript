@@ -177,6 +177,10 @@ export const Op = {
   // `i++;` on an uncaptured mutable local: a number in local `bx` steps by one (a 1: down) and the next three
   // words (the GET_LOCAL, INC, PUT_LOCAL they stand for) are skipped; anything else runs those words.
   INC_LOCAL: 99,
+  // A built-in's loop that calls program code, in internal code only (`$Each(kind, ...window)`): the `bx` values on top
+  // are its state, the last the callback's result. It runs until it calls the callback (whose result lands in that last
+  // slot, then the `LOOP` after it brings it back) or ends (`[...window] -> [result]`, past the `LOOP`).
+  EACH: 100,
 } as const
 
 export type OpCode = (typeof Op)[keyof typeof Op]

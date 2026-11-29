@@ -1,7 +1,10 @@
 // The prelude's source (see prelude.ts): psychoscript JavaScript, parsed once per process. Only top-level function
 // declarations; `$` names are the privileged helpers (helpers.ts). Keep `${` and backticks out of it.
 export const code = String.raw`
+// An array's values (its iterator untouched) map in a native loop (Op.EACH kind 8, see mapItems), reading the length
+// live as the array iterator does; anything else iterates.
 function arrayFromIterable(items, mapper, thisArg) {
+  if (mapper !== undefined && $ArrayValues(items)) return $Each(8, items, mapper, thisArg, 0, -1, 1, [], undefined, 0, undefined)
   const result = []
   let index = 0
   for (const item of items) {
@@ -57,11 +60,17 @@ function Uint8Array$prototype$map(callback, thisArg = undefined) {
   const bytes = $Receiver(this, "Uint8Array", "Uint8Array.prototype.map")
   return $DerivedBytes(mapItems(bytes, callback, thisArg, "Uint8Array.map"), bytes)
 }
+// The array callback methods loop natively (Op.EACH) over the window [array, callback, thisArg, length, index last
+// visited, step, result or accumulator, item, pending, callback result]; kinds: 0 filter, 1 map, 2 forEach, 3 reduce,
+// 5 some and every, 6 the find methods, 7 flatMap, 8 Array.from of an array. The native loop takes in-VM arrays only,
+// and hands any other receiver, or an element it can't read itself (a hole a find visits), and all the rest, to the
+// kind's bytecode below (mapFrom, ...), called with (array, callback, thisArg, length, index, result, step).
 function mapItems(array, callback, thisArg, label) {
   $Callback(callback, label)
   const length = array.length
-  const result = new Array(length)
-  let index = 0
+  return $Each(1, array, callback, thisArg, length, -1, 1, new Array(length), undefined, 0, undefined)
+}
+function mapFrom(array, callback, thisArg, length, index, result) {
   while (index < length) {
     if (index in array) $ArraySet(result, index, $Call(callback, thisArg, array[index], index, array))
     index++
@@ -78,10 +87,10 @@ function Uint8Array$prototype$filter(callback, thisArg = undefined) {
 }
 function filterItems(array, callback, thisArg, label) {
   $Callback(callback, label)
-  const length = array.length
-  const result = []
-  let count = 0
-  let index = 0
+  return $Each(0, array, callback, thisArg, array.length, -1, 1, [], undefined, 0, undefined)
+}
+function filterFrom(array, callback, thisArg, length, index, result) {
+  let count = result.length
   let item
   while (index < length) {
     if (index in array) {
@@ -101,8 +110,9 @@ function Uint8Array$prototype$forEach(callback, thisArg = undefined) {
 }
 function forEachItem(array, callback, thisArg, label) {
   $Callback(callback, label)
-  const length = array.length
-  let index = 0
+  $Each(2, array, callback, thisArg, array.length, -1, 1, undefined, undefined, 0, undefined)
+}
+function forEachFrom(array, callback, thisArg, length, index) {
   while (index < length) {
     if (index in array) $Call(callback, thisArg, array[index], index, array)
     index++
@@ -124,8 +134,9 @@ function Uint8Array$prototype$every(callback, thisArg = undefined) {
 // some stops at the first truthy result, every at the first falsy one.
 function testItems(array, callback, thisArg, label, every) {
   $Callback(callback, label)
-  const length = array.length
-  let index = 0
+  return $Each(5, array, callback, thisArg, array.length, -1, 1, every, undefined, 0, undefined)
+}
+function testFrom(array, callback, thisArg, length, index, every) {
   while (index < length) {
     if (index in array && !$Call(callback, thisArg, array[index], index, array) === every) return !every
     index++
@@ -160,8 +171,9 @@ function Uint8Array$prototype$findLastIndex(callback, thisArg = undefined) {
 function findItem(array, callback, thisArg, label, last, wantIndex) {
   $Callback(callback, label)
   const length = array.length
-  const step = last ? -1 : 1
-  let index = last ? length - 1 : 0
+  return $Each(6, array, callback, thisArg, length, last ? length : -1, last ? -1 : 1, wantIndex, undefined, 0, undefined)
+}
+function findFrom(array, callback, thisArg, length, index, wantIndex, step) {
   let item
   while (index >= 0 && index < length) {
     item = array[index]
@@ -197,6 +209,9 @@ function reduceItems(array, callback, initial, label, right) {
     accumulator = array[index]
     index += step
   }
+  return $Each(3, array, callback, undefined, length, index - step, step, accumulator, undefined, 0, undefined)
+}
+function reduceFrom(array, callback, thisArg, length, index, accumulator, step) {
   while (index >= 0 && index < length) {
     if (index in array) accumulator = $Call(callback, undefined, accumulator, array[index], index, array)
     index += step
@@ -208,10 +223,10 @@ function reduceItems(array, callback, initial, label, right) {
 function Array$prototype$flatMap(callback, thisArg = undefined) {
   const array = $Receiver(this, "Array", "Array.prototype.flatMap")
   $Callback(callback, "Array.flatMap")
-  const length = array.length
-  const result = []
-  let count = 0
-  let index = 0
+  return $Each(7, array, callback, thisArg, array.length, -1, 1, [], undefined, 0, undefined)
+}
+function flatMapFrom(array, callback, thisArg, length, index, result) {
+  let count = result.length
   let inner
   let at
   while (index < length) {
@@ -231,38 +246,10 @@ function Array$prototype$flatMap(callback, thisArg = undefined) {
 }
 
 // A sort with a comparator (see sortArray): a stable top-down merge sort that compares in the same order as the
-// recursive one, running the merges (low, middle, high) the native planned in post-order over one working copy.
-// Holes and undefined values sort last without being compared.
+// recursive one, running the merges (low, middle, high) the native planned in post-order over one working copy, in a
+// native loop (Op.EACH kind 4). Holes and undefined values sort last without being compared.
 function sortWith(target, into, holes, comparator, work, undefs, merges) {
-  const merged = []
-  let merge = 0
-  let middle
-  let high
-  let left
-  let right
-  let count
-  let order
-  while (merge < merges.length) {
-    left = merges[merge]
-    middle = merges[merge + 1]
-    high = merges[merge + 2]
-    right = middle
-    count = 0
-    while (left < middle && right < high) {
-      order = +$Call(comparator, undefined, work[left], work[right])
-      // A NaN result counts as equal, which keeps the order stable.
-      if (order <= 0 || order !== order) {
-        $ArraySet(merged, count, work[left])
-        left++
-      } else {
-        $ArraySet(merged, count, work[right])
-        right++
-      }
-      count++
-    }
-    $MergeRest(work, merged, count, left, middle, right, high, merges[merge])
-    merge += 3
-  }
+  $Each(4, work, merges, comparator, -3, 0, 0, [], 0, undefined)
   return $Sorted(target, into, holes, work, undefs)
 }
 
@@ -332,10 +319,11 @@ function Map$prototype$forEach(callback, thisArg = undefined) {
 function Set$prototype$forEach(callback, thisArg = undefined) {
   collectionForEach($Receiver(this, "Set", "Set.prototype.forEach"), callback, thisArg, "Set.forEach")
 }
-// Visits entries live, as in JS.
+// Visits entries live, as in JS, in a native loop (Op.EACH kind 9) over [target, callback, thisArg, cursor, pending,
+// callback result].
 function collectionForEach(target, callback, thisArg, label) {
   $Callback(callback, label)
-  for (const entry of $Table("entries", target)) $Call(callback, thisArg, entry[1], entry[0], target)
+  $Each(9, target, callback, thisArg, $Table("entries", target), 0, undefined)
 }
 
 function Set$prototype$union(other) {
