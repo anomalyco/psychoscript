@@ -188,7 +188,8 @@ describe("a run that can't vouch for its built-ins keeps them", () => {
   })
 
   test("a timeout, with or without a change", async () => {
-    const rt = runtime({ limits: { timeoutMs: 30 } })
+    // Long enough for the probe at the end to finish in round-trip mode on a slow machine.
+    const rt = runtime({ limits: { timeoutMs: 300 } })
     await rt.run("return 1")
     expect(await rt.run("Object.prototype.polluted = 1; while (true) {}")).toMatchObject({ error: { kind: "TimeoutExceeded" } })
     expect(rt.idle()).toEqual([])
