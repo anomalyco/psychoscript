@@ -85,6 +85,10 @@ describe("the newer loops keep JS semantics", () => {
     expect(await value("return [1, 2, 3].find((x, i, a) => { a.length = 1; return i === 2 })")).toBe(null)
   })
 
+  test("Uint8Array methods loop natively too", async () => {
+    expect(await value("const b = new Uint8Array([5, 1, 4]); return [Array.from(b.map((x, i, a) => x + i + a.length)), Array.from(b.filter((x) => x > 1)), b.reduceRight((s, x) => s + x, ''), b.some((x) => x === 4), b.findLastIndex((x) => x > 4)]")).toEqual([[8, 5, 9], [5, 4], "415", true, 0])
+  })
+
   test("flatMap flattens one level, skipping an inner array's holes", async () => {
     expect(await value("return [[1, [2, [3]]].flatMap((x) => x), [1, 2].flatMap((x) => [x, x * 10]), [1, 2].flatMap((x) => [, x]), [1].flatMap(() => 'ab')]")).toEqual([[1, 2, [3]], [1, 10, 2, 20], [1, 2], ["ab"]])
   })
@@ -158,7 +162,7 @@ describe("host functions as callbacks", () => {
 describe("only the prelude has the native loop", () => {
   test("a program's $Each is an unknown name, and the prelude's loop helpers are out of reach", async () => {
     expect(await value("try { return $Each(0, [1], (x) => x, undefined, 1, -1, 1, [], undefined, 0, undefined) } catch (e) { return [e.name, e.message] }")).toEqual(["ReferenceError", "Unknown identifier '$Each'."])
-    expect(await value("return [typeof mapFrom, typeof filterFrom, typeof forEachFrom, typeof reduceFrom, typeof testFrom, typeof findFrom, typeof flatMapFrom, typeof sortWith, typeof $Call, typeof $ArrayValues]")).toEqual(Array(10).fill("undefined"))
+    expect(await value("return [typeof mapItems, typeof filterItems, typeof findItem, typeof collectionForEach, typeof sortWith, typeof $Call, typeof $ArrayValues, typeof $vmGetElem]")).toEqual(Array(8).fill("undefined"))
   })
 
   test("callbacks see the program's array and values, never the loop's state", async () => {
@@ -225,7 +229,7 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
       ({ regs, start }) => (regs[start + 5] = 1e15),
       ({ regs, start, saved }) => {
         // An array is saved as its record, whose first field is the list of its items.
-        const array = saved.records[(regs[start + 1] as [string, number])[1]]!
+        const array = saved.records[(regs[start + 2] as [string, number])[1]]!
         const merges = saved.records[(array.f[0] as [string, number])[1]]!.v
         const merge = regs[start + 3] as number
         merges[merge + 1] = 1e12
@@ -246,10 +250,9 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
     const cases: Array<(window: { regs: Array<unknown>; start: number }) => void> = [
       ({ regs, start }) => (regs[start] = 1),
       ({ regs, start }) => (regs[start + 3] = ["u"]),
-      ({ regs, start }) => (regs[start + 4] = 7),
     ]
     for (const change of cases) {
-      const window = await suspendedIn(code, "collectionForEach", 6)
+      const window = await suspendedIn(code, "collectionForEach", 5)
       change(window)
       expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
     }
@@ -287,7 +290,7 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
 test("forged merges are refused: an empty half, shared arrays", async () => {
     const cases: Array<(window: { regs: Array<unknown>; start: number; saved: Saved }) => void> = [
       ({ regs, start, saved }) => {
-        const array = saved.records[(regs[start + 1] as [string, number])[1]]!
+        const array = saved.records[(regs[start + 2] as [string, number])[1]]!
         const merges = saved.records[(array.f[0] as [string, number])[1]]!.v
         merges.length = 0
         for (let i = 0; i < 50_000; i++) merges.push(0, 0, 10_000)
@@ -297,7 +300,7 @@ test("forged merges are refused: an empty half, shared arrays", async () => {
         regs[start + 7] = 0
       },
       ({ regs, start }) => (regs[start + 6] = regs[start]),
-      ({ regs, start }) => (regs[start + 1] = regs[start]),
+      ({ regs, start }) => (regs[start + 2] = regs[start]),
     ]
     for (const change of cases) {
       const window = await suspendedIn(sortCode, "sortWith", 9)
@@ -317,7 +320,7 @@ test("forged merges are refused: an empty half, shared arrays", async () => {
       (position) => (position[4] = 42),
     ]
     for (const change of cases) {
-      const window = await suspendedIn(code, "collectionForEach", 6)
+      const window = await suspendedIn(code, "collectionForEach", 5)
       const position = window.saved.records.find((record) => record.t === "Position")!
       change(position.f)
       expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)

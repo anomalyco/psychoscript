@@ -130,6 +130,7 @@ import {
   CodeFlags,
   CondKind,
   type ConstValue,
+  Each,
   EMPTY_CELLS,
   type ErrorSite,
   HOLE,
@@ -1268,167 +1269,178 @@ export class Vm {
   }
 
   /**
-   * One step of a native callback loop (`Op.EACH` at `pc`, its window the `n` values below `sp`, the last the
-   * callback's result): it takes the result of the call it made last, if any, and loops until it calls program code again
-   * (whose result the `LOOP` after `pc` brings back) or ends. Program code runs only as frames it pushes, so every
-   * call is fuel-counted and can stop for a slice, the host, or a suspend. Returns the next pc, or `execWide`'s
-   * negative codes. The window is the VM's own, but a restored one comes from snapshot bytes, so it is checked before it
-   * steers any native work.
+   * One step of a native callback loop over an array (`Op.EACH` at `pc`, its window from `b` to `sp`; sort's merges and
+   * Map and Set forEach are `eachMerge` and `eachTable`): it takes the result of the call it made last, if any, and
+   * runs until it calls program code again (whose result the `LOOP` after `pc` brings back) or ends. Program code runs
+   * only as frames it pushes, so every call is fuel-counted and can stop for a slice, the host, or a suspend. Returns
+   * the next pc, or `execWide`'s negative codes.
    */
-  private execEach(frame: Frame, kind: number, n: number, pc: number, sp: number): number {
+  private execEach(frame: Frame, kind: number, b: number, pc: number, sp: number): number {
     const regs = frame.regs
-    const b = sp - n
-    if (b < frame.code.locals) corruptEach()
-    frame.pc = pc
-    if (kind === EACH_MERGE) return this.eachMerge(frame, b, n, pc, sp)
-    if (kind === EACH_TABLE) return this.eachTable(frame, b, n, pc, sp)
-    // [array, callback, thisArg, length, index, step, acc, item, pending, res]
+    // [array, callback, thisArg, length, index, step, acc, item, pending, result]: `index` is the element last visited,
+    // `acc` the result array so far, reduce's accumulator, every's flag for some and every, or what find ends with.
     const array = regs[b] as Value
+    const thisArg = regs[b + 2] as Value
     const length = regs[b + 3] as number
     const step = regs[b + 5] as number
-    let acc = regs[b + 6] as Value
-    const pending = regs[b + 8] as number
-    let index = regs[b + 4] as number
-    // Only reduceRight and the findLast methods step backwards. While a callback's result is pending, `index` is the
-    // element it was called with; flatMap's pending 3 is an array result part copied, up to `at` (the item slot).
-    const end = kind === EACH_FROM_ARRAY ? MAX_ARRAY_LENGTH : length
+    const pending = regs[b + PENDING] as number
+    const result = regs[sp - 1] as Value
+    let index = regs[b + INDEX] as number
+    let acc = regs[b + ACC] as Value
+    // Array.from reads the length live, as the array iterator does.
+    const end = kind === Each.from ? MAX_ARRAY_LENGTH : length
     if (
-      kind > EACH_FROM_ARRAY ||
-      !(array instanceof Arr || (array instanceof Bytes && kind !== EACH_FROM_ARRAY)) ||
+      !(array instanceof Arr || (array instanceof Bytes && kind !== Each.from)) ||
       !Number.isSafeInteger(length) ||
       length < 0 ||
       length > MAX_ARRAY_LENGTH ||
-      (step !== 1 && (step !== -1 || (kind !== 3 && kind !== 6))) ||
+      (step !== 1 && (step !== -1 || (kind !== Each.reduce && kind !== Each.find))) ||
       !Number.isSafeInteger(index) ||
       index < -1 ||
       index > end ||
-      (pending !== 0 && pending !== 1 && pending !== 2 && (pending !== 3 || kind !== 7)) ||
-      ((pending === 1 || pending === 3) && (index < 0 || index >= end)) ||
-      ((kind === 0 || kind === 1 || kind === 7 || kind === EACH_FROM_ARRAY) && !(acc instanceof Arr)) ||
-      (kind === 1 && (acc as Arr).items.length !== length) ||
-      ((kind === 5 || kind === 6) && typeof acc !== "boolean")
+      (pending !== IDLE && (index < 0 || index >= end)) ||
+      (pending !== IDLE &&
+        pending !== CALLED &&
+        !(pending === COPYING && kind === Each.flatMap) &&
+        !(pending === READING && kind === Each.find)) ||
+      (kind === Each.test && typeof acc !== "boolean") ||
+      (kind === Each.find && acc !== -1 && acc !== undefined) ||
+      ((kind === Each.filter || kind === Each.map || kind === Each.flatMap || kind === Each.from) &&
+        !(acc instanceof Arr)) ||
+      (kind === Each.map && (acc as Arr).items.length !== length)
     )
-      corruptEach()
-    if (pending === 2) return this.endEach(frame, b, regs[sp - 1], pc)
-    if (kind === 7 && pending !== 0) {
-      // flatMap: an array result is copied in bounded parts, each a step of its own, its holes skipped.
-      const res = regs[sp - 1] as Value
-      const out = (acc as Arr).items
-      if (pending === 1 && !(res instanceof Arr)) {
-        if (out.length >= MAX_ARRAY_LENGTH) checkArrayLength(out.length + 1)
-        appendItem(out, res)
-      } else {
-        const at = pending === 1 ? 0 : (regs[b + 7] as number)
-        if (!(res instanceof Arr) || res === acc || !Number.isSafeInteger(at) || at < 0 || at > MAX_ARRAY_LENGTH) corruptEach()
-        const next = this.flattenSome(out, (res as Arr).items, at)
-        if (next >= 0) {
-          regs[b + 7] = next
-          regs[b + 8] = 3
-          frame.sp = sp
+      throw corruptEach()
+    if (pending === READING) {
+      regs[b + ITEM] = result
+      regs[b + PENDING] = CALLED
+      return this.callEach(frame, sp, regs[b + 1] as Value, thisArg, 3, result, index, array, undefined, pc)
+    }
+    if (pending !== IDLE) {
+      switch (kind) {
+        case Each.filter: {
+          if (!result) break
+          const items = (acc as Arr).items
+          if (items.length > index) throw corruptEach()
+          appendItem(items, regs[b + ITEM] as Value)
+          break
+        }
+        case Each.map: {
+          const items = (acc as Arr).items
+          if (index === 0) items[0] = ""
+          items[index] = result
+          break
+        }
+        case Each.reduce:
+          regs[b + ACC] = acc = result
+          break
+        case Each.test:
+          if (!result === acc) return this.endEach(frame, b, !acc, pc)
+          break
+        case Each.find:
+          if (result) return this.endEach(frame, b, acc === -1 ? index : (regs[b + ITEM] as Value), pc)
+          break
+        case Each.flatMap: {
+          const items = (acc as Arr).items
+          if (pending === CALLED && !(result instanceof Arr)) {
+            appendItem(items, result)
+            break
+          }
+          // An array result is copied in parts, each a step of its own, its holes skipped and its length read live.
+          const at = pending === COPYING ? (regs[b + ITEM] as number) : 0
+          if (
+            !(result instanceof Arr) ||
+            result.items === items ||
+            !Number.isSafeInteger(at) ||
+            at < 0 ||
+            at > MAX_ARRAY_LENGTH
+          )
+            throw corruptEach()
+          const inner = result.items
+          const stop = Math.min(inner.length, at + EACH_CHUNK)
+          for (let from = at; from < stop; from++) if (from in inner) appendItem(items, inner[from]!)
+          this.fuel -= (stop - at) >> 3
+          if (stop === inner.length) break
+          regs[b + ITEM] = stop
+          regs[b + PENDING] = COPYING
           return pc + 1
         }
-      }
-    } else if (pending === 1) {
-      const res = regs[sp - 1] as Value
-      switch (kind) {
-        case 0:
-          if (res) {
-            const items = (acc as Arr).items
-            if (items.length > index) corruptEach()
-            appendItem(items, regs[b + 7] as Value)
-          }
-          break
-        case 1: {
+        case Each.from: {
           const items = (acc as Arr).items
-          if (index < 0 || index >= length) corruptEach()
-          if (index === 0) items[0] = ""
-          items[index] = res
-          break
-        }
-        case 3:
-          regs[b + 6] = acc = res
-          break
-        case 5:
-          if (!res === acc) return this.endEach(frame, b, !acc, pc)
-          break
-        case 6:
-          if (res) return this.endEach(frame, b, acc ? index : regs[b + 7], pc)
-          break
-        case EACH_FROM_ARRAY: {
-          const items = (acc as Arr).items
-          if (items.length !== index) corruptEach()
-          appendItem(items, res)
-          break
+          if (items.length !== index) throw corruptEach()
+          appendItem(items, result)
         }
       }
     }
     index += step
-    if (!(array instanceof Arr)) return this.eachFrom(frame, kind, b, n, index, pc)
-    const items = array.items
-    // Array.from reads the length live, as the array iterator does, and a hole as undefined.
-    const stop = kind === EACH_FROM_ARRAY ? items.length : length
+    const items = array instanceof Arr ? array.items : (array as Bytes).bytes
+    const stop = kind === Each.from ? items.length : length
     let holes = 0
-    while (index >= 0 && index < stop) {
-      if (kind === EACH_FROM_ARRAY || items[index] !== undefined || (index < items.length && index in items)) break
-      // A find visits a hole as the read `array[index]` gives it, which a prototype may answer: that is bytecode's.
-      if (kind === 6) return this.eachFrom(frame, kind, b, n, index, pc)
+    // Holes are skipped; Array.from reads one as undefined.
+    while (
+      kind !== Each.from &&
+      index >= 0 &&
+      index < stop &&
+      items[index] === undefined &&
+      !(index < items.length && index in items)
+    ) {
+      // A find visits a hole as `array[index]` reads it, which a prototype may answer: in a frame.
+      if (kind === Each.find) {
+        regs[b + INDEX] = index
+        regs[b + PENDING] = READING
+        frame.sp = sp - 1
+        this.pushInternalCall("$vmGetElem", [array, index], frame.origin)
+        return -1
+      }
       // A long run of holes pauses at the LOOP after this like any loop, as it would cost fuel in bytecode.
       if (++holes === EACH_HOLES) {
-        regs[b + 4] = index
-        regs[b + 8] = 0
-        frame.sp = sp
+        regs[b + INDEX] = index
+        regs[b + PENDING] = IDLE
         this.fuel -= EACH_HOLES >> 3
         return pc + 1
       }
       index += step
     }
-    if (index < 0 || index >= stop) {
-      const result = kind === 2 ? undefined : kind === 6 ? (acc ? -1 : undefined) : acc
-      return this.endEach(frame, b, result, pc)
-    }
-    const item = items[index]
-    regs[b + 4] = index
-    regs[b + 7] = item
-    regs[b + 8] = 1
+    if (index < 0 || index >= stop) return this.endEach(frame, b, acc, pc)
+    const item = items[index] as Value
+    regs[b + INDEX] = index
+    regs[b + ITEM] = item
+    regs[b + PENDING] = CALLED
     const callback = regs[b + 1] as Value
-    if (kind === 3) return this.callEach(frame, b + n - 1, callback, undefined, 4, acc, item, index, array, pc)
-    if (kind === EACH_FROM_ARRAY) return this.callEach(frame, b + n - 1, callback, regs[b + 2] as Value, 2, item, index, undefined, undefined, pc)
-    return this.callEach(frame, b + n - 1, callback, regs[b + 2] as Value, 3, item, index, array, undefined, pc)
+    if (kind === Each.reduce) return this.callEach(frame, sp, callback, undefined, 4, acc, item, index, array, pc)
+    if (kind === Each.from) return this.callEach(frame, sp, callback, thisArg, 2, item, index, undefined, undefined, pc)
+    return this.callEach(frame, sp, callback, thisArg, 3, item, index, array, undefined, pc)
   }
 
-  // Copies part of an array flatMap's callback returned, from `at`: its elements, skipping holes as `at in inner` does,
-  // with the length read live as bytecode reads it. The next position, or -1 once it is all copied.
-  private flattenSome(out: Array<Value>, inner: Array<Value>, at: number): number {
-    const stop = Math.min(inner.length, at + EACH_CHUNK)
-    for (let from = at; from < stop; from++) {
-      if (!(from in inner)) continue
-      if (out.length >= MAX_ARRAY_LENGTH) checkArrayLength(out.length + 1)
-      appendItem(out, inner[from]!)
-    }
-    this.fuel -= (stop - at) >> 3
-    return stop < inner.length ? stop : -1
-  }
-
-  // sort's merges: [work, merges, comparator, merge, left, right, merged, pending, res]
-  private eachMerge(frame: Frame, b: number, n: number, pc: number, sp: number): number {
+  // sort's merges: [work, comparator, merges, merge, left, right, merged, pending, result]. `merges` holds each merge's
+  // (low, middle, high), `merge` the position of the one under way, `left` and `right` the next values of its two runs,
+  // and `merged` what they have given so far.
+  private eachMerge(frame: Frame, b: number, pc: number, sp: number): number {
     const regs = frame.regs
-    if (!(regs[b] instanceof Arr) || !(regs[b + 1] instanceof Arr) || !(regs[b + 6] instanceof Arr)) corruptEach()
+    if (!(regs[b] instanceof Arr) || !(regs[b + 2] instanceof Arr) || !(regs[b + 6] instanceof Arr)) throw corruptEach()
     const work = (regs[b] as Arr).items
-    const merges = (regs[b + 1] as Arr).items
+    const merges = (regs[b + 2] as Arr).items
     const merged = (regs[b + 6] as Arr).items
-    if (work === merges || work === merged || merges === merged) corruptEach()
+    if (work === merges || work === merged || merges === merged) throw corruptEach()
     let merge = regs[b + 3] as number
     let left = regs[b + 4] as number
     let right = regs[b + 5] as number
     const pending = regs[b + 7] as number
-    if (merge !== -3 || pending !== 0) checkMerge(work, merges, merged, merge, left, right, pending)
-    if (pending !== 0) {
+    // A sort starts at merge -3 (the prelude reads nothing from `merges` itself, which keeps `exec`'s profile as JSC
+    // compiles it) and goes to its first merge, if it has one.
+    if (merge === -3 && pending === IDLE) {
+      if (merges.length === 0) return this.endEach(frame, b, undefined, pc)
+      merge = 0
+      left = merges[0] as number
+      right = merges[1] as number
+      regs[b + 3] = merge
+    }
+    checkMerge(work, merges, merged, merge, left, right, pending)
+    if (pending === CALLED) {
       let order = regs[sp - 1] as Value
       if (typeof order !== "number") {
         if (isOpaque(order)) throw invalidData("Unary operators require data values.", frame.origin)
         // An object's number comes from its valueOf or Symbol.toPrimitive: program code, so it runs as a frame.
         if (order instanceof Obj) {
-          regs[b + 7] = 3
           frame.sp = sp - 1
           this.pushInternalCall("$vmUnary", [UnaryOp.PLUS, order], frame.origin)
           return -1
@@ -1436,71 +1448,58 @@ export class Vm {
         order = applyUnaryOperator(UnaryOp.PLUS, order) as number
       }
       // A NaN result counts as equal, which keeps the order stable.
-      if (order <= 0 || order !== order) merged.push(work[left++]!)
-      else merged.push(work[right++]!)
+      merged.push(order <= 0 || order !== order ? work[left++]! : work[right++]!)
     }
-    while (true) {
-      if (merge >= 0) {
-        const middle = merges[merge + 1] as number
-        const high = merges[merge + 2] as number
-        if (left < middle && right < high) {
-          regs[b + 3] = merge
-          regs[b + 4] = left
-          regs[b + 5] = right
-          regs[b + 7] = 1
-          return this.callEach(frame, b + n - 1, regs[b + 2] as Value, undefined, 2, work[left]!, work[right]!, undefined, undefined, pc)
-        }
-        // One merge's tail and copy back: at most its width, which is at most the array's length.
-        const low = merges[merge] as number
-        while (left < middle) merged.push(work[left++]!)
-        while (right < high) merged.push(work[right++]!)
-        for (let at = 0; at < merged.length; at++) work[low + at] = merged[at]!
-        this.fuel -= 1 + ((high - low) >> 6)
-        merged.length = 0
-      }
+    const middle = merges[merge + 1] as number
+    const high = merges[merge + 2] as number
+    // Both runs of every merge are non-empty, so a step finishes at most one merge before it compares again.
+    if (left === middle || right === high) {
+      const low = merges[merge] as number
+      while (left < middle) merged.push(work[left++]!)
+      while (right < high) merged.push(work[right++]!)
+      for (let at = 0; at < merged.length; at++) work[low + at] = merged[at]!
+      this.fuel -= 1 + ((high - low) >> 6)
+      merged.length = 0
       merge += 3
       if (merge >= merges.length) return this.endEach(frame, b, undefined, pc)
       left = merges[merge] as number
       right = merges[merge + 1] as number
-      checkMerge(work, merges, merged, merge, left, right, 0)
-      // Out of fuel between merges: the next one starts after the LOOP's slice check.
-      if (this.fuel <= 0) {
-        regs[b + 3] = merge
-        regs[b + 4] = left
-        regs[b + 5] = right
-        regs[b + 7] = 0
-        frame.sp = sp
-        return pc + 1
-      }
+      checkMerge(work, merges, merged, merge, left, right, IDLE)
+      regs[b + 3] = merge
     }
+    regs[b + 4] = left
+    regs[b + 5] = right
+    regs[b + 7] = CALLED
+    const comparator = regs[b + 1] as Value
+    return this.callEach(frame, sp, comparator, undefined, 2, work[left]!, work[right]!, undefined, undefined, pc)
   }
 
-  // Map and Set forEach: [target, callback, thisArg, cursor, pending, res], the cursor the table's live entries.
-  private eachTable(frame: Frame, b: number, n: number, pc: number, sp: number): number {
+  // Map and Set forEach: [target, callback, thisArg, cursor, result], `cursor` an iterator over the target's entries,
+  // which keeps its place as the table changes. The snapshot decoder checks a cursor's own fields (see `Position`).
+  private eachTable(frame: Frame, b: number, pc: number, sp: number): number {
     const regs = frame.regs
     const target = regs[b] as Value
     const cursor = regs[b + 3] as Value
+    const table = target instanceof MapObj ? target.map : target instanceof SetObj ? target.set : undefined
+    const position = cursor instanceof IteratorObj ? cursor.cursor : undefined
     if (
-      !(target instanceof MapObj || target instanceof SetObj) ||
-      !(cursor instanceof IteratorObj) ||
-      !(cursor.cursor instanceof Position) ||
-      cursor.cursor.source !== target ||
-      cursor.cursor.kind !== "entries" ||
-      !validCursor(cursor.cursor, (target instanceof MapObj ? target.map : target.set).keys.length) ||
-      (regs[b + 4] !== 0 && regs[b + 4] !== 1)
+      table === undefined ||
+      !(position instanceof Position) ||
+      position.source !== target ||
+      position.index > table.keys.length
     )
-      corruptEach()
-    const step = ((cursor as IteratorObj).cursor as Position).step()
-    if (step.done) return this.endEach(frame, b, undefined, pc)
-    regs[b + 4] = 1
-    const entry = (step.value as Arr).items
-    return this.callEach(frame, b + n - 1, regs[b + 1] as Value, regs[b + 2] as Value, 3, entry[1]!, entry[0]!, target, undefined, pc)
+      throw corruptEach()
+    const at = table.advance(position)
+    if (at < 0) return this.endEach(frame, b, undefined, pc)
+    const key = table.keys[at] as Value
+    const value = target instanceof MapObj ? table.values[at] : key
+    return this.callEach(frame, sp, regs[b + 1] as Value, regs[b + 2] as Value, 3, value, key, target, undefined, pc)
   }
 
-  // Calls a native loop's callback; its result goes to `at`, the window's last slot.
+  // Calls a native loop's callback with its first `count` arguments; the result lands in the window's last slot.
   private callEach(
     frame: Frame,
-    at: number,
+    sp: number,
     callee: Value,
     thisValue: Value,
     count: number,
@@ -1510,35 +1509,31 @@ export class Vm {
     a3: Value,
     pc: number,
   ): number {
-    frame.sp = at
-    // The prelude checked the callback before the loop began; anything else here came from snapshot bytes.
-    if (!isSupportedCallback(callee)) corruptEach()
-    if (callee instanceof Fn) {
+    frame.sp = sp - 1
+    // Not async, generator, needing arguments, or a class constructor: the frame CALL would push.
+    if (callee instanceof Fn && (callee.code.flags & 774) === 0) {
       const c = callee.code
-      // Not async, generator, needing arguments, or a class constructor: the frame CALL would push.
-      if ((c.flags & 774) === 0) {
-        const counted = (c.flags & CodeFlags.INTERNAL) === 0
-        if (counted && this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", frame.origin)
-        if (counted) this.depth++
-        const f = this.acquire(c)
-        f.fn = callee
-        f.cells = callee.cells
-        f.counted = counted
-        const r = f.regs
-        const p = c.params
-        if (p > 0) r[0] = a0
-        if (p > 1) r[1] = count > 1 ? a1 : undefined
-        if (p > 2) r[2] = count > 2 ? a2 : undefined
-        if (p > 3) r[3] = count > 3 ? a3 : undefined
-        for (let i = 4; i < p; i++) r[i] = undefined
-        f.thisValue = thisValue
-        f.origin = counted ? undefined : frame.origin
-        f.pc = 0
-        f.sp = c.locals
-        f.mode = Mode.CALLER
-        this.frames.push(f)
-        return --this.fuel <= 0 ? -3 : -1
-      }
+      const counted = (c.flags & CodeFlags.INTERNAL) === 0
+      if (counted && this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", frame.origin)
+      if (counted) this.depth++
+      const f = this.acquire(c)
+      f.fn = callee
+      f.cells = callee.cells
+      f.counted = counted
+      const r = f.regs
+      const p = c.params
+      if (p > 0) r[0] = a0
+      if (p > 1) r[1] = a1
+      if (p > 2) r[2] = count > 2 ? a2 : undefined
+      if (p > 3) r[3] = count > 3 ? a3 : undefined
+      for (let i = 4; i < p; i++) r[i] = undefined
+      f.thisValue = thisValue
+      f.origin = counted ? undefined : frame.origin
+      f.pc = 0
+      f.sp = c.locals
+      f.mode = Mode.CALLER
+      this.frames.push(f)
+      return --this.fuel <= 0 ? -3 : -1
     }
     // Anything else (a built-in, a bound or async function, a host function) goes the way a CALL's slow path does.
     const args = count === 2 ? [a0, a1] : count === 3 ? [a0, a1, a2] : [a0, a1, a2, a3]
@@ -1549,22 +1544,10 @@ export class Vm {
   }
 
   // Ends a native loop: its window becomes `value`, and it continues past the `LOOP` after `pc`.
-  private endEach(frame: Frame, b: number, value: unknown, pc: number): number {
+  private endEach(frame: Frame, b: number, value: Value, pc: number): number {
     frame.regs[b] = value
     frame.sp = b + 1
     return skipJump(frame.code.code, pc)
-  }
-
-  // Hands the rest of a callback loop, from `index` on, to its bytecode (filterFrom...), whose result ends the loop.
-  private eachFrom(frame: Frame, kind: number, b: number, n: number, index: number, pc: number): number {
-    const regs = frame.regs
-    const name = EACH_FROM[kind]
-    if (name === undefined) return corruptEach()
-    regs[b + 8] = 2
-    frame.sp = b + n - 1
-    const args = [regs[b], regs[b + 1], regs[b + 2], regs[b + 3], index, regs[b + 6], regs[b + 5]] as Array<Value>
-    this.pushFn(this.ctx.prelude.fn(name) as Fn, undefined, args, frame.origin, Mode.CALLER)
-    return -1
   }
 
   private copyParams(r: Array<unknown>, regs: Array<unknown>, base: number, n: number, p: number): void {
@@ -3623,8 +3606,12 @@ export class Vm {
         return this.execIterClose(frame, a, bx, pc, sp)
       case Op.ITER_APPEND_ALL:
         return this.execIterAppendAll(frame, a, bx, pc, sp)
-      case Op.EACH:
-        return this.execEach(frame, a, bx, pc, sp)
+      case Op.EACH: {
+        const b = eachWindow(frame, bx, sp)
+        if (a === Each.sort) return this.eachMerge(frame, b, pc, sp)
+        if (a === Each.table) return this.eachTable(frame, b, pc, sp)
+        return this.execEach(frame, a, b, pc, sp)
+      }
       case Op.FOR_IN:
         regs[sp - 1] = this.execForIn(fcode, regs[sp - 1] as Value, pc)
         return pc + 1
@@ -3739,37 +3726,43 @@ const instructionStart = (code: Int32Array, pc: number): number => {
   return pc
 }
 
-// Skips the `JUMP slow` instruction following a test-and-skip `ITER_OPEN` or `ITER_STEP`.
-// Op.EACH kinds with their own windows, and the last array kind.
-const EACH_MERGE = 4
-const EACH_TABLE = 9
-const EACH_FROM_ARRAY = 8
-// The bytecode each array kind hands an element it can't read, and the rest, to.
-const EACH_FROM = ["filterFrom", "mapFrom", "forEachFrom", "reduceFrom", undefined, "testFrom", "findFrom", "flatMapFrom"]
+// Slots of an array loop's window (see `execEach`), and what its pending slot says it waits on when it comes back to
+// `Op.EACH`: nothing, its callback's result, the rest of an array flatMap's callback returned (from the item slot), or
+// a hole a find visits, read by `$vmGetElem`.
+const INDEX = 4
+const ACC = 6
+const ITEM = 7
+const PENDING = 8
+const IDLE = 0
+const CALLED = 1
+const COPYING = 2
+const READING = 3
+// The most holes a loop skips, and values flatMap copies from one array its callback returned, in one step.
 const EACH_HOLES = 1024
-// The most values flatMap copies from one callback's array in one step.
 const EACH_CHUNK = 4096
 
-// A table cursor as Map and Set forEach step it: done or not, at a whole position within the table, making entries.
-export const validCursor = (cursor: Position, size: number): boolean =>
-  typeof cursor.done === "boolean" &&
-  Number.isSafeInteger(cursor.index) &&
-  cursor.index >= 0 &&
-  cursor.index <= size &&
-  cursor.arrays instanceof Obj
-
-// A fresh array's next item, keeping the first one's element kind as the VM's arrays have it (see `normalizeItems`).
+// Appends to a loop's result array within the length cap, keeping the first item's element kind as the VM's arrays
+// have it (see `normalizeItems`).
 const appendItem = (items: Array<Value>, value: Value) => {
-  if (items.length === 0) {
-    items.push("")
-    items[0] = value
-  } else items.push(value)
+  if (items.length >= MAX_ARRAY_LENGTH) checkArrayLength(items.length + 1)
+  if (items.length > 0) {
+    items.push(value)
+    return
+  }
+  items.push("")
+  items[0] = value
+}
+
+// Where a native loop's window of `n` values below `sp` starts: above the frame's locals, its callback second. A
+// restored window comes from snapshot bytes, so every part of it is checked before it steers any native work.
+const eachWindow = (frame: Frame, n: number, sp: number) => {
+  const b = sp - n
+  if (b < frame.code.locals || !isSupportedCallback(frame.regs[b + 1] as Value)) throw corruptEach()
+  return b
 }
 
 // A native loop's window that no run of this build makes: only snapshot bytes can hold one.
-const corruptEach = (): never => {
-  throw new SnapshotError("Invalid snapshot: a built-in loop's saved state is out of range.")
-}
+const corruptEach = () => new SnapshotError("Invalid snapshot: a built-in loop's saved state is out of range.")
 
 // One merge of sort's window: (low, middle, high) in order within the working copy, both runs non-empty as the planner
 // makes them, the positions in its two runs, and as many values merged as the runs have given.
@@ -3782,11 +3775,13 @@ const checkMerge = (
   right: number,
   pending: number,
 ) => {
-  if (!Number.isSafeInteger(merge) || merge < 0 || merge % 3 !== 0 || merge + 2 >= merges.length) corruptEach()
   const low = merges[merge] as number
   const middle = merges[merge + 1] as number
   const high = merges[merge + 2] as number
   if (
+    !Number.isSafeInteger(merge) ||
+    merge < 0 ||
+    merge % 3 !== 0 ||
     !Number.isSafeInteger(low) ||
     !Number.isSafeInteger(middle) ||
     !Number.isSafeInteger(high) ||
@@ -3801,12 +3796,13 @@ const checkMerge = (
     right < middle ||
     right > high ||
     merged.length !== left - low + right - middle ||
-    (pending !== 0 && pending !== 1 && pending !== 3) ||
-    (pending !== 0 && (left >= middle || right >= high))
+    (pending !== IDLE && (pending !== CALLED || left === middle || right === high))
   )
-    corruptEach()
+    throw corruptEach()
 }
 
+// Skips the `JUMP slow` instruction following a test-and-skip `ITER_OPEN` or `ITER_STEP`, or the `LOOP` after an
+// `EACH`.
 const skipJump = (code: Int32Array, pc: number): number => ((code[pc + 1]! & 0xff) === Op.EXTRA ? pc + 3 : pc + 2)
 
 // A member read's result replaces its base at `at`; a method read (mode 1) keeps the receiver under the value.
