@@ -596,6 +596,15 @@ describe("Test262 expected Promise conformance", () => {
     })
   }
 
+  test("Promise.all respects a replaced array iterator", async () => {
+    expect(
+      await value(`
+        Array.prototype[Symbol.iterator] = function* () { yield "custom"; yield 2 }
+        return await Promise.all([1])
+      `),
+    ).toEqual(["custom", 2])
+  })
+
   test("Promise.all consumes sparse positions as undefined", async () => {
     // Source: test/built-ins/Array/from/from-array.js (array iterator hole behavior)
     expect(

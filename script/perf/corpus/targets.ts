@@ -66,6 +66,21 @@ async function* doubled(src) { for await (const x of src) yield x * 2 }
 let s = 0
 for await (const x of doubled(ticks(100000))) s = (s + x) % 1000003
 return s`,
+  hostFanout: `const rows = await Promise.all(Array.from({ length: 400 }, (_, id) => getRepo({ id })))
+let stars = 0
+for (const row of rows) stars += row.stars
+return [rows.length, rows[0].owner.login, rows[399].languages.ts, stars]`,
+  promiseAll: `const values = await Promise.all(Array.from({ length: 2000 }, (_, i) => Promise.resolve(i)))
+return values.reduce((sum, value) => sum + value, 0)`,
+  awaitValues: `async function total(n) {
+  let sum = 0
+  for (let i = 0; i < n; i++) sum += await (i % 7)
+  return sum
+}
+return await total(10000)`,
+  promiseChain: `let chain = Promise.resolve(0)
+for (let i = 0; i < 3000; i++) chain = chain.then((x) => x + (i % 3))
+return await chain`,
   // Common shapes of compute in agent-style programs, with generated inputs.
   rewrite: `// Rule rewriting: apply ordered string rules to every word of a generated list, many times, and count the changes.
 const letters = "abcdefghiklmnoprstuvz"

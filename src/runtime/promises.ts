@@ -143,7 +143,38 @@ const invokePromiseMethod = <R>(
     }
     return new Push("Promise.try", [made, args[0], args.slice(1)])
   }
-  return new Push("Promise combinator", [capability(ctx, site), name, args[0]])
+  const made = capability(ctx, site)
+  return combineArray(ctx, made, name, args[0]) ?? new Push("Promise combinator", [made, name, args[0]])
+}
+
+// Bounded native work for the direct array iteration the prelude's built-in cursor would do. Overrides take the prelude.
+const COMBINE_ARRAY_LIMIT = 2048
+
+const combineArray = <R>(
+  ctx: Interpreter<R>,
+  made: Resolving,
+  name: Combination["name"],
+  items: Value,
+): PromiseObj | undefined => {
+  if (
+    !(items instanceof Arr) ||
+    items.items.length > COMBINE_ARRAY_LIMIT ||
+    items.iterator(ctx.builtins) === undefined
+  ) {
+    return
+  }
+  const combination: Combination = { name, made, values: [], reasons: [], remaining: 1, attached: [] }
+  ctx.vm.fuel -= items.items.length
+  try {
+    for (const item of items.items) addCombination(ctx, combination, item)
+    if (name === "race" && combination.attached.length === 0) {
+      throw typeError("Promise.race([]) would never settle; provide at least one promise or value.")
+    }
+    finishCombination(ctx, combination)
+  } catch (error) {
+    made.reject(error)
+  }
+  return made.promise
 }
 
 // Promise.all, allSettled, race, and any: the prelude iterates the input (`$vmCombine`), resolving each element to a
@@ -186,6 +217,21 @@ const combine = <R>(
     ? record(ctx.builtins.Object, { status: "fulfilled", value: settled.value as Value })
     : record(ctx.builtins.Object, { status: "rejected", reason: materialize(ctx, settled.error) })
   finishCombination(ctx, combination)
+}
+
+export const addCombination = <R>(ctx: Interpreter<R>, combination: Combination, item: Value): void => {
+  const promise = ctx.vm.scheduler.promiseResolve(item)
+  const reaction: Reaction = {
+    kind: "combinator",
+    combination,
+    index: combination.values.length,
+    called: false,
+  }
+  combination.values.push(undefined)
+  combination.reasons.push(undefined)
+  combination.remaining++
+  combination.attached.push([promise, reaction])
+  ctx.vm.scheduler.then(promise, reaction)
 }
 
 const detachAll = <R>(ctx: Interpreter<R>, combination: Combination) => {

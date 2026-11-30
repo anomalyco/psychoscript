@@ -20,7 +20,7 @@ import {
   type Value,
 } from "./runtime/objects.js"
 import { builtinCursor, isThenable } from "./runtime/operations.js"
-import { adoptThenable, capability, finishCombination, react } from "./runtime/promises.js"
+import { adoptThenable, addCombination, capability, finishCombination, react } from "./runtime/promises.js"
 import { describeValue, typeofValue } from "./runtime/references.js"
 import { abrupt, type Completion, Interruption, Invoke, MAX_CALL_DEPTH, normal } from "./runtime/signals.js"
 import { type Combination, type Job, type Reaction, Resolving } from "./scheduler.js"
@@ -212,6 +212,11 @@ export class VmScheduler {
   park(frames: Array<Frame>, promise: PromiseObj, node: AstNode | undefined, result: Value): void {
     this.parked.set(frames[0]!, { promise, node, result })
     this.then(promise, { kind: "await", frames })
+  }
+
+  /** A non-object await still resumes in a queued job, but its PromiseResolve promise is unobservable. */
+  parkValue(frames: Array<Frame>, value: Value): void {
+    this.enqueue({ kind: "reaction", reaction: { kind: "await", frames }, settled: normal(value) })
   }
 
   stuckAwait(): AstNode | undefined {
@@ -450,14 +455,7 @@ export const registerAsyncIntrinsics = (map: Map<string, unknown>, vm: Vm): void
   })
 
   add("$CombineAdd", ([combVal, item]) => {
-    const c = combVal as unknown as Combination
-    const p = vm.scheduler.promiseResolve(item)
-    const reaction: Reaction = { kind: "combinator", combination: c, index: c.values.length, called: false }
-    c.values.push(undefined)
-    c.reasons.push(undefined)
-    c.remaining++
-    c.attached.push([p, reaction])
-    vm.scheduler.then(p, reaction)
+    addCombination(ctx, combVal as unknown as Combination, item)
     return undefined
   })
 

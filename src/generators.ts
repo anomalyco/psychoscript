@@ -285,8 +285,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
   const v = frame.regs[--sp] as Value
   frame.pc = pc
   frame.sp = sp
-  const promise = vm.scheduler.promiseResolve(v)
-  const site = a === 1 ? undefined : frame.code.siteAt(pc)
+  const promise = v instanceof Obj ? vm.scheduler.promiseResolve(v) : undefined
   frame.pc = pc + 1
   let bIdx = vm.frames.length - 1
   // Only `$vmHostWait` awaits under synchronous code (a host call waiting on its arguments): a getter an iterator op
@@ -297,6 +296,11 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
     if (f.counted) vm.depth--
   }
   const root = cut[0]!
+  if (promise === undefined) {
+    vm.deliverAnswer(root)
+    vm.scheduler.parkValue(cut, v)
+    return
+  }
   const result: Value =
     root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY
       ? (root.target as Resolving).promise
@@ -304,7 +308,7 @@ export const execAwait = (vm: Vm, frame: Frame, a: number, pc: number, sp: numbe
         ? (root.target as GeneratorObj).queue[0]?.resolving.promise
         : undefined
   vm.deliverAnswer(root)
-  vm.scheduler.park(cut, promise, site, result)
+  vm.scheduler.park(cut, promise, a === 1 ? undefined : frame.code.siteAt(pc), result)
 }
 
 export const execYstar = (vm: Vm, frame: Frame, itSlot: number, bx: number, pc: number, sp: number): number => {

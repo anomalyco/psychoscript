@@ -59,6 +59,8 @@ describe("one built-in cannot build an unbounded value", () => {
   test("promises: too many pending at once, while settled ones do not count", async () => {
     const n = MAX_PENDING_PROMISES
     expect(await value(`for (let i = 0; i < ${n * 2}; i++) Promise.resolve(i); return 1`)).toBe(1)
+    // Awaiting a non-object creates no promise, so it still works at the limit.
+    expect(await value(`for (let i = 0; i < ${n}; i++) new Promise(() => {}); return await 1`)).toBe(1)
     expect(
       await failure(
         `try { for (let i = 0; i <= ${n}; i++) new Promise(() => {}) } catch (e) { throw Error(e.name + ": " + e.message) }`,
