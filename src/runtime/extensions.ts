@@ -167,23 +167,57 @@ export const hostGlobals = <R>(
   const hostGetter = (name: string, read: () => boolean) =>
     native(builtins, { runtime: "host", name: `get ${name}`, call: () => read() })
 
+  // Copy a child without formatting its diagnostic path unless it is not plain data or copying it fails.
+  const copyNested = (
+    item: unknown,
+    label: string,
+    depth: number,
+    seen: Set<object>,
+    path: Array<string | number>,
+    key: string | number,
+  ): Value => {
+    path.push(key)
+    const copied = copyPlain(item, label, depth, seen, path)
+    if (copied !== NOT_PLAIN) {
+      path.pop()
+      return copied
+    }
+    const other = fromHost(item, plainLabel(label, path), depth, seen, {}, false)
+    path.pop()
+    return other
+  }
+
   // Plain arrays and records, the usual tool result, copied without the checks for the host kinds that need them.
-  const copyPlain = (value: unknown, label: string, depth: number, seen: Set<object>): Value | typeof NOT_PLAIN => {
-    // A primitive one level down is taken as is unless it is past the depth limit, which `fromHost` reports.
+  const copyPlain = (
+    value: unknown,
+    label: string,
+    depth: number,
+    seen: Set<object>,
+    path: Array<string | number> = [],
+  ): Value | typeof NOT_PLAIN => {
+    if (depth > MAX_VALUE_DEPTH) {
+      throw typeError(`${plainLabel(label, path)} exceeds the maximum value depth of ${MAX_VALUE_DEPTH}.`)
+    }
+    // A function, even one whose prototype is `null` or `Object.prototype`, crosses as a function through `fromHost`.
+    if (typeof value !== "object") return NOT_PLAIN
+    // A primitive one level down is taken as is unless it is past the depth limit, which the check above reports.
     const shallow = depth < MAX_VALUE_DEPTH
     if (Array.isArray(value)) {
       if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_PLAIN
       const length = value.length
       if (length > MAX_ARRAY_LENGTH) {
-        throw rangeError(`${label} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`)
+        throw rangeError(
+          `${plainLabel(label, path)} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`,
+        )
       }
-      if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+      if (seen.has(value)) throw typeError(`${plainLabel(label, path)} produced a circular value.`)
       seen.add(value)
       const items: Array<Value> = []
       for (let index = 0; index < length; index += 1) {
         if (!(index in value)) continue
         const item = value[index]
-        items[index] = shallow && isPrimitive(item) ? item : fromHost(item, `${label}[${index}]`, depth + 1, seen)
+        items[index] =
+          shallow && isPrimitive(item) ? item : copyNested(item, label, depth + 1, seen, path, index)
       }
       items.length = length
       seen.delete(value)
@@ -191,7 +225,7 @@ export const hostGlobals = <R>(
     }
     const prototype = Object.getPrototypeOf(value)
     if (prototype !== Object.prototype && prototype !== null) return NOT_PLAIN
-    if (seen.has(value as object)) throw typeError(`${label} produced a circular value.`)
+    if (seen.has(value as object)) throw typeError(`${plainLabel(label, path)} produced a circular value.`)
     seen.add(value as object)
     const copied = new Obj(builtins.Object)
     for (const key in value as object) {
@@ -199,7 +233,8 @@ export const hostGlobals = <R>(
       const item = (value as Record<string, unknown>)[key]
       // A fresh ordinary object: defining a key is adding its default data slot.
       copied.props.set(key, {
-        value: shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen),
+        value:
+          shallow && isPrimitive(item) ? item : copyNested(item, label, depth + 1, seen, path, key),
         writable: true,
         enumerable: true,
         configurable: true,
@@ -209,7 +244,14 @@ export const hostGlobals = <R>(
     return copied
   }
 
-  const fromHost = (value: unknown, label: string, depth = 0, seen = new Set<object>(), place: Place = {}): Value => {
+  const fromHost = (
+    value: unknown,
+    label: string,
+    depth = 0,
+    seen = new Set<object>(),
+    place: Place = {},
+    tryPlain = true,
+  ): Value => {
     if (depth > MAX_VALUE_DEPTH) throw typeError(`${label} exceeds the maximum value depth of ${MAX_VALUE_DEPTH}.`)
     if (isPrimitive(value)) return value
     if (place.global !== undefined) {
@@ -233,7 +275,7 @@ export const hostGlobals = <R>(
       }
       return made
     }
-    if (place.global === undefined && place.within === undefined && place.installed === undefined) {
+    if (tryPlain && place.global === undefined && place.within === undefined && place.installed === undefined) {
       const plainCopy = copyPlain(value, label, depth, seen)
       if (plainCopy !== NOT_PLAIN) return plainCopy
     }
@@ -632,6 +674,11 @@ const hostStep = <A>(owner: string, what: "save" | "restore", step: () => A): A 
 const uncrossed = new Set(["stack", "message", "constructor", "toString", "__proto__"])
 const left = Symbol("left behind")
 const NOT_PLAIN = Symbol("not plain")
+const plainLabel = (root: string, path: ReadonlyArray<string | number>): string => {
+  let label = root
+  for (const key of path) label += typeof key === "number" ? `[${key}]` : `.${key}`
+  return label
+}
 const crossing = <T>(convert: () => T): T | typeof left => {
   try {
     return convert()

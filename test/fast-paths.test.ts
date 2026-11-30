@@ -63,7 +63,37 @@ describe("plain host results", () => {
     const result = await fromHost(loop);
     expect(result).toMatchObject({ ok: false });
     if (!result.ok)
-      expect(result.error.message).toContain("produced a circular value");
+      expect(result.error.message).toContain("got.a[0] produced a circular value");
+  });
+
+  test("a nested function with a plain prototype still crosses as a function", async () => {
+    const bare = Object.setPrototypeOf((x: number) => x + 10, null);
+    const plain = Object.setPrototypeOf(
+      (x: number) => x + 20,
+      Object.prototype,
+    );
+    const proxied = new Proxy((x: number) => x + 30, {
+      getPrototypeOf: () => Object.prototype,
+    });
+    expect(
+      await fromHost(
+        { bare, plain, list: [bare, plain, proxied] },
+        "const v = got(); return [typeof v.bare, v.bare(1), typeof v.plain, v.plain(1), v.list.map((f) => [typeof f, f(1)])]",
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: [
+        "function",
+        11,
+        "function",
+        21,
+        [
+          ["function", 11],
+          ["function", 21],
+          ["function", 31],
+        ],
+      ],
+    });
   });
 });
 

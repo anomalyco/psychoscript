@@ -4,7 +4,7 @@ import type { Interpreter } from "../runtime/interpreter.js"
 import { syntaxError } from "../runtime/model.js"
 import { typeofValue } from "../runtime/references.js"
 import { fromJson, type Json } from "../data.js"
-import { Arr, Obj, coerceToString, define, record, type Value } from "../runtime/objects.js"
+import { Arr, Obj, coerceToString, record, type Value } from "../runtime/objects.js"
 import { Invoke, Push } from "../runtime/signals.js"
 
 export const jsonGlobal = <R>(ctx: Interpreter<R>) => {
@@ -46,18 +46,28 @@ const parse = <R>(ctx: Interpreter<R>, args: Array<Value>) => {
 // The parsed value, and its snapshot for `revive`: [object, children's snapshots by key] or [source text, primitive].
 const revivable = <R>(ctx: Interpreter<R>, json: Json, source: Json): readonly [Value, Value] => {
   if (json === null || typeof json !== "object") return [json, new Arr(ctx.builtins.Array, [source as string, json])]
+  // Both objects are fresh, so their default data slots can be added directly.
   const children = new Obj(null)
-  const entries = Object.entries(json).map(([key, item]) => {
-    const [value, snapshot] = revivable(ctx, item, (source as Record<string, Json>)[key]!)
-    define(children, key, snapshot)
-    return [key, value] as const
-  })
-  const parsed = Array.isArray(json)
-    ? new Arr(
-        ctx.builtins.Array,
-        entries.map((entry) => entry[1]),
-      )
-    : record(ctx.builtins.Object, Object.fromEntries(entries))
+  if (Array.isArray(json)) {
+    const items: Array<Value> = []
+    for (let index = 0; index < json.length; index++) {
+      const [value, snapshot] = revivable(ctx, json[index]!, (source as Array<Json>)[index]!)
+      items[index] = value
+      children.props.set(String(index), { value: snapshot, writable: true, enumerable: true, configurable: true })
+    }
+    const parsed = new Arr(ctx.builtins.Array, items)
+    return [parsed, new Arr(ctx.builtins.Array, [parsed, children])]
+  }
+  const parsed = new Obj(ctx.builtins.Object)
+  for (const key of Object.keys(json)) {
+    const [value, snapshot] = revivable(
+      ctx,
+      (json as Record<string, Json>)[key]!,
+      (source as Record<string, Json>)[key]!,
+    )
+    parsed.props.set(key, { value, writable: true, enumerable: true, configurable: true })
+    children.props.set(key, { value: snapshot, writable: true, enumerable: true, configurable: true })
+  }
   return [parsed, new Arr(ctx.builtins.Array, [parsed, children])]
 }
 

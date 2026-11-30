@@ -118,6 +118,36 @@ let prefix = 0
 const hist = new Array(10).fill(0)
 for (let i = 0; i < n; i++) { prefix = (prefix + xs[i]) % 1000003; hist[Math.floor(xs[i] / 100)]++ }
 return [prefix, hist]`,
+  jsonParse: `const raw = await getJson()
+let n = 0
+for (let i = 0; i < 5; i++) {
+  const data = JSON.parse(raw)
+  n += data.items.length + data.items[i].tags.length + data.total
+}
+return n`,
+  jsonReviverSetup: `const rows = Array.from({ length: 500 }, (_, i) => ({ id: i, name: "row" + i, flags: [i % 2 === 0, null] }))
+const raw = JSON.stringify({ rows })
+let n = 0
+for (let i = 0; i < 2; i++) n += JSON.parse(raw, Boolean) === false ? 1 : 0
+return n`,
+  hostData: `let n = 0
+for (let i = 0; i < 5; i++) {
+  const rows = await getRows()
+  n += rows.length + rows[i].tags.length
+}
+return n`,
+  jsonReviver: `const rows = Array.from({ length: 500 }, (_, i) => ({ id: i, name: "row" + i, flags: [i % 2 === 0, null] }))
+const raw = JSON.stringify({ rows })
+let n = 0
+for (let i = 0; i < 2; i++) {
+  const data = JSON.parse(raw, (key, value, context) => {
+    if (key === "id") return value * 2
+    if (typeof value === "number" && context.source === "0") return 1
+    return value
+  })
+  n += data.rows[i].id + data.rows.length
+}
+return n`,
   search: `// Recursive search with backtracking: count the solutions of 9 queens and find a subset of numbers with a given sum.
 const queens = (n) => {
   let count = 0
