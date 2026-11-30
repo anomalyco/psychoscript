@@ -118,6 +118,41 @@ let prefix = 0
 const hist = new Array(10).fill(0)
 for (let i = 0; i < n; i++) { prefix = (prefix + xs[i]) % 1000003; hist[Math.floor(xs[i] / 100)]++ }
 return [prefix, hist]`,
+  arrays: `// Small-array transformations: literals, mutators, copying, searches, spread and destructuring.
+const source = Array.from({ length: 1000 }, (_, i) => (i * 37) % 101)
+let total = 0
+for (let round = 0; round < 100; round++) {
+  const items = source.slice()
+  const picked = []
+  for (let i = 0; i < items.length; i += 3) picked.push(items[i])
+  for (let i = 0; i < 100; i++) { items.push(i); items.pop(); items.unshift(i); items.shift() }
+  const extra = [round, round + 1, , round + 3]
+  const joined = items.concat(extra, [4, 5])
+  const copied = [...joined]
+  const [first, second, ...rest] = copied
+  const counts = new Array(8).fill(0)
+  for (let i = 0; i < rest.length; i++) counts[i % counts.length] += rest[i]
+  total += first + second + rest.length + copied.indexOf(50) + (copied.includes(75) ? 1 : 0) + counts[3]
+}
+return total`,
+  arrayIter: `// Built-in array iteration in loops, spread, calls and destructuring.
+const values = [1, 2, 3, 4, 5, 6, 7, 8]
+const sum = (...xs) => { let n = 0; for (const x of xs) n += x; return n }
+let total = 0
+for (let round = 0; round < 20000; round++) {
+  for (const x of values) total += x
+  const [a, b, ...rest] = values
+  const copy = [...values]
+  total += a + b + rest.length + copy.length + sum(...values)
+}
+return total`,
+  arrayFrom: `const values = [1, 2, 3, 4, 5, 6, 7, 8]
+let total = 0
+for (let round = 0; round < 40000; round++) {
+  const copy = Array.from(values)
+  total += copy[round % copy.length]
+}
+return total`,
   search: `// Recursive search with backtracking: count the solutions of 9 queens and find a subset of numbers with a given sum.
 const queens = (n) => {
   let count = 0

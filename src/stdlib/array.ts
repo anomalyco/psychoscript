@@ -18,6 +18,7 @@ import {
   ErrorObj,
   GeneratorObj,
   Obj,
+  Position,
   PromiseObj,
   RegExpObj,
   URLObj,
@@ -45,8 +46,7 @@ const arrayLikeSource = (source: Value): { readonly length: number; readonly sou
   throw invalidData(`Array.from expects an iterable or array-like value, received ${describeValue(source)}.`)
 }
 
-const iterable = (builtins: Builtins, value: Value) => {
-  if (builtinCursor(builtins, value) !== undefined) return true
+const iterable = (value: Value) => {
   if (!(value instanceof Obj)) return false
   const method = get(value, IteratorSymbol)
   return method !== undefined && method !== null
@@ -58,7 +58,15 @@ const arrayFrom = <R>(ctx: Interpreter<R>, args: Array<Value>) => withReads(() =
 const arrayFromReads = <R>(ctx: Interpreter<R>, args: Array<Value>): Value | Invoke => {
   const source = args[0]
   const mapper = args.length < 2 || args[1] === undefined ? undefined : requireCallback(args[1], "Array.from")
-  if (iterable(ctx.builtins, source)) {
+  const cursor = builtinCursor(ctx.builtins, source)
+  if (cursor !== undefined) {
+    // With no mapper or iterator override, copying an array runs no program code. Array.from also fills its holes.
+    if (mapper === undefined && source instanceof Arr && cursor instanceof Position && cursor.source === source) {
+      return new Arr(ctx.builtins.Array, Array.from(source.items))
+    }
+    return new Invoke(ctx.prelude.fn("arrayFromIterable"), undefined, [source, mapper, args[2]], undefined)
+  }
+  if (iterable(source)) {
     return new Invoke(ctx.prelude.fn("arrayFromIterable"), undefined, [source, mapper, args[2]], undefined)
   }
   if (readsPending()) return undefined

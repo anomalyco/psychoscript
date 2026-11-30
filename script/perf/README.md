@@ -27,6 +27,8 @@ generators read with for await.
 input: ordered regex rules applied to a word list, 3D vector helpers built on map/reduce, a hash-mixing loop over
 plain arrays, and recursive backtracking (9 queens, a subset sum).
 
+`arrays`, `arrayIter` and `arrayFrom` time small-array transformations, built-in array iteration through loops, spread and destructuring, and repeated `Array.from` copies of a plain array.
+
 ## Running
 
 ```sh

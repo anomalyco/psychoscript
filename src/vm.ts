@@ -2162,7 +2162,8 @@ export class Vm {
     const callee = regs[sp - 1] as Value
     const thisVal = regs[sp - 2] as Value
     frame.sp = sp - 2
-    return this.invokeCallable(frame, callee, thisVal, [...argsArr.items], callSiteOf(frame, pc), pc)
+    // The compiler made this array only to hold the spread arguments, so the call can take ownership of its items.
+    return this.invokeCallable(frame, callee, thisVal, argsArr.items, callSiteOf(frame, pc), pc)
   }
 
   private execNew(frame: Frame, n: number, pc: number, sp: number): number {
@@ -2196,8 +2197,8 @@ export class Vm {
     const callee = this.constructible(frame, regs[sp - 2] as Value, pc, sp)
     const argsArr = regs[--sp] as Arr
     frame.sp = --sp
-    if (callee instanceof Fn) return this.constructClass(frame, callee, [...argsArr.items], callSiteOf(frame, pc))
-    return this.execConstruct(frame, callee, [...argsArr.items], callSiteOf(frame, pc))
+    if (callee instanceof Fn) return this.constructClass(frame, callee, argsArr.items, callSiteOf(frame, pc))
+    return this.execConstruct(frame, callee, argsArr.items, callSiteOf(frame, pc))
   }
 
   // IsConstructor, checked once the arguments are evaluated: a class, or a built-in that constructs.
@@ -2306,6 +2307,17 @@ export class Vm {
     const arr = frame.regs[sp - 1] as Arr
     frame.pc = pc
     frame.sp = sp
+    const source = rec.source
+    if (source instanceof Arr && rec.kind === "values") {
+      const items = source.items
+      for (let index = rec.index; !rec.done && index < items.length; index++) {
+        checkArrayLength(arr.items.length + 1)
+        arr.items.push(items[index]!)
+        rec.index = index + 1
+      }
+      if (rec.index >= items.length) rec.done = true
+      return pc + 1
+    }
     for (let step = rec.step(); !step.done; step = rec.step()) {
       checkArrayLength(arr.items.length + 1)
       arr.items.push(step.value)
