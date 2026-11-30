@@ -185,6 +185,27 @@ describe("fast ToPrimitive keeps JS semantics", () => {
     expect(runProgram(code, { maxSlices: 2 })).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
   })
 
+  test.each([
+    ["a template", "`${a}`"],
+    ["concatenation", '"" + a'],
+    ["a computed key", "({ [a]: 1 })"],
+    ["a comparison", 'a < "z"'],
+    ["unary plus", "+a"],
+    ["an increment", "(t = a, t++)"],
+    ["in", "a in o"],
+    ["new", "new Error(a)"],
+    ["new with spread", "new Error(...[a])"],
+    ["super", "new E(a)"],
+  ])("straight-line code converting with %s is still sliced", (_, expression) => {
+    const code = `const a = new Array(10000).fill(1)
+      const o = {}
+      class E extends Error { constructor(m) { super(m) } }
+      let t
+      ${`${expression};`.repeat(2000)}
+      return 1`
+    expect(runProgram(code, { maxSlices: 2 })).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+  })
+
   test("joining many nested arrays stops at the timeout", async () => {
     const code = `const inner = Array.from({ length: 1000 }, () => "x")
       const outer = Array.from({ length: 20000 }, () => inner)
