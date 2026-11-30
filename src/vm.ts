@@ -1775,8 +1775,20 @@ export class Vm {
     }
     // A class field (a bit 1): CreateDataPropertyOrThrow, which fails on a frozen or non-configurable target.
     const k = (computed & 1) !== 0 ? (regs[--sp] as PropertyKey) : (consts[bx] as string)
+    const target = regs[sp - 1] as Obj
+    if (
+      typeof k === "string" &&
+      target.constructor === Obj &&
+      target.extensible &&
+      target.intrinsic === 0 &&
+      target.guard === undefined &&
+      !target.props.has(k)
+    ) {
+      target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
+      return sp
+    }
     const desc = { value: v, writable: true, enumerable: true, configurable: true }
-    if (!defineOwnProperty(regs[sp - 1] as Obj, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
+    if (!defineOwnProperty(target, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
     return sp
   }
 
