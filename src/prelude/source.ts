@@ -638,14 +638,9 @@ function revive(holder, key, reviver, snapshot) {
 }
 
 // String replace with a callback, once the matches are found: each is the text before it and the callback's
-// arguments; the text after the last one follows.
+// arguments; the text after the last one follows. Its callback loop uses the same resumable window as array loops,
+// with the trailing text in thisArg's slot and the output so far as the accumulator.
 function replaceWith(matches, rest, callback) {
-  let result = ""
-  let index = 0
-  while (index < matches.length) {
-    result += matches[index][0] + String(callback(...matches[index][1]))
-    index++
-  }
-  return result + rest
+  return $Each("replace", matches, callback, rest, matches.length, -1, 1, "", undefined, 0, undefined)
 }
 `

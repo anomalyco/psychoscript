@@ -31,7 +31,7 @@ import {
 } from "../runtime/objects.js"
 import { describeValue, rejectCircularInsertion, typeofValue } from "../runtime/references.js"
 import { classTag } from "./object.js"
-import { requireCallback, withPrimitives, readsPending, withReads } from "../runtime/callback.js"
+import { conversions, requireCallback, withPrimitives, readsPending, withReads } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { compareText } from "../runtime/operations.js"
 
@@ -289,9 +289,15 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
       "join",
       1,
       (thisValue, args) => {
+        const target = self(thisValue, "join")
+        const separator = args[0] === undefined ? "," : args[0]
         // .map would keep holes, which the conversion would then hand to the body as undefined.
-        const parts = Array.from(self(thisValue, "join").items, (item) => item ?? "")
-        return withPrimitives("string", [args[0] === undefined ? "," : args[0], ...parts], ([separator, ...items]) =>
+        const parts = Array.from(target.items, (item) => item ?? "")
+        if (!(separator instanceof Obj) && parts.every((item) => !(item instanceof Obj))) {
+          conversions.count++
+          return joinText(parts, coerceToString(separator))
+        }
+        return withPrimitives("string", [separator, ...parts], ([separator, ...items]) =>
           joinText(items, coerceToString(separator)),
         )
       },

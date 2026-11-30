@@ -13,6 +13,28 @@ export const targets: Readonly<Record<string, string>> = {
   objects: selfCases.objects,
   sort: selfCases.sort,
   strings: selfCases.strings,
+  replaceCb: `// Callback replacements over generated log text: captures, offsets and global plain-string matches.
+const text = Array.from({ length: 2000 }, (_, i) => "request id=" + i + " status=" + (i % 5 === 0 ? "failed" : "ok") + " user=user" + (i % 37)).join("\\n")
+let calls = 0
+let out = text
+for (let round = 0; round < 5; round++) {
+  out = out.replace(/id=(\\d+) status=(\\w+)/g, (match, id, status, offset) => {
+    calls++
+    return "id=" + id + ":" + status + "@" + (offset % 11)
+  })
+  out = out.replaceAll("user", (match, offset) => { calls++; return offset % 2 ? "account" : match })
+}
+return [calls, out.length]`,
+  replaceText: `// Plain search/replacement rules over generated file names, a common small text-normalization pass.
+const words = Array.from({ length: 3000 }, (_, i) => "file_" + (i % 97) + "_draft_" + (i % 7) + ".txt")
+let n = 0
+for (let round = 0; round < 10; round++) {
+  for (const word of words) {
+    const out = word.replace("draft", "final").replaceAll("_", "-").replace(".txt", "")
+    n += out.length
+  }
+}
+return n`,
   filterCb: selfCases.filterCb,
   propRead: cases.propRead,
   accessors: `const o = { _v: 1, get v() { return this._v }, set v(x) { this._v = x } }

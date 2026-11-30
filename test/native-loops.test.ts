@@ -70,6 +70,14 @@ describe("program code runs only in the VM", () => {
       expect(performance.now() - started).toBeLessThan(1000)
     }
   })
+
+  // Round-trip mode saves the huge BigInt at every slice, which takes longer than the timeout measures.
+  test.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("a replacer returning a huge BigInt is stopped by the timeout", async () => {
+    const started = performance.now()
+    const code = "const huge = 1n << 100000n; for (;;) { try { 'a'.repeat(55).replace(/a/g, () => huge) } catch {} }"
+    expect((await error(code, { limits: { timeoutMs: 50 } })).kind).toBe("TimeoutExceeded")
+    expect(performance.now() - started).toBeLessThan(2000)
+  })
 })
 
 describe("the newer loops keep JS semantics", () => {
@@ -203,7 +211,12 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
   type Saved = { records: Array<{ t: string; f: Array<unknown>; v: Array<unknown> }> }
 
   // A run suspended inside the prelude function `name`, and the start of that frame's loop window in its registers.
-  const suspendedIn = async (code: string, name: string, size: number) => {
+  const suspendedIn = async (
+    code: string,
+    name: string,
+    size: number,
+    accept: (regs: Array<unknown>, start: number) => boolean = () => true,
+  ) => {
     let program = runtime.program(code)
     for (let attempt = 0; attempt < 200; attempt++) {
       program.run()
@@ -219,7 +232,7 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
         const regs = saved.records[(frame.f[4] as [string, number])[1]]!.v
         // While its callback runs, the window's last slot (the callback's result) is not on the stack.
         const start = (frame.f[3] as number) - (at < frames.length - 1 ? size - 1 : size)
-        return { saved, regs, start, frame }
+        if (accept(regs, start)) return { saved, regs, start, frame }
       }
       program = runtime.resume(bytes)
     }
@@ -244,6 +257,41 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
     expect(await resumed(sort.saved)).toMatchObject({ ok: true, value: [0, 200002] })
     const map = await suspendedIn(mapCode, "mapItems", 10)
     expect(await resumed(map.saved)).toMatchObject({ ok: true })
+  }, 60_000)
+
+  const replaceCode = "const text = 'ab'.repeat(10000); let n = 0; for (let r = 0; r < 400; r++) n += text.replace(/b/g, (m, i) => i % 7).length; return n"
+  // A slow toString keeps most suspensions inside the conversion of a callback's object result.
+  const convertCode = "const text = 'ab'.repeat(2000); let n = 0; for (let r = 0; r < 400; r++) n += text.replaceAll('b', () => ({ toString() { let s = ''; for (let k = 0; k < 40; k++) s = String(k % 3); return s } })).length; return n"
+
+  test("a replace callback loop resumes, mid-callback and mid-conversion", async () => {
+    const called = await suspendedIn(replaceCode, "replaceWith", 10, (regs, start) => regs[start + 8] === 1)
+    expect(await resumed(called.saved)).toMatchObject({ ok: true, value: 400 * 20000 })
+    const converting = await suspendedIn(convertCode, "replaceWith", 10, (regs, start) => regs[start + 8] === 4)
+    expect(await resumed(converting.saved)).toMatchObject({ ok: true, value: 400 * 4000 })
+  }, 60_000)
+
+  test("a tampered replace window is refused with a SnapshotError", async () => {
+    const cases: Array<(window: { regs: Array<unknown>; start: number }) => void> = [
+      ({ regs, start }) => (regs[start] = 5),
+      ({ regs, start }) => (regs[start + 2] = 5),
+      ({ regs, start }) => (regs[start + 3] = 1e12),
+      ({ regs, start }) => (regs[start + 4] = 10000),
+      ({ regs, start }) => (regs[start + 4] = 1.5),
+      ({ regs, start }) => (regs[start + 5] = -1),
+      ({ regs, start }) => (regs[start + 6] = 5),
+      ({ regs, start }) => (regs[start + 7] = "u"),
+      ({ regs, start }) => (regs[start + 8] = 0),
+      ({ regs, start }) => (regs[start + 8] = 3),
+    ]
+    for (const change of cases) {
+      const window = await suspendedIn(replaceCode, "replaceWith", 10, (regs, start) => regs[start + 8] === 1)
+      change(window)
+      expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
+    }
+    // A forged CONVERTING state over a callback's number result.
+    const window = await suspendedIn(replaceCode, "replaceWith", 10, (regs, start) => regs[start + 8] === 1)
+    window.regs[window.start + 8] = 4
+    expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
   }, 60_000)
 
   test("a tampered sort merge is refused with a SnapshotError", async () => {

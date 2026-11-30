@@ -1971,6 +1971,9 @@ describe("String and Number method arguments convert through ToPrimitive", () =>
       "Cannot convert object to primitive value",
     )
     expect((await error(`"abc".indexOf(host.nowhere)`)).message).toContain("expects argument 1 to be a data value")
+    expect((await error(`"abc".replace(host, host)`)).message).toContain(
+      "expects argument 1 to be a data value",
+    )
     expect((await error(`"abc".indexOf(Promise.resolve("b"))`)).message).toContain(
       "expects argument 1 to be a data value",
     )

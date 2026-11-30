@@ -25,7 +25,9 @@ generators read with for await.
 
 `rewrite`, `vecMath`, `numLoop` and `search` are common shapes of compute in agent-style programs, each on generated
 input: ordered regex rules applied to a word list, 3D vector helpers built on map/reduce, a hash-mixing loop over
-plain arrays, and recursive backtracking (9 queens, a subset sum).
+plain arrays, and recursive backtracking (9 queens, a subset sum). `replaceCb` times callback replacements over
+generated log text, including regexp captures and global plain-string matches; `replaceText` times plain replacement
+rules over generated file names.
 
 ## Running
 

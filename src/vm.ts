@@ -1493,6 +1493,89 @@ export class Vm {
     return this.callEach(frame, sp, regs[b + 1] as Value, regs[b + 2] as Value, 3, value, key, target, undefined, pc)
   }
 
+  // String replacement callbacks: [matches, callback, rest, length, index, 1, output, match, pending, result].
+  // Each match is [text before it, callback arguments]. Object results use $vmToString in a frame, just as String did
+  // in the old prelude loop, so their conversion can suspend and resume without repeating any callback.
+  private eachReplace(frame: Frame, b: number, pc: number, sp: number): number {
+    const regs = frame.regs
+    const matches = regs[b]
+    const rest = regs[b + 2] as string
+    const length = regs[b + 3] as number
+    const index = regs[b + INDEX] as number
+    const acc = regs[b + ACC] as string
+    const pending = regs[b + PENDING] as number
+    if (
+      !(matches instanceof Arr) ||
+      matches.items.length !== length ||
+      typeof rest !== "string" ||
+      !Number.isSafeInteger(length) ||
+      length < 0 ||
+      length > MAX_ARRAY_LENGTH ||
+      !Number.isSafeInteger(index) ||
+      index < -1 ||
+      index >= length ||
+      regs[b + 5] !== 1 ||
+      typeof acc !== "string" ||
+      (pending !== IDLE && pending !== CALLED && pending !== CONVERTING) ||
+      (index === -1 ? pending !== IDLE : pending === IDLE)
+    )
+      throw corruptEach()
+
+    let output = acc
+    if (pending !== IDLE) {
+      const result = regs[sp - 1] as Value
+      if (pending === CALLED && result instanceof Obj) {
+        regs[b + PENDING] = CONVERTING
+        frame.sp = sp - 1
+        this.pushInternalCall("$vmToString", [result], frame.origin)
+        return -1
+      }
+      if (pending === CONVERTING && typeof result !== "string") throw corruptEach()
+      // A huge BigInt's text can take far longer than an instruction, so it costs what the String call it replaces did.
+      if (typeof result === "bigint" && this.tripEvery === 0) this.fuel -= NATIVE_FUEL
+      const match = regs[b + ITEM]
+      if (!(match instanceof Arr) || typeof match.items[0] !== "string") throw corruptEach()
+      output += (match.items[0] as string) + (pending === CONVERTING ? (result as string) : coerceToString(result))
+      checkStringLength(output.length)
+      regs[b + ACC] = output
+    }
+
+    const next = index + 1
+    if (next === length) {
+      const replaced = output + rest
+      checkStringLength(replaced.length)
+      return this.endEach(frame, b, replaced, pc)
+    }
+    const match = matches.items[next]
+    if (!(match instanceof Arr) || typeof match.items[0] !== "string" || !(match.items[1] instanceof Arr)) {
+      throw corruptEach()
+    }
+    const args = match.items[1].items
+    regs[b + INDEX] = next
+    regs[b + ITEM] = match
+    regs[b + PENDING] = CALLED
+    const callback = regs[b + 1] as Value
+    if (args.length <= 4) {
+      return this.callEach(
+        frame,
+        sp,
+        callback,
+        undefined,
+        args.length,
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        pc,
+      )
+    }
+    frame.sp = sp - 1
+    const called = this.invokeCallable(frame, callback, undefined, args, frame.origin, pc)
+    if (called === 1) return this.fuel <= 0 ? -3 : -1
+    if (called === 2) return -4
+    return pc + 1
+  }
+
   // Calls a native loop's callback with its first `count` arguments; the result lands in the window's last slot.
   private callEach(
     frame: Frame,
@@ -3606,6 +3689,7 @@ export class Vm {
         const b = eachWindow(frame, bx, sp)
         if (a === Each.sort) return this.eachMerge(frame, b, pc, sp)
         if (a === Each.table) return this.eachTable(frame, b, pc, sp)
+        if (a === Each.replace) return this.eachReplace(frame, b, pc, sp)
         return this.execEach(frame, a, b, pc, sp)
       }
       case Op.FOR_IN:
@@ -3733,6 +3817,7 @@ const IDLE = 0
 const CALLED = 1
 const COPYING = 2
 const READING = 3
+const CONVERTING = 4
 // The most holes a loop skips, and values flatMap copies from one array its callback returned, in one step.
 const EACH_HOLES = 1024
 const EACH_CHUNK = 4096

@@ -184,7 +184,7 @@ export const Op = {
   EACH: 100,
 } as const
 
-/** The loops `Op.EACH` runs: `test` is some and every, `from` Array.from of an array, `table` Map and Set forEach. */
+/** The loops `Op.EACH` runs: `test` is some and every, `from` Array.from of an array, `table` Map and Set forEach, `replace` String replacers. */
 export const Each = {
   filter: 0,
   map: 1,
@@ -196,6 +196,7 @@ export const Each = {
   flatMap: 7,
   from: 8,
   table: 9,
+  replace: 10,
 } as const
 
 export type OpCode = (typeof Op)[keyof typeof Op]

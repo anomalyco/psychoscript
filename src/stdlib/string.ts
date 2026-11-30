@@ -220,6 +220,12 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
     simple(name, 2, (value, args) => {
       const pattern = args[0]
       const replacer = args[1]
+      // The overwhelmingly common string/string case can run without conversion lists or a callback closure.
+      if (!(pattern instanceof Obj) && !(replacer instanceof Obj) && typeofValue(replacer) !== "function") {
+        const search = str(name, args, 0)
+        const text = str(name, args, 1)
+        return name === "replace" ? value.replace(search, text) : value.replaceAll(search, text)
+      }
       // A RegExp pattern is used as is; a plain one converts to its search string, then a non-callable replacement.
       return withPrimitives(
         "string",
@@ -309,6 +315,14 @@ export const stringGlobal = <R>(ctx: Interpreter<R>) => {
     ),
     simple("split", 2, (value, args) => {
       const separator = args[0]
+      // Primitive inputs need no replayable conversion or temporary conversion lists.
+      if (!(separator instanceof Obj) && !(args[1] instanceof Obj)) {
+        const limit = args[1] === undefined ? undefined : num("split", args, 1) >>> 0
+        if (separator === undefined) return new Arr(builtins.Array, limit === 0 ? [] : [value])
+        const parts = value.split(str("split", args, 0), limit)
+        checkArrayLength(parts.length)
+        return new Arr(builtins.Array, parts)
+      }
       // A RegExp separator is used as is; the limit converts before a plain separator does, as in the spec.
       return withPrimitives(
         ["number", "string"],
