@@ -245,13 +245,13 @@ let n = 0
 for (let i = 0; i < 10; i++) n += i
 return o.x`)
     const record = snapshot.records.find((record) => record.t === "Obj" && record.o?.[0] === "x")!
-    record.o!.push("x", 1, 7)
+    record.o!.push("x", 2, 7)
     const host = runtime()
     host.vm.restore(snapshot, restoreOptions)
     const restored = host.vm.frames[0]!.regs.find((value) => value instanceof Obj && value.props.has("x"))!
     expect(restored).toBeInstanceOf(Obj)
     expect((restored as Obj).hasProgramAccessors).toBe(false)
-    expect(host.vm.run()).toEqual({ kind: "done", completion: { ok: true, value: 1 } })
+    expect(host.vm.run()).toEqual({ kind: "done", completion: { ok: true, value: 2 } })
   })
 
   test("capturing changes nothing the run sees", () => {

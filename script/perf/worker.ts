@@ -115,11 +115,13 @@ const timeSnapshot = async (rt: Runtime.Runtime, code: string, settle: number): 
   let last: Awaited<ReturnType<typeof snapshotCycle>> | undefined
   for (let i = 0; i < settle; i++) last = await snapshotCycle(rt, code)
   const ms: Array<number> = []
+  const g0 = { ...guest }
   for (let i = 0; i < job.iters; i++) {
     const start = performance.now()
     last = await snapshotCycle(rt, code)
     ms.push(performance.now() - start)
   }
+  const counters = guestCounters(g0)
   // One untimed verification cycle in both full and zero-iteration processes keeps instruction subtraction exact.
   last = await snapshotCycle(rt, code)
   return {
@@ -129,6 +131,7 @@ const timeSnapshot = async (rt: Runtime.Runtime, code: string, settle: number): 
     bytes: last.bytes,
     records: last.records,
     ...jit(),
+    ...counters,
   }
 }
 
@@ -138,13 +141,16 @@ const timeSnapshotResume = async (rt: Runtime.Runtime, code: string, settle: num
   const restore = () => rt.resume(bytes).run()
   for (let i = 0; i < settle; i++) await restore()
   const ms: Array<number> = []
+  const g0 = { ...guest }
   for (let i = 0; i < job.iters; i++) {
     const start = performance.now()
     await restore()
     ms.push(performance.now() - start)
   }
+  const counters = guestCounters(g0)
   // As above, verify once in both full and zero-iteration processes for exact instruction subtraction.
   const result = await restore()
+  if (result.ok !== true) throw new Error("restored snapshot failed: " + JSON.stringify(result).slice(0, 500))
   return {
     ms,
     median: median(ms),
@@ -152,6 +158,7 @@ const timeSnapshotResume = async (rt: Runtime.Runtime, code: string, settle: num
     bytes: bytes.byteLength,
     records,
     ...jit(),
+    ...counters,
   }
 }
 
@@ -170,14 +177,18 @@ const timeTarget = async (rt: Runtime.Runtime, name: string, settle: number): Pr
     last = await run(rt, code)
     ms.push(performance.now() - s)
   }
-  const per = Math.max(job.iters, 1)
   return {
     ms,
     median: median(ms),
     result: hash(JSON.stringify(last ?? null)),
     ...jit(),
-    ...(job.counters ? { guest: { fuel: (guest.fuel - g0.fuel) / per, frames: (guest.frames - g0.frames) / per } } : {}),
+    ...guestCounters(g0),
   }
+}
+
+const guestCounters = (g0: typeof guest) => {
+  const per = Math.max(job.iters, 1)
+  return job.counters ? { guest: { fuel: (guest.fuel - g0.fuel) / per, frames: (guest.frames - g0.frames) / per } } : {}
 }
 
 const shuffle = <T>(xs: ReadonlyArray<T>, seed: number) => {
