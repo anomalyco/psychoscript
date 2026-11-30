@@ -2,6 +2,7 @@ import { parse, type Expression, type MemberExpression, type NewExpression } fro
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame } from "./runtime/errors.js"
+import { fastToPrimitive, MISS, natives } from "./runtime/fast-primitive.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
 import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_SPARSE_ARRAY_LENGTH } from "./runtime/limits.js"
@@ -28,6 +29,7 @@ import {
   peek,
   GetterCall,
   lookup,
+  coerceToNumber,
   coerceToString,
   define,
   Fn,
@@ -165,6 +167,8 @@ const INITIAL_FUEL = 10_000
  * a value), so a loop made only of built-in calls still checks the clock every few dozen calls.
  */
 const NATIVE_FUEL = 50
+// The most conversions one built-in request may run natively before the rest go to the prelude, one by one.
+const FAST_REPLAY_VALUES = 16
 const SLICE_MS = 1
 
 export const Mode = {
@@ -1707,6 +1711,11 @@ export class Vm {
       frame.regs[sp - 1] = coerceToString(v)
       return false
     }
+    const primitive = this.fastPrimitive(v, "string")
+    if (primitive !== MISS) {
+      frame.regs[sp - 1] = coerceToString(primitive)
+      return false
+    }
     frame.pc = pc
     frame.sp = sp - 1
     this.pushInternalCall("$vmToKey", [v], frame.code.siteAt(pc) ?? frame.origin)
@@ -2034,6 +2043,11 @@ export class Vm {
     frame.pc = pc
     frame.sp = sp
     if (v instanceof Obj && !isOpaque(v)) {
+      const primitive = this.fastPrimitive(v, "number")
+      if (primitive !== MISS) {
+        frame.regs[sp - 1] = toNumeric(primitive)
+        return false
+      }
       frame.sp = sp - 1
       this.pushInternalCall(helper, [flag, v], fcode.siteAt(pc) ?? frame.origin)
       return true
@@ -2054,6 +2068,11 @@ export class Vm {
   private execToStringSlow(frame: Frame, flag: number, v: Value, pc: number, sp: number): boolean {
     if (flag === 1 || !(v instanceof Obj) || isOpaque(v)) {
       frame.regs[sp - 1] = coerceToString(v)
+      return false
+    }
+    const primitive = this.fastPrimitive(v, "string")
+    if (primitive !== MISS) {
+      frame.regs[sp - 1] = coerceToString(primitive)
       return false
     }
     frame.pc = pc
@@ -2735,6 +2754,13 @@ export class Vm {
     if (a instanceof Obj || b instanceof Obj) {
       const conv = operatorConversion(op, a, b)
       if (conv !== undefined) {
+        const hint = conv.kind === "key" ? "string" : conv.hint
+        const left = a instanceof Obj ? this.fastPrimitive(a, hint) : a
+        const right = conv.kind === "primitive" && b instanceof Obj && left !== MISS ? this.fastPrimitive(b, hint) : b
+        if (left !== MISS && right !== MISS) {
+          frame.regs[sp - 1] = applyBinaryOperator(op, left, right, site!)
+          return false
+        }
         frame.sp = sp - 1
         this.pushInternalCall("$vmBinary", [op, a, b], site)
         return true
@@ -2756,6 +2782,11 @@ export class Vm {
     const fcode = frame.code
     const site = fcode.siteAt(pc) ?? frame.origin
     if (v instanceof Obj && !isOpaque(v)) {
+      const primitive = this.fastPrimitive(v, "number")
+      if (primitive !== MISS) {
+        frame.regs[sp - 1] = applyUnaryOperator(sub, primitive)
+        return false
+      }
       frame.sp = sp - 1
       this.pushInternalCall("$vmUnary", [sub, v], site)
       return true
@@ -2933,6 +2964,12 @@ export class Vm {
     }
     if ((res as unknown) === BLOCK) return 2
     if ((res as unknown) === ENTERED) return 1
+    if (res instanceof Convert && callable instanceof Builtin) {
+      const fast = this.fastReplay(res, callable, thisOrNewTarget, args, constructing, site)
+      if (fast !== MISS) {
+        return this.settleNativeResult(callerFrame, fast, callable, thisOrNewTarget, args, constructing, site, pc)
+      }
+    }
     if (res instanceof Convert || res instanceof Prefetch) {
       const builtins = this.ctx.builtins
       this.pushInternalCall(
@@ -3029,6 +3066,64 @@ export class Vm {
     f.target = target
     f.answer = answer
     this.frames.push(f)
+  }
+
+  // ToPrimitive in TypeScript when only pure built-ins would run; each one costs a native call's fuel.
+  private fastPrimitive(value: Obj, hint: "default" | "number" | "string"): Value | typeof MISS {
+    const primitive = fastToPrimitive(value, hint)
+    if (primitive !== MISS && this.tripEvery === 0) this.fuel -= NATIVE_FUEL * natives.n
+    return primitive
+  }
+
+  // $vmReplay in TypeScript while every requested conversion is fast. On a miss the original request goes to the
+  // prelude, which repeats the built-in from the start as its replay contract permits. Only short requests qualify:
+  // a join or sort over a large array converts each element in program code, where the run can still be stopped.
+  private fastReplay(
+    first: Convert,
+    callable: Builtin,
+    thisOrNewTarget: Value,
+    args: Array<Value>,
+    constructing: boolean,
+    site: AstNode | undefined,
+  ): NativeResult | typeof MISS {
+    const replay: Array<Array<Value> | undefined> = []
+    for (let request = first; ; ) {
+      if (request.values.length > FAST_REPLAY_VALUES) return MISS
+      const converted: Array<Value> = []
+      for (let i = 0; i < request.values.length; i++) {
+        const value = request.values[i]!
+        const hint = typeof request.hints === "string" ? request.hints : request.hints[i]!
+        const primitive = value instanceof Obj ? this.fastPrimitive(value, hint) : value
+        if (primitive === MISS) return MISS
+        converted.push(request.coerce ? (hint === "string" ? coerceToString(primitive) : coerceToNumber(primitive)) : primitive)
+      }
+      replay[request.ordinal] = converted
+      if (this.tripEvery === 0) this.fuel -= NATIVE_FUEL
+      const next = this.replayNative(replay, callable, thisOrNewTarget, args, constructing, site ?? this.currentSite())
+      if (next instanceof Prefetch) return MISS
+      if (!(next instanceof Convert)) return next
+      request = next
+    }
+  }
+
+  // Errors from the replayed built-in are real outcomes, not fast-path misses: it may have done its own work.
+  private replayNative(
+    replay: Array<Array<Value> | undefined>,
+    callable: Builtin,
+    thisOrNewTarget: Value,
+    args: Array<Value>,
+    constructing: boolean,
+    site: AstNode | undefined,
+  ): NativeResult {
+    conversions.count = 0
+    conversions.replay = replay
+    try {
+      return constructing
+        ? callable.construct!(args, thisOrNewTarget as Builtin, site)
+        : callable.invoke(thisOrNewTarget, args, site)
+    } finally {
+      conversions.replay = undefined
+    }
   }
 
   private pushInternalCall(name: string, args: Array<Value>, origin: AstNode | undefined): void {

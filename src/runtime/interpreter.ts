@@ -1,5 +1,6 @@
 import type { HostBridge } from "../snapshot/codec.js"
 import { Vm } from "../vm.js"
+import { markPure } from "./fast-primitive.js"
 import { globals } from "./globals.js"
 import type { Builtins } from "./intrinsics.js"
 import { IntrinsicNames } from "./intrinsic-names.js"
@@ -73,6 +74,14 @@ export class Interpreter<R> {
       return [intrinsics, new Prelude(this as Interpreter<unknown>, intrinsics)] as const
     })
     this.prelude = prelude
+    const builtins = this.builtins
+    markPure(builtins.Object, ["toString", "valueOf"])
+    markPure(builtins.Array, ["toString", "join"])
+    markPure(builtins.Date, ["toString", "valueOf"])
+    markPure(builtins.Error, ["toString"])
+    markPure(builtins.RegExp, ["toString"])
+    markPure(builtins.URL, ["toString"])
+    markPure(builtins.URLSearchParams, ["toString"])
     this.made = made
     this.intrinsicGlobals = intrinsics
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }

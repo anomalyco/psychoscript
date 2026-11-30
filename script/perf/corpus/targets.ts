@@ -141,6 +141,30 @@ const subset = (i, left, picked) => {
   return subset(i + 1, left - nums[i], [...picked, nums[i]]) ?? subset(i + 1, left, picked)
 }
 return [queens(9), subset(0, 301, [])]`,
+  toString: `// Value formatting used while building messages and diagnostics: primitive and built-in object conversions,
+// concatenation, templates, and captured console output on generated records.
+const records = Array.from({ length: 100 }, (_, i) => ({ id: i, name: "row" + i, values: [i, i * 1.5, true] }))
+const date = new Date(1700000000000)
+const error = new TypeError("bad row")
+const pattern = /row\\d+/g
+let size = 0
+for (let i = 0; i < 10000; i++) {
+  const record = records[i % records.length]
+  size += String(record).length
+  size += ("record=" + record).length
+  size += \`\${record.id}:\${record.values}:\${date}:\${error}:\${pattern}:\${i / 7}\`.length
+  if (i % 1000 === 0) console.log("sample", record, record.values, i / 7)
+}
+return size`,
+  toStringCustom: `// Program-defined conversion methods must still run in the interpreter, with only a guarded miss first.
+class Row {
+  constructor(id) { this.id = id }
+  toString() { return "row" + this.id }
+}
+const row = new Row(7)
+let size = 0
+for (let i = 0; i < 10000; i++) size += (\`\${row}\` + String(row) + ("record=" + row)).length
+return size`,
   agent: agents[0]!,
   empty: "return 1",
 }
