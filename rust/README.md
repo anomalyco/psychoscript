@@ -64,7 +64,8 @@ Only Rust has:
 - The interpreter slice: [`Limits::slice_ms`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), the longest stretch between awaits of the host; past it, `SliceExceeded`.
 - The function marker: [`TranslateFunctions::Mark`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs), giving `HostValue::FunctionMarker` and `Data::FunctionMarker`.
 - A value depth limit: [`Limits::max_value_depth`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), at most [`MAX_VALUE_DEPTH_LIMIT`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/convert.rs).
-- Located host errors: [`HostError::located`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs) (`HostValue::Located`), caught as a standard error at the call.
+- Located host errors: [`HostError::located`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs) (`HostValue::Located`), caught as a standard error at the call, with the host error's own fields.
+- The program's own lines: [`Runtime::program_lines`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs); an error raised in the host's code around them (a prelude), or by a host function called from there, is located at the nearest frame of the program, as is [`Call::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs).
 - Always-on typed arrays: `ArrayBuffer`, `Uint16Array`, `Uint32Array`, `Int32Array`, `Float32Array`, `Float64Array`, as [`HostValue::TypedArray`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs): lent without a copy to sync host functions, copied for async and durable ones.
 - Regular expressions the run's limits stop: a search that backtracks without end ends at `timeout_ms` or `slice_ms` (see Design); the reference's, its host engine's, can't be interrupted.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
@@ -91,6 +92,7 @@ Run from `rust/`, after `bun install` at the repository root:
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace                                         # includes every conformance recording
+                                            # on a Mac: --features psychoscript-gpu/metal (its GPU tests, else Vulkan)
 PSYCHOSCRIPT_ROUNDTRIP=1 cargo test --locked -p psychoscript-bench --test conformance
 bash test262/run.sh                                                     # test262, both ways
 bash bench/compare.sh                                                   # against the reference, writes bench/RESULTS.md
@@ -173,9 +175,12 @@ Known differences:
   sixteenth of the slice, so it may run up to that much past it. On wasm32 the clocks are `performance.now()` and
   `Date.now()` (`web-time`), and `ThreadCpu` counts wall-clock time.
 - Layout: `crates/psychoscript` (compiler on `oxc_parser`, VM, standard library, host functions, snapshots, and
-  `thread_clock`: a thread's CPU time, read on it or from another thread, for hosts too), `conformance/` (generators
-  and recordings), `bench/`, `test262/`.
+  `thread_clock`: a thread's CPU time, read on it or from another thread, for hosts too), `crates/psychoscript-gpu`
+  (GPU canvases: a program's WebGPU batches checked and replayed on a host's `wgpu` device, its `README.md`),
+  `crates/psychoscript-mobile` (UniFFI bindings for iOS and Android, its `README.md`), `conformance/` (generators and
+  recordings), `bench/`, `test262/`.
 
 Rules: pure Rust and few dependencies, no `unsafe` (outside the `thread_clock` module, whose blocks are each one
-documented OS call), never panic on user input, and unsupported syntax throws `UnsupportedSyntax` with a location where
+documented OS call; psychoscript-mobile's FFI, JNI and surfaces are its only other `unsafe`, each with its `SAFETY`
+comment), never panic on user input, and unsupported syntax throws `UnsupportedSyntax` with a location where
 it runs.

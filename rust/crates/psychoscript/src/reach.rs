@@ -185,7 +185,7 @@ pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
     let props = &o.props.items;
     for p in range(props, from, to) {
         t.atom(p.key);
-        t.val(&p.value);
+        t.val(&p.value());
     }
     let (from, to) = (
         from.saturating_sub(props.len()),
@@ -233,6 +233,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
 
     fn val(&mut self, v: &Value) {
         match v {
+            Value::Big(id) if !crate::builtins::bigint::on_heap(*id) => {}
             Value::Obj(id) | Value::Big(id) => (self.0)(Ref::Obj(*id)),
             Value::Str(s) => (self.0)(Ref::Str(*s)),
             _ => {}

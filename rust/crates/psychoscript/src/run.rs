@@ -83,7 +83,7 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
 pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
-    let mut atoms = Strings::new();
+    let mut atoms = Strings::fresh();
     let program = compile(code, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
@@ -112,7 +112,12 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
 /// more native stack for deep syntax, so only compiling moves.
 pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
-    let need = nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL);
+    // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
+    let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
+    let need = match fits(code.len()) {
+        true => 0,
+        false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
+    };
     if need <= RUN_STACK_BUDGET {
         return compiler::compile(code, atoms);
     }
@@ -166,7 +171,7 @@ pub fn start(
     let (code, mut program, atoms) = match code {
         Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
         Code::Source(code) => {
-            let mut atoms = Strings::new();
+            let mut atoms = Strings::fresh();
             match compile(code, &mut atoms) {
                 Ok(p) => (Arc::from(code), p, atoms),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
@@ -195,6 +200,7 @@ pub fn start(
         vm.global_map.insert(a, val);
     }
     vm.code = code.clone();
+    vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.load(program);
     Ok(Box::new(Running::new(vm, code)))
 }
@@ -210,7 +216,7 @@ pub fn start_for_resume(
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
-    let mut atoms = Strings::new();
+    let mut atoms = Strings::fresh();
     let mut program = compile(&code, &mut atoms).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
@@ -236,6 +242,7 @@ pub fn start_for_resume(
     vm.start_heap_meter(true);
     let code: Arc<str> = Arc::from(code);
     vm.code = code.clone();
+    vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.load(program);
     Ok(Resumed {
         running: Box::new(Running::new(vm, code)),
@@ -448,6 +455,22 @@ fn suffix(location: Option<(u32, u32)>) -> String {
         Some((line, col)) => format!(" (line {line}, col {col})"),
         None => String::new(),
     }
+}
+
+/// The byte offsets `[start, end)` of 1-based lines `first` to `last` (inclusive) of `code`.
+fn program_range(code: &str, (first, last): (u32, u32)) -> (u32, u32) {
+    let start_of = |line: u32| -> usize {
+        if line <= 1 {
+            return 0;
+        }
+        code.match_indices('\n')
+            .nth(line as usize - 2)
+            .map_or(code.len(), |(i, _)| i + 1)
+    };
+    (
+        start_of(first) as u32,
+        start_of(last.saturating_add(1)) as u32,
+    )
 }
 
 /// 1-based line and column (in UTF-16 units) of a byte offset.

@@ -30,7 +30,7 @@ use crate::vm::{
 use crate::{DiagnosticKind, Json, Limits};
 
 /// Bumped whenever the shape of saved state changes.
-pub const FORMAT: u64 = 2;
+pub const FORMAT: u64 = 3;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -120,7 +120,7 @@ fn natives() -> &'static Natives {
         let mut vm = Vm::new(
             host::RunHost::bare(),
             Limits::default(),
-            crate::strings::Strings::new(),
+            crate::strings::Strings::fresh(),
         );
         vm.setup();
         let base = vm.heap.len();
@@ -391,7 +391,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    let program = crate::run::compile(c.code, &mut crate::strings::Strings::new())
+    let program = crate::run::compile(c.code, &mut crate::strings::Strings::fresh())
         .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     let metadata = vm.host.run.metadata();
@@ -575,7 +575,7 @@ impl Enc<'_> {
             .props
             .items
             .iter()
-            .map(|p| json!([p.key, val(&p.value), p.flags]))
+            .map(|p| json!([p.key, val(&p.value()), p.flags]))
             .collect();
         Ok(json!([
             opt_id(o.proto),
@@ -659,7 +659,7 @@ impl Enc<'_> {
             Kind::Bytes(b) => json!(["y", b.store, b.start, b.len, b.buffer, b.elem.code()]),
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
-            Kind::BigInt(n) => json!(["bi", n.to_str_radix(16)]),
+            Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -947,7 +947,7 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
 fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
-    let mut atoms = crate::strings::Strings::new();
+    let mut atoms = crate::strings::Strings::fresh();
     let program =
         crate::run::compile(code, &mut atoms).map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
@@ -1507,7 +1507,7 @@ impl Dec<'_> {
                 }
                 t if t.starts_with('b') => {
                     let b = id(t)?;
-                    if b as usize >= self.heap_len {
+                    if crate::builtins::bigint::on_heap(b) && b as usize >= self.heap_len {
                         return Err(invalid("a BigInt reference is out of range."));
                     }
                     Value::Big(b)
@@ -1757,11 +1757,11 @@ impl Dec<'_> {
             .as_array()
             .ok_or_else(|| invalid("properties are not a list."))?
         {
-            items.push(Prop {
-                key: u32_(at(p, 0)?)?,
-                value: self.val(at(p, 1)?)?,
-                flags: u32_(at(p, 2)?)? as u8,
-            });
+            items.push(Prop::new(
+                u32_(at(p, 0)?)?,
+                self.val(at(p, 1)?)?,
+                u32_(at(p, 2)?)? as u8,
+            ));
         }
         let kind = self.kind(vm, at(j, 3)?)?;
         Ok(Obj {
@@ -1993,9 +1993,9 @@ impl Dec<'_> {
                     .then(|| num_bigint::BigInt::parse_bytes(digits.as_bytes(), 16))
                     .flatten()
                     .filter(|_| magnitude.bytes().all(|c| c.is_ascii_hexdigit()));
-                Kind::BigInt(Box::new(
-                    n.ok_or_else(|| invalid("a BigInt is malformed."))?,
-                ))
+                // One small enough for an id is never an object: a state that holds one is not one this wrote.
+                let n = n.and_then(crate::builtins::bigint::BigNum::heap_form);
+                Kind::BigInt(n.ok_or_else(|| invalid("a BigInt is malformed."))?)
             }
             "td" => Kind::TextDecoder(Box::new(crate::builtins::bytes::Decoder {
                 fatal: boolean(f(1)?)?,

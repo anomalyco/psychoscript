@@ -154,6 +154,11 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] Expression and block function bodies.
 - [x] User callbacks for the supported Array, Map, Set, URLSearchParams, sort, string-replacement, `Array.from`, and
       `Array.fromAsync` mapper APIs, with one shared acceptance rule everywhere including promise reactions.
+- [x] `map`, `filter`, `forEach`, `reduce`, `reduceRight`, `some`, `every`, the `find` methods, `flatMap`, `sort` with a
+      comparator, `Array.from` of an array with a mapper, and Map and Set `forEach` step through their elements in the
+      interpreter itself rather than in bytecode. Each callback still runs as an ordinary call, metered and stoppable
+      like any other, so a run can time out, wait for the host, or be suspended and resumed in the middle of one of
+      them; a resumed loop's saved position is checked, and a malformed one rejects with a `SnapshotError`.
 - [x] `Boolean`, `Number`, `String`, `parseInt`, `parseFloat`, `isFinite`, `isNaN`, and URI helpers as callbacks.
 - [x] Built-in method references as callbacks, such as `values.map(Math.abs)`, `records.map(JSON.stringify)`,
       `items.forEach(console.log)`, and `Promise.resolve(-1).then(Math.abs)`. Extra callback arguments a built-in
@@ -181,6 +186,10 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
       `Array.prototype.push.call(arr, 1)`, `Math.max.apply(null, values)`, `fn.bind(obj, first)`. `apply` accepts an
       array, an array-like object (its `length` clamped and capped like `Array.from`), or `null`/`undefined`. A
       bound function is named `bound f`, has its remaining `length`, and is not constructible.
+- [x] `Function.prototype.toString` gives a program function's source text as written: an arrow or `function` as is,
+      a method or accessor from its name (`get g() {}`, `async *gen() {}`, without a class element's `static`), and
+      a class its whole `class … {}`. The text survives a suspend and resume. Built-in, bound and host functions give
+      `function name() { [native code] }`. Conversions don't call it: `String(fn)` stays `"[object Function]"`.
 - [x] `JSON.parse` revivers and `JSON.stringify` function replacers see the holder object as `this`. A reviver's third
       argument is `{ source }` for a primitive it has not changed (`JSON.parse("1.0", (k, v, c) => c.source)` is
       `"1.0"`) and `{}` otherwise.
@@ -261,7 +270,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
       assigning a read-only one (`Math.PI`, `fn.name`) throws a `TypeError`, as in strict mode. `delete` of a
       non-reference (`delete 0`, `delete f()`) evaluates the operand and is `true`; `delete x` on a variable throws.
 - [x] Coercion helpers and template interpolation accept functions and namespaces: `String(fn)` and `${fn}` give
-      `"[object Function]"` rather than the source text, `isNaN(fn)` is `true`.
+      `"[object Function]"` rather than the source text (`fn.toString()` gives the text), `isNaN(fn)` is `true`.
 - [x] `==` and `!=` follow IsLooselyEqual: objects (including functions and host references) compare by identity, a
       nullish operand never coerces the other side, and a data object facing a primitive converts through its own
       `valueOf`/`toString` (default hint) (`fn == null` is `false`, `fn == fn` is `true`, `[1] == 1` and `[1, 2] == "1,2"` are `true`).
@@ -361,11 +370,12 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
       accepts array targets for index keys only; a primitive target is a `TypeError` rather than a boxed object.
 - [x] `Object.keys` over arrays and host namespaces.
 - [x] Object identity is preserved by in-psychoscript Object helpers.
-- [x] Every value has a real prototype chain built fresh for each run: `Object.prototype`, `Array.prototype`,
+- [x] Every value has a real prototype chain, as made, for each run: `Object.prototype`, `Array.prototype`,
       `String.prototype`, `Error.prototype` → `TypeError.prototype`, and so on hold the built-in methods as
       non-enumerable properties, and each constructor's `prototype` points at it (`[].constructor === Array`,
       `Object.getPrototypeOf([]) === Array.prototype`). Programs may read and even overwrite these prototypes; the
-      change is confined to that run. `__proto__` is an ordinary own data key, so `o.__proto__ = x` never changes the
+      change is confined to that run (a run only starts from an earlier run's built-ins when that run changed none of
+      them; see `reuse` in the README). `__proto__` is an ordinary own data key, so `o.__proto__ = x` never changes the
       chain, and `Object.groupBy` results have no prototype at all, as in JS.
 - [x] `Object.getPrototypeOf`: the prototype of an object, or the built-in prototype for a string, number, or boolean
       (`Object.getPrototypeOf("a") === String.prototype`), and `Symbol.prototype` for a symbol; `null` and
@@ -415,10 +425,14 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
       while `lastIndexOf(1)` is `2`.
 - [x] Aggregation: `reduce` and `reduceRight`.
 - [x] Ordering: `sort`, `toSorted`, `reverse`, and `toReversed`.
-- [x] A default `sort` or `toSorted` over numbers only is numeric: `[10, 9, 1].sort()` is `[1, 9, 10]`. A deliberate
-      difference from JavaScript, which gives `[1, 10, 9]`. Any other mix of elements keeps the string order.
-- [x] A default `sort` or `toSorted` that would compare an object (an array, a date, a function, any non-primitive)
-      throws a `TypeError` asking for a comparator; JavaScript would sort by the objects' strings.
+- [x] A default `sort` or `toSorted` over numbers and BigInts only is numeric: `[10, 9, 1].sort()` is `[1, 9, 10]`
+      and `[10n, 9, 1n].sort()` is `[1n, 9, 10n]`, with `NaN` after the other values and `-0`, `0` and `0n` equal. A
+      deliberate difference from JavaScript, which gives `[1, 10, 9]` and `[1n, 10n, 9]`. Any other mix of elements
+      keeps the string order.
+- [x] A default `sort` or `toSorted` over arrays, Dates, RegExps, URLs, URLSearchParams, Uint8Arrays, Buffers or
+      Errors sorts by their strings, as `String` gives them (`Object.entries(o).sort()` sorts by key). One that would
+      compare any other object (a plain object, a class instance, a Map, a function) throws a `TypeError` asking for
+      a comparator; JavaScript would sort those by their strings, usually all `"[object Object]"`.
 - [x] Access/copying: `at`, `slice`, `concat`, `flat`, `with`, `join`, and `toLocaleString` (each element's
       `toLocaleString` with the same locales and options, holes and nullish elements as empty strings).
 - [x] Mutation: `push`, `pop`, `shift`, `unshift`, `splice`, `fill`, and `copyWithin`.
@@ -509,10 +523,13 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] `BigInt(value)` from integers, booleans, and decimal, hex, octal and binary strings; `BigInt.asIntN`,
       `BigInt.asUintN`, and `toString(radix)`, `toLocaleString` (locale and options as for numbers) and `valueOf` on
       the prototype. `new BigInt()` is a `TypeError`.
-- [x] A BigInt has at most 2^20 bits (about 315,000 decimal digits), so no single operator runs for long; a larger
-      result is a `RangeError` (`Maximum BigInt size exceeded`), and `**` and `<<` refuse before computing it.
+- [x] A BigInt lies in [-2^N, 2^N) for N = 2^20 − 64 (about 315,000 decimal digits), so no single operator runs for
+      long and every value fits the 2^20 bits Firefox and Safari allow; a larger result is a `RangeError` (`Maximum
+      BigInt size exceeded`), also where Firefox or Safari refuse it first, and `**` and `<<` refuse before computing
+      it. A larger BigInt literal fails to parse with that `RangeError`, as in engines.
 - [x] `JSON.stringify` throws a `TypeError` on a BigInt unless the program defines `BigInt.prototype.toJSON`. A BigInt
-      in a result or a host call's arguments fails the same way at the boundary (the `toJSON` applies there too);
+      in a result fails the same way at the boundary unless `toJSON` is defined, which applies there too; one in a
+      host call's arguments always fails, `toJSON` or not;
       `console.log` shows `1n`; snapshots keep BigInts.
 - [ ] Boxed BigInts (`Object(1n)`) and `BigInt64Array`/`BigUint64Array`.
 

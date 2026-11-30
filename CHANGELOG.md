@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- A runtime hands its built-ins from one run to the next when the earlier run changed none of them, returned, and left
+  no host work running, so a short run no longer makes them again (about 0.1 ms of a 0.2 ms run). Everything else is
+  still made for each run. Runs of the same source text share its parse and bytecode. `Runtime.make({ reuse: false })`
+  makes the built-ins for every run.
+- `Runtime.make({ engine })`: `"jsc"`, `"v8"` or `"spidermonkey"`, a speed hint naming the JavaScript engine
+  psychoscript runs on. It picks how the VM warms up; without it Bun is taken as JavaScriptCore, Node and Deno as V8,
+  and anything else is guessed from `Error.stack`. On Bun, a process that has run many different programs no longer
+  runs later ones 2–4× slower (classes, method calls and getters were the worst).
+- Runs in browsers: Chrome and Edge ≥ 140, Firefox ≥ 134 and Safari ≥ 18.2, from a secure context. Between time slices
+  a run yields with `setImmediate` where there is one and a `MessageChannel` message elsewhere (`setTimeout(0)` waits
+  at least 4 ms per slice).
+- A BigInt lies in [-2^N, 2^N) for N = 2^20 − 64, so every value fits the 2^20 bits Firefox and Safari allow, and a
+  run gets psychoscript's `RangeError` (`Maximum BigInt size exceeded`) where those engines would throw their own. A
+  larger BigInt literal now fails to parse with that `RangeError` instead of throwing when it runs.
+- Running out of host stack while compiling is `Execution exceeded the maximum nesting depth.` in Firefox too, and
+  `+Symbol()` throws the same `TypeError` in every engine.
+- `Function.prototype.toString` returns a program function's source text as written: an arrow or `function` as is, a
+  method or accessor from its name, a class as its whole `class … {}`. Built-in, bound and host functions return
+  `function name() { [native code] }`. A host can now keep a function a program hands it as text. `String(fn)` is
+  unchanged.
 - `ArrayBuffer`: the constructor, `byteLength`, `slice`, `ArrayBuffer.isView`, and the `resizable`, `maxByteLength`
   and `detached` accessors. `Uint8Array` and `Buffer` sit on real `ArrayBuffer`s: `.buffer` works,
   `new Uint8Array(arrayBuffer, offset, length)`, `subarray` and `Buffer.from(arrayBuffer, offset, length)` view its
@@ -11,10 +31,14 @@
   don't resume.
 - `JSON.parse` given an object or array, which is already parsed, returns it unchanged instead of parsing its text
   (`"[object Object]"`, or the array's elements joined). Other non-string values are parsed as before.
-- A default `sort()` or `toSorted()` over numbers only is numeric: `[10, 9, 1].sort()` is `[1, 9, 10]`, not
-  JavaScript's `[1, 10, 9]`. Any other mix of elements keeps the string order.
-- A default `sort()` or `toSorted()` that would compare an object throws a `TypeError` at the call asking for a
-  comparator, instead of sorting by `"[object Object]"`.
+- A default `sort()` or `toSorted()` over numbers and BigInts only is numeric: `[10, 9, 1].sort()` is `[1, 9, 10]`,
+  not JavaScript's `[1, 10, 9]`, and `[10n, 9n, 1n].sort()` is `[1n, 9n, 10n]`. Any other mix of elements keeps the
+  string order.
+- A default `sort()` or `toSorted()` that would compare a plain object, class instance or other object without a
+  useful string throws a `TypeError` at the call asking for a comparator, instead of sorting by
+  `"[object Object]"`. Arrays, Dates, RegExps, URLs, URLSearchParams, Uint8Arrays, Buffers and Errors still sort by
+  their strings, so `Object.entries(o).sort()` sorts by key.
+- `new URLSearchParams(1n)` is `"1="`, as in JavaScript, instead of a `TypeError`.
 - `Uint8Array.prototype.byteLength` and `byteOffset`. They were `undefined`, so code that sized bytes with
   `byteLength` (such as a `fetch` response's `arrayBuffer()`) got no size.
 - RegExp: `RegExp(re)` without `new` returns `re` when its `constructor` is `RegExp`; match results always have `groups`, and group objects (including

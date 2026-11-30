@@ -36,7 +36,6 @@
 
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use std::slice::SliceIndex;
 
 use crate::object::{Kind, Obj};
 use crate::reach::Ref;
@@ -49,11 +48,19 @@ const GREY: u8 = 1;
 const BLACK: u8 = 2;
 const FREE: u8 = 3;
 
-/// Slots in use (objects, cells and strings) at which the first cycle starts. A reducer event stays far below it, and
-/// of the benchmark programs only the JSON round trip reaches it.
+/// Slots in use (objects, cells and strings) at which the first cycle starts while the program computes. A short
+/// program, which most are, stays below it and never collects: it ends first, and its whole heap goes at once.
 const FIRST: usize = 64 * 1024;
-/// The least room a cycle leaves before the next one starts, so a small heap does not collect all the time.
+/// The least room a cycle leaves before the next one starts while the program computes, so a small heap does not
+/// collect all the time.
 const FLOOR: usize = 64 * 1024;
+/// A run that stops to wait for the host collects there, whole, once it has made this many slots since its last
+/// cycle (and half of what that cycle left): the wait is time the program was not going to use, so a long-lived run,
+/// which waits between its events, stays small without a program that only computes paying for it.
+const IDLE_ROOM: usize = 8 * 1024;
+/// The most slots in use for a whole cycle at a wait: beyond it a cycle takes longer than a wait should, and the
+/// run collects in steps as it allocates.
+const IDLE_MAX: usize = 256 * 1024;
 /// Allocations between steps.
 const STEP: usize = 256;
 /// Work units per allocation: enough to finish a cycle before the heap grows by about half. A unit is about what
@@ -87,6 +94,30 @@ fn stress() -> bool {
     *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1"))
 }
 
+/// Objects to a chunk of the heap: 4,096 of them are 256 KiB.
+const HEAP_CHUNK_BITS: u32 = 12;
+const HEAP_CHUNK: usize = 1 << HEAP_CHUNK_BITS;
+const HEAP_CHUNK_MASK: usize = HEAP_CHUNK - 1;
+
+/// From this many slots on, a full arena moves to a new allocation instead of growing in place.
+const ARENA_MOVE_FROM: usize = 4096;
+
+/// Makes room in a full arena (cells, strings) for more slots. A large one moves to a new allocation of twice the
+/// size rather than growing in place: macOS does not reuse a large block that `realloc` grew once it is freed, so a
+/// process running one large program after another would keep every arena it ever grew.
+#[cold]
+#[inline(never)]
+pub(crate) fn grow_arena<T>(v: &mut Vec<T>) {
+    let n = v.len();
+    if n < ARENA_MOVE_FROM {
+        // A small one grows in place by a quarter: doubled, a short program's would be half unused.
+        return v.reserve_exact((n / 4).max(64));
+    }
+    let mut bigger = Vec::with_capacity(n * 2);
+    bigger.append(v);
+    *v = bigger;
+}
+
 pub(crate) fn first_limit() -> usize {
     if stress() { 0 } else { FIRST }
 }
@@ -94,9 +125,34 @@ pub(crate) fn first_limit() -> usize {
 /// The run's objects. The first write to an object while marking traces it first: every `heap[id]` that may write
 /// goes through `IndexMut`.
 pub struct Heap {
-    objs: Vec<Obj>,
+    /// The objects, `CHUNK` to a chunk, every chunk but the last full: object `i` is `chunks[i >> HEAP_CHUNK_BITS][i &
+    /// CHUNK_MASK]`. A chunk is allocated at its full size and never grows, except the first, which starts small for
+    /// the many runs that make few objects. One vector for them all would grow with `realloc`, which leaves up to
+    /// half of it unused, and macOS does not reuse a large block `realloc` grew once it is freed: a process running
+    /// one large program after another kept every heap it ever grew.
+    chunks: Vec<Vec<Obj>>,
+    /// The fresh runtime's objects, which have the first ids: the image's own, read in place, until the run writes
+    /// one, which copies them all (`own_base`). Most runs never do. Object `i` past them is at `i - base.len()` in
+    /// the chunks. Empty in a heap made from scratch, as the image's is.
+    base: Base,
+    len: usize,
     pub(crate) marking: bool,
     marks: Marks,
+}
+
+enum Base {
+    Shared(&'static [Obj]),
+    Own(Vec<Obj>),
+}
+
+impl Base {
+    #[inline(always)]
+    fn get(&self) -> &[Obj] {
+        match self {
+            Base::Shared(objs) => objs,
+            Base::Own(objs) => objs,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -112,9 +168,34 @@ struct Marks {
 impl Heap {
     pub fn with_capacity(n: usize) -> Heap {
         Heap {
-            objs: Vec::with_capacity(n),
+            chunks: vec![Vec::with_capacity(n.min(HEAP_CHUNK))],
+            base: Base::Own(Vec::new()),
+            len: 0,
             marking: false,
             marks: Marks::default(),
+        }
+    }
+
+    /// A run's heap over the image's, whose objects it reads in place, with room for a small program's own.
+    pub(crate) fn clone_base(&'static self) -> Heap {
+        let mut heap = Heap::with_capacity(34);
+        // The image's heap is made from scratch, so all of it is in its first chunk.
+        let objs = &self.chunks[0][..];
+        heap.base = Base::Shared(objs);
+        heap.len = objs.len();
+        heap
+    }
+
+    /// The fresh runtime's objects as the run's own, copied from the image's at the first write to one.
+    #[cold]
+    #[inline(never)]
+    fn own_base(&mut self) -> &mut Vec<Obj> {
+        if let Base::Shared(objs) = self.base {
+            self.base = Base::Own(objs.iter().map(Obj::clone_base).collect());
+        }
+        match &mut self.base {
+            Base::Own(objs) => objs,
+            Base::Shared(_) => unreachable!("made its own above"),
         }
     }
 
@@ -122,15 +203,73 @@ impl Heap {
     /// changes nothing marking must see.
     #[inline(always)]
     pub(crate) fn bytes_of(&mut self, i: Id) -> Option<&mut Vec<u8>> {
-        match &mut self.objs.get_mut(i as usize)?.kind {
+        if i as usize >= self.len {
+            return None;
+        }
+        match &mut self.slot_mut(i as usize).kind {
             Kind::Storage(data) => Some(data),
             _ => None,
         }
     }
 
     #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The objects in id order.
+    pub fn iter(&self) -> impl Iterator<Item = &Obj> {
+        self.base.get().iter().chain(self.chunks.iter().flatten())
+    }
+
+    #[inline(always)]
+    fn slot(&self, i: usize) -> &Obj {
+        let base = self.base.get();
+        match base.get(i) {
+            Some(o) => o,
+            None => {
+                let i = i - base.len();
+                &self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
+            }
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn slot_mut(&mut self, i: usize) -> &mut Obj {
+        let base = self.base.get().len();
+        if i < base {
+            return &mut self.own_base()[i];
+        }
+        let i = i - base;
+        &mut self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
+    }
+
+    #[inline(always)]
     pub fn push(&mut self, o: Obj) {
-        self.objs.push(o);
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < last.capacity() => last.push(o),
+            _ => self.push_slow(o),
+        }
+        self.len += 1;
+    }
+
+    /// `push` with the last chunk at its capacity: the first chunk doubles until it is whole, then each new chunk
+    /// is allocated whole.
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, o: Obj) {
+        match self.chunks.last_mut() {
+            Some(last) if last.capacity() < HEAP_CHUNK => {
+                let more = last.capacity().clamp(16, HEAP_CHUNK - last.capacity());
+                last.reserve_exact(more);
+                last.push(o);
+            }
+            _ => {
+                let mut chunk = Vec::with_capacity(HEAP_CHUNK);
+                chunk.push(o);
+                self.chunks.push(chunk);
+            }
+        }
     }
 
     /// Fills freed slot `i`, past the barrier: a reused slot is black or white already. The sweep left an empty
@@ -138,7 +277,7 @@ impl Heap {
     /// `alloc`.
     #[inline(always)]
     pub(crate) fn put(&mut self, i: usize, o: Obj) {
-        std::mem::forget(std::mem::replace(&mut self.objs[i], o));
+        std::mem::forget(std::mem::replace(self.slot_mut(i), o));
     }
 
     /// Traces object `i` as it is, before a write, unless it is black already.
@@ -151,7 +290,17 @@ impl Heap {
         }
         m.color[i] = BLACK;
         // Objects are greyed here; strings, cells and atoms wait for the next step.
-        crate::reach::children(&self.objs[i], &mut |r| match r {
+        let o = {
+            let base = self.base.get();
+            match base.get(i) {
+                Some(o) => o,
+                None => {
+                    let i = i - base.len();
+                    &self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
+                }
+            }
+        };
+        crate::reach::children(o, &mut |r| match r {
             Ref::Obj(id) => {
                 if m.color.get(id as usize) == Some(&WHITE) {
                     m.color[id as usize] = GREY;
@@ -163,31 +312,22 @@ impl Heap {
     }
 }
 
-impl Deref for Heap {
-    type Target = Vec<Obj>;
+impl Index<usize> for Heap {
+    type Output = Obj;
 
-    #[inline(always)]
-    fn deref(&self) -> &Vec<Obj> {
-        &self.objs
-    }
-}
-
-impl<I: SliceIndex<[Obj]>> Index<I> for Heap {
-    type Output = I::Output;
-
-    #[inline(always)]
-    fn index(&self, i: I) -> &I::Output {
-        &self.objs[i]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn index(&self, i: usize) -> &Obj {
+        self.slot(i)
     }
 }
 
 impl IndexMut<usize> for Heap {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn index_mut(&mut self, i: usize) -> &mut Obj {
         if self.marking {
             self.barrier(i);
         }
-        &mut self.objs[i]
+        self.slot_mut(i)
     }
 }
 
@@ -545,6 +685,7 @@ impl Marker<'_> {
                 {
                     *k = BLACK;
                     match self.vm.cells[c as usize].get() {
+                        Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
                         Value::Obj(id) | Value::Big(id) => self.mark(Ref::Obj(id)),
                         Value::Str(s) => self.mark_str(s),
                         _ => {}
@@ -690,6 +831,7 @@ impl Vm {
             return;
         };
         match v.get() {
+            Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
             Value::Obj(id) | Value::Big(id) => {
                 if self.heap.marks.color.get(id as usize) == Some(&WHITE) {
                     self.heap.marks.color[id as usize] = GREY;
@@ -765,6 +907,38 @@ impl Vm {
             self.suspend_wanted = false;
         }
         true
+    }
+
+    /// The run stopped to wait for the host: collects now, a whole cycle, if it has made enough since its last one
+    /// (`IDLE_ROOM`) and is small enough for that to be quick (`IDLE_MAX`).
+    pub(crate) fn gc_idle(&mut self) {
+        let busy = self.replay_meter.is_some()
+            || !self.replay.is_empty()
+            || self.convert_req.is_some()
+            || self.json_walk != 0;
+        if busy || stress() {
+            return;
+        }
+        let used = self.gc_used();
+        if used > IDLE_MAX {
+            return;
+        }
+        if self.gc.phase == Phase::Idle && used < self.gc.live + IDLE_ROOM.max(self.gc.live / 2) {
+            return;
+        }
+        loop {
+            self.gc.debt = MAX_WORK;
+            self.gc_step();
+            if self.gc.phase == Phase::Idle {
+                break;
+            }
+        }
+        // A step the cycle had asked for is done with it.
+        self.gc.requested = false;
+        if self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
     }
 
     /// Whether a step is due, for the host stop.
@@ -878,10 +1052,10 @@ impl Vm {
             match self.heap.marks.color[at] {
                 WHITE => {
                     self.heap.marks.color[at] = FREE;
-                    if let Kind::BigInt(n) = &self.heap.objs[at].kind {
+                    if let Kind::BigInt(n) = &self.heap[at].kind {
                         self.bigints.forget(at as Id, n);
                     }
-                    self.heap.objs[at] = Obj::new(None, Kind::Ordinary);
+                    *self.heap.slot_mut(at) = Obj::new(None, Kind::Ordinary);
                     self.gc.free.push(at as Id);
                     work += FREE_WORK;
                 }

@@ -49,7 +49,41 @@ pub(crate) fn compile_internal(source: &str, atoms: &mut Strings) -> R<Program> 
     compile_as(source, atoms, true)
 }
 
+/// The offset of the first token after a class element's leading `static`.
+fn skip_static(source: &str, start: u32) -> u32 {
+    let rest = &source[start as usize + "static".len()..];
+    (source.len() - rest.trim_start().len()) as u32
+}
+
+/// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
+const ARENA_KEEP_BYTES: usize = 256 * 1024;
+
 fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
+    thread_local! {
+        /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
+        /// a short program's compile then allocates no arena of its own.
+        static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
+    }
+    ARENA.with(|arena| match arena.try_borrow_mut() {
+        Ok(mut arena) => {
+            let r = compile_in(&arena, source, atoms, internal);
+            match arena.capacity() > ARENA_KEEP_BYTES {
+                true => *arena = Allocator::default(),
+                false => arena.reset(),
+            }
+            r
+        }
+        // A compile within a compile on one thread: none is, but it would only cost an arena.
+        Err(_) => compile_in(&Allocator::default(), source, atoms, internal),
+    })
+}
+
+fn compile_in(
+    allocator: &Allocator,
+    source: &str,
+    atoms: &mut Strings,
+    internal: bool,
+) -> R<Program> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
@@ -66,8 +100,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
     }
     let renamed: String;
     let mut await_alias = None;
-    let allocator = Allocator::default();
-    let mut parsed = parse(&allocator, source, SourceType::mjs());
+    let mut parsed = parse(allocator, source, SourceType::mjs());
     // The reference parses a script that allows top-level `await`: `await` is a plain name there, read as the
     // operator only where an expression starts with it. A program whose first error is naming something `await` is
     // parsed again as a script, unless it also uses `await` as an expression at the top level; then the names are
@@ -78,7 +111,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
         .next()
         .is_some_and(|d| names_await(source, d))
     {
-        let script = parse(&allocator, source, SourceType::script());
+        let script = parse(allocator, source, SourceType::script());
         if script.diagnostics.errors().next().is_none()
             && !script.fatal_error
             && !TopLevelAwait::uses(&script.program)
@@ -86,7 +119,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
             parsed = script;
         } else if let Some((text, alias)) = rename_await_names(source) {
             renamed = text;
-            parsed = parse(&allocator, &renamed, SourceType::mjs());
+            parsed = parse(allocator, &renamed, SourceType::mjs());
             await_alias = Some(alias);
         }
     }
@@ -160,6 +193,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
     let mut c = Compiler::new(scoping, semantic.semantic.nodes(), atoms);
     c.await_alias = await_alias;
     c.internal = internal;
+    c.source = program.source_text;
     c.find_unbound(program);
     c.find_field_values(program);
     c.compute_captured();
@@ -170,7 +204,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
         bigints: c.bigints,
         globals: c.globals,
         templates: c.templates,
-        names_constructor: c.atoms.lookup("constructor").is_some(),
+        names_constructor: c.names_constructor,
     })
 }
 
@@ -1205,6 +1239,9 @@ struct Compiler<'a, 's> {
     readonly: FxHashSet<SymbolId>,
     /// The name `await` names were renamed to for parsing (see `rename_await_names`), which compiles as `await`.
     await_alias: Option<String>,
+    /// The program names `constructor` as a key or a binding (`Program::names_constructor`). Its strings start as
+    /// the image's, which hold the name already, so they do not say.
+    names_constructor: bool,
     /// Parameters of a function with parameter expressions, which are in their TDZ until bound in order.
     param_tdz: FxHashSet<SymbolId>,
     /// Function scopes whose `arguments` is read, and whether an arrow inside reads it.
@@ -1223,6 +1260,8 @@ struct Compiler<'a, 's> {
     last_home: bool,
     /// Compiling a prelude built-in (see `compile_internal`).
     internal: bool,
+    /// The text the program was parsed from, which spans index.
+    source: &'a str,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1256,6 +1295,7 @@ impl<'a, 's> Compiler<'a, 's> {
             switch_scopes: FxHashSet::default(),
             readonly: FxHashSet::default(),
             await_alias: None,
+            names_constructor: false,
             param_tdz: FxHashSet::default(),
             args_owner: FxHashMap::default(),
             unbound: FxHashSet::default(),
@@ -1265,6 +1305,7 @@ impl<'a, 's> Compiler<'a, 's> {
             pseudo: 0,
             last_home: false,
             internal: false,
+            source: "",
         }
     }
 
@@ -1462,6 +1503,7 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn atom(&mut self, s: &str) -> Atom {
         let s = self.real_name(s);
+        self.names_constructor |= s == "constructor";
         self.atoms.intern(s)
     }
 
@@ -2059,6 +2101,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 needs_extra: false,
                 callees: f.callees,
                 sites: f.sites,
+                text: None,
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
@@ -2097,6 +2140,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_generator: f.generator,
             is_arrow: false,
             self_sym,
+            text: Some([f.span.start, f.span.end]),
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -2126,6 +2170,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_generator: false,
             is_arrow: true,
             self_sym: None,
+            text: Some([f.span.start, f.span.end]),
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -2308,6 +2353,8 @@ impl<'a, 's> Compiler<'a, 's> {
             needs_extra: f.needs_extra,
             callees: f.callees,
             sites: f.sites,
+            // A prelude built-in's offsets are in its own source, not the program's.
+            text: spec.text.filter(|_| !self.internal),
         });
         Ok(self.protos.len() as u32 - 1)
     }
@@ -3702,7 +3749,12 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<()> {
-        self.emit(Op::NewObject);
+        let named = o
+            .properties
+            .iter()
+            .filter(|p| matches!(p, ObjectPropertyKind::ObjectProperty(_)))
+            .count();
+        self.emit(Op::NewObject(named as u32));
         for p in &o.properties {
             match p {
                 ObjectPropertyKind::SpreadProperty(s) => {
@@ -3717,7 +3769,7 @@ impl<'a, 's> Compiler<'a, 's> {
                         match static_key(&p.key, p.computed) {
                             Some(k) => {
                                 let name = format!("{} {k}", if setter { "set" } else { "get" });
-                                self.object_method(&p.value, &name)?;
+                                self.object_method(&p.value, &name, [p.span.start, p.span.end])?;
                                 self.set_home(1);
                                 let a = self.atom(&k);
                                 self.pos = p.span.start;
@@ -3729,7 +3781,7 @@ impl<'a, 's> Compiler<'a, 's> {
                                 };
                                 self.expr(e)?;
                                 self.emit_at(e.without_parentheses().span().start, Op::ToKey);
-                                self.object_method(&p.value, "")?;
+                                self.object_method(&p.value, "", [p.span.start, p.span.end])?;
                                 self.set_home(2);
                                 self.pos = p.span.start;
                                 self.emit(Op::DefineAccessorElem(setter));
@@ -3741,7 +3793,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     match static_key(&p.key, p.computed) {
                         Some(k) => {
                             if p.method {
-                                self.object_method(&p.value, &k)?;
+                                self.object_method(&p.value, &k, [p.span.start, p.span.end])?;
                                 self.set_home(1);
                             } else {
                                 self.expr_named(&p.value, Some(&k))?;
@@ -3757,7 +3809,7 @@ impl<'a, 's> Compiler<'a, 's> {
                             self.expr(e)?;
                             self.emit_at(e.without_parentheses().span().start, Op::ToKey);
                             if p.method {
-                                self.object_method(&p.value, "")?;
+                                self.object_method(&p.value, "", [p.span.start, p.span.end])?;
                             } else {
                                 self.expr(&p.value)?;
                             }
@@ -4203,6 +4255,8 @@ struct FnSpec<'a, 'n> {
     is_generator: bool,
     is_arrow: bool,
     self_sym: Option<SymbolId>,
+    /// The function's source text, as `Function.prototype.toString` returns it (see `FuncProto::text`).
+    text: Option<[u32; 2]>,
 }
 
 impl<'a> FnState<'a> {
@@ -4603,6 +4657,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     is_generator: false,
                     is_arrow: false,
                     self_sym: None,
+                    text: Some([c.span.start, c.span.end]),
                 })?
             }
             None => self.compile_function(FnSpec {
@@ -4617,6 +4672,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_generator: false,
                 is_arrow: false,
                 self_sym: None,
+                text: Some([c.span.start, c.span.end]),
             })?,
         };
         self.pos = c.span.start;
@@ -4656,7 +4712,12 @@ impl<'a, 's> Compiler<'a, 's> {
                     };
                     let flags = u8::from(d.r#static) | if d.computed { 2 } else { 0 } | kind;
                     self.pos = d.span.start;
-                    self.closure_for_method(&d.value, "")?;
+                    // `static` belongs to the class element, not the method, so the text starts after it.
+                    let start = match d.r#static {
+                        true => skip_static(self.source, d.span.start),
+                        false => d.span.start,
+                    };
+                    self.closure_for_method(&d.value, "", [start, d.span.end])?;
                     self.pos = d.span.start;
                     self.emit(Op::DefineMethod(key, flags));
                 }
@@ -4676,6 +4737,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_generator: false,
                 is_arrow: false,
                 self_sym: None,
+                text: None,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Closure(idx));
@@ -4700,6 +4762,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_generator: false,
                 is_arrow: false,
                 self_sym: None,
+                text: None,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Dup);
@@ -4718,7 +4781,7 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// A method's closure: a function that may use `super`.
-    fn closure_for_method(&mut self, f: &'a Function<'a>, name: &str) -> R<()> {
+    fn closure_for_method(&mut self, f: &'a Function<'a>, name: &str, text: [u32; 2]) -> R<()> {
         let Some(body) = &f.body else {
             return Err(unsupported("Function declarations without a body", f.span));
         };
@@ -4734,6 +4797,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_generator: f.generator,
             is_arrow: false,
             self_sym: None,
+            text: Some(text),
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -4809,7 +4873,7 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// An object literal's method or accessor: a method's closure, so it may use `super`.
-    fn object_method(&mut self, v: &'a Expression<'a>, name: &str) -> R<()> {
+    fn object_method(&mut self, v: &'a Expression<'a>, name: &str, text: [u32; 2]) -> R<()> {
         self.last_home = false;
         match v {
             Expression::FunctionExpression(f) => {
@@ -4830,6 +4894,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     is_generator: f.generator,
                     is_arrow: false,
                     self_sym: None,
+                    text: Some(text),
                 })?;
                 self.emit(Op::Closure(idx));
                 Ok(())

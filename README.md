@@ -15,8 +15,12 @@ npm install psychoscript
 bun add psychoscript
 ```
 
-Requires Node ≥ 24 or Bun ≥ 1.4. The API is Promise-based and has no dependency on Effect;
-`psychoscript/effect` offers the same API over [Effect](https://effect.website) (see [Using Effect](#using-effect)).
+Requires Node ≥ 24 or Bun ≥ 1.4, or a browser: Chrome and Edge ≥ 140, Firefox ≥ 134, Safari ≥ 18.2 (for
+`Promise.withResolvers`, `Uint8Array` base64 and hex, and `RegExp.escape`; a program calling `Math.sumPrecise` needs
+Chrome 147, Firefox 137 or Safari 26.2). In a browser the page must be a secure context (HTTPS or `localhost`), since
+each run gets its id from `crypto.randomUUID`, and programs get no `Buffer`. The API is Promise-based and has no
+dependency on Effect; `psychoscript/effect` offers the same API over [Effect](https://effect.website) (see
+[Using Effect](#using-effect)).
 
 ## Quick start
 
@@ -249,9 +253,31 @@ defects become an `ExecutionFailure`.
 | `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
 | `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
 
-Fixed caps: a string at most 2^24 characters, an array at most 10,000,000 elements, at most 10,000 pending promises,
-and values nested at most 32 deep when they cross to or from the host. Exceeding one throws a `RangeError` in the
+Fixed caps: a string at most 2^24 characters, a BigInt at most 2^20 − 64 bits, an array at most 10,000,000 elements,
+at most 10,000 pending promises, and values nested at most 32 deep when they cross to or from the host. Exceeding one throws a `RangeError` in the
 program. There is no separate memory or step-count limit: bound runs with `timeoutMs`.
+
+### Engine
+
+`Runtime.make({ engine })` names the JavaScript engine running psychoscript: `"jsc"` (Bun, Safari), `"v8"` (Node,
+Chrome) or `"spidermonkey"` (Firefox). It is only a speed hint. The first run in a process warms the VM's main loop up
+with a short program, a wider one on JavaScriptCore and SpiderMonkey so a process that runs many different programs
+stays fast, a smaller one on V8, which doesn't need it. The first runtime made with `engine` decides; without one, the
+engine comes from the host: Bun is JavaScriptCore, Node and Deno are V8, and elsewhere (a browser) it is guessed from
+the layout of `Error.stack`. An unrecognized engine gets the wider warm-up.
+
+### Reusing built-ins
+
+Making a run's built-ins (`Object.prototype`, `Array`, `JSON` and the rest) is most of a short run's cost. A runtime
+hands them from one run to the next when the earlier run left every one of them as made, and only then: a run that
+changed a built-in, failed, timed out, was aborted or suspended, was resumed, or returned with host work still running
+keeps its own, and the next run gets new ones. Everything else (globals, bindings, host globals, logs, console state,
+imported modules, promises, host calls) is made again for every run, so a run sees nothing of an earlier one. A runtime
+keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` makes new built-ins for every run.
+
+Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
+`runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
+that compiled. A text that failed to compile is compiled again next time.
 
 ## Security model
 

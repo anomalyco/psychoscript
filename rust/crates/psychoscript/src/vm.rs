@@ -172,6 +172,7 @@ pub enum Job {
     },
 }
 
+#[derive(Clone)]
 pub struct Names {
     pub length: Atom,
     pub name: Atom,
@@ -197,7 +198,7 @@ pub struct Names {
     pub buffer: Atom,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Realm {
     pub object_proto: Id,
     pub function_proto: Id,
@@ -313,6 +314,8 @@ pub struct Vm {
     pub(crate) arrays_walked: bool,
     /// The program's source, which `stack` lines locate sites in.
     pub(crate) code: std::sync::Arc<str>,
+    /// The byte offsets `[start, end)` of the program's own lines (`Runtime::program_lines`), the rest being the host's.
+    pub(crate) program: Option<(u32, u32)>,
     /// Set while a built-in called from bytecode or a convert frame's rerun runs: a conversion that calls the
     /// program is then restarted instead of made inline (see `conversion.rs`).
     pub(crate) convert_ok: bool,
@@ -357,7 +360,29 @@ pub struct Vm {
 }
 
 impl Vm {
+    /// A VM with the fresh runtime's built-ins in it. One whose strings start as the image's (`Strings::fresh`, which
+    /// every compile starts from) copies the image, made once for the process; any other is set up from scratch by
+    /// `setup`, as the image itself is.
     pub fn new(host: crate::host::RunHost, limits: Limits, atoms: Strings) -> Self {
+        let image = crate::builtins::image();
+        if !image.seeds(&atoms) {
+            return Self::new_scratch(host, limits, atoms);
+        }
+        let mut vm = Self::bare(
+            host,
+            limits,
+            atoms,
+            image.names.clone(),
+            image.char_strs.clone(),
+        );
+        vm.heap = image.heap.clone_base();
+        vm.realm = image.realm.clone();
+        vm.global_map = image.global_map.clone();
+        vm
+    }
+
+    /// A VM with no built-ins yet, its names interned here.
+    pub(crate) fn new_scratch(host: crate::host::RunHost, limits: Limits, atoms: Strings) -> Self {
         let mut atoms = atoms;
         let names = Names {
             length: atoms.intern_static("length"),
@@ -383,18 +408,32 @@ impl Vm {
             byte_offset: atoms.intern_static("byteOffset"),
             buffer: atoms.intern_static("buffer"),
         };
-        let char_strs = (0u8..128)
-            .map(|c| atoms.alloc((c as char).to_string()))
+        // Static text, as the built-in names are: a copy of the image's strings then allocates none of them.
+        const ASCII: &str = "\0\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f";
+        let char_strs = (0..128)
+            .map(|c| atoms.alloc_static(&ASCII[c..c + 1]))
             .collect();
+        Self::bare(host, limits, atoms, names, char_strs)
+    }
+
+    fn bare(
+        host: crate::host::RunHost,
+        limits: Limits,
+        atoms: Strings,
+        names: Names,
+        char_strs: Vec<StrId>,
+    ) -> Self {
         let seed = crate::time::SystemTime::now()
             .duration_since(crate::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9e3779b97f4a7c15);
         Vm {
-            heap: Heap::with_capacity(1024),
+            // Room for what a fresh runtime makes (about 290 objects) and a small program's own: a waiting run keeps
+            // this, so it is not sized for a large one, which grows it.
+            heap: Heap::with_capacity(320),
             cells: Vec::new(),
             atoms,
-            stack: Vec::with_capacity(1024),
+            stack: Vec::with_capacity(128),
             frames: Vec::with_capacity(64),
             spare_frames: Vec::new(),
             handlers: Vec::new(),
@@ -442,6 +481,7 @@ impl Vm {
             entered: false,
             arrays_walked: true,
             code: std::sync::Arc::from(""),
+            program: None,
             convert_ok: false,
             convert_req: None,
             replay: VecDeque::new(),
@@ -510,6 +550,9 @@ impl Vm {
     fn new_cell(&mut self) -> u64 {
         if self.cells.len() >= self.gc.cell_limit {
             return self.gc_new_cell();
+        }
+        if self.cells.len() == self.cells.capacity() {
+            crate::collector::grow_arena(&mut self.cells);
         }
         self.cells.push(Slot::UNINIT);
         self.cells.len() as u64 - 1
@@ -605,6 +648,17 @@ impl Vm {
             m.debt += 2 * s.len() as u64;
         }
         Value::Str(self.atoms.alloc(s))
+    }
+
+    /// `string_val` of borrowed text (`Strings::alloc_str`).
+    pub fn string_of_str(&mut self, s: &str) -> Value {
+        if self.atoms.bufs.len() >= MAX_STRINGS {
+            self.out_of_memory();
+        }
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Value::Str(self.atoms.alloc_str(s))
     }
 
     /// The interned string for a fixed text, without allocating a new one each time.
@@ -1784,11 +1838,32 @@ impl Vm {
 
     /// The source offset of that call, where an error about what it returns points.
     pub(crate) fn call_offset(&self) -> Option<u32> {
-        self.frames
+        let own = self
+            .frames
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))
-            .and_then(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied())
+            .and_then(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied());
+        match (self.program, own) {
+            (Some(_), Some(o)) if !self.in_program(o) => self.program_site().or(own),
+            _ => own,
+        }
+    }
+
+    /// Whether `offset` is in the program's own lines (`Runtime::program_lines`; every offset without them).
+    fn in_program(&self, offset: u32) -> bool {
+        self.program
+            .is_none_or(|(start, end)| (start..end).contains(&offset))
+    }
+
+    /// The site of the innermost frame on the stack that is in the program's own lines.
+    fn program_site(&self) -> Option<u32> {
+        self.frames
+            .iter()
+            .rev()
+            .filter(|f| !matches!(f.kind, FrameKind::Native(..)))
+            .filter_map(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied())
+            .find(|&o| self.in_program(o))
     }
 
     #[cold]
@@ -1935,6 +2010,24 @@ impl Vm {
     /// Fills in the source location of a failure raised by the instruction before `pc`.
     #[inline(never)]
     fn locate(&mut self, e: &Value, func: &FuncProto, pc: usize) {
+        // An error the program made, thrown in the host's code (`Runtime::program_lines`): a failure at the nearest
+        // frame of the program, as an error the VM raises there is.
+        if self.program.is_some()
+            && let Value::Obj(id) = *e
+            && matches!(self.heap[id as usize].kind, Kind::Error(None))
+            && (func.pos.get(pc.saturating_sub(1))).is_some_and(|&o| !self.in_program(o))
+            && let Some(p) = self.program_site()
+        {
+            let (_, message) = crate::convert::error_parts(self, id);
+            self.heap[id as usize].kind = Kind::Error(Some(Box::new(Failure {
+                kind: DiagnosticKind::ExecutionFailure,
+                message,
+                offset: Some(p),
+                site: Default::default(),
+                host: false,
+            })));
+            return;
+        }
         if let Value::Obj(id) = e
             && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
             && f.offset.is_none()
@@ -1963,6 +2056,15 @@ impl Vm {
                 && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
             {
                 f.offset = Some(o as u32);
+            }
+            // Raised in the host's code: at the nearest frame of the program.
+            if let Kind::Error(Some(f)) = &self.heap[*id as usize].kind
+                && let Some(o) = f.offset
+                && !self.in_program(o)
+                && let Some(p) = self.program_site()
+                && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
+            {
+                f.offset = Some(p);
             }
             let Kind::Error(Some(f)) = &self.heap[*id as usize].kind else {
                 return;
@@ -3710,8 +3812,11 @@ impl Vm {
                             self.define(id, a, v);
                         }
                     }
-                    Op::NewObject => {
+                    Op::NewObject(n) => {
                         let id = self.new_object();
+                        if n != 0 {
+                            self.heap[id as usize].props.reserve_exact(n as usize);
+                        }
                         self.push(Value::Obj(id));
                     }
                     Op::NewArray(n) => {
