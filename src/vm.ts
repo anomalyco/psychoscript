@@ -1499,18 +1499,26 @@ export class Vm {
     )
       throw corruptEach()
     if (pending !== IDLE) {
-      if (kind === "Object" && pending === CALLED) {
-        if (key instanceof PromiseObj) key = coerceToString(key)
-        else if (isOpaque(key))
+      if (kind === "Object" && pending === CALLED && !(key instanceof PromiseObj)) {
+        if (isOpaque(key))
           throw invalidData(`Object.groupBy callback must return a data value, received ${describeValue(key)}.`)
-        else if (key instanceof Obj) {
+        if (key instanceof Obj) {
           // Its toString or Symbol.toPrimitive is program code, so it runs as a frame.
           regs[b + PENDING] = GROUP_KEY
           frame.sp = sp - 1
           this.pushInternalCall("$vmToString", [key], frame.origin)
           return -1
         }
-        key = coerceToString(key)
+      }
+      if (kind === "Object") {
+        // A huge BigInt's text can take far longer than an instruction, so it costs what the String call it replaces
+        // did. An object's toString or valueOf can return one too: String paid twice for that, once more when it ran
+        // again after the conversion.
+        if (this.tripEvery === 0) {
+          if (pending === GROUP_KEY) this.fuel -= 2 * NATIVE_FUEL
+          else if (typeof key === "bigint") this.fuel -= NATIVE_FUEL
+        }
+        if (pending === CALLED) key = coerceToString(key)
       }
       const item = regs[b + ITEM] as Value
       if (groups instanceof MapObj) {

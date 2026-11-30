@@ -64,6 +64,10 @@ describe("program code runs only in the VM", () => {
       "[1, 2].map(() => { for (;;) {} })",
       "[3, 1, 2].sort(() => ({ valueOf() { for (;;) {} } }))",
       "for (;;) new Array(9_000_000).filter(() => true)",
+      // Each key's text takes about half a millisecond, so it must cost what String did, not one instruction.
+      "for (;;) Object.groupBy(new Array(10_000).fill(0), () => 1n << 50000n)",
+      "for (;;) Object.groupBy(new Array(10_000).fill(0), () => ({ toString() { return 1n << 50000n } }))",
+      "for (;;) Object.groupBy(new Array(10_000).fill(0), () => ({ toString: null, valueOf() { return 1n << 50000n } }))",
     ]) {
       const started = performance.now()
       expect((await error(code, limited)).kind).toBe("TimeoutExceeded")
