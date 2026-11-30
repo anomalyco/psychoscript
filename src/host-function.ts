@@ -1,7 +1,16 @@
 export * as Host from "./host-function.js"
 
 import type { Json } from "./data.js"
-import { type Call as RunCall, DurableFn, Fn, Namespace, type Snapshot, type Type } from "./runtime/contract.js"
+import {
+  type Call as RunCall,
+  DurableFn,
+  Fn,
+  HostAsyncIterable,
+  type HostIteratorResult,
+  Namespace,
+  type Snapshot,
+  type Type,
+} from "./runtime/contract.js"
 import { HostFailure } from "./runtime/model.js"
 
 // Host functions a program calls as globals. Arguments cross into the host as copies (`Date`, `Map`, `Set`,
@@ -14,8 +23,15 @@ export type Call = Omit<RunCall, "context">
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
 export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
 
-export type { Snapshot, Type }
-export { DurableFn, Fn, Namespace }
+/** An async iterator returned when iterating a `Host.asyncIterable`. */
+export type AsyncIterator = {
+  readonly next: (value: unknown, call: Call) => HostIteratorResult | Promise<HostIteratorResult>
+  readonly return?: (value: unknown, call: Call) => HostIteratorResult | Promise<HostIteratorResult>
+  readonly throw?: (reason: unknown, call: Call) => HostIteratorResult | Promise<HostIteratorResult>
+}
+
+export type { HostIteratorResult as IteratorResult, Snapshot, Type }
+export { DurableFn, Fn, HostAsyncIterable as AsyncIterable, Namespace }
 
 export type Options =
   | {
@@ -92,3 +108,11 @@ export const fail = (kind: string, message: string, suggestions?: ReadonlyArray<
 /** What `resolve` gives for a path with no function: calling it throws this failure. */
 export const missing = (message: string, suggestions?: ReadonlyArray<string>, kind = "ExecutionFailure"): HostFailure =>
   new HostFailure(kind, message, suggestions)
+
+/**
+ * A host async iterable for `for await`, async `yield*`, and `Array.fromAsync`. `open` runs when iteration starts and
+ * returns an iterator whose `next` (and optional `return` and `throw`) each receive their argument and `call` (with
+ * `call.signal` aborted if the run stops).
+ */
+export const asyncIterable = (open: (call: Call) => AsyncIterator): HostAsyncIterable =>
+  new HostAsyncIterable((call) => open(call))

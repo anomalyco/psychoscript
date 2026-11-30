@@ -2,7 +2,7 @@ export * as Runtime from "./runtime.js"
 
 import { type Context, Effect } from "effect"
 import { adapt } from "./work.js"
-import { type DurableFn, type Fn, Interrupted, type Namespace } from "../runtime/contract.js"
+import { type DurableFn, type Fn, type HostAsyncIterable, Interrupted, type Namespace } from "../runtime/contract.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
   checkMaxBytes,
@@ -67,7 +67,7 @@ export type Services<G> = ServicesOf<G, []>
 
 type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] extends 8
   ? never
-  : T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R>
+  : T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R> | HostAsyncIterable<infer R>
     ? R
     : T extends object
       ? ServicesOf<T[keyof T], [...Depth, unknown]>

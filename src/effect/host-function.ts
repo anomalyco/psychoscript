@@ -7,6 +7,8 @@ import {
   DurableFn,
   type DurableCall,
   Fn,
+  HostAsyncIterable,
+  type HostIteratorResult,
   Namespace,
   type Snapshot,
   type Type,
@@ -19,8 +21,24 @@ import { adapt, work } from "./work.js"
 // result is callable too. A host function may return a value, a Promise, or an Effect, and an Effect's requirements
 // join the runtime's environment. An Effect runs as `HostWork` with the services the run was started with.
 
-export type { Call, DurableCall, Snapshot, Type }
-export { DurableFn, Fn, Namespace }
+/** An async iterator returned when iterating a `Host.asyncIterable`. */
+export type AsyncIterator<R = never> = {
+  readonly next: (
+    value: unknown,
+    call: Call,
+  ) => HostIteratorResult | Promise<HostIteratorResult> | Effect.Effect<HostIteratorResult, unknown, R>
+  readonly return?: (
+    value: unknown,
+    call: Call,
+  ) => HostIteratorResult | Promise<HostIteratorResult> | Effect.Effect<HostIteratorResult, unknown, R>
+  readonly throw?: (
+    reason: unknown,
+    call: Call,
+  ) => HostIteratorResult | Promise<HostIteratorResult> | Effect.Effect<HostIteratorResult, unknown, R>
+}
+
+export type { Call, DurableCall, HostIteratorResult as IteratorResult, Snapshot, Type }
+export { DurableFn, Fn, HostAsyncIterable as AsyncIterable, Namespace }
 
 export type Options =
   | {
@@ -53,7 +71,13 @@ export type Options =
 
 export { HostFailure as Failure }
 
-type Requirements<A> = A extends Effect.Effect<infer _A, infer _E, infer R> ? R : never
+type Requirements<A> = 0 extends 1 & A
+  ? never
+  : A extends Effect.Effect<infer Out, infer _E, infer R>
+    ? R | (0 extends 1 & Out ? never : Out extends HostAsyncIterable<infer IR> ? IR : never)
+    : A extends HostAsyncIterable<infer R>
+      ? R
+      : never
 
 /** A host function: `f` gets the program's arguments, as they crossed, and the call. */
 export const fn = <F extends (args: ReadonlyArray<any>, call: Call) => unknown>(
@@ -105,3 +129,37 @@ export const fail = (kind: string, message: string, suggestions?: ReadonlyArray<
 /** What `resolve` gives for a path with no function: calling it throws this failure. */
 export const missing = (message: string, suggestions?: ReadonlyArray<string>, kind = "ExecutionFailure"): HostFailure =>
   new HostFailure(kind, message, suggestions)
+
+/**
+ * A host async iterable for `for await`, async `yield*`, and `Array.fromAsync`. `open` runs when iteration starts and
+ * returns an iterator whose `next` (and optional `return` and `throw`) may return a value, a Promise, or an Effect
+ * whose requirements join the runtime's environment.
+ */
+export const asyncIterable = <R1 = never, R2 = never, R3 = never>(
+  open: (call: Call) => {
+    readonly next: (
+      value: unknown,
+      call: Call,
+    ) => HostIteratorResult | Promise<HostIteratorResult> | Effect.Effect<HostIteratorResult, unknown, R1>
+    readonly return?: (
+      value: unknown,
+      call: Call,
+    ) => HostIteratorResult | Promise<HostIteratorResult> | Effect.Effect<HostIteratorResult, unknown, R2>
+    readonly throw?: (
+      reason: unknown,
+      call: Call,
+    ) => HostIteratorResult | Promise<HostIteratorResult> | Effect.Effect<HostIteratorResult, unknown, R3>
+  },
+): HostAsyncIterable<R1 | R2 | R3> =>
+  new HostAsyncIterable<R1 | R2 | R3>((call) => {
+    const iterator = open(call)
+    return {
+      next: (value, nextCall) => adapt(iterator.next(value, nextCall)),
+      ...(iterator.return !== undefined
+        ? { return: (value, returnCall) => adapt(iterator.return!(value, returnCall)) }
+        : {}),
+      ...(iterator.throw !== undefined
+        ? { throw: (reason, throwCall) => adapt(iterator.throw!(reason, throwCall)) }
+        : {}),
+    }
+  })

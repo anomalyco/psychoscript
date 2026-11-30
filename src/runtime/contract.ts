@@ -102,3 +102,21 @@ export class Namespace<R = never> {
     readonly resolve: (path: ReadonlyArray<string>) => Fn<R> | DurableFn<R> | HostFailure,
   ) {}
 }
+
+/** One step of a host async iterator; see `Host.asyncIterable`. */
+export type HostIteratorResult =
+  | { readonly done?: false | undefined; readonly value: unknown }
+  | { readonly done: true; readonly value?: unknown }
+
+/** A host async iterator's methods; each returns as `Fn.run` (a value, a Promise, or `HostWork`). */
+export type HostAsyncIterator = {
+  readonly next: (value: unknown, call: Call) => unknown
+  readonly return?: ((value: unknown, call: Call) => unknown) | undefined
+  readonly throw?: ((reason: unknown, call: Call) => unknown) | undefined
+}
+
+/** A host async iterable; see `Host.asyncIterable`. */
+export class HostAsyncIterable<R = never> {
+  declare readonly requirements?: (_: never) => R
+  constructor(readonly open: (call: Call) => HostAsyncIterator) {}
+}

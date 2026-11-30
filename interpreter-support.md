@@ -753,6 +753,11 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 - [x] A host `Promise` becomes a program promise. Whatever host code returns, resolves, throws, or rejects with
       crosses the same way, so `catch (e)` receives a copy of the thrown value (an `Error` of the matching type, or
       plain data).
+- [x] Host async iterables (`Host.asyncIterable(open)`, `AsyncGenerator`s, and objects with `[Symbol.asyncIterator]`)
+      work with `for await...of`, async `yield*`, and `Array.fromAsync`: yielded values cross like any host result,
+      abrupt exits invoke `return()`, and aborting or interrupting a run stops pending steps. While a step is in
+      flight, `suspend()` fails with a `SuspendError` naming it; an already-opened iterator cannot be resumed after a
+      suspend between steps (its methods become lost values, as with `StreamingResponse`).
 - [x] An Error crosses, in either direction, as its name, message, `cause`, and own enumerable data, so Node's
       `code`, `errno`, `syscall`, and `path` reach the program and `err.code === "ENOENT"` works. `stack` stays on its
       own side, no field may shadow an Error method, and a field that cannot cross (a class instance, a function) is

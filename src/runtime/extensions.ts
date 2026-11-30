@@ -1,4 +1,14 @@
-import { type Call, DurableFn, Fn, HostWork, Namespace, promiseControllers, type Snapshot } from "./contract.js"
+import {
+  type Call,
+  DurableFn,
+  Fn,
+  HostAsyncIterable,
+  type HostAsyncIterator,
+  HostWork,
+  Namespace,
+  promiseControllers,
+  type Snapshot,
+} from "./contract.js"
 import type { HostTarget } from "../host.js"
 import { BufferObj } from "../stdlib/buffer.js"
 import { StreamingResponse } from "../streaming-response.js"
@@ -191,6 +201,7 @@ export const hostGlobals = <R>(
     }
     const prototype = Object.getPrototypeOf(value)
     if (prototype !== Object.prototype && prototype !== null) return NOT_PLAIN
+    if (isRawAsyncIterable(value as object)) return NOT_PLAIN
     if (seen.has(value as object)) throw typeError(`${label} produced a circular value.`)
     seen.add(value as object)
     const copied = new Obj(builtins.Object)
@@ -249,6 +260,23 @@ export const hostGlobals = <R>(
         })
       // Nothing a host value hands back is kept: results are read as primitives or copied. Where the value's own
       // method could hand back host storage or an object (`getTime`, `slice`, `map`), its internal data is read.
+      if (value instanceof HostAsyncIterable) {
+        const target = new Obj(builtins.Object)
+        const openLabel = `${label}[Symbol.asyncIterator]`
+        define(
+          target,
+          AsyncIteratorSymbol,
+          wrap(
+            new Fn((_, call) => new OpenedHostIterator(value.open(call)), "sync", false, undefined, false, true),
+            openLabel,
+            { label: openLabel, path: undefined, owner: undefined },
+            asyncIteratorSource,
+          ),
+        )
+        return target
+      }
+      if (value instanceof OpenedHostIterator) return wrapHostIterator(value.iterator, `${label}()`)
+      if (value instanceof OpenedRawIterator) return value.self ?? wrapRawIterator(value.iterator, `${label}()`)
       if (value instanceof Date) return new DateObj(builtins.Date, Date.prototype.getTime.call(value))
       if (value instanceof StreamingResponse) {
         const response = value.response
@@ -421,14 +449,122 @@ export const hostGlobals = <R>(
         return new Arr(builtins.Array, items)
       }
       const prototype = Object.getPrototypeOf(value)
-      if (prototype === Object.prototype || prototype === null) {
+      const isPlain = prototype === Object.prototype || prototype === null
+      const rawIterable = isRawAsyncIterable(value)
+      if (isPlain || rawIterable) {
         const copied = new Obj(builtins.Object)
-        for (const [key, item] of Object.entries(value)) define(copied, key, next(item, `${label}.${key}`, key))
+        const rawIterator = rawIterable && isRawAsyncIterator(value)
+        if (isPlain) {
+          for (const [key, item] of Object.entries(value)) {
+            if (rawIterator && (key === "next" || key === "return" || key === "throw") && typeof item === "function") {
+              continue
+            }
+            define(copied, key, next(item, `${label}.${key}`, key))
+          }
+        }
+        if (rawIterator) attachRawIteratorMethods(copied, value, label)
+        if (rawIterable) attachRawAsyncIteratorSymbol(copied, value, label, rawIterator ? copied : undefined)
         seen.delete(value)
         return copied
       }
+      seen.delete(value)
     }
     throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
+  }
+
+  // When a run stops while a raw JS async iterator's `next()` is pending, ask the iterator to close.
+  const closeOnAbort = (iterator: RawAsyncIterator, call: Call) => {
+    if (typeof iterator.return !== "function") return
+    const onAbort = () => {
+      if (call.suspending()) return
+      try {
+        const closed = iterator.return!()
+        if (closed instanceof Promise) closed.catch(() => {})
+      } catch {}
+    }
+    if (call.signal.aborted) onAbort()
+    else call.signal.addEventListener("abort", onAbort, { once: true })
+  }
+
+  const wrapHostIterator = (iterator: HostAsyncIterator, label: string): Obj => {
+    const target = new Obj(builtins.Object)
+    const method = (name: "next" | "return" | "throw", fn: (value: unknown, call: Call) => unknown) =>
+      wrap(
+        new Fn((args, call) => fn(args[0], call), "async", false, undefined, false, true, fn),
+        `${label}.${name}`,
+        { label: `${label}.${name}`, path: undefined, owner: undefined },
+      )
+    define(target, "next", method("next", iterator.next))
+    if (iterator.return !== undefined) define(target, "return", method("return", iterator.return))
+    if (iterator.throw !== undefined) define(target, "throw", method("throw", iterator.throw))
+    define(
+      target,
+      AsyncIteratorSymbol,
+      native(builtins, { runtime: "host", name: "[Symbol.asyncIterator]", call: () => target }),
+    )
+    return target
+  }
+
+  const attachRawIteratorMethods = (target: Obj, iterator: RawAsyncIterator, label: string): void => {
+    const method = (name: "next" | "return" | "throw", fn: Function) =>
+      wrap(
+        new Fn(
+          (args, call) => {
+            if (name === "next") closeOnAbort(iterator, call)
+            const result = fn.apply(iterator, args)
+            return adapt === undefined ? result : adapt(result, call)
+          },
+          "async",
+          false,
+          undefined,
+          false,
+          true,
+          fn,
+        ),
+        `${label}.${name}`,
+        { label: `${label}.${name}`, path: undefined, owner: undefined },
+      )
+    define(target, "next", method("next", iterator.next))
+    if (typeof iterator.return === "function") define(target, "return", method("return", iterator.return))
+    if (typeof iterator.throw === "function") define(target, "throw", method("throw", iterator.throw))
+  }
+
+  const attachRawAsyncIteratorSymbol = (
+    target: Obj,
+    value: { readonly [Symbol.asyncIterator]: () => unknown },
+    label: string,
+    self?: Obj,
+  ): void => {
+    const openLabel = `${label}[Symbol.asyncIterator]`
+    define(
+      target,
+      AsyncIteratorSymbol,
+      wrap(
+        new Fn(
+          () => {
+            const opened = value[Symbol.asyncIterator]()
+            if (opened === value && self !== undefined) return new OpenedRawIterator(opened as RawAsyncIterator, self)
+            if (isRawAsyncIterator(opened)) return new OpenedRawIterator(opened)
+            return opened
+          },
+          "sync",
+          false,
+          undefined,
+          false,
+          true,
+        ),
+        openLabel,
+        { label: openLabel, path: undefined, owner: undefined },
+        asyncIteratorSource,
+      ),
+    )
+  }
+
+  const wrapRawIterator = (iterator: RawAsyncIterator, label: string): Obj => {
+    const target = new Obj(builtins.Object)
+    attachRawIteratorMethods(target, iterator, label)
+    if (isRawAsyncIterable(iterator)) attachRawAsyncIteratorSymbol(target, iterator, label, target)
+    return target
   }
 
   // A host function as a program function: its calls go through the run's host calls (see `HostCalls.call`). The
@@ -632,6 +768,34 @@ const hostStep = <A>(owner: string, what: "save" | "restore", step: () => A): A 
 const uncrossed = new Set(["stack", "message", "constructor", "toString", "__proto__"])
 const left = Symbol("left behind")
 const NOT_PLAIN = Symbol("not plain")
+
+type RawAsyncIterator = {
+  next: (...args: ReadonlyArray<unknown>) => unknown
+  return?: (...args: ReadonlyArray<unknown>) => unknown
+  throw?: (...args: ReadonlyArray<unknown>) => unknown
+  [Symbol.asyncIterator]?: () => unknown
+}
+
+const isRawAsyncIterable = (value: object): value is { readonly [Symbol.asyncIterator]: () => unknown } =>
+  typeof (value as { readonly [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === "function"
+
+const isRawAsyncIterator = (value: unknown): value is RawAsyncIterator =>
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as { readonly next?: unknown }).next === "function"
+
+class OpenedHostIterator {
+  constructor(readonly iterator: HostAsyncIterator) {}
+}
+
+class OpenedRawIterator {
+  constructor(
+    readonly iterator: RawAsyncIterator,
+    readonly self?: Obj,
+  ) {}
+}
+
+const asyncIteratorSource = Object.defineProperty(() => {}, "name", { value: "[Symbol.asyncIterator]" })
 const crossing = <T>(convert: () => T): T | typeof left => {
   try {
     return convert()

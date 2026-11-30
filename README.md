@@ -144,6 +144,10 @@ functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
 - **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for
   `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
+- **`Host.asyncIterable(open)`**: an async iterable for `for await`, async `yield*`, and `Array.fromAsync`, giving
+  `open` and each `next`/`return`/`throw` step a `call` (with `call.signal`, and Effect services in
+  `psychoscript/effect`). Plain JS async iterables and async generators (`async function*`, `[Symbol.asyncIterator]`)
+  cross automatically too.
 - **`Host.fail(kind, message, suggestions)`**: throw it to give the program an error with your own `kind`.
 - **`StreamingResponse`**: return `new StreamingResponse(response)` to give the program a `Response`-like object whose
   body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`).
