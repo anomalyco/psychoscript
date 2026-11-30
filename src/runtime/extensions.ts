@@ -35,6 +35,7 @@ import {
   lookup,
   type Slot,
   appendData,
+  withoutShapes,
 } from "./objects.js"
 import { describeValue, isOpaque, typeofValue } from "./references.js"
 import type { Translate } from "../runtime.js"
@@ -480,9 +481,9 @@ export const hostGlobals = <R>(
   // A namespace among the globals: a path the program reads into, whose calls ask `resolve` for the function.
   const namespace = (value: Namespace<unknown>, label: string, global: ReadonlyArray<string>) => {
     ctx.hostNamespaces.set(label, {
-      keys: (path) => value.keys(path),
+      keys: (path) => withoutShapes(() => value.keys(path)),
       call: (path, values, site) => {
-        const found = value.resolve(path)
+        const found = withoutShapes(() => value.resolve(path))
         if (found instanceof HostFailure) throw found
         return ctx.vm.hosts.call(
           found,

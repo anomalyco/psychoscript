@@ -3,7 +3,7 @@ import { DurableFn, Fn } from "./runtime/contract.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import type { AstNode, Diagnostic } from "./runtime/model.js"
 import { internalCode } from "./prelude/internal.js"
-import { Arr, type PromiseObj, reads, type Value } from "./runtime/objects.js"
+import { Arr, type PromiseObj, reads, type Value, withoutShapes } from "./runtime/objects.js"
 import { promiseLike } from "./runtime/promises.js"
 import { type Completion, Prefetch } from "./runtime/signals.js"
 import { HostCall, type HostPolicy, Resolving } from "./scheduler.js"
@@ -124,7 +124,7 @@ export class HostCalls {
     const args = crossed.args
     if (waiting.length > 0) return this.wait(waiting, callee, values, site)
     const id = this.nextID++
-    const result = hosts.invoke(fn, args, `${this.runId}:${id}`, target.label)
+    const result = withoutShapes(() => hosts.invoke(fn, args, `${this.runId}:${id}`, target.label))
     if (result.kind === "value") {
       const value = hosts.fromHost(result.value, target.label, target.owner)
       return fn.type === "sync-thenable" ? promiseLike(this.ctx, value) : value

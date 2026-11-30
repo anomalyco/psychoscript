@@ -6,7 +6,7 @@ import { normalizeError } from "./errors.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
-import type { Value } from "./objects.js"
+import { type Value, withoutShapes } from "./objects.js"
 import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { fitsBigIntSize } from "./limits.js"
@@ -268,7 +268,7 @@ const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
 
 // A new runtime for a run: intrinsics, the host globals, the program's bindings, and its VM.
 const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
-  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings) })
+  const ctx = withoutShapes(() => new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings) }))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   return ctx
 }
@@ -293,7 +293,7 @@ const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<stri
 const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
   const ctx = idleOf(setup)?.pop() as Interpreter<R> | undefined
   if (ctx === undefined) return instantiate(setup, run, bindings)
-  ctx.attach(runOptions(setup, run, bindings))
+  withoutShapes(() => ctx.attach(runOptions(setup, run, bindings)))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   return ctx
 }

@@ -157,13 +157,13 @@ const restrict = (level: "freeze" | "seal" | "preventExtensions", value: Value):
   if (!(value instanceof Obj)) return value
   changed(value)
   // A shaped object can always take a new key, so a non-extensible one is a dictionary.
-  dictionary(value)
+  const dict = dictionary(value)
   value.extensible = false
   if (level === "preventExtensions") return value
   if (value instanceof Bytes && value.bytes.length > 0) {
     throw typeError(`Cannot ${level} array buffer views with elements.`)
   }
-  for (const slot of dictionary(value).values()) {
+  for (const slot of dict.values()) {
     slot.configurable = false
     if (level === "freeze" && "value" in slot) slot.writable = false
   }

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { Runtime } from "../src/index.js"
+import { Host, Runtime } from "../src/index.js"
+import { reuseRule, type Result } from "../src/runtime/execute.js"
+import { hostGlobals } from "../src/runtime/extensions.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { MAX_SHAPES, Obj } from "../src/runtime/objects.js"
@@ -322,6 +324,69 @@ describe("shapes and caches belong to one run", () => {
     )
     expect(completion).toMatchObject({ ok: true })
     expect(a.shapes.count).toBe(MAX_SHAPES)
+  })
+})
+
+describe("host code that runs another program", () => {
+  const run = (vm: Interpreter<unknown>["vm"], code: string) => {
+    const parsed = parseVmSource(code)
+    if (!parsed.ok) throw new Error(parsed.error.message)
+    vm.start(parsed.source)
+    for (;;) {
+      const stop = vm.run()
+      if (stop.kind === "done") return stop.completion
+      expect(stop.kind).toBe("slice")
+    }
+  }
+
+  // A host function called in the middle of a run starts a run of another runtime, with host globals and bindings.
+  // Neither the other runtime's built-ins, made fresh or reused, nor its globals may take shapes from the calling run.
+  test("adds nothing to the calling run's shapes, and its built-ins stay dictionaries", async () => {
+    const shared = reuseRule.shared
+    reuseRule.shared = undefined
+    const released: Array<Interpreter<unknown>> = []
+    reuseRule.released = (ctx) => void released.push(ctx)
+    try {
+      const inner = Runtime.make({
+        globals: () => ({ echo: Host.fn(([value]) => value), api: { name: "api", tags: ["a"] } }),
+      })
+      const code = `const o = { a: 1 }; const n = nested(); return [o.a, n]`
+      const outer = (nest: boolean) => {
+        const runs: Array<Promise<Result>> = []
+        const ctx = new Interpreter<unknown>({
+          builtins: createBuiltins(),
+          globals: (ctx) =>
+            hostGlobals(ctx, {
+              nested: Host.fn(() => {
+                if (nest) {
+                  runs.push(
+                    inner.execute(`return [echo({ a: n.deep }), api.name, Object.keys({ b: 1, c: 2 }).join()]`, {
+                      bindings: { n: { deep: [1, { x: 2 }] } },
+                    }),
+                  )
+                }
+                return 2
+              }),
+            }),
+        })
+        expect(run(ctx.vm, code)).toEqual({ ok: true, value: [1, 2] })
+        return { count: ctx.vm.shapes.count, runs }
+      }
+      const plain = outer(false).count
+      for (const round of ["fresh", "reused"]) {
+        const nested = outer(true)
+        expect([round, nested.count]).toEqual([round, plain])
+        expect(await Promise.all(nested.runs)).toMatchObject([{ ok: true, value: [{ a: [1, { x: 2 }] }, "api", "b,c"] }])
+      }
+      expect(released.length).toBeGreaterThan(0)
+      for (const ctx of released) {
+        const builtins = Object.values(ctx.builtins).filter((value) => value instanceof Obj)
+        expect(builtins.filter((value) => value.shape !== undefined)).toEqual([])
+      }
+    } finally {
+      reuseRule.shared = shared
+      reuseRule.released = undefined
+    }
   })
 })
 

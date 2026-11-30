@@ -283,8 +283,8 @@ export class ShapeTree {
 
 let shapes: ShapeTree | undefined
 
-/** Runs `work` with new objects taking their shapes from `tree`. */
-export const withShapes = <A>(tree: ShapeTree, work: () => A): A => {
+/** Runs `work` with new objects taking their shapes from `tree`, or as dictionaries when it is undefined. */
+export const withShapes = <A>(tree: ShapeTree | undefined, work: () => A): A => {
   const outer = shapes
   shapes = tree
   try {
@@ -293,6 +293,13 @@ export const withShapes = <A>(tree: ShapeTree, work: () => A): A => {
     shapes = outer
   }
 }
+
+/**
+ * Runs `work` outside any run's shapes: host code a run calls, and a runtime's setup, which may start another run (a
+ * host function that executes a program), so that its built-ins, host globals and bindings are dictionaries and the
+ * calling run's tree never grows for it.
+ */
+export const withoutShapes = <A>(work: () => A): A => withShapes(undefined, work)
 
 // The values of an object with none yet: shared, and replaced by the first `appendValue`, never written.
 const NO_VALUES: Array<unknown> = []
