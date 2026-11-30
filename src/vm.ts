@@ -1471,6 +1471,67 @@ export class Vm {
     return this.callEach(frame, sp, comparator, undefined, 2, work[left]!, work[right]!, undefined, undefined, pc)
   }
 
+  // Object.groupBy and Map.groupBy over an array with its built-in iterator: the window of `execEach`, except the
+  // thisArg slot says which groups to make and the accumulator is the groups, which no program code reaches before the
+  // loop ends. Like Array.from, it reads the length live and visits holes as undefined, so the callback may shrink or
+  // grow the array. GROUP_KEY means an Object key's program conversion is under way.
+  private eachGroup(frame: Frame, b: number, pc: number, sp: number): number {
+    const regs = frame.regs
+    const array = regs[b] as Value
+    const kind = regs[b + 2] as Value
+    const groups = regs[b + ACC] as Value
+    const pending = regs[b + PENDING] as number
+    const index = regs[b + INDEX] as number
+    let key = regs[sp - 1] as Value
+    if (
+      !(array instanceof Arr) ||
+      !(groups instanceof Obj) ||
+      !groups.extensible ||
+      (kind === "Map"
+        ? !(groups instanceof MapObj)
+        : kind !== "Object" || groups.constructor !== Obj || groups.proto !== null) ||
+      regs[b + 3] !== 0 ||
+      regs[b + 5] !== 1 ||
+      !Number.isSafeInteger(index) ||
+      (pending === IDLE ? index !== -1 : index < 0 || index >= MAX_SPARSE_ARRAY_LENGTH) ||
+      (pending !== IDLE && pending !== CALLED && pending !== GROUP_KEY) ||
+      (pending === GROUP_KEY && (kind !== "Object" || typeof key !== "string"))
+    )
+      throw corruptEach()
+    if (pending !== IDLE) {
+      if (kind === "Object" && pending === CALLED) {
+        if (key instanceof PromiseObj) key = coerceToString(key)
+        else if (isOpaque(key))
+          throw invalidData(`Object.groupBy callback must return a data value, received ${describeValue(key)}.`)
+        else if (key instanceof Obj) {
+          // Its toString or Symbol.toPrimitive is program code, so it runs as a frame.
+          regs[b + PENDING] = GROUP_KEY
+          frame.sp = sp - 1
+          this.pushInternalCall("$vmToString", [key], frame.origin)
+          return -1
+        }
+        key = coerceToString(key)
+      }
+      const item = regs[b + ITEM] as Value
+      if (groups instanceof MapObj) {
+        const group = groups.map.get(key)
+        if (group === undefined) groups.map.set(key, newGroup(this.ctx.builtins, item))
+        else appendItem(groupItems(group), item)
+      } else {
+        const slot = own(groups, key as string)
+        if (slot === undefined) define(groups, key as string, newGroup(this.ctx.builtins, item))
+        else appendItem(groupItems("value" in slot ? slot.value : undefined), item)
+      }
+    }
+    const next = index + 1
+    if (next >= array.items.length) return this.endEach(frame, b, groups, pc)
+    const item = array.items[next] as Value
+    regs[b + INDEX] = next
+    regs[b + ITEM] = item
+    regs[b + PENDING] = CALLED
+    return this.callEach(frame, sp, regs[b + 1] as Value, undefined, 2, item, next, undefined, undefined, pc)
+  }
+
   // Map and Set forEach: [target, callback, thisArg, cursor, result], `cursor` an iterator over the target's entries,
   // which keeps its place as the table changes. The snapshot decoder checks a cursor's own fields (see `Position`).
   private eachTable(frame: Frame, b: number, pc: number, sp: number): number {
@@ -3606,6 +3667,7 @@ export class Vm {
         const b = eachWindow(frame, bx, sp)
         if (a === Each.sort) return this.eachMerge(frame, b, pc, sp)
         if (a === Each.table) return this.eachTable(frame, b, pc, sp)
+        if (a === Each.group) return this.eachGroup(frame, b, pc, sp)
         return this.execEach(frame, a, b, pc, sp)
       }
       case Op.FOR_IN:
@@ -3733,6 +3795,7 @@ const IDLE = 0
 const CALLED = 1
 const COPYING = 2
 const READING = 3
+const GROUP_KEY = 4
 // The most holes a loop skips, and values flatMap copies from one array its callback returned, in one step.
 const EACH_HOLES = 1024
 const EACH_CHUNK = 4096
@@ -3755,6 +3818,18 @@ const eachWindow = (frame: Frame, n: number, sp: number) => {
   const b = sp - n
   if (b < frame.code.locals || !isSupportedCallback(frame.regs[b + 1] as Value)) throw corruptEach()
   return b
+}
+
+// A group of `eachGroup`'s: an array it made and adds to. Only snapshot bytes can hold anything else there.
+const groupItems = (group: Value): Array<Value> => {
+  if (!(group instanceof Arr) || !group.extensible || !group.elements.writable) throw corruptEach()
+  return group.items
+}
+
+const newGroup = (builtins: Builtins, item: Value) => {
+  const items: Array<Value> = []
+  appendItem(items, item)
+  return new Arr(builtins.Array, items)
 }
 
 // A native loop's window that no run of this build makes: only snapshot bytes can hold one.

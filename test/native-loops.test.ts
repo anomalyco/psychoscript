@@ -5,7 +5,7 @@ import { Interpreter } from "../src/runtime/interpreter.js"
 import { parseVmSource } from "./run.js"
 
 // The native callback loops (Op.EACH behind map, filter, forEach, reduce, some, every, the find methods, flatMap,
-// Array.from of an array, Map and Set forEach, and sort's merges) keep the security model: program code runs only as VM
+// Array.from of an array, Map and Set forEach, Object.groupBy and Map.groupBy of an array, and sort's merges) keep the security model: program code runs only as VM
 // frames, host functions only through host calls, and a restored loop's state is checked.
 
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms))
@@ -123,6 +123,23 @@ describe("the newer loops keep JS semantics", () => {
     expect(await value("const out = []; const s = new Set([1]); s.forEach(function (v, k) { out.push(v, k, this.t); if (v === 1) s.add(5) }, { t: 'T' }); return out")).toEqual([1, 1, "T", 5, 5, "T"])
   })
 
+  test("Object.groupBy and Map.groupBy of an array read its length live and a hole as undefined", async () => {
+    expect(await value("const a = [1, 2, 3, 4]; return Object.groupBy(a, (x, i) => { a.pop(); return 'k' + i })")).toEqual({ k0: [1], k1: [2] })
+    expect(await value("const a = [1, 2, 3]; return Object.groupBy(a, () => { a.length = 0; return 'k' })")).toEqual({ k: [1] })
+    expect(await value("const a = [1, 2, 3, 4]; return [...Map.groupBy(a, (x, i) => { a.pop(); return i })]")).toEqual([[0, [1]], [1, [2]]])
+    expect(await value("const a = [1, 2, 3]; return Object.groupBy(a, () => ({ toString() { a.length = 0; return 'k' } }))")).toEqual({ k: [1] })
+    expect(await value("const a = [1, 2]; return Object.groupBy(a, (x, i) => { if (i < 3) a.push(9); return x })")).toEqual({ 1: [1], 2: [2], 9: [9, 9, 9] })
+    expect(await value("return Object.groupBy([0, , 2], (x, i) => String(x) + i)")).toEqual({ "00": [0], undefined1: [null], "22": [2] })
+    expect(await value("return Object.groupBy([1, 2], function (x, i) { return [typeof this, arguments.length].join() })")).toEqual({ "undefined,2": [1, 2] })
+  })
+
+  test("Object.groupBy converts an object key in the VM, and a group stays within the length cap", async () => {
+    expect(await value("return Object.groupBy([1, 2], (x) => ({ [Symbol.toPrimitive](hint) { return hint + x } }))")).toEqual({ string1: [1], string2: [2] })
+    expect(await value("try { Object.groupBy([1], () => ({ toString() { throw new RangeError('no') } })) } catch (e) { return [e.name, e.message] }")).toEqual(["RangeError", "no"])
+    expect(await value("return Object.groupBy([1, 2], (x) => Promise.resolve(x))")).toEqual({ "[object Promise]": [1, 2] })
+    expect(await value("const a = [1]; try { Object.groupBy(a, () => { a.push(1); return 'k' }) } catch (e) { return [e.name, e.message] }")).toEqual(["RangeError", "Invalid array length"])
+  }, 30_000)
+
   test("sparse arrays longer than MAX_ARRAY_LENGTH run in native loops instead of failing as corrupt snapshots", async () => {
     expect(
       await value(`
@@ -159,13 +176,15 @@ describe("host functions as callbacks", () => {
     expect(await value("return await Promise.all([1, 2, 3].map(durable))")).toEqual([10, 20, 30])
     expect(await value("return [[1, 2, 3].some(bump), [1, 2, 3].findIndex(bump), [1, 2].flatMap(bump), Array.from([1, 2], bump)]")).toEqual([true, 0, [2, 4], [2, 4]])
     expect(await value("const s = []; new Map([[1, { k: 1 }]]).forEach((v) => s.push(bump(v), v.k)); return s")).toEqual([99, 1])
+    expect(await value("const a = [{ k: 1 }]; const g = Map.groupBy(a, bump); return [a[0].k, [...g.keys()], g.get(99)[0] === a[0], Object.groupBy([1, 2], bump)]")).toEqual([1, [99], true, { 2: [1], 4: [2] }])
   })
 
   test("a run suspended while host calls made in a loop are pending resumes to the same result", async () => {
     const code = `const xs = Array.from({ length: 40 }, (_, i) => i)
       const calls = xs.map(later)
       const durables = xs.filter((x) => x % 7 === 0).map(durable)
-      return [(await Promise.all(calls)).reduce((a, b) => a + b), await Promise.all(durables)]`
+      const grouped = Map.groupBy(xs.filter((x) => x % 9 === 0), later)
+      return [(await Promise.all(calls)).reduce((a, b) => a + b), await Promise.all(durables), await Promise.all(grouped.keys())]`
     const expected = await value(code)
     let program = runtime.program(code)
     let suspends = 0
@@ -200,7 +219,10 @@ describe("only the prelude has the native loop", () => {
 // Round-trip mode saves and restores at every few instructions, so a run is too slow to reach the loops here in time;
 // it restores every loop window as saved anyway.
 describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state", () => {
-  type Saved = { records: Array<{ t: string; f: Array<unknown>; v: Array<unknown> }> }
+  // A record's fields, items, own properties (key, value, flags, …), prototype and whether it is extensible.
+  type Saved = {
+    records: Array<{ t: string; f: Array<unknown>; v: Array<unknown>; o?: Array<unknown>; p?: unknown; x?: boolean }>
+  }
 
   // A run suspended inside the prelude function `name`, and the start of that frame's loop window in its registers.
   const suspendedIn = async (code: string, name: string, size: number) => {
@@ -239,12 +261,63 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
   const sortCode = "const xs = Array.from({ length: 200000 }, (_, i) => (i * 7919) % 200003); xs.sort((a, b) => a - b); return [xs[0], xs[199999]]"
   const mapCode = "const xs = Array.from({ length: 20000 }, (_, i) => i); let n = 0; for (let r = 0; r < 400; r++) n += xs.map((x) => x + r)[19999]; return n"
 
+  const groupCode = "const xs = Array.from({ length: 20000 }, (_, i) => i); let n = 0; for (let r = 0; r < 400; r++) n += Object.groupBy(xs, (x) => (x + r) % 3)[1].length; return n"
+  const mapGroupCode = "const xs = Array.from({ length: 20000 }, (_, i) => i); let n = 0; for (let r = 0; r < 400; r++) n += Map.groupBy(xs, (x) => (x + r) % 3).get(1).length; return n"
+
   test("an untouched one resumes", async () => {
     const sort = await suspendedIn(sortCode, "sortWith", 9)
     expect(await resumed(sort.saved)).toMatchObject({ ok: true, value: [0, 200002] })
     const map = await suspendedIn(mapCode, "mapItems", 10)
     expect(await resumed(map.saved)).toMatchObject({ ok: true })
+    for (const code of [groupCode, mapGroupCode]) {
+      const group = await suspendedIn(code, "groupBy", 10)
+      expect(await resumed(group.saved)).toMatchObject({ ok: true, value: 2666667 })
+    }
   }, 60_000)
+
+  test("a tampered groupBy window or group is refused with a SnapshotError", async () => {
+    type Window = { regs: Array<unknown>; start: number; saved: Saved }
+    // The groups as saved: an Object's are its own properties, a Map's values sit in its table.
+    const groups = ({ regs, start, saved }: Window) => saved.records[(regs[start + 6] as [string, number])[1]]!
+    const objectGroups = (window: Window) => groups(window).o!
+    const mapGroups = (window: Window) => {
+      const table = window.saved.records[(groups(window).f[0] as [string, number])[1]]!
+      return window.saved.records[(table.f[1] as [string, number])[1]]!.v
+    }
+    const cases: Array<[string, (window: Window) => void]> = [
+      [groupCode, ({ regs, start }) => (regs[start] = 5)],
+      [groupCode, ({ regs, start }) => (regs[start + 2] = "Set")],
+      [groupCode, ({ regs, start }) => (regs[start + 2] = "Map")],
+      [groupCode, ({ regs, start }) => (regs[start + 3] = 1)],
+      [groupCode, ({ regs, start }) => (regs[start + 4] = 2.5)],
+      [groupCode, ({ regs, start }) => (regs[start + 4] = -1)],
+      [groupCode, ({ regs, start }) => (regs[start + 4] = 4294967295)],
+      [groupCode, ({ regs, start }) => (regs[start + 5] = -1)],
+      [groupCode, ({ regs, start }) => (regs[start + 6] = regs[start])],
+      [groupCode, ({ regs, start }) => (regs[start + 8] = 0)],
+      [groupCode, ({ regs, start }) => (regs[start + 8] = 9)],
+      // A converted key is a string; this callback's are numbers.
+      [groupCode, ({ regs, start }) => (regs[start + 8] = 4)],
+      [groupCode, (window) => (groups(window).p = ["i", "Object.prototype"])],
+      [groupCode, (window) => (groups(window).x = false)],
+      [groupCode, (window) => objectGroups(window).forEach((_, at, slots) => at % 3 === 1 && (slots[at] = 5))],
+      [
+        groupCode,
+        (window) =>
+          objectGroups(window).forEach((ref, at) => at % 3 === 1 && (window.saved.records[(ref as [string, number])[1]]!.x = false)),
+      ],
+      [mapGroupCode, ({ regs, start }) => (regs[start + 2] = "Object")],
+      [mapGroupCode, ({ regs, start }) => (regs[start + 8] = 4)],
+      [mapGroupCode, (window) => mapGroups(window).fill(5)],
+    ]
+    for (const [code, change] of cases) {
+      const window = await suspendedIn(code, "groupBy", 10)
+      change(window)
+      const outcome = await resumed(window.saved)
+      expect(outcome).toBeInstanceOf(SnapshotError)
+      expect((outcome as Error).message).toContain("a built-in loop's saved state is out of range")
+    }
+  }, 120_000)
 
   test("a tampered sort merge is refused with a SnapshotError", async () => {
     const cases: Array<(window: { regs: Array<unknown>; start: number; saved: Saved }) => void> = [

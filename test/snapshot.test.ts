@@ -86,8 +86,9 @@ const programs: Record<string, string> = {
     const xs = Array.from({ length: 30 }, (_, i) => (i * 7) % 30)
     const sorted = [...xs].sort((a, b) => a - b)
     const groups = Object.groupBy(xs, (x) => (x % 3 === 0 ? "three" : "other"))
+    const keyed = Object.groupBy([1, 2], (x) => ({ toString() { return x % 2 ? "odd" : "even" } }))
     const mapped = xs.map((x) => x * 2).filter((x) => x % 4 === 0).reduce((a, b) => a + b, 0)
-    return [sorted, groups.three.length, mapped, new Map(xs.map((x) => [x, x])).size]`,
+    return [sorted, groups.three.length, keyed, mapped, new Map(xs.map((x) => [x, x])).size]`,
   "JSON with toJSON, replacers and revivers": `
     const value = { a: [1, { b: 2, toJSON() { return { c: 3 } } }], d: new Date(0) }
     const text = JSON.stringify(value, (k, v) => (typeof v === "number" ? v + 1 : v), 2)

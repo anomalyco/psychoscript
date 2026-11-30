@@ -196,6 +196,7 @@ export const Each = {
   flatMap: 7,
   from: 8,
   table: 9,
+  group: 10,
 } as const
 
 export type OpCode = (typeof Op)[keyof typeof Op]

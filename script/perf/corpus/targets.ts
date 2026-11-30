@@ -105,6 +105,15 @@ for (let i = 0; i < points.length; i += 5) {
 }
 const spread = points.map((p) => norm(sub(p, centroid))).reduce((a, b) => Math.max(a, b), 0)
 return [Math.round(nearest * 1000), Math.round(spread * 1000)]`,
+  groupByCb: `// Group generated records repeatedly, the common array input to Object.groupBy and Map.groupBy.
+const rows = Array.from({ length: 10000 }, (_, i) => ({ id: i, team: "t" + (i % 17) }))
+let n = 0
+for (let k = 0; k < 5; k++) {
+  const byTeam = Object.groupBy(rows, (r) => r.team)
+  const byParity = Map.groupBy(rows, (r, i) => (r.id + i) % 3)
+  n += Object.keys(byTeam).length + byParity.size + byTeam.t0.length
+}
+return n`,
   numLoop: `// Plain numeric loop over regular arrays: a hash-mixing pass, a prefix sum and a histogram.
 const n = 50000
 const xs = new Array(n)

@@ -226,6 +226,7 @@ function groupBy(items, callback, kind) {
   if (items === null || items === undefined) $Throw("TypeError", kind + ".groupBy expects an iterable collection.")
   $Callback(callback, kind + ".groupBy")
   const groups = $Table("groups", kind)
+  if ($ArrayValues(items)) return $Each("group", items, callback, kind, 0, -1, 1, groups, undefined, 0, undefined)
   let index = 0
   let key
   for (const item of items) {
