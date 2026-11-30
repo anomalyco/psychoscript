@@ -1532,7 +1532,12 @@ export class Vm {
       }
       if (pending === CONVERTING && typeof result !== "string") throw corruptEach()
       // A huge BigInt's text can take far longer than an instruction, so it costs what the String call it replaces did.
-      if (typeof result === "bigint" && this.tripEvery === 0) this.fuel -= NATIVE_FUEL
+      // An object's toString or valueOf can return one too: String paid twice for that, once more when it ran again
+      // after the conversion.
+      if (this.tripEvery === 0) {
+        if (pending === CONVERTING) this.fuel -= 2 * NATIVE_FUEL
+        else if (typeof result === "bigint") this.fuel -= NATIVE_FUEL
+      }
       const match = regs[b + ITEM]
       if (!(match instanceof Arr) || typeof match.items[0] !== "string") throw corruptEach()
       output += (match.items[0] as string) + (pending === CONVERTING ? (result as string) : coerceToString(result))
@@ -1551,6 +1556,8 @@ export class Vm {
       throw corruptEach()
     }
     const args = match.items[1].items
+    // A match's arguments are (match, ...captures, offset, string, groups?), and a RegExp has under 65,536 captures.
+    if (args.length < 3 || args.length > 65_536) throw corruptEach()
     regs[b + INDEX] = next
     regs[b + ITEM] = match
     regs[b + PENDING] = CALLED

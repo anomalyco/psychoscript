@@ -78,6 +78,19 @@ describe("program code runs only in the VM", () => {
     expect((await error(code, { limits: { timeoutMs: 50 } })).kind).toBe("TimeoutExceeded")
     expect(performance.now() - started).toBeLessThan(2000)
   })
+
+  test.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("a replacer whose object result converts to a huge BigInt is stopped by the timeout", async () => {
+    for (const result of [
+      "({ toString() { return huge } })",
+      "({ [Symbol.toPrimitive]() { return huge } })",
+      "({ toString: null, valueOf() { return huge } })",
+    ]) {
+      const started = performance.now()
+      const code = `const huge = 1n << 300000n; for (;;) { try { 'a'.repeat(55).replace(/a/g, () => ${result}) } catch {} }`
+      expect((await error(code, { limits: { timeoutMs: 50 } })).kind).toBe("TimeoutExceeded")
+      expect(performance.now() - started).toBeLessThan(2000)
+    }
+  })
 })
 
 describe("the newer loops keep JS semantics", () => {
@@ -292,6 +305,17 @@ describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("restored loop state
     const window = await suspendedIn(replaceCode, "replaceWith", 10, (regs, start) => regs[start + 8] === 1)
     window.regs[window.start + 8] = 4
     expect(await resumed(window.saved)).toBeInstanceOf(SnapshotError)
+    // The next match's arguments forged as a huge sparse array, or too short to be (match, offset, string).
+    for (const args of [{ t: "Array", l: 4_294_967_295, s: [] }, { t: "Array", l: 2_000_000, s: [] }, { t: "Array", v: ["b", 1] }]) {
+      const { saved, regs, start } = await suspendedIn(replaceCode, "replaceWith", 10, (regs, start) => regs[start + 8] === 1)
+      // An array is saved as its record, whose first field is the list of its items.
+      const items = (ref: unknown) => saved.records[(saved.records[(ref as [string, number])[1]]!.f[0] as [string, number])[1]]!
+      const match = items(items(regs[start]).v[(regs[start + 4] as number) + 1])
+      saved.records[(saved.records[(match.v[1] as [string, number])[1]]!.f[0] as [string, number])[1]] = args as never
+      const outcome = await resumed(saved)
+      expect(outcome).toBeInstanceOf(SnapshotError)
+      expect((outcome as Error).message).toContain("a built-in loop's saved state is out of range")
+    }
   }, 60_000)
 
   test("a tampered sort merge is refused with a SnapshotError", async () => {
