@@ -18,7 +18,6 @@ import {
   ErrorObj,
   GeneratorObj,
   Obj,
-  Position,
   PromiseObj,
   RegExpObj,
   URLObj,
@@ -52,21 +51,27 @@ const iterable = (value: Value) => {
   return method !== undefined && method !== null
 }
 
+// The most values Array.from copies natively in one call, as many as a native loop copies in one step.
+const COPY_CHUNK = 4096
+
 const arrayFrom = <R>(ctx: Interpreter<R>, args: Array<Value>) => withReads(() => arrayFromReads(ctx, args))
 
 // Under `withReads`: an iterator method that is a getter is read before `length` could be.
 const arrayFromReads = <R>(ctx: Interpreter<R>, args: Array<Value>): Value | Invoke => {
   const source = args[0]
   const mapper = args.length < 2 || args[1] === undefined ? undefined : requireCallback(args[1], "Array.from")
-  const cursor = builtinCursor(ctx.builtins, source)
-  if (cursor !== undefined) {
-    // With no mapper or iterator override, copying an array runs no program code. Array.from also fills its holes.
-    if (mapper === undefined && source instanceof Arr && cursor instanceof Position && cursor.source === source) {
-      return new Arr(ctx.builtins.Array, Array.from(source.items))
-    }
-    return new Invoke(ctx.prelude.fn("arrayFromIterable"), undefined, [source, mapper, args[2]], undefined)
+  // With no mapper or iterator override, copying an array runs no program code. Array.from also fills its holes. The
+  // copy costs fuel by its length, and a longer array iterates in the prelude, so one call stays a bounded step.
+  if (
+    mapper === undefined &&
+    source instanceof Arr &&
+    source.items.length <= COPY_CHUNK &&
+    source.iteratesDirectly(ctx.builtins)
+  ) {
+    ctx.vm.fuel -= source.items.length >> 3
+    return new Arr(ctx.builtins.Array, Array.from(source.items))
   }
-  if (iterable(source)) {
+  if (builtinCursor(ctx.builtins, source) !== undefined || iterable(source)) {
     return new Invoke(ctx.prelude.fn("arrayFromIterable"), undefined, [source, mapper, args[2]], undefined)
   }
   if (readsPending()) return undefined

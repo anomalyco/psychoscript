@@ -245,14 +245,15 @@ export class Arr extends Obj {
     })
   }
   override iterator(builtins: Builtins) {
-    // Iterated directly only while nothing could make the iterator protocol answer differently.
-    if (
-      !builtins.Array.guard!.protector.intact ||
-      this.proto !== builtins.Array ||
-      (this.props.size !== 0 && this.props.has(IteratorSymbol))
+    return this.iteratesDirectly(builtins) ? new Position(this, "values", builtins.Array) : undefined
+  }
+  /** Whether nothing could make the iterator protocol answer differently, so its values may be read directly. */
+  iteratesDirectly(builtins: Builtins): boolean {
+    return (
+      builtins.Array.guard!.protector.intact &&
+      this.proto === builtins.Array &&
+      (this.props.size === 0 || !this.props.has(IteratorSymbol))
     )
-      return undefined
-    return new Position(this, "values", builtins.Array)
   }
 }
 

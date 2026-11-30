@@ -2310,10 +2310,11 @@ export class Vm {
     const source = rec.source
     if (source instanceof Arr && rec.kind === "values") {
       const items = source.items
+      // The cursor moves before the length check, as `step` does, so a RangeError leaves it past the value it read.
       for (let index = rec.index; !rec.done && index < items.length; index++) {
+        rec.index = index + 1
         checkArrayLength(arr.items.length + 1)
         arr.items.push(items[index]!)
-        rec.index = index + 1
       }
       if (rec.index >= items.length) rec.done = true
       return pc + 1

@@ -126,7 +126,7 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
       },
     ],
     /** Whether `value` is an array whose values for...of reads without its iterator protocol (`Arr.iterator`). */
-    $ArrayValues: [1, ([value]) => value instanceof Arr && value.iterator(builtins) !== undefined],
+    $ArrayValues: [1, ([value]) => value instanceof Arr && value.iteratesDirectly(builtins)],
     /** An array-like's length, as ToLength gives it, capped like arrays. */
     $Length: [
       1,
