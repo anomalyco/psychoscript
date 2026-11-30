@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- Spreading and destructuring arrays, `for...of` over them and `Array.from` of an array are faster: `Array.from` copies
-  a plain array of up to 4096 values in one step (about 4–6× faster) and a spread call hands its arguments over
-  without copying them again.
+- Spreading an array (into an array literal, a rest element or a call) and `Array.from` of an array are faster:
+  `Array.from` copies a plain array of up to 4096 values in one step (about 4–6× faster), and a spread call hands its
+  arguments over without copying them again.
 - A runtime hands its built-ins from one run to the next when the earlier run changed none of them, returned, and left
   no host work running, so a short run no longer makes them again (about 0.1 ms of a 0.2 ms run). Everything else is
   still made for each run. Runs of the same source text share its parse and bytecode. `Runtime.make({ reuse: false })`
