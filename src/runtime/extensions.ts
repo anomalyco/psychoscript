@@ -267,7 +267,7 @@ export const hostGlobals = <R>(
           target,
           AsyncIteratorSymbol,
           wrap(
-            new Fn((_, call) => new OpenedHostIterator(value.open(call)), "sync", false, undefined, false, true),
+            new Fn((_, call) => new OpenedHostIterator(value.open(call)), "sync", false, undefined, false, false),
             openLabel,
             { label: openLabel, path: undefined, owner: undefined },
             asyncIteratorSource,
@@ -472,25 +472,11 @@ export const hostGlobals = <R>(
     throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
   }
 
-  // When a run stops while a raw JS async iterator's `next()` is pending, ask the iterator to close.
-  const closeOnAbort = (iterator: RawAsyncIterator, call: Call) => {
-    if (typeof iterator.return !== "function") return
-    const onAbort = () => {
-      if (call.suspending()) return
-      try {
-        const closed = iterator.return!()
-        if (closed instanceof Promise) closed.catch(() => {})
-      } catch {}
-    }
-    if (call.signal.aborted) onAbort()
-    else call.signal.addEventListener("abort", onAbort, { once: true })
-  }
-
   const wrapHostIterator = (iterator: HostAsyncIterator, label: string): Obj => {
     const target = new Obj(builtins.Object)
     const method = (name: "next" | "return" | "throw", fn: (value: unknown, call: Call) => unknown) =>
       wrap(
-        new Fn((args, call) => fn(args[0], call), "async", false, undefined, false, true, fn),
+        new Fn((args, call) => fn(args[0], call), "async", false, undefined, false, false, fn),
         `${label}.${name}`,
         { label: `${label}.${name}`, path: undefined, owner: undefined },
       )
@@ -506,19 +492,71 @@ export const hostGlobals = <R>(
   }
 
   const attachRawIteratorMethods = (target: Obj, iterator: RawAsyncIterator, label: string): void => {
+    let closed = false
+    const closeOnce = () => {
+      if (closed || typeof iterator.return !== "function") return
+      closed = true
+      try {
+        const result = iterator.return()
+        if (result instanceof Promise) result.catch(() => {})
+      } catch {}
+    }
+    // When a run stops while a raw JS async iterator's `next()` is pending, ask the iterator to close once.
+    const trackNext = (result: unknown, call: Call): unknown => {
+      if (closed || typeof iterator.return !== "function") return result
+      if (result instanceof Promise) {
+        const signal = call.signal
+        const onAbort = () => {
+          if (call.suspending()) return
+          closeOnce()
+        }
+        if (signal.aborted) {
+          onAbort()
+          return result
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+        result.then(
+          (step) => {
+            signal.removeEventListener("abort", onAbort)
+            if (isDoneResult(step)) closed = true
+          },
+          () => {
+            signal.removeEventListener("abort", onAbort)
+          },
+        )
+        return result
+      }
+      if (result instanceof HostWork) {
+        return new HostWork((context, done) => {
+          let settled = false
+          const stop = result.start(context, (outcome) => {
+            settled = true
+            if (outcome.ok && isDoneResult(outcome.value)) closed = true
+            done(outcome)
+          })
+          return () => {
+            if (!settled && !call.suspending()) closeOnce()
+            stop?.()
+          }
+        })
+      }
+      if (isDoneResult(result)) closed = true
+      return result
+    }
     const method = (name: "next" | "return" | "throw", fn: Function) =>
       wrap(
         new Fn(
           (args, call) => {
-            if (name === "next") closeOnAbort(iterator, call)
-            const result = fn.apply(iterator, args)
-            return adapt === undefined ? result : adapt(result, call)
+            if (name === "return") closed = true
+            const raw = fn.apply(iterator, args)
+            const adapted = adapt === undefined ? raw : adapt(raw, call)
+            return name === "next" ? trackNext(adapted, call) : adapted
           },
           "async",
           false,
           undefined,
           false,
-          true,
+          false,
           fn,
         ),
         `${label}.${name}`,
@@ -551,7 +589,7 @@ export const hostGlobals = <R>(
           false,
           undefined,
           false,
-          true,
+          false,
         ),
         openLabel,
         { label: openLabel, path: undefined, owner: undefined },
@@ -783,6 +821,9 @@ const isRawAsyncIterator = (value: unknown): value is RawAsyncIterator =>
   typeof value === "object" &&
   value !== null &&
   typeof (value as { readonly next?: unknown }).next === "function"
+
+const isDoneResult = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && Boolean((value as { readonly done?: unknown }).done)
 
 class OpenedHostIterator {
   constructor(readonly iterator: HostAsyncIterator) {}

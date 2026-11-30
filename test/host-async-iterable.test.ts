@@ -344,6 +344,165 @@ describe("host async iterables", () => {
     expect(hostSignal?.aborted).toBe(true)
   })
 
+  test("aborting after many steps invokes raw iterator return() at most once, and never after done: true", async () => {
+    // 1. Yield 50 items, then hang on item 51 and abort: return() must fire exactly once.
+    const hangingReady = latch()
+    const hangingClosed = latch()
+    let hangingReturns = 0
+    let seenBeforeAbort = 0
+
+    const manyThenHang = {
+      [Symbol.asyncIterator]() {
+        let i = 0
+        return {
+          next() {
+            if (i < 50) return Promise.resolve({ value: i++, done: false as const })
+            hangingReady.resolve()
+            return new Promise<IteratorResult<number>>(() => {})
+          },
+          return() {
+            hangingReturns++
+            hangingClosed.resolve()
+            return Promise.resolve({ value: undefined, done: true as const })
+          },
+        }
+      },
+    }
+
+    // 2. Yield 50 items and finish with done: true, then hang on something else and abort: return() must fire 0 times.
+    const finishedHangStarted = latch()
+    let finishedReturns = 0
+
+    const manyThenDone = {
+      [Symbol.asyncIterator]() {
+        let i = 0
+        return {
+          next() {
+            if (i < 50) return Promise.resolve({ value: i++, done: false as const })
+            return Promise.resolve({ value: undefined, done: true as const })
+          },
+          return() {
+            finishedReturns++
+            return Promise.resolve({ value: undefined, done: true as const })
+          },
+        }
+      },
+    }
+
+    // 3. Multiple concurrent pending next() calls aborted together: return() must fire once.
+    let concurrentPending = 0
+    const bothPending = latch()
+    const concurrentClosed = latch()
+    let concurrentReturns = 0
+
+    const concurrentHang = {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            concurrentPending++
+            if (concurrentPending === 2) bothPending.resolve()
+            return new Promise<IteratorResult<number>>(() => {})
+          },
+          return() {
+            concurrentReturns++
+            concurrentClosed.resolve()
+            return Promise.resolve({ value: undefined, done: true as const })
+          },
+        }
+      },
+    }
+
+    const runtime = PromiseRuntime.make({
+      globals: () => ({
+        manyThenHang,
+        manyThenDone,
+        concurrentHang,
+        count: PromiseHost.fn(() => {
+          seenBeforeAbort++
+        }),
+        park: PromiseHost.fn(
+          () => {
+            finishedHangStarted.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async" },
+        ),
+      }),
+    })
+
+    const c1 = new AbortController()
+    const r1 = runtime.execute(`for await (const x of manyThenHang) { count(x) }`, { signal: c1.signal })
+    await hangingReady.promise
+    c1.abort("stop-midway")
+    await expect(r1).rejects.toMatchObject({ name: "AbortError", cause: "stop-midway" })
+    await hangingClosed.promise
+    expect(seenBeforeAbort).toBe(50)
+    expect(hangingReturns).toBe(1)
+
+    const c2 = new AbortController()
+    const r2 = runtime.execute(
+      `
+        const items = []
+        for await (const x of manyThenDone) items.push(x)
+        await park()
+      `,
+      { signal: c2.signal },
+    )
+    await finishedHangStarted.promise
+    c2.abort("stop-after-done")
+    await expect(r2).rejects.toMatchObject({ name: "AbortError", cause: "stop-after-done" })
+    expect(finishedReturns).toBe(0)
+
+    const c3 = new AbortController()
+    const r3 = runtime.execute(
+      `
+        const it = concurrentHang[Symbol.asyncIterator]()
+        await Promise.all([it.next(), it.next()])
+      `,
+      { signal: c3.signal },
+    )
+    await bothPending.promise
+    c3.abort("stop-concurrent")
+    await expect(r3).rejects.toMatchObject({ name: "AbortError", cause: "stop-concurrent" })
+    await concurrentClosed.promise
+    expect(concurrentReturns).toBe(1)
+  })
+
+  test("async iterable and iterator methods reject host-returned functions by default", async () => {
+    const read = () => "secret"
+    const rawIterable = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            return { value: undefined, done: true as const }
+          },
+        }
+      },
+    }
+    const hostIterable = PromiseHost.asyncIterable(() => ({
+      next: async () => ({ value: undefined, done: true as const }),
+    }))
+    const runtime = PromiseRuntime.make({
+      globals: () => ({
+        open: PromiseHost.fn(() => ({ read })),
+        rawIterable,
+        hostIterable,
+      }),
+    })
+
+    for (const code of [
+      `hostIterable[Symbol.asyncIterator](open().read)`,
+      `await hostIterable[Symbol.asyncIterator]().next(open().read)`,
+      `rawIterable[Symbol.asyncIterator](open().read)`,
+      `await rawIterable[Symbol.asyncIterator]().next(open().read)`,
+    ]) {
+      expect(await runtime.execute(code)).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("contains a function, which cannot be passed to the host") },
+      })
+    }
+  })
+
   test("concurrent for await loops interleave cleanly", async () => {
     const a1 = latch<string>()
     const b1 = latch<string>()
