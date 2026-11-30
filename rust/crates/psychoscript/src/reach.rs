@@ -32,6 +32,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         t.frame(f);
     }
     t.vals(vm.globals.iter());
+    t.vals(vm.pinned.iter());
     for (k, v) in &vm.global_map {
         t.atom(*k);
         t.val(v);

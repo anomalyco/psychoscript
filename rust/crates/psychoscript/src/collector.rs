@@ -217,6 +217,40 @@ impl Heap {
         self.len
     }
 
+    #[inline(always)]
+    pub(crate) fn base_len(&self) -> usize {
+        self.base.get().len()
+    }
+
+    /// Drops trailing free object slots down to `new_len` and releases any completely empty trailing chunks.
+    pub(crate) fn truncate_trailing(&mut self, new_len: usize) {
+        let base_len = self.base.get().len();
+        let target = new_len.max(base_len);
+        if target >= self.len {
+            return;
+        }
+        let target_own = target - base_len;
+        let full_chunks = target_own >> HEAP_CHUNK_BITS;
+        let rem = target_own & HEAP_CHUNK_MASK;
+        if rem == 0 {
+            if full_chunks == 0 {
+                self.chunks.truncate(1);
+                if let Some(first) = self.chunks.first_mut() {
+                    first.clear();
+                }
+            } else {
+                self.chunks.truncate(full_chunks);
+            }
+        } else {
+            self.chunks.truncate(full_chunks + 1);
+            if let Some(last) = self.chunks.last_mut() {
+                last.truncate(rem);
+            }
+        }
+        self.chunks.shrink_to_fit();
+        self.len = target;
+    }
+
     /// The objects in id order.
     pub fn iter(&self) -> impl Iterator<Item = &Obj> {
         self.base.get().iter().chain(self.chunks.iter().flatten())
@@ -939,6 +973,41 @@ impl Vm {
             self.gc.owns_suspend = false;
             self.suspend_wanted = false;
         }
+    }
+
+    /// Runs a full GC cycle (plus a second if a retired short-string arena awaits drop) and releases empty trailing
+    /// heap chunks back to the allocator.
+    pub(crate) fn gc_collect_full(&mut self) {
+        for _ in 0..2 {
+            loop {
+                self.gc.debt = MAX_WORK;
+                self.gc_step();
+                if self.gc.phase == Phase::Idle {
+                    break;
+                }
+            }
+            if !self.atoms.gc.retired.iter().any(|&r| r) {
+                break;
+            }
+        }
+        self.gc.requested = false;
+        if self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
+        let floor = self.snapshot_base.heap.max(self.heap.base_len());
+        let mut top = self.heap.len();
+        while top > floor && self.heap.marks.color.get(top - 1) == Some(&FREE) {
+            top -= 1;
+        }
+        if top < self.heap.len() {
+            self.heap.truncate_trailing(top);
+            self.heap.marks.color.truncate(top);
+            self.heap.marks.color.shrink_to_fit();
+            self.gc.free.retain(|&id| (id as usize) < top);
+            self.gc.free.shrink_to_fit();
+        }
+        self.gc_poll();
     }
 
     /// Whether a step is due, for the host stop.

@@ -730,11 +730,19 @@ impl std::ops::Deref for DurableCall {
 
 type SyncFn = dyn Fn(Vec<HostValue>, &Call) -> Returned + Send + Sync;
 type AsyncFn = dyn Fn(Vec<HostValue>, Call) -> BoxFuture<'static, HostResult> + Send + Sync;
+type DirectFn = dyn Fn(
+        &mut crate::session::HostCtx<'_>,
+        crate::session::DirectArgs<'_>,
+    ) -> Result<crate::session::Val, crate::session::Val>
+    + Send
+    + Sync;
 
 #[derive(Clone)]
 pub(crate) enum Body {
     Sync(Arc<SyncFn>),
     Async(Arc<AsyncFn>),
+    /// A zero-copy synchronous host function operating directly on VM values via [`HostCtx`](crate::HostCtx).
+    Direct(Arc<DirectFn>),
     /// A function a resumed run lost: calling it throws this message at the call.
     Lost(Arc<str>),
     /// A live response's state, read with no call of the host (the reference's `hostGetter`).
@@ -785,6 +793,21 @@ impl HostFunction {
         f: impl Fn(Vec<HostValue>, &Call) -> R + Send + Sync + 'static,
     ) -> Self {
         Self::with_body(Body::Sync(Arc::new(move |args, call| f(args, call).into())))
+    }
+
+    /// A zero-copy synchronous host function that reads and constructs VM values directly through
+    /// [`HostCtx`](crate::HostCtx) without deep-copying through [`HostValue`].
+    pub fn direct<F>(f: F) -> Self
+    where
+        F: Fn(
+                &mut crate::session::HostCtx<'_>,
+                crate::session::DirectArgs<'_>,
+            ) -> Result<crate::session::Val, crate::session::Val>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::with_body(Body::Direct(Arc::new(f)))
     }
 
     /// An asynchronous function: the program gets a promise at once.

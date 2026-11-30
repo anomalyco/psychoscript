@@ -136,6 +136,25 @@ impl Props {
         props
     }
 
+    /// Wraps a pre-built list of unique properties directly without re-allocating.
+    #[inline]
+    pub fn from_unique_items(items: Vec<Prop>) -> Self {
+        let index = if items.len() > INDEX_THRESHOLD {
+            let map = items
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.key, i as u32))
+                .collect();
+            Some(Box::new(map))
+        } else {
+            None
+        };
+        Props {
+            items: Items::Own(items),
+            index,
+        }
+    }
+
     /// Room for exactly `n` properties, for an object whose count is known as it is made.
     #[inline]
     pub fn reserve_exact(&mut self, n: usize) {

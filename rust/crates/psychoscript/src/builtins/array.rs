@@ -1408,6 +1408,47 @@ fn a_for_each(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn a_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     fuel::method(vm);
     let id = arr_id(vm, &this, callee)?;
+    let f = arg(args, 0);
+    if vm.heap[id as usize].flags & SPARSE == 0
+        && let Some((cb_id, nparams, needs_extra)) = vm.can_call_sync_closure(f)
+    {
+        let this_arg = arg(args, 1);
+        let n = len(vm, id);
+        let out_val = vm.new_array(Vec::with_capacity(n.min(64)));
+        let Value::Obj(out_id) = out_val else {
+            unreachable!()
+        };
+        let mut cached = vm.native_proto.clone();
+        vm.push(out_val);
+        let res = (|| -> Res {
+            let one_arg = nparams <= 1 && !needs_extra;
+            for k in 0..n {
+                let Some(v) = present(vm, id, k) else {
+                    continue;
+                };
+                let r = if one_arg {
+                    vm.call_closure_cached(&f, cb_id, this_arg, &[v], &mut cached)
+                } else {
+                    vm.call_closure_cached(
+                        &f,
+                        cb_id,
+                        this_arg,
+                        &[v, Value::Num(k as f64), Value::Obj(id)],
+                        &mut cached,
+                    )
+                }
+                .map_err(Slot::get)?;
+                if vm.truthy(&r.get())
+                    && let Kind::Array(items) = &mut vm.heap[out_id as usize].kind
+                {
+                    items.push(v);
+                }
+            }
+            Ok(out_val)
+        })();
+        vm.pop();
+        return res;
+    }
     let out = vm.new_array(Vec::new());
     each_start(vm, id, callee, args, FILTER, "Array.filter", out)
 }
@@ -1415,11 +1456,52 @@ fn a_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn a_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     fuel::method(vm);
     let id = arr_id(vm, &this, callee)?;
-    if len(vm, id) > MAX_ARRAY_LEN {
+    let n = len(vm, id);
+    if n > MAX_ARRAY_LEN {
         return Err(vm.range_error("Invalid array length."));
     }
+    let f = arg(args, 0);
+    if vm.heap[id as usize].flags & SPARSE == 0
+        && let Some((cb_id, nparams, needs_extra)) = vm.can_call_sync_closure(f)
+    {
+        let this_arg = arg(args, 1);
+        let out_val = vm.new_array(vec![Value::Uninit; n]);
+        let Value::Obj(out_id) = out_val else {
+            unreachable!()
+        };
+        let mut cached = vm.native_proto.clone();
+        vm.push(out_val);
+        let res = (|| -> Res {
+            let one_arg = nparams <= 1 && !needs_extra;
+            for k in 0..n {
+                let Some(v) = present(vm, id, k) else {
+                    continue;
+                };
+                let r = if one_arg {
+                    vm.call_closure_cached(&f, cb_id, this_arg, &[v], &mut cached)
+                } else {
+                    vm.call_closure_cached(
+                        &f,
+                        cb_id,
+                        this_arg,
+                        &[v, Value::Num(k as f64), Value::Obj(id)],
+                        &mut cached,
+                    )
+                }
+                .map_err(Slot::get)?;
+                if let Kind::Array(items) = &mut vm.heap[out_id as usize].kind
+                    && k < items.len()
+                {
+                    items[k] = r.get();
+                }
+            }
+            Ok(out_val)
+        })();
+        vm.pop();
+        return res;
+    }
     // Skipped indexes stay holes.
-    let out = vm.new_array(vec![Value::Uninit; len(vm, id)]);
+    let out = vm.new_array(vec![Value::Uninit; n]);
     each_start(vm, id, callee, args, MAP, "Array.map", out)
 }
 
@@ -1753,6 +1835,99 @@ pub(super) fn sort_with(
     let (work, undefs): (Vec<Value>, Vec<Value>) =
         list.into_iter().partition(|v| !matches!(v, Value::Undef));
     let n = work.len();
+    if (target == SORT_IN_PLACE || target == SORT_COPY)
+        && let Some((cb_id, _, _)) = vm.can_call_sync_closure(f)
+    {
+        let base = vm.stack.len();
+        vm.stack.extend(work.into_iter().map(Slot::pack));
+        vm.stack.resize(base + 2 * n, Slot::UNDEF);
+        let mut cached = vm.native_proto.clone();
+        let res = (|| -> Res {
+            if n >= 2 {
+                struct SortCtx<'a> {
+                    f: Value,
+                    cb_id: Id,
+                    cached: &'a mut std::sync::Arc<crate::bytecode::FuncProto>,
+                    work: usize,
+                    aux: usize,
+                }
+                fn merge_sort(
+                    vm: &mut Vm,
+                    ctx: &mut SortCtx<'_>,
+                    low: usize,
+                    high: usize,
+                ) -> Result<(), Value> {
+                    if high - low <= 1 {
+                        return Ok(());
+                    }
+                    let mid = low + (high - low) / 2;
+                    merge_sort(vm, ctx, low, mid)?;
+                    merge_sort(vm, ctx, mid, high)?;
+                    let (work, aux) = (ctx.work, ctx.aux);
+                    let (mut l, mut r, mut at) = (low, mid, low);
+                    while l < mid && r < high {
+                        let a = vm.stack[work + l].get();
+                        let b = vm.stack[work + r].get();
+                        let ret = vm
+                            .call_closure_cached(
+                                &ctx.f,
+                                ctx.cb_id,
+                                Value::Undef,
+                                &[a, b],
+                                ctx.cached,
+                            )
+                            .map_err(Slot::get)?;
+                        let order = if ret.is_num() {
+                            ret.f()
+                        } else {
+                            let v = ret.get();
+                            vm.number_of(&v)?
+                        };
+                        if order <= 0.0 || order.is_nan() {
+                            vm.stack[aux + at] = vm.stack[work + l];
+                            l += 1;
+                        } else {
+                            vm.stack[aux + at] = vm.stack[work + r];
+                            r += 1;
+                        }
+                        at += 1;
+                    }
+                    if l < mid {
+                        vm.stack.copy_within(work + l..work + mid, aux + at);
+                        at += mid - l;
+                    }
+                    if r < high {
+                        vm.stack.copy_within(work + r..work + high, aux + at);
+                    }
+                    vm.stack.copy_within(aux + low..aux + high, work + low);
+                    Ok(())
+                }
+                let mut ctx = SortCtx {
+                    f,
+                    cb_id,
+                    cached: &mut cached,
+                    work: base,
+                    aux: base + n,
+                };
+                merge_sort(vm, &mut ctx, 0, n)?;
+            }
+            let mut sorted: Vec<Value> = vm.stack[base..base + n].iter().map(|s| s.get()).collect();
+            sorted.resize(n + undefs.len(), Value::Undef);
+            if target == SORT_COPY {
+                Ok(vm.new_array(sorted))
+            } else {
+                sorted.resize(sorted.len() + holes, Value::Uninit);
+                if let Value::Obj(id) = this
+                    && let Kind::Array(items) = &mut vm.heap[id as usize].kind
+                {
+                    *items = sorted;
+                }
+                Ok(this)
+            }
+        })();
+        vm.stack.truncate(base);
+        return res;
+    }
     let mut merges = Vec::with_capacity(3 * n);
     plan(0, n, &mut merges);
     fuel::handoff(vm);

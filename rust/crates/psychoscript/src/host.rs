@@ -454,9 +454,10 @@ impl RunHost {
     }
 
     /// A synchronous host call starts: a suspend is refused until it returns (`SuspendWatch::enter_sync`).
-    pub(crate) fn enter_sync(&self, call: u64, label: String) {
+    #[inline]
+    pub(crate) fn enter_sync(&self, call: u64, label: &str) {
         if self.shared.watched() {
-            self.shared.enter_sync(self.key(call), label);
+            self.shared.enter_sync(self.key(call), label.to_owned());
         }
     }
 
@@ -584,7 +585,7 @@ fn define_host_global(vm: &mut Vm, name: &str) -> bool {
                 installed: true,
                 within: None,
             };
-            from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef)
+            from_host(vm, value, &LabelPath::Root(name), &place, 0).unwrap_or(Value::Undef)
         }
     };
     global(vm, name, v);
@@ -719,7 +720,8 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
             f.message.clone(),
             f.suggestions.clone(),
         ),
-        thrown => from_host(vm, thrown, label, &Place::default(), 0).unwrap_or_else(|e| e),
+        thrown => from_host(vm, thrown, &LabelPath::Root(label), &Place::default(), 0)
+            .unwrap_or_else(|e| e),
     }
 }
 
@@ -923,7 +925,7 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
         unreachable!("a synchronous function has a synchronous body")
     };
     let call_id = vm.host.next_call();
-    vm.host.enter_sync(call_id, target.label.clone());
+    vm.host.enter_sync(call_id, &target.label);
     let call = vm
         .host
         .call(call_id, vm.call_offset().map(|o| (o, vm.code.clone())));
@@ -1339,6 +1341,11 @@ struct Place {
 }
 
 impl Place {
+    #[inline]
+    fn is_plain(&self) -> bool {
+        self.global.is_none() && self.within.is_none()
+    }
+
     fn child(&self, key: Option<&HostString>) -> Place {
         Place {
             global: match (&self.global, key) {
@@ -1352,6 +1359,44 @@ impl Place {
             installed: self.installed,
             within: self.within.clone(),
         }
+    }
+}
+
+/// A borrowed chain of path segments for `from_host`, formatted only on the cold error/function-wrapping paths.
+enum LabelPath<'a> {
+    Root(&'a str),
+    Index(&'a LabelPath<'a>, usize),
+    Field(&'a LabelPath<'a>, &'a HostString),
+    StaticField(&'a LabelPath<'a>, &'a str),
+}
+
+impl LabelPath<'_> {
+    #[cold]
+    #[inline(never)]
+    fn format(&self) -> String {
+        fn write(p: &LabelPath<'_>, out: &mut String) {
+            match p {
+                LabelPath::Root(s) => out.push_str(s),
+                LabelPath::Index(parent, i) => {
+                    write(parent, out);
+                    use std::fmt::Write;
+                    let _ = write!(out, "[{i}]");
+                }
+                LabelPath::Field(parent, k) => {
+                    write(parent, out);
+                    out.push('.');
+                    out.push_str(&k.to_string_lossy());
+                }
+                LabelPath::StaticField(parent, k) => {
+                    write(parent, out);
+                    out.push('.');
+                    out.push_str(k);
+                }
+            }
+        }
+        let mut out = String::new();
+        write(self, &mut out);
+        out
     }
 }
 
@@ -1633,17 +1678,21 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
     {
         return Err(e);
     }
-    let items = match &vm.heap[id as usize].kind {
-        Kind::Array(items) => items.clone(),
-        _ => Vec::new(),
+    let len = match &vm.heap[id as usize].kind {
+        Kind::Array(items) => items.len(),
+        _ => 0,
     };
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let item = match &vm.heap[id as usize].kind {
+            Kind::Array(items) if i < items.len() => items[i],
+            _ => Value::Uninit,
+        };
         if matches!(item, Value::Uninit) {
             out.push(None);
             continue;
         }
-        match to_host(vm, item, depth + 1, cx) {
+        match to_host(vm, &item, depth + 1, cx) {
             Ok(item) => out.push(Some(item.unwrap_or(HostValue::Null))),
             Err(e) => return Err(e),
         }
@@ -1651,7 +1700,75 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
     Ok(HostValue::Array(out))
 }
 
+#[inline]
+fn is_plain_object(vm: &Vm, id: Id) -> bool {
+    let o = &vm.heap[id as usize];
+    matches!(o.kind, Kind::Ordinary) && !o.props.items.iter().any(|p| p.flags & ACCESSOR != 0)
+}
+
+#[inline]
+fn intern_host_key(vm: &mut Vm, k: &HostString) -> Atom {
+    match k.as_str() {
+        Some(s) if !crate::strings::has_mark(s) => vm.atoms.intern(s),
+        _ => vm.atoms.intern(&k.to_run_text()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn array_too_long(vm: &mut Vm, label: &LabelPath<'_>, len: usize) -> Value {
+    let msg = format!(
+        "{} produced an array of {} items; at most 10000000 can cross.",
+        label.format(),
+        len
+    );
+    vm.range_error(&msg)
+}
+
+#[inline]
+fn plain_prop_at(vm: &Vm, id: Id, i: usize) -> Option<Option<(HostString, Value)>> {
+    let items = &vm.heap[id as usize].props.items;
+    let p = items.get(i)?;
+    if p.flags & ENUMERABLE == 0 {
+        return Some(None);
+    }
+    let text = vm.atoms.text(p.key);
+    if text == "__proto__" {
+        return Some(None);
+    }
+    Some(Some((HostString::from_run_text(text), p.value())))
+}
+
 fn fields_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
+    if !is_plain_object(vm, id) {
+        return fields_to_host_slow(vm, id, depth, cx);
+    }
+    let props_len = vm.heap[id as usize].props.items.len();
+    let mut out = Vec::with_capacity(props_len);
+    for i in 0..props_len {
+        let Some(entry) = plain_prop_at(vm, id, i) else {
+            break;
+        };
+        let Some((key, val)) = entry else {
+            continue;
+        };
+        match to_host(vm, &val, depth + 1, cx) {
+            Ok(Some(item)) => out.push((key, item)),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(HostValue::Object(out))
+}
+
+#[cold]
+#[inline(never)]
+fn fields_to_host_slow(
+    vm: &mut Vm,
+    id: Id,
+    depth: usize,
+    cx: &mut ToHost,
+) -> Result<HostValue, Value> {
     let mut out = Vec::new();
     for (k, val) in vm.own_entries(id) {
         let key = HostString::from_run_text(vm.atoms.text(k));
@@ -1777,7 +1894,7 @@ fn leaf_to_host(vm: &mut Vm, id: Id, _: usize, _: &mut ToHost) -> Result<HostVal
 fn from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &LabelPath<'_>,
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
@@ -1797,8 +1914,8 @@ fn from_host(
 /// `label exceeds the maximum value depth of N.`
 #[cold]
 #[inline(never)]
-fn cannot_hold(vm: &mut Vm, label: &str, what: &str) -> Value {
-    let msg = format!("{label} {what} {}.", vm.value_depth());
+fn cannot_hold(vm: &mut Vm, label: &LabelPath<'_>, what: &str) -> Value {
+    let msg = format!("{} {what} {}.", label.format(), vm.value_depth());
     vm.type_error(&msg)
 }
 
@@ -1807,16 +1924,15 @@ fn cannot_hold(vm: &mut Vm, label: &str, what: &str) -> Value {
 fn array_from_host(
     vm: &mut Vm,
     items: &[Option<HostValue>],
-    label: &str,
+    label: &LabelPath<'_>,
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
     if items.len() > 10_000_000 {
-        let msg = format!(
-            "{label} produced an array of {} items; at most 10000000 can cross.",
-            items.len()
-        );
-        return Err(vm.range_error(&msg));
+        return Err(array_too_long(vm, label, items.len()));
+    }
+    if !place.is_plain() {
+        return array_from_host_placed(vm, items, label, place, depth);
     }
     let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
@@ -1824,13 +1940,33 @@ fn array_from_host(
             out.push(Value::Uninit);
             continue;
         };
-        match from_host(
-            vm,
-            item,
-            &format!("{label}[{i}]"),
-            &place.child(None),
-            depth + 1,
-        ) {
+        match from_host(vm, item, &LabelPath::Index(label, i), place, depth + 1) {
+            Ok(v) => out.push(v),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(vm.new_array(out))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::question_mark)]
+fn array_from_host_placed(
+    vm: &mut Vm,
+    items: &[Option<HostValue>],
+    label: &LabelPath<'_>,
+    place: &Place,
+    depth: usize,
+) -> Result<Value, Value> {
+    let next_place = place.child(None);
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(item) = item else {
+            out.push(Value::Uninit);
+            continue;
+        };
+        let child_label = LabelPath::Index(label, i);
+        match from_host(vm, item, &child_label, &next_place, depth + 1) {
             Ok(v) => out.push(v),
             Err(e) => return Err(e),
         }
@@ -1843,16 +1979,52 @@ fn array_from_host(
 fn object_from_host(
     vm: &mut Vm,
     fields: &[(HostString, HostValue)],
-    label: &str,
+    label: &LabelPath<'_>,
+    place: &Place,
+    depth: usize,
+) -> Result<Value, Value> {
+    if !place.is_plain() {
+        return object_from_host_placed(vm, fields, label, place, depth);
+    }
+    let id = vm.new_object();
+    if !fields.is_empty() {
+        vm.heap[id as usize].props.reserve_exact(fields.len());
+    }
+    for (k, item) in fields {
+        match from_host(vm, item, &LabelPath::Field(label, k), place, depth + 1) {
+            Ok(val) => {
+                let key = intern_host_key(vm, k);
+                vm.define(id, key, val);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Value::Obj(id))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::question_mark)]
+fn object_from_host_placed(
+    vm: &mut Vm,
+    fields: &[(HostString, HostValue)],
+    label: &LabelPath<'_>,
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
     let id = vm.new_object();
+    if !fields.is_empty() {
+        vm.heap[id as usize].props.reserve_exact(fields.len());
+    }
     for (k, item) in fields {
-        let path = format!("{label}.{}", k.to_string_lossy());
-        match from_host(vm, item, &path, &place.child(Some(k)), depth + 1) {
+        let child_label = LabelPath::Field(label, k);
+        let next_place = place.child(Some(k));
+        match from_host(vm, item, &child_label, &next_place, depth + 1) {
             Ok(val) => {
-                let key = vm.atoms.intern(&k.to_run_text());
+                let key = match k.as_str() {
+                    Some(s) if !crate::strings::has_mark(s) => vm.atoms.intern(s),
+                    _ => vm.atoms.intern(&k.to_run_text()),
+                };
                 vm.define(id, key, val);
             }
             Err(e) => return Err(e),
@@ -1865,17 +2037,24 @@ fn object_from_host(
 fn collection_from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &LabelPath<'_>,
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
+    let child_place;
+    let next_place = if place.is_plain() {
+        place
+    } else {
+        child_place = place.child(None);
+        &child_place
+    };
     Ok(match v {
         HostValue::Map(entries) => {
             let proto = vm.realm.map_proto;
             let id = vm.alloc(Obj::new(Some(proto), Kind::Map(Box::default())));
             for (k, item) in entries {
-                let k = from_host(vm, k, label, &place.child(None), depth + 1)?;
-                let item = from_host(vm, item, label, &place.child(None), depth + 1)?;
+                let k = from_host(vm, k, label, next_place, depth + 1)?;
+                let item = from_host(vm, item, label, next_place, depth + 1)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
                 if let Kind::Map(m) = &mut vm.heap[id as usize].kind {
@@ -1888,7 +2067,7 @@ fn collection_from_host(
             let proto = vm.realm.set_proto;
             let id = vm.alloc(Obj::new(Some(proto), Kind::Set(Box::default())));
             for item in items {
-                let k = from_host(vm, item, label, &place.child(None), depth + 1)?;
+                let k = from_host(vm, item, label, next_place, depth + 1)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
                 if let Kind::Set(m) = &mut vm.heap[id as usize].kind {
@@ -1925,25 +2104,44 @@ fn error_proto(vm: &mut Vm, name: &str) -> Id {
     }
 }
 
-fn error_from_host(vm: &mut Vm, e: &HostError, label: &str, depth: usize) -> Result<Value, Value> {
-    let next = |key: &str| format!("{label}.{key}");
+fn error_from_host(
+    vm: &mut Vm,
+    e: &HostError,
+    label: &LabelPath<'_>,
+    depth: usize,
+) -> Result<Value, Value> {
     let proto = error_proto(vm, e.name.as_str().unwrap_or_default());
     let err = vm.make_error(proto, &e.message.to_run_text());
     if let Value::Obj(id) = err {
         if let Some(cause) = &e.cause
-            && let Ok(c) = from_host(vm, cause, &next("cause"), &Place::default(), depth + 1)
+            && let Ok(c) = from_host(
+                vm,
+                cause,
+                &LabelPath::StaticField(label, "cause"),
+                &Place::default(),
+                depth + 1,
+            )
         {
             let key = vm.names.cause;
             vm.define_hidden(id, key, c);
         }
-        error_fields(vm, id, e, label, depth);
+        error_fields_path(vm, id, e, label, depth);
     }
     Ok(err)
 }
 
 /// Gives the error `id` the host error's own data, as fields.
 fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, depth: usize) {
-    let next = |key: &str| format!("{label}.{key}");
+    error_fields_path(vm, id, e, &LabelPath::Root(label), depth);
+}
+
+fn error_fields_path(
+    vm: &mut Vm,
+    id: crate::value::Id,
+    e: &HostError,
+    label: &LabelPath<'_>,
+    depth: usize,
+) {
     for (k, item) in &e.fields {
         if matches!(
             k.as_str(),
@@ -1957,9 +2155,17 @@ fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, d
         ) {
             continue;
         }
-        let shown = k.to_string_lossy();
-        if let Ok(val) = from_host(vm, item, &next(&shown), &Place::default(), depth + 1) {
-            let key = vm.atoms.intern(&k.to_run_text());
+        if let Ok(val) = from_host(
+            vm,
+            item,
+            &LabelPath::Field(label, k),
+            &Place::default(),
+            depth + 1,
+        ) {
+            let key = match k.as_str() {
+                Some(s) if !crate::strings::has_mark(s) => vm.atoms.intern(s),
+                _ => vm.atoms.intern(&k.to_run_text()),
+            };
             vm.define(id, key, val);
         }
     }
@@ -1970,7 +2176,7 @@ fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, d
 fn leaf_from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &LabelPath<'_>,
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
@@ -1979,37 +2185,51 @@ fn leaf_from_host(
         HostValue::Null => Value::Null,
         HostValue::Bool(b) => Value::Bool(*b),
         HostValue::Number(n) => Value::Num(*n),
-        HostValue::String(s) => vm.string_val(s.to_run_text()),
+        HostValue::String(s) => match s.as_str() {
+            Some(s) if !crate::strings::has_mark(s) => vm.string_of_str(s),
+            _ => vm.string_val(s.to_run_text()),
+        },
         HostValue::Function(f) => {
+            let label = label.format();
             // A global host function with `snapshot` hooks saves what it returns; a function inside such a value
             // saves with the same hooks.
             let owner = match (&place.global, &f.snapshot) {
-                (Some(_), Some(_)) => Some(label.to_owned()),
+                (Some(_), Some(_)) => Some(label.clone()),
                 _ => place.within.clone(),
             };
-            wrap(vm, Callee::Fn(f.clone()), label, place, owner)
+            wrap(vm, Callee::Fn(f.clone()), &label, place, owner)
         }
-        HostValue::Durable(f) => wrap(vm, Callee::Durable(f.clone()), label, place, None),
+        HostValue::Durable(f) => {
+            let label = label.format();
+            wrap(vm, Callee::Durable(f.clone()), &label, place, None)
+        }
         HostValue::FunctionMarker => {
-            let msg = format!("{label} produced a function marker, which the program cannot hold.");
+            let msg = format!(
+                "{} produced a function marker, which the program cannot hold.",
+                label.format()
+            );
             return Err(vm.type_error(&msg));
         }
-        HostValue::Namespace(ns) => match &place.global {
-            Some(global) => {
-                let name = vm.atoms.intern(label);
-                vm.host
-                    .host_namespaces
-                    .insert(name, (ns.clone(), global.clone()));
-                vm.ns_ref(NsPath {
-                    parent: NsPath::ROOT,
-                    name,
-                })
+        HostValue::Namespace(ns) => {
+            let label = label.format();
+            match &place.global {
+                Some(global) => {
+                    let name = vm.atoms.intern(&label);
+                    vm.host
+                        .host_namespaces
+                        .insert(name, (ns.clone(), global.clone()));
+                    vm.ns_ref(NsPath {
+                        parent: NsPath::ROOT,
+                        name,
+                    })
+                }
+                None => {
+                    let msg =
+                        format!("{label} produced a namespace, which the program cannot hold.");
+                    return Err(vm.type_error(&msg));
+                }
             }
-            None => {
-                let msg = format!("{label} produced a namespace, which the program cannot hold.");
-                return Err(vm.type_error(&msg));
-            }
-        },
+        }
         HostValue::Failure(f) => failure_value(
             vm,
             DiagnosticKind::named(&f.kind),
@@ -2025,7 +2245,7 @@ fn leaf_from_host(
         HostValue::Url(href) => match url::Url::parse(href) {
             Ok(u) => crate::builtins::web::new_url(vm, u),
             Err(_) => {
-                let msg = format!("{label} produced an invalid URL '{href}'.");
+                let msg = format!("{} produced an invalid URL '{href}'.", label.format());
                 return Err(vm.type_error(&msg));
             }
         },
@@ -2043,8 +2263,14 @@ fn leaf_from_host(
         }
         HostValue::Bytes(data) => crate::builtins::bytes::new_bytes(vm, data.clone(), false),
         HostValue::Buffer(data) => crate::builtins::bytes::new_bytes(vm, data.clone(), true),
-        HostValue::TypedArray(t) => crate::builtins::typed::from_host(vm, t, label)?,
-        HostValue::Response(response) => response_from_host(vm, response, label, place, depth)?,
+        HostValue::TypedArray(t) => {
+            let label = label.format();
+            crate::builtins::typed::from_host(vm, t, &label)?
+        }
+        HostValue::Response(response) => {
+            let label = label.format();
+            response_from_host(vm, response, &label, place, depth)?
+        }
         HostValue::Array(_)
         | HostValue::Object(_)
         | HostValue::Map(_)
@@ -2120,10 +2346,11 @@ fn response_from_host(
         ("headers", HostValue::Headers(response.headers.clone())),
     ];
     for (key, v) in fields {
+        let root = LabelPath::Root(label);
         let v = from_host(
             vm,
             &v,
-            &format!("{label}.{key}"),
+            &LabelPath::StaticField(&root, key),
             &place.child(None),
             depth + 1,
         )?;
@@ -2175,7 +2402,7 @@ fn get_reader(
         let Some((reader, closed)) = attached else {
             return Err(vm.type_error("ReadableStream is locked."));
         };
-        let made = from_host(vm, &reader, &label, &place, 0)?;
+        let made = from_host(vm, &reader, &LabelPath::Root(&label), &place, 0)?;
         if let Value::Obj(id) = made {
             let watch = wrap(
                 vm,
@@ -2254,7 +2481,7 @@ fn result_from_host(
         installed: false,
         within: owner.map(str::to_owned),
     };
-    let out = from_host(vm, &v, label, &place, 0);
+    let out = from_host(vm, &v, &LabelPath::Root(label), &place, 0);
     // The buffers its typed arrays matched are done with.
     vm.lends.clear();
     let end = vm.host.functions.len();
@@ -2318,11 +2545,21 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
     made
 }
 
-fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+pub(crate) fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
     let entry = &vm.host.functions[index as usize];
+    if let Callee::Fn(f) = &entry.f
+        && let Body::Direct(d) = &f.body
+    {
+        let d = d.clone();
+        let mut ctx = crate::session::HostCtx::new(vm);
+        return match d(&mut ctx, crate::session::DirectArgs::new(args)) {
+            Ok(v) => Ok(v.0),
+            Err(e) => Err(e.0),
+        };
+    }
     if let Callee::Fn(f) = &entry.f
         && let Body::Lost(message) = &f.body
     {
@@ -2345,10 +2582,11 @@ fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
             None => g(),
         });
     }
+    let is_sync = matches!(&entry.f, Callee::Fn(f) if !f.is_async());
     let f = entry.f.clone();
     let target = Target {
         label: entry.label.clone(),
-        path: entry.path.clone(),
+        path: if is_sync { None } else { entry.path.clone() },
         owner: entry.owner.clone(),
     };
     call_host(vm, &f, args, target, Value::Obj(callee))

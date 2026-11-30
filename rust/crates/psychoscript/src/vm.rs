@@ -357,6 +357,8 @@ pub struct Vm {
     pub(crate) slice: Option<Box<crate::cpu::Slice>>,
     /// What `console.count`, `group` and `time` remember, once one is called. Saved with the run.
     pub(crate) console: Option<Box<crate::builtins::object::ConsoleState>>,
+    /// Guest values pinned by an embedder (`Session` / `HostCtx::pin_fn`), traced as GC roots.
+    pub(crate) pinned: Vec<Value>,
 }
 
 impl Vm {
@@ -502,6 +504,7 @@ impl Vm {
             cpu: None,
             slice: None,
             console: None,
+            pinned: Vec::new(),
         }
     }
 
@@ -1314,10 +1317,149 @@ impl Vm {
         }
     }
 
+    /// Calls a guest function synchronously from a [`Session`](crate::Session) without copying `args` or cloning `func`.
+    #[inline]
+    pub(crate) fn call_direct(
+        &mut self,
+        f: &Value,
+        this: Value,
+        args: &[crate::session::Val],
+        cached: &mut Arc<FuncProto>,
+    ) -> Result<Slot, Slot> {
+        let probe = 0u8;
+        self.stack_base = &probe as *const u8 as usize;
+        if let Value::Obj(id) = *f
+            && matches!(self.heap[id as usize].kind, Kind::Closure(_))
+            && self.native_depth < MAX_NATIVE_DEPTH
+        {
+            let fpos = self.stack.len();
+            self.push(*f);
+            self.push(this);
+            self.stack.extend(args.iter().map(|v| Slot::pack(v.0)));
+            self.push_simple_or_full(id, fpos, args.len(), true)
+                .map_err(Slot::pack)?;
+            self.native_depth += 1;
+            let r = self.run_callback_with(cached);
+            self.native_depth -= 1;
+            return match r {
+                Ok(Exit::Return(v)) | Ok(Exit::Yield(v)) => Ok(v),
+                Ok(Exit::Suspend) => Ok(Slot::UNDEF),
+                Err(e) => Err(Slot::pack(e)),
+            };
+        }
+        let raw: Vec<Value> = args.iter().map(|v| v.0).collect();
+        self.call_slow(f, this, &raw)
+            .map(Slot::pack)
+            .map_err(Slot::pack)
+    }
+
+    /// Calls a known plain sync closure in a tight loop, reusing `cached` to avoid atomic `Arc` traffic.
+    #[inline]
+    pub(crate) fn call_closure_cached(
+        &mut self,
+        f: &Value,
+        id: Id,
+        this: Value,
+        args: &[Value],
+        cached: &mut Arc<FuncProto>,
+    ) -> Result<Slot, Slot> {
+        let fpos = self.stack.len();
+        self.push(*f);
+        self.push(this);
+        self.stack.extend(args.iter().map(|v| Slot::pack(*v)));
+        self.push_simple_or_full(id, fpos, args.len(), true)
+            .map_err(Slot::pack)?;
+        self.native_depth += 1;
+        let r = self.run_callback_with(cached);
+        self.native_depth -= 1;
+        match r {
+            Ok(Exit::Return(v)) | Ok(Exit::Yield(v)) => Ok(v),
+            Ok(Exit::Suspend) => Ok(Slot::UNDEF),
+            Err(e) => Err(Slot::pack(e)),
+        }
+    }
+
+    /// Fast inline closure frame push for plain sync non-class closures with a spare frame and budget left.
+    #[inline(always)]
+    fn push_simple_or_full(
+        &mut self,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+        is_base: bool,
+    ) -> Result<(), Value> {
+        if self.budget > 1
+            && self.frames.len() <= MAX_DEPTH
+            && let Kind::Closure(c) = &self.heap[id as usize].kind
+            && c.proto.class == 0
+            && !c.proto.is_async
+            && !c.proto.is_generator
+            && !c.proto.needs_extra
+            && argc <= c.proto.nparams as usize
+            && let Some(mut spare) = self.spare_frames.pop()
+        {
+            self.budget -= 1;
+            if c.proto.is_arrow {
+                self.stack[fpos + 1] = Slot::pack(c.this);
+            }
+            let base = fpos + 2;
+            let nlocals = c.proto.nlocals as usize;
+            if nlocals > argc {
+                self.stack.resize(base + nlocals, Slot::UNDEF);
+            }
+            if !Arc::ptr_eq(&spare.func, &c.proto) {
+                spare.func = c.proto.clone();
+            }
+            if !Arc::ptr_eq(&spare.upvals, &c.upvals) {
+                spare.upvals = c.upvals.clone();
+            }
+            spare.pc = 0;
+            spare.base = base;
+            spare.hbase = self.handlers.len() as u32;
+            spare.extra = Box::default();
+            spare.argc = argc as u32;
+            spare.kind = FrameKind::Normal;
+            spare.is_base = is_base;
+            spare.yield_pc = NO_YIELD;
+            self.push_frame(spare);
+            return Ok(());
+        }
+        self.push_closure_frame(id, fpos, argc, is_base)
+    }
+
+    /// Whether `f` is a plain synchronous JS closure that can be called inline in a tight native loop
+    /// (no external suspender watching, not in roundtrip snapshot test mode, not async/generator/class).
+    #[inline]
+    pub(crate) fn can_call_sync_closure(&self, f: Value) -> Option<(Id, u32, bool)> {
+        if self.host.shared.watched()
+            || self.roundtrip_every != 0
+            || self.native_depth >= 8
+            || self.host.translate.promises == crate::TranslatePromises::Await
+            || self.stack_spent()
+        {
+            return None;
+        }
+        let Value::Obj(id) = f else {
+            return None;
+        };
+        let Kind::Closure(c) = &self.heap[id as usize].kind else {
+            return None;
+        };
+        if c.proto.is_async || c.proto.is_generator || c.proto.class != 0 {
+            return None;
+        }
+        Some((id, c.proto.nparams, c.proto.needs_extra))
+    }
+
     /// `call` with each outcome packed in one word, so it comes back in registers: a two-word `Value` returned
     /// through memory stalls the caller's reload on store forwarding, measurably on short callbacks.
     #[inline(never)]
-    fn call_packed(&mut self, f: &Value, this: Value, args: &[Value]) -> Result<Slot, Slot> {
+    pub(crate) fn call_packed(
+        &mut self,
+        f: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Slot, Slot> {
         let probe = 0u8;
         if let Value::Obj(id) = *f
             && matches!(self.heap[id as usize].kind, Kind::Closure(_))
@@ -1618,25 +1760,28 @@ impl Vm {
         let Kind::Closure(c) = &self.heap[id as usize].kind else {
             return Ok(());
         };
-        let proto = c.proto.clone();
-        let upvals = c.upvals.clone();
-        if proto.is_arrow {
-            self.stack[fpos + 1] = Slot::pack(c.this);
+        let is_arrow = c.proto.is_arrow;
+        let arrow_this = c.this;
+        let np = c.proto.nparams as usize;
+        let needs_extra = c.proto.needs_extra;
+        let nlocals = c.proto.nlocals as usize;
+        let is_async_fn = c.proto.is_async && !c.proto.is_generator;
+        let is_program = c.proto.is_program;
+        if is_arrow {
+            self.stack[fpos + 1] = Slot::pack(arrow_this);
         }
         let base = fpos + 2;
-        let np = proto.nparams as usize;
         let mut extra: Box<[Value]> = Box::default();
         if argc > np {
-            if proto.needs_extra {
+            if needs_extra {
                 extra = self.stack.drain(base + np..).map(Slot::get).collect();
             } else {
                 self.stack.truncate(base + np);
             }
         }
-        self.stack
-            .resize(base + proto.nlocals as usize, Slot::UNDEF);
-        let kind = if proto.is_async && !proto.is_generator {
-            let promise = if proto.is_program {
+        self.stack.resize(base + nlocals, Slot::UNDEF);
+        let kind = if is_async_fn {
+            let promise = if is_program {
                 None
             } else {
                 Some(self.new_promise())
@@ -1647,15 +1792,21 @@ impl Vm {
         };
         let hbase = self.handlers.len() as u32;
         // Reuse a retired frame and write its fields in place: building a fresh one on the stack and copying it in
-        // stalls on store forwarding.
+        // stalls on store forwarding. Skip atomic Arc clones when the recycled frame already holds the same proto/upvals.
         match self.spare_frames.pop() {
-            Some(spare) => {
+            Some(mut spare) => {
+                if let Kind::Closure(c) = &self.heap[id as usize].kind {
+                    if !Arc::ptr_eq(&spare.func, &c.proto) {
+                        spare.func = c.proto.clone();
+                    }
+                    if !Arc::ptr_eq(&spare.upvals, &c.upvals) {
+                        spare.upvals = c.upvals.clone();
+                    }
+                }
                 self.push_frame(spare);
                 let f = self.frames.last_mut().expect("frame");
-                f.func = proto;
                 f.pc = 0;
                 f.base = base;
-                f.upvals = upvals;
                 f.hbase = hbase;
                 f.extra = extra;
                 f.argc = argc as u32;
@@ -1663,19 +1814,25 @@ impl Vm {
                 f.is_base = is_base;
                 f.yield_pc = NO_YIELD;
             }
-            None => self.push_frame(Box::new(Frame {
-                func: proto,
-                pc: 0,
-                base,
-                upvals,
-                hbase,
-                extra,
-                argc: argc as u32,
-                kind,
-                is_base,
-                yield_pc: NO_YIELD,
-                depth: 0,
-            })),
+            None => {
+                let (proto, upvals) = match &self.heap[id as usize].kind {
+                    Kind::Closure(c) => (c.proto.clone(), c.upvals.clone()),
+                    _ => return Ok(()),
+                };
+                self.push_frame(Box::new(Frame {
+                    func: proto,
+                    pc: 0,
+                    base,
+                    upvals,
+                    hbase,
+                    extra,
+                    argc: argc as u32,
+                    kind,
+                    is_base,
+                    yield_pc: NO_YIELD,
+                    depth: 0,
+                }));
+            }
         }
         Ok(())
     }
@@ -1699,8 +1856,35 @@ impl Vm {
                 self.push_closure_frame(id, fpos, argc, false)?;
                 Ok(true)
             }
-            Kind::Native { f, .. } => {
+            Kind::Native { f, data, .. } => {
                 let f = *f;
+                if std::ptr::fn_addr_eq(f, crate::host::host_native as NativeFn)
+                    && let Value::Num(index) = *data
+                    && let Some(entry) = self.host.functions.get(index as usize)
+                    && let crate::host::Callee::Fn(hf) = &entry.f
+                    && let crate::host_function::Body::Direct(d) = &hf.body
+                {
+                    let d = d.clone();
+                    if argc <= 8 {
+                        let mut stack_args = [Value::Undef; 8];
+                        for (dst, slot) in stack_args.iter_mut().zip(&self.stack[fpos + 2..]) {
+                            *dst = slot.get();
+                        }
+                        self.stack.truncate(fpos);
+                        let mut ctx = crate::session::HostCtx::new(self);
+                        let r = d(
+                            &mut ctx,
+                            crate::session::DirectArgs::new(&stack_args[..argc]),
+                        );
+                        match r {
+                            Ok(v) => {
+                                self.push(v.0);
+                                return Ok(false);
+                            }
+                            Err(e) => return Err(e.0),
+                        }
+                    }
+                }
                 if id == self.realm.generator_next
                     && let Some(g) = self.suspended_generator(self.stack[fpos + 1])
                 {
@@ -3119,6 +3303,17 @@ impl Vm {
         r
     }
 
+    #[inline(always)]
+    fn run_callback_with(&mut self, cached: &mut Arc<FuncProto>) -> Result<Exit, Value> {
+        if self.resumable_run {
+            return self.run();
+        }
+        self.run_depth += 1;
+        let r = self.run_frames_with(false, cached);
+        self.run_depth -= 1;
+        r
+    }
+
     /// Continues frames a suspend left on the job stack, as the entry point that started them would have.
     pub fn continue_frames(&mut self) -> Result<(), Value> {
         if self.frames.is_empty() {
@@ -3132,6 +3327,15 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
+        let mut cached = self.frames.last().expect("frame").func.clone();
+        self.run_frames_with(resumable, &mut cached)
+    }
+
+    fn run_frames_with(
+        &mut self,
+        resumable: bool,
+        func: &mut Arc<FuncProto>,
+    ) -> Result<Exit, Value> {
         'outer: loop {
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
@@ -3149,7 +3353,9 @@ impl Vm {
                     }
                 }
             }
-            let func = self.frames[fi].func.clone();
+            if !Arc::ptr_eq(func, &self.frames[fi].func) {
+                *func = self.frames[fi].func.clone();
+            }
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
@@ -3492,6 +3698,16 @@ impl Vm {
 
                     Op::GetProp(a) => {
                         let o = self.pop();
+                        if let Value::Obj(id) = o {
+                            let obj = &self.heap[id as usize];
+                            if matches!(obj.kind, Kind::Ordinary)
+                                && let Some(p) = obj.props.prop(a)
+                                && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                            {
+                                self.push(p.value());
+                                continue;
+                            }
+                        }
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(v) => self.push(v),
                             Read::Getter(g) => {
@@ -3583,15 +3799,30 @@ impl Vm {
                     Op::GetElem => {
                         let k = self.pop();
                         let o = self.pop();
-                        // A typed array's element, read in place without the general path's bookkeeping.
                         if let (Value::Obj(id), Value::Num(n)) = (o, k)
-                            && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
+                            && n >= 0.0
                             && n as usize as f64 == n
                         {
-                            let v = b.num(self, n as usize).map_or(Value::Undef, Value::Num);
-                            self.push(v);
-                            continue;
+                            let obj = &self.heap[id as usize];
+                            match &obj.kind {
+                                Kind::Array(items) if obj.flags & SPARSE == 0 => {
+                                    if let Some(&val) = items.get(n as usize)
+                                        && !matches!(val, Value::Uninit)
+                                    {
+                                        self.push(val);
+                                        continue;
+                                    }
+                                }
+                                Kind::Bytes(b)
+                                    if b.elem != crate::builtins::bytes::Elem::ArrayBuffer =>
+                                {
+                                    let v =
+                                        b.num(self, n as usize).map_or(Value::Undef, Value::Num);
+                                    self.push(v);
+                                    continue;
+                                }
+                                _ => {}
+                            }
                         }
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::GET_ELEM, o, k, Value::Undef, 0, 0);
@@ -3624,9 +3855,31 @@ impl Vm {
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::SET_ELEM, o, k, v, 0, 0);
                         }
-                        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+                        if matches!(v, Value::Obj(_))
+                            && matches!(o, Value::Obj(_))
+                            && let Err(e) = self.check_assignment(&o, &v)
+                        {
                             let a = tri!(self.key_of(&k));
-                            tri!(self.check_assignment_at(&o, a, &v));
+                            if let Value::Obj(id) = o
+                                && self.accessor_on_chain(id, a).is_some()
+                            {
+                                // Accessor takes the write; no cycle is formed.
+                            } else {
+                                throw!(e);
+                            }
+                        }
+                        if let (Value::Obj(id), Value::Num(n)) = (o, k)
+                            && n >= 0.0
+                            && n as usize as f64 == n
+                            && self.heap[id as usize].flags == 0
+                            && matches!(&self.heap[id as usize].kind, Kind::Array(items) if (n as usize) < items.len())
+                            && !self.accessors_on_chain(id)
+                        {
+                            if let Kind::Array(items) = &mut self.heap[id as usize].kind {
+                                items[n as usize] = v;
+                            }
+                            self.push(v);
+                            continue;
                         }
                         if let Some(s) = tri!(self.op_write_elem(&o, &k, v)) {
                             self.frames[fi].pc = pc;
@@ -3637,6 +3890,17 @@ impl Vm {
                     }
                     Op::GetMethod(a) => {
                         let o = self.pop();
+                        if let Value::Obj(id) = o {
+                            let obj = &self.heap[id as usize];
+                            if matches!(obj.kind, Kind::Ordinary)
+                                && let Some(p) = obj.props.prop(a)
+                                && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                            {
+                                self.push(p.value());
+                                self.push(o);
+                                continue;
+                            }
+                        }
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(f) => {
                                 self.push(f);

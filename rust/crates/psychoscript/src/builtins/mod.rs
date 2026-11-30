@@ -6,11 +6,82 @@ mod buffer;
 pub mod bytes;
 pub(crate) mod collections;
 pub mod date;
+#[cfg(feature = "locale")]
 mod date_locale;
+#[cfg(not(feature = "locale"))]
+#[allow(dead_code)]
+mod date_locale {
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Kind {
+        DateTime,
+        Date,
+        Time,
+    }
+    pub(crate) enum DateError {
+        Range(String),
+        Type(String),
+    }
+    #[derive(Default)]
+    pub(crate) struct Options {
+        pub calendar: Option<String>,
+        pub hour12: Option<bool>,
+        pub hour_cycle: Option<String>,
+        pub time_zone: Option<String>,
+        pub weekday: Option<String>,
+        pub era: Option<String>,
+        pub year: Option<String>,
+        pub month: Option<String>,
+        pub day: Option<String>,
+        pub day_period: Option<String>,
+        pub hour: Option<String>,
+        pub minute: Option<String>,
+        pub second: Option<String>,
+        pub fractional_second_digits: Option<f64>,
+        pub time_zone_name: Option<String>,
+        pub date_style: Option<String>,
+        pub time_style: Option<String>,
+    }
+    pub(crate) struct Request {
+        pub kind: Kind,
+        pub tags: Vec<String>,
+        pub options: Options,
+    }
+    pub(crate) fn format(t: f64, request: &Request) -> Result<String, DateError> {
+        if !t.is_finite() {
+            return Ok("Invalid Date".into());
+        }
+        let iso = super::date::iso_string(t);
+        Ok(match request.kind {
+            Kind::DateTime => iso,
+            Kind::Date => iso.split('T').next().unwrap_or(&iso).to_owned(),
+            Kind::Time => iso.split('T').nth(1).unwrap_or(&iso).to_owned(),
+        })
+    }
+}
 pub mod exotic;
 pub(crate) mod fuel;
 pub mod iterator;
+#[cfg(feature = "locale")]
 mod number_locale;
+#[cfg(not(feature = "locale"))]
+mod number_locale {
+    pub(crate) enum Input {
+        Number(f64),
+        BigInt(String),
+    }
+    pub(crate) fn to_locale_string(
+        vm: &mut crate::vm::Vm,
+        input: Input,
+        _args: &[crate::value::Value],
+        _method: &'static str,
+    ) -> crate::vm::Res {
+        let s = match input {
+            Input::Number(x) => crate::value::num_to_string(x),
+            Input::BigInt(digits) => digits,
+        };
+        Ok(vm.string_val(s))
+    }
+}
 mod numfmt;
 pub(crate) mod object;
 pub mod regexp;
