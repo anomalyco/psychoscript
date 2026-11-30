@@ -141,6 +141,51 @@ const subset = (i, left, picked) => {
   return subset(i + 1, left - nums[i], [...picked, nums[i]]) ?? subset(i + 1, left, picked)
 }
 return [queens(9), subset(0, 301, [])]`,
+  // Exceptions and the control flow around them, over generated records: validation failures are caught per item,
+  // while optional chains, destructuring defaults, switch and finally handle the ordinary shapes.
+  errorsControl: `const rows = Array.from({ length: 200 }, (_, i) => ({
+  kind: ["add", "double", "skip", "invalid"][i % 4],
+  value: (i * 37) % 101 - 50,
+  meta: i % 3 === 0 ? null : { factor: i % 5 + 1 },
+  user: i % 7 === 0 ? undefined : { name: i % 11 === 0 ? undefined : "u" + i }
+}))
+let total = 0, failures = 0, finalized = 0
+for (let i = 0; i < 40000; i++) {
+  const row = rows[i % rows.length]
+  try {
+    if (row.kind === "invalid" || row.value < -40) throw row.value
+    const { user: { name = "anonymous" } = {}, meta: { factor = 1 } = {} } = row
+    switch (row.kind) {
+      case "add": total += row.value * factor; break
+      case "double": total += row.value * 2 * (row.meta?.factor ?? 1); break
+      case "skip": continue
+    }
+    total += name.length
+  } catch (error) {
+    failures += typeof error === "number" ? 1 : 2
+  } finally {
+    finalized++
+  }
+}
+return [total, failures, finalized]`,
+  throwCatch: `function roundTrip(i) {
+  try {
+    if (i % 3 !== 0) throw i
+    return i
+  } catch (error) {
+    return -error
+  }
+}
+let sum = 0
+for (let i = 0; i < 100000; i++) sum += roundTrip(i)
+return sum`,
+  throwAcross: `function fail(i) { if (i % 3 !== 0) throw i; return i }
+function roundTrip(i) {
+  try { return fail(i) } catch (error) { return -error }
+}
+let sum = 0
+for (let i = 0; i < 100000; i++) sum += roundTrip(i)
+return sum`,
   agent: agents[0]!,
   empty: "return 1",
 }

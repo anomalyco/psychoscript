@@ -1585,10 +1585,22 @@ export class Vm {
     return this.execBinarySlow(frame, BinOpSymbols[sub]!, a, b, pc, sp)
   }
 
-  private execThrow(frame: Frame, val: Value, pc: number, sp: number): never {
+  private execThrow(frame: Frame, val: Value, pc: number, sp: number): number {
     frame.pc = pc
     frame.sp = sp
-    throw new Throw(val)
+    this.redo = undefined
+    // Guest throws carry their value directly, so neither local nor cross-frame handlers need a host exception.
+    const handlers = frame.code.handlers
+    for (let i = 0; i < handlers.length; i += 4) {
+      if (pc < handlers[i]! || pc >= handlers[i + 1]!) continue
+      const target = handlers[i + 2]!
+      const handlerSp = frame.code.locals + handlers[i + 3]!
+      frame.regs[handlerSp] = val
+      frame.sp = handlerSp + 1
+      frame.pc = target
+      return target
+    }
+    return this.unwind(new Throw(val)) ? -1 : -2
   }
 
   private execForIn(fcode: Code, val: Value, pc: number): Position {
@@ -2085,11 +2097,7 @@ export class Vm {
     const offset = fcode.finallyOffsets[level]!
     const fin = fcode.finallies
     const tag = frame.regs[fin[offset]!] as number
-    if (tag === 1) {
-      frame.pc = pc
-      frame.sp = sp
-      throw new Throw(frame.regs[fin[offset + 1]!] as Value)
-    }
+    if (tag === 1) return this.execThrow(frame, frame.regs[fin[offset + 1]!] as Value, pc, sp)
     return fin[offset + 4 + tag]!
   }
 
@@ -2404,7 +2412,7 @@ export class Vm {
     // An interruption skips every handler, but still completes each frame by its mode: a frame that settles a
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
     const interrupted = rawError instanceof Interruption
-    const error = interrupted ? rawError : locate(rawError, this.currentSite())
+    const error = interrupted || rawError instanceof Throw ? rawError : locate(rawError, this.currentSite())
     this.redo = undefined
 
     if (this.frames.length === 0) {

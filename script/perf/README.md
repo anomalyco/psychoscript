@@ -27,6 +27,9 @@ generators read with for await.
 input: ordered regex rules applied to a word list, 3D vector helpers built on map/reduce, a hash-mixing loop over
 plain arrays, and recursive backtracking (9 queens, a subset sum).
 
+`errorsControl`, `throwCatch` and `throwAcross` cover generated-record validation with catch/finally and the other
+control-flow forms, and program throws caught in the same frame and in a caller.
+
 ## Running
 
 ```sh

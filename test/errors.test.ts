@@ -147,6 +147,32 @@ describe("uncaught program throws", () => {
   })
 })
 
+describe("caught program throws", () => {
+  test("keep their value and route rethrows through nested handlers and finally", async () => {
+    expect(
+      await value(`
+        const error = new TypeError("bad")
+        const seen = []
+        function inner() {
+          try {
+            try { throw error } catch (caught) {
+              seen.push(caught === error)
+              throw "next"
+            }
+          } catch (caught) {
+            seen.push(caught)
+            throw error
+          } finally {
+            seen.push("finally")
+          }
+        }
+        try { inner() } catch (caught) { seen.push(caught === error) }
+        return seen
+      `),
+    ).toEqual([true, "next", "finally", true])
+  })
+})
+
 describe("stack", () => {
   test("names the program's frames innermost first, like V8", async () => {
     expect(
