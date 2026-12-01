@@ -281,6 +281,18 @@ Runs of the same source text, and runs restored from it, share its parse and byt
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
 that compiled. A text that failed to compile is compiled again next time.
 
+### Object shapes
+
+Objects a run makes with the same keys, added in the same order, share one layout (a shape) and keep their values in
+a dense list, and each property read or write in the bytecode remembers where it found its key for the last two
+shapes it saw. A remembered place is checked on every use: the object's shape, and for an inherited key each
+prototype on the way, so a program that adds, deletes or redefines a property, freezes an object or changes a
+built-in only makes the next access take the long way. Shapes and remembered places belong to one run: they are never
+saved in a snapshot (a resumed run makes them again from its objects' keys in order) and never shared with another run
+or runtime. An object past 64 keys, one that had a key deleted or reconfigured, a non-extensible one, and every object
+after a run has made 8,192 shapes keep their properties in a table, as before. Built-ins are tables too: a read from a
+built-in remembers its value while the built-in is unchanged.
+
 ## Security model
 
 - **No ambient I/O.** No `fetch`, `fs`, `process`, timers or host-engine globals; everything outside the program is a

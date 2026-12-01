@@ -13,6 +13,9 @@ export type Label = {
   depth: number | undefined
 }
 
+// Consecutive functions take consecutive cache positions, so a VM's caches for nearby code don't collide.
+let nextCacheBase = 0
+
 /**
  * Immutable compiled function or program body. Holds no per-run mutable state.
  */
@@ -43,6 +46,11 @@ export class Code {
   readonly textStart: number
   readonly textEnd: number
   readonly sourceObj: Source | undefined
+  /**
+   * Where this function's instructions start among a VM's property caches (see `Vm.caches`): a number only, so code
+   * shared by runtimes holds nothing a run put there. Not part of the bytecode.
+   */
+  readonly cacheBase: number
 
   constructor(init: {
     readonly source: SourceRef
@@ -89,6 +97,8 @@ export class Code {
     this.textStart = init.textStart ?? -1
     this.textEnd = init.textEnd ?? -1
     this.sourceObj = init.sourceObj
+    this.cacheBase = nextCacheBase
+    nextCacheBase = (nextCacheBase + init.code.length) | 0
   }
 
   /** The function's source text, as it was written; undefined when it has none, such as compiler-made code. */
@@ -133,7 +143,7 @@ export type CodeJson = { readonly [field: string]: unknown }
 
 /** Code as JSON, for bytecode compiled ahead of time: every field but the source tree, which `codeFromJson` is given. */
 export const codeToJson = (code: Code): CodeJson => {
-  const { sourceObj: _, ...fields } = code
+  const { sourceObj: _, cacheBase: _base, ...fields } = code
   return { ...fields, ...Object.fromEntries(words.map((field) => [field, [...code[field]]])) }
 }
 

@@ -1,6 +1,6 @@
 import type { Json } from "./snapshot/codec.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import { Arr, Obj, type Value } from "./runtime/objects.js"
+import { appendData, Arr, Obj, type Value } from "./runtime/objects.js"
 
 export type { Json }
 
@@ -17,12 +17,7 @@ export const fromJson = <R>(ctx: Interpreter<R>, value: Json | undefined): Value
   for (const key in value) {
     if (!Object.hasOwn(value, key)) continue
     const item = (value as { readonly [key: string]: Json })[key]!
-    copied.props.set(key, {
-      value: item === null || typeof item !== "object" ? item : fromJson(ctx, item),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    })
+    appendData(copied, key, item === null || typeof item !== "object" ? item : fromJson(ctx, item))
   }
   return copied
 }

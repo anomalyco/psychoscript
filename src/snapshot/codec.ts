@@ -47,6 +47,11 @@ import {
   WeakMapObj,
   WeakSetObj,
   Protector,
+  ownSlot,
+  ownSlots,
+  dictionary,
+  emptyStorage,
+  putSlot,
 } from "../runtime/objects.js"
 import { MAX_BIGINT_BITS } from "../runtime/limits.js"
 import { Convert, Interruption, Invoke, Prefetch } from "../runtime/signals.js"
@@ -207,7 +212,7 @@ export type ClassSpec = {
 }
 
 // `intrinsic` is not saved: a restored object is the program's, or a named intrinsic that keeps its own.
-const objFields = ["props", "extensible", "proto", "intrinsic"]
+const objFields = ["shape", "values", "dict", "extensible", "proto", "intrinsic"]
 const callable = { tag: "Function" }
 
 // Built on first use: the VM's modules and this one import each other, so the classes aren't there at load time.
@@ -614,7 +619,7 @@ class Encoder {
         : fields.map((field) => (Object.hasOwn(object, field) ? this.value(record[field]) : ["-"]))
     if (!(object instanceof Obj)) return { f: values }
     const props: Array<Encoded> = []
-    for (const [key, slot] of object.props) {
+    for (const [key, slot] of ownSlots(object)) {
       props.push(typeof key === "symbol" ? this.value(key) : key)
       // An error's `stack` not read yet stays unformatted: its header is the error's name and message when it is.
       if (slot instanceof StackSlot && slot.trace !== undefined) {
@@ -1032,14 +1037,16 @@ class Decoder {
       })
     }
     const writable = target as unknown as {
-      props: Map<string | symbol, Slot>
       proto: Obj | null
       extensible: boolean
       intrinsic: number
       hasProgramAccessors: boolean
     }
     writable.intrinsic ??= 0
-    writable.props = props
+    // Shapes are never saved: the properties are added again in order, as the run added them.
+    emptyStorage(target)
+    for (const [key, slot] of props) putSlot(target, key, slot)
+    if (record.x !== true) dictionary(target)
     writable.hasProgramAccessors = rescanAccessors
       ? [...props.values()].some(isProgramAccessor)
       : programAccessors
@@ -1141,7 +1148,7 @@ const plainData = (data: unknown, owner: string, seen: Set<object>): unknown => 
 }
 
 const functionName = (fn: Obj): string => {
-  const slot = fn.props.get("name")
+  const slot = ownSlot(fn, "name")
   return slot !== undefined && "value" in slot && typeof slot.value === "string" && slot.value !== ""
     ? slot.value
     : "(anonymous)"

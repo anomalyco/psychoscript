@@ -1,6 +1,6 @@
 import type { Builtins } from "./intrinsics.js"
 import { AsyncIteratorSymbol, IteratorSymbol, ToPrimitiveSymbol, ToStringTagSymbol } from "./model.js"
-import { accessorFunction, Arr, Fn, Native, Obj, type Value } from "./objects.js"
+import { accessorFunction, Arr, eachOwn, Fn, Native, Obj, ownSlots, type Value } from "./objects.js"
 
 /**
  * Deterministic names for one runtime's intrinsic objects, so saved state can refer to a built-in by name instead of
@@ -50,7 +50,9 @@ export class IntrinsicNames {
       for (; next < this.hostValues.length; next++) {
         const item = this.hostValues[next]!
         const base = this.hostNames[next]!
-        for (const [key, slot] of item.props) if ("value" in slot) visit(slot.value, () => member(base, key))
+        eachOwn(item, (key, value, isData) => {
+          if (isData) visit(value as Value, () => member(base, key))
+        })
         if (item.proto !== null) visit(item.proto, () => member(base, prototypeKey))
       }
     }
@@ -161,7 +163,7 @@ const walk = (made: ReadonlyArray<Obj>, roots: Roots): Table => {
   const drain = () => {
     for (; next < order.length; next++) {
       const item = made[order[next]!]!
-      for (const [key, slot] of item.props) {
+      for (const [key, slot] of ownSlots(item)) {
         if ("value" in slot) visit(slot.value, [next, key])
         else {
           // A built-in accessor's halves are named by their companions: `Map.prototype.size[[Get]]`.

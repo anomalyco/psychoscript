@@ -27,6 +27,10 @@ import {
   SetObj,
   URLSearchParamsObj,
   type Value,
+  type AccessorSlot,
+  eachOwn,
+  hasOwnSlot,
+  ownSlotCount,
 } from "../runtime/objects.js"
 import {
   applyBinaryOperator,
@@ -482,9 +486,9 @@ const toPlainJson = (val: Value): Json | undefined => {
   if (val instanceof Arr) return val.items.map((item) => toPlainJson(item) ?? null)
   if (val instanceof Obj) {
     const out: Record<string, Json> = {}
-    for (const [k, slot] of val.props) {
-      if (typeof k !== "string" || !slot.enumerable || !("value" in slot)) continue
-      const v = toPlainJson(slot.value)
+    eachOwn(val, (k, value, isData, enumerable) => {
+      if (typeof k !== "string" || !enumerable || !isData) return
+      const v = toPlainJson(value as Value)
       if (v !== undefined) {
         if (k === "__proto__") {
           Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true })
@@ -492,7 +496,7 @@ const toPlainJson = (val: Value): Json | undefined => {
           out[k] = v
         }
       }
-    }
+    })
     return out
   }
   return {}
@@ -523,32 +527,27 @@ export const tryFastBoundaryOrJson = (
     value.constructor === Obj &&
     value.proto === builtins.Object &&
     value.proto.intrinsic > 0 &&
-    value.props.size <= 4 &&
-    !value.props.has("toJSON")
+    ownSlotCount(value) <= 4 &&
+    !hasOwnSlot(value, "toJSON")
   ) {
     const flatOut: Record<string, Json> = {}
     let flatOk = true
-    for (const [k, slot] of value.props) {
-      if (typeof k !== "string" || !slot.enumerable) continue
+    eachOwn(value, (k, pv, isData, enumerable) => {
+      if (typeof k !== "string" || !enumerable) return
       if (k === "__proto__") {
         if (!boundary) flatOk = false
-        continue
+        return
       }
-      if (!("value" in slot)) {
-        flatOk = false
-        break
-      }
-      const pv = slot.value
-      if (pv === undefined) continue
+      if (!isData) return (flatOk = false)
+      if (pv === undefined) return
       if (pv === null || typeof pv === "string" || typeof pv === "boolean") {
         flatOut[k] = pv
       } else if (typeof pv === "number") {
         flatOut[k] = Number.isFinite(pv) ? pv : null
       } else {
-        flatOk = false
-        break
+        return (flatOk = false)
       }
-    }
+    })
     if (flatOk) return { ok: true, json: flatOut }
   }
   let remainingRevisits = revisitBudget
@@ -582,7 +581,7 @@ export const tryFastBoundaryOrJson = (
     }
     const plain = cur.constructor === Obj
     const toJSONSlot =
-      plain && cur.proto === objectProto && objectProto.intrinsic > 0 && !cur.props.has("toJSON")
+      plain && cur.proto === objectProto && objectProto.intrinsic > 0 && !hasOwnSlot(cur, "toJSON")
         ? undefined
         : lookup(cur, "toJSON")
     if (toJSONSlot !== undefined && isProgramAccessor(toJSONSlot)) return { ok: false }
@@ -623,13 +622,13 @@ export const tryFastBoundaryOrJson = (
         }
       }
       // A plain object's own data is its property table; a wrapper (bytes, say) presents its own keys.
-      for (const [k, slot] of plain ? cur.props : keys(cur).map((key) => [key, undefined] as const)) {
-        if (typeof k !== "string" || (slot !== undefined && !slot.enumerable)) continue
-        if (boundary && k === "__proto__") continue
-        const propVal =
-          slot === undefined ? get(cur, k) : "value" in slot ? slot.value : (slot.get as Getter | undefined)?.(cur)
+      let failed: { readonly ok: false } | undefined
+      const add = (k: string, propVal: Value): boolean => {
         const r = visit(propVal, depth + 1)
-        if (!r.ok) return r
+        if (!r.ok) {
+          failed = r
+          return false
+        }
         if (r.json !== undefined) {
           if (k === "__proto__") {
             Object.defineProperty(out, k, { value: r.json, enumerable: true, writable: true, configurable: true })
@@ -637,8 +636,17 @@ export const tryFastBoundaryOrJson = (
             out[k] = r.json
           }
         }
+        return true
       }
-      return { ok: true, json: out }
+      if (plain) {
+        eachOwn(cur, (k, value, isData, enumerable) => {
+          if (typeof k !== "string" || !enumerable || (boundary && k === "__proto__")) return
+          return add(k, isData ? (value as Value) : ((value as AccessorSlot).get as Getter | undefined)?.(cur))
+        })
+      } else {
+        for (const k of keys(cur)) if (!(boundary && k === "__proto__") && !add(k, get(cur, k))) break
+      }
+      return failed ?? { ok: true, json: out }
     } finally {
       ancestors.delete(cur)
     }

@@ -51,6 +51,18 @@ import {
   readonly,
   remove,
   type Value,
+  ACCESSOR,
+  type AccessorSlot,
+  addData,
+  appendValue,
+  hasOwnSlot,
+  ownSlotCount,
+  parseArrayIndex,
+  type Shape,
+  ShapeTree,
+  StackSlot,
+  withShapes,
+  WRITABLE,
 } from "./runtime/objects.js"
 import {
   accessProperty,
@@ -158,6 +170,12 @@ const contiguous = <T>(): Array<T> => {
 // needs the types (with `ld` the 1M-iteration loop is ~30% slower). Comparisons make booleans, so they use `ld`, and
 // so does ADD's string path.
 const ld = (r: ReadonlyArray<unknown>, i: number): unknown => r[i]
+
+// The fields a cached property read in `exec` loads from an object, through one function each, as `ld` does: every kind
+// of object reaches them, so JSC types the loads from one profile that has seen all their layouts.
+const shapeOf = (o: Obj): Shape | undefined => o.shape
+const protoOf = (o: Obj): Obj | null => o.proto
+const valuesOf = (o: Obj): ReadonlyArray<unknown> => o.values
 
 const INITIAL_FUEL = 10_000
 /**
@@ -282,6 +300,18 @@ export class Vm {
   readonly sourceCodes = new Map<string, ReadonlyArray<Code>>()
   readonly templates = new Map<string, Arr>()
   readonly intrinsics = new Map<string, unknown>()
+  /** The shapes of the objects this run makes; never saved, and made again on restore. */
+  shapes = new ShapeTree()
+  /**
+   * The property sites' caches, by `siteOf` (see `PropCache`); never saved, and empty in
+   * a new or restored run. Sites that collide share an entry, which only costs a miss. Always an array, so the main
+   * loop never sees it change type.
+   */
+  private caches = NO_CACHES
+  /** How often each site has missed, up to 2: a site's cache is filled from its third miss, so code that runs once or twice fills none. */
+  private missed = NO_MISSES
+  /** Sites past their second miss since the tables were made. */
+  private warmSites = 0
   readonly scheduler: VmScheduler
   /** Host calls: queued, running, completed, and the blocking one the job on the stack waits on. */
   readonly hosts: HostCalls
@@ -315,6 +345,14 @@ export class Vm {
         ;(val as { cells: ReadonlyArray<Cell> }).cells = EMPTY_CELLS
       }
     }
+  }
+
+  /** Drops the shapes and property caches made so far (the warm-up's), so the run starts with its own. */
+  forgetShapes(): void {
+    this.shapes = new ShapeTree()
+    this.caches = NO_CACHES
+    this.missed = NO_MISSES
+    this.warmSites = 0
   }
 
   private initIntrinsics(): void {
@@ -362,6 +400,10 @@ export class Vm {
    * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
    */
   run(): Stop {
+    return withShapes(this.shapes, () => this.runShaped())
+  }
+
+  private runShaped(): Stop {
     if (this.sliceStart < 0) this.sliceStart = performance.now()
     if (this.tripEvery > 0) this.fuel = this.tripEvery
     const sched = this.scheduler
@@ -477,7 +519,7 @@ export class Vm {
   /** Restores a saved state into this fresh VM, after checking it belongs to this build and runtime. */
   restore(saved: unknown, options: RestoreOptions) {
     if (this.intrinsics.size === 0) this.initIntrinsics()
-    return restoreVm(this, saved, options)
+    return withShapes(this.shapes, () => restoreVm(this, saved, options))
   }
 
   deliverAnswer(frame: Frame): void {
@@ -760,6 +802,25 @@ export class Vm {
                 continue
               }
             }
+            // Data its site's cache knows, own or on the prototype (see `PropCache`).
+            if (o instanceof ObjCtor) {
+              const caches = this.caches
+              const first = caches[(fcode.cacheBase + pc) & (caches.length - 1)]
+              const shape = shapeOf(o)
+              const c = first === undefined || first.shape === shape ? first : first.other
+              if (c !== undefined && c.shape === shape && c.key === key) {
+                const near = c.near
+                const from =
+                  c.index >= 0 ? o : near !== undefined && protoOf(o) === near && shapeOf(near) === c.nearShape ? near : undefined
+                if (from !== undefined) {
+                  const v = ld(valuesOf(from), c.at)
+                  if (mode === 1) regs[sp++] = v
+                  else regs[sp - 1] = v
+                  pc++
+                  continue
+                }
+              }
+            }
             frame.pc = pc
             frame.sp = sp
             sp = this.execGetProp(frame, o, key, mode, pc, sp)
@@ -872,7 +933,7 @@ export class Vm {
             pc++
             continue
           case 38: // Op.DEFINE_FIELD
-            sp = this.execDefineField(regs, consts, (w >>> 8) & 0xff, w >>> 16, sp)
+            sp = this.execDefineField(regs, consts, (w >>> 8) & 0xff, w >>> 16, sp, this.siteOf(fcode, pc))
             pc++
             continue
           case 43: {
@@ -1758,16 +1819,12 @@ export class Vm {
     computed: number,
     bx: number,
     sp: number,
+    site: number,
   ): number {
     if (computed === 0) {
       // An object literal's own key: the literal is a fresh ordinary object, so this adds or replaces a data slot.
       const v = regs[--sp] as Value
-      ;(regs[sp - 1] as Obj).props.set(consts[bx] as string, {
-        value: v,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      })
+      this.defineLiteral(regs[sp - 1] as Obj, consts[bx] as string, v, site)
       return sp
     }
     const v = regs[--sp] as Value
@@ -2349,24 +2406,183 @@ export class Vm {
     return pc + 1
   }
 
+  // What the cache at `site` keeps for `o[key]`: the value, a program getter to enter, or MISS.
+  private cachedRead(o: Obj, key: string, site: number, fcode: Code, pc: number): Value | GetterCall | typeof MISS {
+    const first = this.caches[site]
+    if (first === undefined) return MISS
+    const shape = o.shape
+    if (shape === undefined) {
+      const c = first.receiver === o ? first : first.other
+      return c !== undefined && c.receiver === o && c.key === key && o.intrinsic > 0 ? (c.value as Value) : MISS
+    }
+    const c = first.match(shape, key)
+    if (c === undefined) return MISS
+    if (c.index >= 0) return o.values[c.index] as Value
+    if (c.accessorAt >= 0) return this.accessorRead(o.values[c.accessorAt] as AccessorSlot, o, fcode, pc)
+    const found = c.inherited(o)
+    if (found === MISS || (c.attrs & ACCESSOR) === 0) return found as Value | typeof MISS
+    return this.accessorRead(found as AccessorSlot, o, fcode, pc)
+  }
+
+  // Keeps where `o[key]` was found in the cache at `site`, when it can be kept.
+  private cacheRead(o: Obj, key: string, site: number): void {
+    if (this.stillCold(site)) return
+    const c = this.cacheAt(site)
+    if (!c.describe(o, key)) c.key = undefined
+  }
+
+  /**
+   * Writes `o[key] = v` through the cache at `site`: an own writable data property, a key a plain write adds, or a
+   * native setter. A program setter is returned for the op to call; false is a miss.
+   */
+  private cachedWrite(o: Obj, key: string, v: Value, site: number, fcode: Code, pc: number): boolean | Callable {
+    const shape = o.shape
+    const c = shape === undefined || o.intrinsic !== 0 ? undefined : this.caches[site]?.match(shape, key)
+    if (c === undefined) return false
+    if (c.index >= 0) {
+      if ((c.attrs & WRITABLE) === 0 || (v instanceof Obj && hasCircularReference(o, v))) return false
+      o.values[c.index] = v
+      return true
+    }
+    if (c.accessorAt >= 0) return this.accessorWrite(o.values[c.accessorAt] as AccessorSlot, o, v, fcode, pc)
+    const found = c.inherited(o)
+    if (found === MISS) return false
+    if ((c.attrs & ACCESSOR) !== 0) return this.accessorWrite(found as AccessorSlot, o, v, fcode, pc)
+    const next = c.next
+    if (next === undefined || (v instanceof Obj && hasCircularReference(o, v))) return false
+    o.shape = next
+    appendValue(o, v)
+    return true
+  }
+
+  // A setter's write for an op: done for a native setter, the program setter to call, or false (a miss) without one.
+  private accessorWrite(slot: AccessorSlot, o: Obj, v: Value, fcode: Code, pc: number): boolean | Callable {
+    const setter = slot.set
+    if (setter === undefined) return false
+    if (typeof setter !== "function") return setter
+    try {
+      setter(o, v)
+    } catch (err) {
+      throw locate(err, fcode.siteAt(pc))
+    }
+    return true
+  }
+
+  // Before a write of `o[key]` misses the cache at `site`: keeps where the key is, and returns `o`'s shape.
+  private cacheWrite(o: Obj, key: string, site: number): Shape | undefined {
+    if (this.stillCold(site)) return undefined
+    const c = this.cacheAt(site)
+    if (!c.describe(o, key)) {
+      c.key = undefined
+      return undefined
+    }
+    return o.shape
+  }
+
+  // After a write added `key` to `o`, moving it from `before`: the add, kept when the prototypes allow it again.
+  private cacheAdd(o: Obj, key: string, before: Shape, site: number): void {
+    const c = this.caches[site]!
+    const after = o.shape
+    if (c.key !== key || c.shape !== before || c.index >= 0 || c.accessorAt >= 0 || after === undefined) return
+    if (c.holder === undefined || (c.attrs & WRITABLE) !== 0) c.next = after
+  }
+
+  // An object literal's own data key: added or replaced through the cache at `site`.
+  private defineLiteral(o: Obj, key: string, v: Value, site: number): void {
+    const shape = o.shape
+    const c = shape === undefined ? undefined : this.caches[site]?.match(shape, key)
+    if (c !== undefined) {
+      if (c.index >= 0 && c.attrs === DATA_ATTRS) {
+        o.values[c.index] = v
+        return
+      }
+      if (c.literal !== undefined) {
+        o.shape = c.literal
+        appendValue(o, v)
+        return
+      }
+    }
+    const before = o.shape
+    addData(o, key, v)
+    const after = o.shape
+    if (before === undefined || after === undefined || this.stillCold(site)) return
+    const entry = this.cacheAt(site)
+    entry.clear(key, before)
+    if (after === before) {
+      entry.index = entry.at = before.indexOf(key)
+      entry.attrs = before.attrs(entry.index)
+    } else entry.literal = after
+  }
+
+  // Counts a miss at `site`: true while the site has missed fewer than three times, so its cache isn't filled yet.
+  private sizeCaches(size: number): void {
+    this.caches = emptyCaches(size)
+    this.missed = new Uint8Array(size)
+    this.warmSites = 0
+  }
+
+  private siteOf(code: Code, pc: number): number {
+    return (code.cacheBase + pc) & (this.caches.length - 1)
+  }
+
+  private stillCold(site: number): boolean {
+    // The tables are shared empty ones until a site first misses (a run that misses nowhere makes neither), then
+    // small ones, grown once a short run's worth of sites are cold no more; growing starts every site cold again.
+    if (this.missed === NO_MISSES) this.sizeCaches(SMALL_CACHES)
+    else if (this.warmSites >= SMALL_CACHES / 2 && this.caches.length < CACHE_SIZE) {
+      // `site` was found in the small table.
+      this.sizeCaches(CACHE_SIZE)
+      return true
+    }
+    const missed = this.missed[site]!
+    if (missed === 1) this.warmSites++
+    if (missed >= 2) return false
+    this.missed[site] = missed + 1
+    return true
+  }
+
+  // The entry to fill at `site`: a site keeps its two latest, so one that sees two kinds of object hits on both.
+  private cacheAt(site: number): PropCache {
+    const caches = this.caches
+    const first = caches[site]
+    if (first === undefined) return (caches[site] = new PropCache())
+    if (first.key === undefined) return first
+    const fresh = first.other ?? new PropCache()
+    first.other = undefined
+    fresh.other = first
+    caches[site] = fresh
+    return fresh
+  }
+
   // A named property read for an op: the value, or a program getter for the op to enter with `receiver`.
   private readObjProp(target: Obj, key: string | symbol, receiver: Value, fcode: Code, pc: number): Value | GetterCall {
     for (let cur: Obj | null = target; cur !== null; cur = cur.proto) {
-      if (cur.props.size === 0) continue
-      const slot = cur.props.get(key)
-      if (slot !== undefined) {
-        if ("value" in slot) return slot.value
-        const getter = slot.get
-        if (getter === undefined) return undefined
-        if (typeof getter !== "function") return new GetterCall(getter)
-        try {
-          return getter(receiver)
-        } catch (err) {
-          throw locate(err, fcode.siteAt(pc))
-        }
+      const shape = cur.shape
+      if (shape !== undefined) {
+        const at = shape.indexOf(key)
+        if (at < 0) continue
+        const value = cur.values[at]
+        if ((shape.attrs(at) & ACCESSOR) === 0) return value as Value
+        return this.accessorRead(value as AccessorSlot, receiver, fcode, pc)
       }
+      const slot = cur.dict!.get(key)
+      if (slot === undefined) continue
+      if ("value" in slot) return slot.value
+      return this.accessorRead(slot, receiver, fcode, pc)
     }
     return undefined
+  }
+
+  // An accessor's read for an op: a native getter's value, or the program getter to enter with `receiver`.
+  private accessorRead(slot: AccessorSlot, receiver: Value, fcode: Code, pc: number): Value | GetterCall {
+    const getter = slot.get
+    if (getter === undefined) return undefined
+    if (typeof getter !== "function") return new GetterCall(getter)
+    try {
+      return getter(receiver)
+    } catch (err) {
+      throw locate(err, fcode.siteAt(pc))
+    }
   }
 
   /**
@@ -2597,10 +2813,21 @@ export class Vm {
   // A named member read (`o.key`; mode 1 a method read, 2 a destructured property): the new sp, or a getter code.
   private execGetProp(frame: Frame, o: Value, key: string, mode: number, pc: number, sp: number): number {
     const regs = frame.regs
-    if (mode !== 2 && o instanceof Obj && !(o instanceof PromiseObj)) {
-      const v = key === "length" && o instanceof Arr ? o.items.length : this.readObjProp(o, key, o, frame.code, pc)
-      if (v instanceof GetterCall) return this.enterGetter(frame, v.getter, o, sp - 1, mode, pc)
-      return writeRead(regs, sp - 1, mode, o, v)
+    if (o instanceof Obj && !(o instanceof PromiseObj)) {
+      const site = this.siteOf(frame.code, pc)
+      const cached = this.cachedRead(o, key, site, frame.code, pc)
+      if (cached instanceof GetterCall) return this.enterGetter(frame, cached.getter, o, sp - 1, mode, pc)
+      if (cached !== MISS) return writeRead(regs, sp - 1, mode, o, cached)
+      if (mode !== 2) {
+        if (key === "length" && o instanceof Arr) return writeRead(regs, sp - 1, mode, o, o.items.length)
+        const v = this.readObjProp(o, key, o, frame.code, pc)
+        this.cacheRead(o, key, site)
+        if (v instanceof GetterCall) return this.enterGetter(frame, v.getter, o, sp - 1, mode, pc)
+        return writeRead(regs, sp - 1, mode, o, v)
+      }
+      // Kept first: the read may enter a getter.
+      this.cacheRead(o, key, site)
+      return this.readMember(frame, sp - 1, mode, o, key, frame.code.siteAt(pc)!, pc)
     }
     if (mode !== 2 && typeof o === "string") {
       const v = key === "length" ? o.length : this.readObjProp(this.ctx.builtins.String, key, o, frame.code, pc)
@@ -2630,7 +2857,7 @@ export class Vm {
         if (typeof keyVal === "number" && !(o instanceof Arr)) {
           if (
             o.constructor === Obj &&
-            (o.props.size === 0 || (o.props.size === 1 && o.props.has("length"))) &&
+            (ownSlotCount(o) === 0 || (ownSlotCount(o) === 1 && hasOwnSlot(o, "length"))) &&
             o.proto === this.ctx.builtins.Object &&
             o.proto.intrinsic > 0
           ) {
@@ -3366,7 +3593,19 @@ export class Vm {
       case Op.PUT_PROP: {
         const v = regs[--sp] as Value
         frame.sp = sp
-        if (this.execPutProp(frame, regs[sp - 1] as Value, consts[bx] as string, v, pc, sp)) return -1
+        const o = regs[sp - 1] as Value
+        const key = consts[bx] as string
+        const site = this.siteOf(fcode, pc)
+        const done = o instanceof Obj ? this.cachedWrite(o, key, v, site, fcode, pc) : false
+        if (done === false) {
+          const before = o instanceof Obj && o.intrinsic === 0 ? this.cacheWrite(o, key, site) : undefined
+          if (this.execPutProp(frame, o, key, v, pc, sp)) return -1
+          if (before !== undefined && o instanceof Obj && o.shape !== before) this.cacheAdd(o, key, before, site)
+        } else if (done !== true) {
+          frame.sp = sp - 1
+          this.pushInternalCall("$vmSet", [done, o, v], callSiteOf(frame, pc))
+          return -1
+        }
         regs[sp - 1] = v
         return pc + 1
       }
@@ -3420,7 +3659,7 @@ export class Vm {
         frame.sp = this.execArrayAppend(regs, a, sp)
         return pc + 1
       case Op.DEFINE_FIELD:
-        frame.sp = this.execDefineField(regs, consts, a, bx, sp)
+        frame.sp = this.execDefineField(regs, consts, a, bx, sp, this.siteOf(fcode, pc))
         return pc + 1
       case Op.COPY_DATA_PROPS:
         frame.sp = --sp
@@ -3745,6 +3984,167 @@ const superBase = (home: Obj, site: AstNode | undefined): Obj => {
 
 const GETTER_ENTERED = -1
 const GETTER_FUEL = -2
+
+// The cache tables' sizes, powers of two: a run's first, and the one it grows to.
+const SMALL_CACHES = 64
+const CACHE_SIZE = 1024
+const emptyCaches = (size: number) => new Array<PropCache | undefined>(size).fill(undefined)
+// Never written: `stillCold` replaces both before any entry is filled.
+const NO_CACHES = emptyCaches(SMALL_CACHES)
+const NO_MISSES = new Uint8Array(SMALL_CACHES)
+// The chain of an entry whose key is own: shared, as nothing is ever added to it.
+const NO_CHAIN: Array<Obj> = []
+const NO_CHAIN_SHAPES: Array<Shape | undefined> = []
+// The prototypes a cached read may check on the way to what it found.
+const MAX_CHAIN = 4
+const DATA_ATTRS = 7
+const MISS: unique symbol = Symbol("miss")
+// The shape of an entry for an intrinsic's own property, which no object has.
+const NO_SHAPE = new ShapeTree().root
+
+/**
+ * One property site's cache: where `key` is for objects of `shape`. Every use checks what it relies on, so a stale
+ * entry is only a miss: the receiver's shape (which fixes its own keys and their attributes), and for a key found
+ * further up, each prototype on the way, by identity and by shape, or for a dictionary, by being an intrinsic not
+ * changed yet (see `changed`). An intrinsic's own data property is kept as its value while the intrinsic is
+ * unchanged. An accessor's slot is read again on every use, so a getter or setter always runs as it is now.
+ */
+class PropCache {
+  /** The key it is about; undefined while it is about nothing (new, or a key it couldn't keep). */
+  key: string | undefined = undefined
+  shape: Shape = NO_SHAPE
+  /** The key's index in `shape` when it is own data, else -1. */
+  index = -1
+  /** The key's index in `shape` when it is an own accessor, else -1. */
+  accessorAt = -1
+  /** The receiver's prototype when the key is data there and it is shaped, checked by `nearShape`; else undefined. */
+  near: Obj | undefined = undefined
+  nearShape: Shape | undefined = undefined
+  /** The index of own data, or of the data on `near`. */
+  at = -1
+  /** Its attribute bits, own or found on a prototype. */
+  attrs = 0
+  /** The intrinsic whose own data `value` is, for an entry about one. */
+  receiver: Obj | undefined = undefined
+  /** The prototypes from the receiver's to where the key is, or to the end when it is nowhere; with their shapes. */
+  chain: Array<Obj> = NO_CHAIN
+  shapes: Array<Shape | undefined> = NO_CHAIN_SHAPES
+  /** The prototype the key is on, or undefined when it is nowhere. */
+  holder: Obj | undefined = undefined
+  /** The key's index in a shaped holder, or -1 when `value` is what it holds (a value, or an accessor's slot). */
+  holderIndex = -1
+  value: unknown = undefined
+  /** The shape after a plain write adds the key, which the prototypes on the way allow. */
+  next: Shape | undefined = undefined
+  /** The shape after an object literal adds the key. */
+  literal: Shape | undefined = undefined
+  /** The site's other entry. */
+  other: PropCache | undefined = undefined
+
+  /** The site's entry for objects of `shape` and `key`, this one or the other. */
+  match(shape: Shape, key: string): PropCache | undefined {
+    if (this.shape === shape && this.key === key) return this
+    const other = this.other
+    return other !== undefined && other.shape === shape && other.key === key ? other : undefined
+  }
+
+  clear(key: string, shape: Shape): void {
+    this.key = key
+    this.shape = shape
+    this.index = -1
+    this.accessorAt = -1
+    this.near = undefined
+    this.nearShape = undefined
+    this.at = -1
+    this.attrs = 0
+    this.receiver = undefined
+    if (this.chain !== NO_CHAIN) {
+      this.chain.length = 0
+      this.shapes.length = 0
+    }
+    this.holder = undefined
+    this.holderIndex = -1
+    this.value = undefined
+    this.next = undefined
+    this.literal = undefined
+  }
+
+  /**
+   * What the holder has for `o`, whose shape is `shape` (a value, or for an accessor its slot), while every prototype
+   * on the way is as it was; else MISS.
+   */
+  inherited(o: Obj): unknown {
+    const chain = this.chain
+    const shapes = this.shapes
+    let p = o.proto
+    for (let i = 0; i < chain.length; i++) {
+      const at = chain[i]!
+      if (p !== at) return MISS
+      const shape = shapes[i]
+      if (shape === undefined ? at.intrinsic <= 0 : at.shape !== shape) return MISS
+      p = at.proto
+    }
+    const holder = this.holder
+    if (holder === undefined) return p === null ? undefined : MISS
+    return this.holderIndex >= 0 ? holder.values[this.holderIndex] : this.value
+  }
+
+  /** Describes where `o[key]` is; false when it can't be kept (see the class). */
+  describe(o: Obj, key: string): boolean {
+    const shape = o.shape
+    this.clear(key, shape ?? NO_SHAPE)
+    if (shape === undefined) {
+      if (o.intrinsic <= 0) return false
+      const slot = o.dict!.get(key)
+      if (slot === undefined || !("value" in slot) || slot instanceof StackSlot) return false
+      this.receiver = o
+      this.value = slot.value
+      return true
+    }
+    // An array's indexes and `length` are not in its shape.
+    const special = key === "length" || parseArrayIndex(key) !== undefined
+    if (special && (o instanceof Arr || o instanceof Bytes)) return false
+    const at = shape.indexOf(key)
+    if (at >= 0) {
+      this.attrs = shape.attrs(at)
+      if ((this.attrs & ACCESSOR) !== 0) this.accessorAt = at
+      else this.index = this.at = at
+      return true
+    }
+    for (let p = o.proto; p !== null; p = p.proto) {
+      const s = p.shape
+      if (this.chain.length >= MAX_CHAIN || (s === undefined && p.intrinsic <= 0)) return false
+      if (special && (p instanceof Arr || p instanceof Bytes)) return false
+      if (this.chain === NO_CHAIN) {
+        this.chain = []
+        this.shapes = []
+      }
+      this.chain.push(p)
+      this.shapes.push(s)
+      if (s !== undefined) {
+        const found = s.indexOf(key)
+        if (found < 0) continue
+        this.attrs = s.attrs(found)
+        this.holder = p
+        this.holderIndex = found
+        if (p === o.proto && (this.attrs & ACCESSOR) === 0) {
+          this.near = p
+          this.nearShape = s
+          this.at = found
+        }
+        return true
+      }
+      const slot = p.dict!.get(key)
+      if (slot === undefined) continue
+      if (slot instanceof StackSlot) return false
+      this.attrs = "value" in slot ? (slot.writable ? WRITABLE : 0) : ACCESSOR
+      this.holder = p
+      this.value = "value" in slot ? slot.value : slot
+      return true
+    }
+    return true
+  }
+}
 const GETTER_BLOCKED = -3
 
 // `redoRead`'s answer once it entered a getter, and the iterator ops' (a negative pc, so `continue outer`).
@@ -3999,5 +4399,6 @@ const warmupVm = (vm: Vm): void => {
     vm.sliced = false
     vm.outcome = undefined
     vm.tripEvery = savedTripEvery
+    vm.forgetShapes()
   }
 }

@@ -100,6 +100,8 @@ const spawn = async (engine: "bun" | "node", job: Job, mode: { instr?: boolean; 
         ? ["perf", "stat", "-x,", "-e", "instructions", "-o", instrFile, "--", ...worker, JSON.stringify(job)]
         : [...worker, JSON.stringify(job)]
   const errFile = join(tmp, "stderr.txt")
+  // Emptied first: a process writes over the file from the start, so a shorter log would end with the last one's.
+  await Bun.write(errFile, "")
   const env = mode.exits ? { ...process.env, BUN_JSC_printEachOSRExit: "1" } : process.env
   const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: Bun.file(errFile) })
   const stdout = await new Response(proc.stdout).text()

@@ -119,6 +119,339 @@ export const readonly: Attributes = { writable: false, enumerable: false, config
 /** Constants such as `Math.PI` and a constructor's `prototype`. */
 export const frozen: Attributes = { writable: false, enumerable: false, configurable: false }
 
+/** A shape's attribute bits for one key: an accessor's value is its slot, kept whole. */
+export const WRITABLE = 1
+const ENUMERABLE = 2
+const CONFIGURABLE = 4
+export const ACCESSOR = 8
+const DATA = WRITABLE | ENUMERABLE | CONFIGURABLE
+
+/** A key past this many makes an object a dictionary, as does a run past `MAX_SHAPES`. */
+const MAX_KEYS = 64
+export const MAX_SHAPES = 8192
+
+/** The keys and attributes a chain of shapes shares, each shape seeing the first `size`. */
+class Layout {
+  readonly keys: Array<string | symbol> = []
+  readonly attrs: Array<number> = []
+  /** Key to index, made once a shape this large is searched. */
+  table: Map<string | symbol, number> | undefined = undefined
+}
+
+/**
+ * An object layout: its own keys in insertion order, with their attributes. Objects that got the same keys the same way
+ * share one, and keep their values in a dense array, so a read checks the shape and takes `values[index]`. A shape is
+ * never changed: adding a key moves the object to the next shape, and anything else (a delete, an attribute change)
+ * makes it a dictionary. The prototype is not part of it.
+ */
+export class Shape {
+  /** The transitions from here: the last one taken, the first one made, and the rest (data keys by key). */
+  private last: Shape | undefined = undefined
+  private first: Shape | undefined = undefined
+  private next: Map<string | symbol, Shape> | undefined = undefined
+  /** Transitions adding a key with other attributes, by key: at most one per combination of attribute bits. */
+  private others: Map<string | symbol, Array<Shape>> | undefined = undefined
+  private named: boolean | undefined = undefined
+  constructor(
+    readonly tree: ShapeTree,
+    readonly layout: Layout,
+    readonly size: number,
+  ) {}
+
+  get keys(): ReadonlyArray<string | symbol> {
+    return this.layout.keys
+  }
+
+  /** The index of `key`, or -1. */
+  indexOf(key: string | symbol): number {
+    const layout = this.layout
+    const size = this.size
+    if (size <= 8) {
+      const keys = layout.keys
+      for (let i = 0; i < size; i++) if (keys[i] === key) return i
+      return -1
+    }
+    const table = layout.table ?? indexLayout(layout)
+    if (table.size < layout.keys.length) for (let i = table.size; i < layout.keys.length; i++) table.set(layout.keys[i]!, i)
+    const at = table.get(key)
+    return at !== undefined && at < size ? at : -1
+  }
+
+  attrs(index: number): number {
+    return this.layout.attrs[index]!
+  }
+
+  /** Whether every key is a string and not an array index, so insertion order is the own-key order JS gives. */
+  get plain(): boolean {
+    if (this.named !== undefined) return this.named
+    const keys = this.layout.keys
+    let named = true
+    for (let i = 0; i < this.size && named; i++) {
+      const key = keys[i]!
+      named = typeof key === "string" && parseArrayIndex(key) === undefined
+    }
+    return (this.named = named)
+  }
+
+  /**
+   * The shape with `key` added; undefined past the key or shape budget, or when this shape's run isn't the one
+   * executing (a tree grows only while its own run executes, so a run never adds to another's).
+   */
+  with(key: string | symbol, attrs: number): Shape | undefined {
+    const last = this.last
+    if (last !== undefined && last.keyAt === key && last.attrsAt === attrs) return last
+    if (this.tree !== shapes) return undefined
+    const next = this.find(key, attrs) ?? this.extend(key, attrs)
+    if (next !== undefined) this.last = next
+    return next
+  }
+
+  private find(key: string | symbol, attrs: number): Shape | undefined {
+    const first = this.first
+    if (first === undefined) return undefined
+    if (first.keyAt === key && first.attrsAt === attrs) return first
+    if (attrs === DATA) return this.next?.get(key)
+    const same = this.others?.get(key)
+    if (same !== undefined) for (const shape of same) if (shape.attrsAt === attrs) return shape
+    return undefined
+  }
+
+  private get keyAt(): string | symbol {
+    return this.layout.keys[this.size - 1]!
+  }
+
+  private get attrsAt(): number {
+    return this.layout.attrs[this.size - 1]!
+  }
+
+  private extend(key: string | symbol, attrs: number): Shape | undefined {
+    const tree = this.tree
+    if (this.size >= MAX_KEYS || tree.count >= MAX_SHAPES) return undefined
+    tree.count++
+    // The first child extends the shared lists in place; a sibling copies the part it shares.
+    const layout = this.layout.keys.length === this.size ? this.layout : forkLayout(this.layout, this.size)
+    layout.keys.push(key)
+    layout.attrs.push(attrs)
+    const next = new Shape(tree, layout, this.size + 1)
+    if (this.first === undefined) this.first = next
+    else if (attrs === DATA) (this.next ??= new Map()).set(key, next)
+    else {
+      const others = (this.others ??= new Map())
+      const same = others.get(key)
+      if (same === undefined) others.set(key, [next])
+      else same.push(next)
+    }
+    return next
+  }
+}
+
+const indexLayout = (layout: Layout): Map<string | symbol, number> => (layout.table = new Map())
+
+const forkLayout = (layout: Layout, size: number): Layout => {
+  const fork = new Layout()
+  for (let i = 0; i < size; i++) {
+    fork.keys.push(layout.keys[i]!)
+    fork.attrs.push(layout.attrs[i]!)
+  }
+  return fork
+}
+
+/**
+ * The shapes of one run. Each VM has its own, and objects take the root of the one whose run is executing (see
+ * `withShapes`), so no shape, and no transition, is shared between runs or runtimes. Objects made outside a run (the
+ * intrinsics, host globals) are dictionaries.
+ */
+export class ShapeTree {
+  count = 0
+  readonly root = new Shape(this, new Layout(), 0)
+  /** The root for arrays and byte arrays, whose index keys and `length` are not in their shape. */
+  readonly indexed = new Shape(this, new Layout(), 0)
+  /** A function's `length` and `name`, and an iterator result's `value` and `done`: shapes made often. */
+  private callable: Shape | undefined = undefined
+  private result: Shape | undefined = undefined
+
+  /** The shape of a new function with its `length` and `name`; undefined past the budget. */
+  get functionShape(): Shape | undefined {
+    return (this.callable ??= this.root.with("length", bits(readonly))?.with("name", bits(readonly)))
+  }
+
+  /** The shape of a new iterator result; undefined past the budget. */
+  get resultShape(): Shape | undefined {
+    return (this.result ??= this.root.with("value", DATA)?.with("done", DATA))
+  }
+}
+
+let shapes: ShapeTree | undefined
+
+/** Runs `work` with new objects taking their shapes from `tree`. */
+export const withShapes = <A>(tree: ShapeTree, work: () => A): A => {
+  const outer = shapes
+  shapes = tree
+  try {
+    return work()
+  } finally {
+    shapes = outer
+  }
+}
+
+// The values of an object with none yet: shared, and replaced by the first `appendValue`, never written.
+const NO_VALUES: Array<unknown> = []
+
+/** Adds a value at the end of a shaped object's values, as a key is added at the end of its shape. */
+export const appendValue = (target: Obj, value: unknown): void => {
+  if (target.values === NO_VALUES) target.values = [value]
+  else target.values.push(value)
+}
+
+/** The attribute bits of a slot. */
+const attrBits = (slot: Slot): number =>
+  ("value" in slot ? (slot.writable ? WRITABLE : 0) : ACCESSOR) |
+  (slot.enumerable ? ENUMERABLE : 0) |
+  (slot.configurable ? CONFIGURABLE : 0)
+
+const bits = (attrs: Attributes): number =>
+  (attrs.writable ? WRITABLE : 0) | (attrs.enumerable ? ENUMERABLE : 0) | (attrs.configurable ? CONFIGURABLE : 0)
+
+/** The slot at `index` of a shaped object: an accessor's own, or a data slot made to describe the value. */
+const slotAt = (shape: Shape, values: ReadonlyArray<unknown>, index: number): Slot => {
+  const attrs = shape.attrs(index)
+  if ((attrs & ACCESSOR) !== 0) return values[index] as AccessorSlot
+  return {
+    value: values[index] as Value,
+    writable: (attrs & WRITABLE) !== 0,
+    enumerable: (attrs & ENUMERABLE) !== 0,
+    configurable: (attrs & CONFIGURABLE) !== 0,
+  }
+}
+
+/** Makes a shaped object a dictionary, keeping its properties in order; a dictionary is returned as it is. */
+export const dictionary = (target: Obj): Map<string | symbol, Slot> => {
+  const shape = target.shape
+  if (shape === undefined) return target.dict!
+  const dict = new Map<string | symbol, Slot>()
+  const keys = shape.keys
+  for (let i = 0; i < shape.size; i++) dict.set(keys[i]!, slotAt(shape, target.values, i))
+  target.shape = undefined
+  target.values = NO_VALUES
+  target.dict = dict
+  return dict
+}
+
+/** Gives a made-but-not-constructed object (a restored one) empty storage, as its constructor would. */
+export const emptyStorage = (target: Obj): void => {
+  const tree = making === undefined ? shapes : undefined
+  target.shape = tree === undefined ? undefined : target instanceof Arr || target instanceof Bytes ? tree.indexed : tree.root
+  target.values = NO_VALUES
+  target.dict = tree === undefined ? new Map() : undefined
+}
+
+/** Sets `target`'s own property `name` to `slot`, adding it last when new. */
+export const putSlot = (target: Obj, name: string | symbol, slot: Slot): void => {
+  const shape = target.shape
+  if (shape !== undefined && !(slot instanceof StackSlot)) {
+    const attrs = attrBits(slot)
+    const stored = "value" in slot ? slot.value : slot
+    const at = shape.indexOf(name)
+    if (at >= 0 && shape.attrs(at) === attrs) {
+      target.values[at] = stored
+      return
+    }
+    const next = at < 0 ? shape.with(name, attrs) : undefined
+    if (next !== undefined) {
+      target.shape = next
+      appendValue(target, stored)
+      return
+    }
+  }
+  dictionary(target).set(name, slot)
+}
+
+/** Adds or replaces own data `name` with attribute bits `attrs`, without making a slot when the object is shaped. */
+const putData = (target: Obj, name: string | symbol, value: Value, attrs: number): void => {
+  const shape = target.shape
+  if (shape !== undefined) {
+    const at = shape.indexOf(name)
+    if (at >= 0 && shape.attrs(at) === attrs) {
+      target.values[at] = value
+      return
+    }
+    const next = at < 0 ? shape.with(name, attrs) : undefined
+    if (next !== undefined) {
+      target.shape = next
+      appendValue(target, value)
+      return
+    }
+  }
+  dictionary(target).set(name, {
+    value,
+    writable: (attrs & WRITABLE) !== 0,
+    enumerable: (attrs & ENUMERABLE) !== 0,
+    configurable: (attrs & CONFIGURABLE) !== 0,
+  })
+}
+
+/** Adds own data `name` to a fresh ordinary object (or replaces it), writable, enumerable and configurable. */
+export const addData = (target: Obj, name: string | symbol, value: Value): void => putData(target, name, value, DATA)
+
+/** `addData` for a key `target` doesn't have yet, such as a key of a host object being copied in. */
+export const appendData = (target: Obj, name: string, value: Value): void => {
+  const next = target.shape?.with(name, DATA)
+  if (next === undefined) return putData(target, name, value, DATA)
+  target.shape = next
+  appendValue(target, value)
+}
+
+/** An own named property's slot, ignoring array elements: what `own` finds outside an array's indexes. */
+export const ownSlot = (target: Obj, name: string | symbol): Slot | undefined => {
+  const shape = target.shape
+  if (shape === undefined) return target.dict!.get(name)
+  const at = shape.indexOf(name)
+  return at < 0 ? undefined : slotAt(shape, target.values, at)
+}
+
+/** Whether `target` has an own named property `name` (array elements aside). */
+export const hasOwnSlot = (target: Obj, name: string | symbol): boolean => {
+  const shape = target.shape
+  return shape === undefined ? target.dict!.has(name) : shape.indexOf(name) >= 0
+}
+
+/** The number of own named properties (array elements aside). */
+export const ownSlotCount = (target: Obj): number => target.shape?.size ?? target.dict!.size
+
+/** Every own named property with its slot, in insertion order. */
+export const ownSlots = (target: Obj): Array<readonly [string | symbol, Slot]> => {
+  const shape = target.shape
+  if (shape === undefined) return [...target.dict!]
+  const keys = shape.keys
+  const out: Array<readonly [string | symbol, Slot]> = []
+  for (let i = 0; i < shape.size; i++) out.push([keys[i]!, slotAt(shape, target.values, i)])
+  return out
+}
+
+/**
+ * Calls `each` with every own named key and, for data, its value; an accessor passes its slot (`isData` false).
+ * Makes no slot for a shaped object.
+ */
+export const eachOwn = (
+  target: Obj,
+  each: (key: string | symbol, value: unknown, isData: boolean, enumerable: boolean) => boolean | void,
+): void => {
+  const shape = target.shape
+  if (shape === undefined) {
+    for (const [key, slot] of target.dict!) {
+      const isData = "value" in slot
+      if (each(key, isData ? slot.value : slot, isData, slot.enumerable) === false) return
+    }
+    return
+  }
+  const keys = shape.keys
+  const values = target.values
+  for (let i = 0; i < shape.size; i++) {
+    const attrs = shape.attrs(i)
+    if (each(keys[i]!, values[i], (attrs & ACCESSOR) === 0, (attrs & ENUMERABLE) !== 0) === false) return
+  }
+}
+
 /** What a child converted by `toHost` gives to be left out: an object's key is skipped, an array's item is `null`. */
 export const OMITTED: unique symbol = Symbol("omitted")
 
@@ -127,7 +460,12 @@ export const OMITTED: unique symbol = Symbol("omitted")
  * built-in kind of object prints, coerces, iterates, and crosses to the host.
  */
 export class Obj {
-  readonly props = new Map<string | symbol, Slot>()
+  /** The own properties' layout, shared with objects that got the same keys the same way; undefined for a dictionary. */
+  declare shape: Shape | undefined
+  /** A shaped object's property values, by index in its shape: a value, or an accessor's slot. */
+  declare values: Array<unknown>
+  /** A dictionary's own properties, in insertion order; undefined while the object is shaped. */
+  declare dict: Map<string | symbol, Slot> | undefined
   /** [[Extensible]]: cleared by `Object.preventExtensions`, `seal`, and `freeze`. */
   extensible = true
   /**
@@ -140,7 +478,16 @@ export class Obj {
   /** Only on `Array.prototype` and the built-in iterators' prototype: the key whose change clears the protector. */
   declare guard?: { readonly key: PropertyKey; readonly protector: Protector }
   constructor(public proto: Obj | null) {
-    if (making !== undefined) making.push(this)
+    const tree = shapes
+    this.values = NO_VALUES
+    if (tree !== undefined && making === undefined) {
+      this.shape = tree.root
+      this.dict = undefined
+    } else {
+      this.shape = undefined
+      this.dict = new Map()
+      if (making !== undefined) making.push(this)
+    }
   }
 
   /** The class name `Object.prototype.toString` reports: `[object Map]`. */
@@ -228,6 +575,7 @@ export class Arr extends Obj {
     readonly items: Array<Value> = [],
   ) {
     super(proto)
+    if (this.shape !== undefined) this.shape = this.shape.tree.indexed
   }
   override get describe() {
     return "an array"
@@ -249,7 +597,7 @@ export class Arr extends Obj {
     if (
       !builtins.Array.guard!.protector.intact ||
       this.proto !== builtins.Array ||
-      (this.props.size !== 0 && this.props.has(IteratorSymbol))
+      hasOwnSlot(this, IteratorSymbol)
     )
       return undefined
     return new Position(this, "values", builtins.Array)
@@ -343,6 +691,12 @@ export abstract class Callable extends Opaque {
     readonly length: number,
   ) {
     super(proto)
+    const shape = this.shape === undefined ? undefined : this.shape.tree.functionShape
+    if (shape !== undefined) {
+      this.shape = shape
+      this.values = [length, name]
+      return
+    }
     define(this, "length", length, readonly)
     define(this, "name", name, readonly)
   }
@@ -911,6 +1265,7 @@ export class Bytes extends Wrapper {
   buffer: ArrayBufferObj | undefined
   constructor(proto: Obj, bytes: Uint8Array, buffer?: ArrayBufferObj) {
     super(proto)
+    if (this.shape !== undefined) this.shape = this.shape.tree.indexed
     // A host array that is a view (a pooled Buffer, a subarray) would otherwise expose memory the program can't see.
     const exclusive =
       buffer !== undefined ||
@@ -1029,7 +1384,7 @@ const index = (target: Obj, key: string | number | symbol): number | undefined =
 /** The own property under `key`, including an array's live indexes and `length`. */
 export const own = (target: Obj, key: PropertyKey): Slot | undefined => {
   // Most lookups are a name on a plain object or a prototype.
-  if (typeof key === "string" && !isIndexed(target)) return target.props.get(key)
+  if (typeof key === "string" && !isIndexed(target)) return ownSlot(target, key)
   const name = typeof key === "number" && isIndexed(target) ? key : canonical(key)
   if (isIndexed(target)) {
     const at = index(target, name)
@@ -1042,7 +1397,7 @@ export const own = (target: Obj, key: PropertyKey): Slot | undefined => {
       return { value: target.items.length, writable: target.elements.writable, enumerable: false, configurable: false }
     }
   }
-  return target.props.get(typeof name === "number" ? String(name) : name)
+  return ownSlot(target, typeof name === "number" ? String(name) : name)
 }
 
 // A slot's value for `receiver`. A program getter can only run as program code: inside `withReads` its value comes from
@@ -1077,6 +1432,13 @@ export const get = (target: Obj, key: PropertyKey, receiver: Value = target): Va
   if (typeof key === "number" && target instanceof Arr && key in target.items && parseArrayIndex(key) !== undefined)
     return target.items[key]
   for (let current: Obj | null = target; current !== null; current = current.proto) {
+    const shape = current.shape
+    if (shape !== undefined && typeof key === "string" && !isIndexed(current)) {
+      const at = shape.indexOf(key)
+      if (at < 0) continue
+      const value = current.values[at]
+      return (shape.attrs(at) & ACCESSOR) === 0 ? (value as Value) : read(value as AccessorSlot, receiver, key)
+    }
     const slot = own(current, key)
     if (slot !== undefined) return read(slot, receiver, key)
   }
@@ -1223,7 +1585,7 @@ export const set = (target: Obj, key: PropertyKey, value: Value): boolean | Call
     }
     changed(target)
     guard(target, name)
-    slot.value = value
+    writeOwn(target, name, slot, value)
     return true
   }
   if (isIndexed(target)) {
@@ -1233,10 +1595,18 @@ export const set = (target: Obj, key: PropertyKey, value: Value): boolean | Call
   rejectAddition(target, name)
   changed(target)
   guard(target, name)
-  // Written out, never spread: a spread is JSC's slow copyDataProperties (about a third of a run's setup) and would
-  // copy any other field the object holds. A new attribute is added here explicitly.
-  target.props.set(name, { value, writable: true, enumerable: true, configurable: true })
+  putData(target, name, value, DATA)
   return true
+}
+
+// Writes an existing own data property's value: in its shaped object's values, or in its dictionary slot.
+const writeOwn = (target: Obj, name: string | symbol, slot: Slot, value: Value): void => {
+  const shape = target.shape
+  if (shape === undefined) {
+    ;(slot as { value: Value }).value = value
+    return
+  }
+  target.values[shape.indexOf(name)] = value
 }
 
 /** Creating a property on a non-extensible object is the one [[Set]] failure with its own message. */
@@ -1251,8 +1621,7 @@ export const define = (target: Obj, key: PropertyKey, value: Value, attrs: Attri
   if (isIndexed(target) && writeElement(target, name, value) !== undefined) return
   changed(target)
   guard(target, name)
-  // Written out, never spread, as in `set`.
-  target.props.set(name, { value, writable: attrs.writable, enumerable: attrs.enumerable, configurable: attrs.configurable })
+  putData(target, name, value, bits(attrs))
 }
 
 /** A built-in's native accessor. Made with the intrinsics, each half gets its companion program function. */
@@ -1260,7 +1629,7 @@ export const defineAccessor = (target: Obj, key: PropertyKey, get: Getter | unde
   changed(target)
   const name = canonical(key)
   guard(target, name)
-  target.props.set(name, { get, set, enumerable: false, configurable: true })
+  putSlot(target, name, { get, set, enumerable: false, configurable: true })
   if (making === undefined) return
   const label = typeof name === "symbol" ? `[${name.description}]` : name
   if (get !== undefined) {
@@ -1294,7 +1663,7 @@ export const defineAccessorHalf = (
   enumerable = true,
 ): void => {
   const name = canonical(key)
-  const current = target.props.get(name)
+  const current = ownSlot(target, name)
   const slot: AccessorSlot =
     current !== undefined && !("value" in current)
       ? { get: current.get, set: current.set, enumerable, configurable: true }
@@ -1303,7 +1672,7 @@ export const defineAccessorHalf = (
   changed(target)
   guard(target, name)
   target.hasProgramAccessors = true
-  target.props.set(name, slot)
+  putSlot(target, name, slot)
 }
 
 /** A property descriptor a program gave: a field present means the descriptor has it (`"get" in desc`), as in the spec. */
@@ -1338,7 +1707,7 @@ export const defineOwnProperty = (target: Obj, key: PropertyKey, desc: Descripto
   if (isProgramAccessor(slot)) target.hasProgramAccessors = true
   changed(target)
   guard(target, name)
-  target.props.set(name, slot)
+  putSlot(target, name, slot)
   return true
 }
 
@@ -1446,12 +1815,12 @@ export const remove = (target: Obj, key: PropertyKey): boolean => {
     }
     if (target instanceof Arr && name === "length") return false
   }
-  const slot = target.props.get(name)
+  const slot = ownSlot(target, name)
   if (slot === undefined) return true
   if (!slot.configurable) return false
   changed(target)
   guard(target, name)
-  target.props.delete(name)
+  dictionary(target).delete(name)
   return true
 }
 
@@ -1462,7 +1831,7 @@ export const ownKeys = (target: Obj): Array<string | symbol> => {
   let indexes: Array<string> | undefined
   let names: Array<string> | undefined
   let symbols: Array<symbol> | undefined
-  for (const key of target.props.keys()) {
+  for (const key of target.shape === undefined ? target.dict!.keys() : target.shape.keys.slice(0, target.shape.size)) {
     if (typeof key === "symbol") (symbols ??= []).push(key)
     else if (parseArrayIndex(key) !== undefined) (indexes ??= []).push(key)
     else (names ??= []).push(key)
@@ -1487,7 +1856,18 @@ export const keys = (target: Obj): Array<string> => {
   // A plain object's string keys, when none is an index, are its slots' in insertion order.
   if (!isIndexed(target)) {
     const out: Array<string> = []
-    for (const [key, slot] of target.props) {
+    const shape = target.shape
+    if (shape !== undefined) {
+      const names = shape.keys
+      for (let i = 0; i < shape.size; i++) {
+        const key = names[i]!
+        if (typeof key !== "string") continue
+        if (parseArrayIndex(key) !== undefined) return orderedKeys(target)
+        if ((shape.attrs(i) & ENUMERABLE) !== 0) out.push(key)
+      }
+      return out
+    }
+    for (const [key, slot] of target.dict!) {
       if (typeof key !== "string") continue
       if (parseArrayIndex(key) !== undefined) return orderedKeys(target)
       if (slot.enumerable) out.push(key)
@@ -1503,7 +1883,13 @@ const orderedKeys = (target: Obj): Array<string> =>
 /** Own enumerable string entries: `Object.entries` and serialization. */
 export const entries = (target: Obj): Array<[string, Value]> =>
   keys(target).map((key) => {
-    const slot = isIndexed(target) ? undefined : target.props.get(key)
+    const shape = target.shape
+    if (shape !== undefined && !isIndexed(target)) {
+      const at = shape.indexOf(key)
+      if ((shape.attrs(at) & ACCESSOR) === 0) return [key, target.values[at] as Value]
+      return [key, getOwn(target, key)]
+    }
+    const slot = isIndexed(target) ? undefined : target.dict!.get(key)
     return [key, slot !== undefined && "value" in slot ? slot.value : getOwn(target, key)]
   })
 
@@ -1519,8 +1905,14 @@ export const shownEntries = (target: Obj): Array<[string, Value]> => {
 /** An iterator result `{ value, done }`, built directly since every iteration step makes one. */
 export const iteratorResult = (proto: Obj, value: Value, done: boolean): Obj => {
   const target = new Obj(proto)
-  target.props.set("value", { value, writable: true, enumerable: true, configurable: true })
-  target.props.set("done", { value: done, writable: true, enumerable: true, configurable: true })
+  const shape = target.shape === undefined ? undefined : target.shape.tree.resultShape
+  if (shape !== undefined) {
+    target.shape = shape
+    target.values = [value, done]
+    return target
+  }
+  putData(target, "value", value, DATA)
+  putData(target, "done", done, DATA)
   return target
 }
 
@@ -1535,6 +1927,18 @@ export const record = (proto: Obj | null, fields: Record<string, Value>): Obj =>
  * on its chain runs.
  */
 export const copyDataProperties = (target: Obj, source: Obj, skip?: ReadonlySet<PropertyKey>): void => {
+  const shape = source.shape
+  if (shape !== undefined && shape.plain && !isIndexed(source)) {
+    const names = shape.keys
+    const values = source.values
+    for (let i = 0; i < shape.size; i++) {
+      const attrs = shape.attrs(i)
+      const key = names[i]!
+      if ((attrs & ENUMERABLE) === 0 || skip?.has(key)) continue
+      define(target, key, (attrs & ACCESSOR) === 0 ? (values[i] as Value) : getOwn(source, key))
+    }
+    return
+  }
   for (const key of enumerableKeys(source)) {
     if (skip?.has(key)) continue
     define(target, key, getOwn(source, key))

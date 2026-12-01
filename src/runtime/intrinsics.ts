@@ -1,4 +1,4 @@
-import { define, hidden, Native, Arr, ErrorObj, Obj, readonly, StackSlot, type Value } from "./objects.js"
+import { define, hidden, Native, Arr, ErrorObj, Obj, putSlot, readonly, StackSlot, type Value } from "./objects.js"
 
 export const errorTypes = [
   "Error",
@@ -61,7 +61,7 @@ export type Builtins = Readonly<Record<(typeof builtins)[number] | ErrorType, Ob
 export const createErrorValue = (prototype: Obj, message: string | undefined, trace = ""): ErrorObj => {
   const value = new ErrorObj(prototype)
   if (message !== undefined) define(value, "message", message, hidden)
-  value.props.set("stack", new StackSlot(value, trace))
+  putSlot(value, "stack", new StackSlot(value, trace))
   return value
 }
 

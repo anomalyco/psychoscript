@@ -34,6 +34,7 @@ import {
   type Value,
   lookup,
   type Slot,
+  appendData,
 } from "./objects.js"
 import { describeValue, isOpaque, typeofValue } from "./references.js"
 import type { Translate } from "../runtime.js"
@@ -198,12 +199,7 @@ export const hostGlobals = <R>(
       if (!Object.hasOwn(value as object, key)) continue
       const item = (value as Record<string, unknown>)[key]
       // A fresh ordinary object: defining a key is adding its default data slot.
-      copied.props.set(key, {
-        value: shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      })
+      appendData(copied, key, shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen))
     }
     seen.delete(value as object)
     return copied

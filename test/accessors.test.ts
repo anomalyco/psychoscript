@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { PendingThrow } from "../src/runtime/model.js"
-import { accessorRule, defineAccessorHalf, get, Native, Obj, peek } from "../src/runtime/objects.js"
+import { accessorRule, defineAccessorHalf, get, Native, Obj, peek, putSlot } from "../src/runtime/objects.js"
 import { runProgram } from "./run.js"
 
 // Program-defined getters and setters: object literals, every read and write form, the built-ins that copy or
@@ -374,8 +374,8 @@ describe("thenables", () => {
 describe("crossing to the host", () => {
   test("a setter-only native accessor is left out of an object with no program accessors", () => {
     const target = new Obj(createBuiltins().Object)
-    target.props.set("a", { value: 1, writable: true, enumerable: true, configurable: true })
-    target.props.set("w", { get: undefined, set: () => {}, enumerable: true, configurable: true })
+    putSlot(target, "a", { value: 1, writable: true, enumerable: true, configurable: true })
+    putSlot(target, "w", { get: undefined, set: () => {}, enumerable: true, configurable: true })
     expect(target.hasProgramAccessors).toBe(false)
     expect(target.toHost((value) => value)).toEqual({ a: 1 })
   })

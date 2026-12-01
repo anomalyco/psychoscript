@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Objects with the same keys in the same order share a shape, and property reads and writes remember where their key
+  was, checked on every use (see "Object shapes" in the README). Object-heavy code runs 15–35% faster on Bun and
+  10–25% on Node (row loops, sorts with comparators, object literals, destructuring, spread), and a 4-key object takes
+  about 150 bytes instead of 520. Nothing a program can observe changes.
+- `bun run perf` empties a worker's log before each launch: a shorter log used to end with the previous launch's, so
+  `gate` could count another order's OSR exits.
 - A runtime hands its built-ins from one run to the next when the earlier run changed none of them, returned, and left
   no host work running, so a short run no longer makes them again (about 0.1 ms of a 0.2 ms run). Everything else is
   still made for each run. Runs of the same source text share its parse and bytecode. `Runtime.make({ reuse: false })`

@@ -3,7 +3,7 @@ import path from "node:path"
 import { parseProgram } from "../src/runtime/execute.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
-import { getOwn, Native, nativeRule, Obj, remove, set } from "../src/runtime/objects.js"
+import { dictionary, getOwn, Native, nativeRule, Obj, ownSlots, remove, set } from "../src/runtime/objects.js"
 import { execute } from "./run.js"
 import { decode, encode } from "../src/snapshot/codec.js"
 import { Lost, PendingThrow } from "../src/runtime/model.js"
@@ -84,7 +84,7 @@ describe("intrinsic names", () => {
   test("cover everything reachable from a named intrinsic", () => {
     const names = interpreter().intrinsics
     for (const value of names.values) {
-      for (const slot of value.props.values()) {
+      for (const [, slot] of ownSlots(value)) {
         if ("value" in slot && slot.value instanceof Obj) expect(names.nameOf(slot.value)).toBeDefined()
       }
       if (value.proto !== null) expect(names.nameOf(value.proto)).toBeDefined()
@@ -96,7 +96,7 @@ describe("intrinsic names", () => {
     const shape = (names: Interpreter<never>["intrinsics"]) =>
       names.all().map((name, index) => {
         const value = names.values[index]!
-        return [name, value.constructor.name, [...value.props.keys()].map(String)]
+        return [name, value.constructor.name, ownSlots(value).map(([key]) => String(key))]
       })
     expect(shape(interpreter().intrinsics)).toEqual(shape(interpreter().intrinsics))
   })
@@ -105,7 +105,7 @@ describe("intrinsic names", () => {
     const ctx = interpreter()
     const map = ctx.intrinsics.valueOf("Array.prototype.map")!
     const array = ctx.intrinsics.valueOf("Array.prototype")!
-    array.props.delete("map")
+    dictionary(array).delete("map")
     expect(ctx.intrinsics.nameOf(map)).toBe("Array.prototype.map")
   })
 

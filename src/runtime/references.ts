@@ -11,6 +11,8 @@ import {
   own,
   ownKeys,
   type Value,
+  ACCESSOR,
+  type Slot,
 } from "./objects.js"
 
 /** Interpreter machinery that is never data, unlike a Date or Map, which cross some boundaries as copies. */
@@ -83,12 +85,32 @@ const reaches = (start: Obj, target: Obj, seen: Set<object>): boolean => {
         if (item instanceof Obj && !isRuntimeReference(item) && !seen.has(item)) pending.push(item)
       }
     }
-    for (const [key, slot] of current.props) {
-      const item = "value" in slot ? slot.value : isProgramAccessor(slot) ? undefined : getOwn(current, key)
-      if (item === target) return true
-      if (item instanceof Obj && !isRuntimeReference(item) && !seen.has(item)) pending.push(item)
+    const shape = current.shape
+    if (shape === undefined) {
+      for (const [key, slot] of current.dict!) {
+        const item = "value" in slot ? slot.value : isProgramAccessor(slot) ? undefined : getOwn(current, key)
+        if (visit(item, target, seen, pending)) return true
+      }
+      continue
+    }
+    for (let i = 0; i < shape.size; i++) {
+      const value = current.values[i]
+      const item =
+        (shape.attrs(i) & ACCESSOR) === 0
+          ? (value as Value)
+          : isProgramAccessor(value as Slot)
+            ? undefined
+            : getOwn(current, shape.keys[i]!)
+      if (visit(item, target, seen, pending)) return true
     }
   }
+  return false
+}
+
+// Whether `item` is `target`; queues it to walk when it is an object not seen yet.
+const visit = (item: Value, target: Obj, seen: Set<object>, pending: Array<Obj>): boolean => {
+  if (item === target) return true
+  if (item instanceof Obj && !isRuntimeReference(item) && !seen.has(item)) pending.push(item)
   return false
 }
 
@@ -98,7 +120,12 @@ const holdsNoObjects = (value: Obj): boolean => {
   if (value.constructor === Arr) {
     for (const item of (value as Arr).items) if (item instanceof Obj) return false
   } else if (value.constructor !== Obj) return false
-  for (const slot of value.props.values()) if (!("value" in slot) || slot.value instanceof Obj) return false
+  const shape = value.shape
+  if (shape === undefined) {
+    for (const slot of value.dict!.values()) if (!("value" in slot) || slot.value instanceof Obj) return false
+    return true
+  }
+  for (let i = 0; i < shape.size; i++) if ((shape.attrs(i) & ACCESSOR) !== 0 || value.values[i] instanceof Obj) return false
   return true
 }
 

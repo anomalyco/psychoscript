@@ -12,6 +12,7 @@ import {
   positionIterator,
   type PositionSource,
   type Value,
+  ownSlot,
 } from "./objects.js"
 import { describeValue } from "./references.js"
 
@@ -59,7 +60,7 @@ export const requiresNew = (name: string) => (): never => {
 
 /** The instance prototype for `new` via `newTarget.prototype`, falling back to the built-in's own. */
 export const prototypeFrom = (newTarget: Callable, fallback: Obj): Obj => {
-  const proto = newTarget.props.get("prototype")
+  const proto = ownSlot(newTarget, "prototype")
   return proto !== undefined && "value" in proto && proto.value instanceof Obj ? proto.value : fallback
 }
 

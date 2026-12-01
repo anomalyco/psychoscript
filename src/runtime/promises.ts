@@ -1,5 +1,5 @@
 import { type AstNode, Throw, typeError } from "./model.js"
-import { Callable, changed, define, hidden, Arr, Obj, PromiseObj, record, Resolver, type Value } from "./objects.js"
+import { Callable, changed, define, hidden, Arr, Obj, PromiseObj, record, Resolver, type Value, ownSlots, putSlot } from "./objects.js"
 import { constructor, methods, native, receiver, requiresNew } from "./native.js"
 import { createAggregateErrorValue, materialize } from "./errors.js"
 import { describeValue, typeofValue } from "./references.js"
@@ -285,7 +285,7 @@ const promiseLikeMethods = <R>(ctx: Interpreter<R>) => {
   const settled = (thisValue: Value, name: string) => {
     const source = receiver(Obj, thisValue, name)
     const copy = new Obj(ctx.builtins.Object)
-    for (const [key, slot] of source.props) copy.props.set(key, { ...slot })
+    for (const [key, slot] of ownSlots(source)) putSlot(copy, key, { ...slot })
     copy.hasProgramAccessors = source.hasProgramAccessors
     return ctx.vm.scheduler.promiseResolve(copy)
   }

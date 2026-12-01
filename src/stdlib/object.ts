@@ -28,6 +28,7 @@ import {
   parseArrayIndex,
   record,
   type Slot,
+  dictionary,
 } from "../runtime/objects.js"
 import { type Builtins, primitivePrototype } from "../runtime/intrinsics.js"
 import { describeValue, rejectCircularInsertion } from "../runtime/references.js"
@@ -155,12 +156,14 @@ const propertyKey = (value: Value): PropertyKey =>
 const restrict = (level: "freeze" | "seal" | "preventExtensions", value: Value): Value => {
   if (!(value instanceof Obj)) return value
   changed(value)
+  // A shaped object can always take a new key, so a non-extensible one is a dictionary.
+  dictionary(value)
   value.extensible = false
   if (level === "preventExtensions") return value
   if (value instanceof Bytes && value.bytes.length > 0) {
     throw typeError(`Cannot ${level} array buffer views with elements.`)
   }
-  for (const slot of value.props.values()) {
+  for (const slot of dictionary(value).values()) {
     slot.configurable = false
     if (level === "freeze" && "value" in slot) slot.writable = false
   }
