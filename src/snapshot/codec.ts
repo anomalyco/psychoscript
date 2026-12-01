@@ -708,7 +708,8 @@ const count = (value: unknown, what: string): number =>
 const forbidden = new Set(["__proto__", "constructor", "prototype"])
 
 // What `Vm.stackTrace` writes: at most 10 `    at` lines naming program locations, each name at most 200 characters.
-const TRACE = /^(?:\n {4}at (?:async )?(?:[^\n]{1,200} \()?<program>:[1-9]\d{0,8}:[1-9]\d{0,8}\)?){1,10}$/
+const TRACE =
+  /^(?:\n {4}at (?:async )?(?:[^\r\n\u2028\u2029]{1,200} \(<program>:[1-9]\d{0,8}:[1-9]\d{0,8}\)|<program>:[1-9]\d{0,8}:[1-9]\d{0,8})){1,10}$/
 
 const isTrace = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 4_000 && TRACE.test(value)

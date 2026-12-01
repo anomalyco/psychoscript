@@ -262,6 +262,18 @@ describe("snapshots of failure locations", () => {
     ).toContain("not stack lines")
   })
 
+  test("refuse stack lines with other line breaks or unbalanced parentheses", () => {
+    for (const trace of [
+      "\n    at a\r    at evil (<program>:1:1)",
+      "\n    at a\u2028b (<program>:1:1)",
+      "\n    at a\u2029b (<program>:1:1)",
+      "\n    at evil (<program>:1:1",
+      "\n    at <program>:1:1)",
+    ]) {
+      expect(forged((saved) => (record(saved, "Throw").f[2] = trace))).toContain("not stack lines")
+    }
+  })
+
   test("refuse a location that is not a program node", () => {
     const object = failures.records.findIndex((record) => record.t === "Object")
     expect(forged((saved) => (record(saved, "Throw").f[1] = ["r", object]))).toContain("not a program node")
@@ -277,6 +289,26 @@ await outer()`
     const saved = savedAfter(chain, 9)
     inner(saved).f[8] = ["u"]
     expect(refusal(saved)).toContain("does not settle a promise")
+  })
+
+  test("a forged promise or await reaction ends the stack instead of failing the host", () => {
+    const ref = (saved: Saved, value: unknown) => saved.records[(value as [string, number])[1]]!
+    const noPromise = savedAfter(chain, 9)
+    ref(noPromise, inner(noPromise).f[8]).f[2] = ["u"]
+    const notFrame = savedAfter(chain, 9)
+    const promise = ref(notFrame, ref(notFrame, inner(notFrame).f[8]).f[2])
+    const reaction = ref(notFrame, (ref(notFrame, promise.f[2]) as unknown as { v: Array<unknown> }).v[0])
+    const object = notFrame.records.findIndex(
+      (record) => record.t === "Object" && (record as unknown as { e: Array<unknown> }).e[0] === "kind",
+    )
+    ;(ref(notFrame, (reaction as unknown as { e: Array<unknown> }).e[3]) as unknown as { v: Array<unknown> }).v = [
+      ["r", object],
+    ]
+    for (const saved of [noPromise, notFrame]) {
+      const vm = runtime().vm
+      vm.restore(saved, restoreOptions)
+      expect(vm.stackTrace()).toMatch(/^\n {4}at inner \(<program>:1:\d+\)$/)
+    }
   })
 
   test("an await cycle in a forged snapshot still ends the stack", () => {

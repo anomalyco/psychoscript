@@ -92,7 +92,7 @@ import {
 } from "./runtime/signals.js"
 import { Source, sourceOf } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
-import type { HostCall, Resolving, Stop } from "./scheduler.js"
+import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
@@ -568,8 +568,14 @@ export class Vm {
       )
       shown++
     }
-    const awaiter = (promise: PromiseObj) => {
-      for (const reaction of promise.reactions) if (reaction.kind === "await") return reaction.frames[0]
+    // The frame awaiting `promise`; none, ending the walk, for state a forged snapshot left malformed.
+    const awaiter = (promise: unknown) => {
+      if (!(promise instanceof PromiseObj) || !Array.isArray(promise.reactions)) return undefined
+      for (const reaction of promise.reactions as Array<Reaction | undefined>) {
+        if (reaction?.kind !== "await") continue
+        const frame: unknown = Array.isArray(reaction.frames) ? reaction.frames[0] : undefined
+        return frame instanceof Frame ? frame : undefined
+      }
       return undefined
     }
     let root: Frame | undefined
