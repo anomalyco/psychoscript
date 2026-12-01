@@ -54,6 +54,7 @@ import {
   ACCESSOR,
   type AccessorSlot,
   addData,
+  appendData,
   appendValue,
   hasOwnSlot,
   ownSlotCount,
@@ -1842,9 +1843,9 @@ export class Vm {
       target.extensible &&
       target.intrinsic === 0 &&
       target.guard === undefined &&
-      !target.props.has(k)
+      !hasOwnSlot(target, k)
     ) {
-      target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
+      appendData(target, k, v)
       return sp
     }
     const desc = { value: v, writable: true, enumerable: true, configurable: true }

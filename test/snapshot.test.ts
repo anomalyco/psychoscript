@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import { Runtime } from "../src/effect/index.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
-import { Obj } from "../src/runtime/objects.js"
+import { hasOwnSlot, Obj } from "../src/runtime/objects.js"
 import { type Snapshot, SnapshotError } from "../src/snapshot/snapshot.js"
 import { hashOf } from "../src/code.js"
 import { compileSource } from "../src/compiler/compile.js"
@@ -248,7 +248,7 @@ return o.x`)
     record.o!.push("x", 2, 7)
     const host = runtime()
     host.vm.restore(snapshot, restoreOptions)
-    const restored = host.vm.frames[0]!.regs.find((value) => value instanceof Obj && value.props.has("x"))!
+    const restored = host.vm.frames[0]!.regs.find((value) => value instanceof Obj && hasOwnSlot(value, "x"))!
     expect(restored).toBeInstanceOf(Obj)
     expect((restored as Obj).hasProgramAccessors).toBe(false)
     expect(host.vm.run()).toEqual({ kind: "done", completion: { ok: true, value: 2 } })

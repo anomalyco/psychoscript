@@ -1420,6 +1420,13 @@ const read = (slot: Slot, receiver: Value, key: PropertyKey): Value => {
 export const hasOwn = (target: Obj, key: PropertyKey): boolean => own(target, key) !== undefined
 
 export const getOwn = (target: Obj, key: PropertyKey): Value => {
+  const shape = target.shape
+  if (shape !== undefined && typeof key === "string" && !isIndexed(target)) {
+    const at = shape.indexOf(key)
+    if (at < 0) return undefined
+    const value = target.values[at]
+    return (shape.attrs(at) & ACCESSOR) === 0 ? (value as Value) : read(value as AccessorSlot, target, key)
+  }
   const slot = own(target, key)
   return slot === undefined ? undefined : read(slot, target, key)
 }
