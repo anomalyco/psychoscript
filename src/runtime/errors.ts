@@ -68,7 +68,11 @@ export const normalizeError = (error: unknown): Diagnostic => {
       // A `stack` the program replaced with text naming no frame still says where the error was thrown.
       const frame = /^ {4}at (?:.* \()?<program>:(\d+):(\d+)\)?$/m.exec(text)
       if (frame === null) return traced("ExecutionFailure", text, error)
-      return { kind: "ExecutionFailure", message: text, location: { line: Number(frame[1]), column: Number(frame[2]) } }
+      const line = Number(frame[1])
+      const column = Number(frame[2])
+      // Text the program wrote may name a line no source has.
+      const located = Number.isSafeInteger(line) && line >= 1 && Number.isSafeInteger(column) && column >= 1
+      return { kind: "ExecutionFailure", message: text, ...(located ? { location: { line, column } } : {}) }
     }
     let message: string
     if (containsRuntimeReference(value)) {
@@ -201,7 +205,9 @@ export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstN
 export const stackFrame = (node: AstNode, name?: string, async = false): string => {
   const location = sourceLocation(node)
   const at = `<program>:${location.line}:${location.column}`
-  return `\n    at ${async ? "async " : ""}${name === undefined ? at : `${name} (${at})`}`
+  // A function's name is the program's to set: one line, short, so it cannot make lines of its own.
+  const label = name?.slice(0, 200).replace(/[\r\n\u2028\u2029]/g, " ")
+  return `\n    at ${async ? "async " : ""}${label === undefined ? at : `${label} (${at})`}`
 }
 
 export const createAggregateErrorValue = <R>(

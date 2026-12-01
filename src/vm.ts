@@ -90,7 +90,7 @@ import {
   Push,
   Resume,
 } from "./runtime/signals.js"
-import { Source } from "./runtime/source.js"
+import { Source, sourceOf } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
 import type { HostCall, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
@@ -225,6 +225,10 @@ const SLOW_CALL = CodeFlags.ASYNC | CodeFlags.GENERATOR | CodeFlags.CLASS_CONSTR
 // one NEW or SUPER_CALL never does an unbounded amount of forwarding.
 const forwardsDefaultConstructor = (fn: Fn): boolean =>
   (fn.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && fn.klass!.derived && fn.klass!.fields === undefined
+
+/** Whether `node` overlaps the expression `frame` is at, `site`: a failure located there happened in that frame. */
+const encloses = (frame: Frame, site: AstNode | undefined, node: AstNode): boolean =>
+  site !== undefined && sourceOf(node) === frame.code.sourceObj && node.start < site.end && site.start < node.end
 
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
@@ -570,9 +574,14 @@ export class Vm {
     }
     let root: Frame | undefined
     if (settled === undefined) {
-      for (let i = this.frames.length - 1; i >= 0; i--) {
+      for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
         const frame = this.frames[i]!
-        add(frame, shown === 0 && top?.loc ? top : frame.code.siteAt(frame.pc), false)
+        const site = frame.code.siteAt(frame.pc)
+        // A failure from elsewhere, such as a promise rejected in another function and awaited here, has only its
+        // own line: the frames on the stack are not where it happened.
+        if (shown === 0 && top?.loc && (frame.code.flags & CodeFlags.INTERNAL) === 0 && !encloses(frame, site, top))
+          return stackFrame(top)
+        add(frame, shown === 0 && top?.loc ? top : site, false)
       }
       root = this.frames[0]
     } else {
@@ -583,7 +592,9 @@ export class Vm {
         root = frame
       }
     }
-    while (shown < 10 && root !== undefined && (root.mode === Mode.ASYNC || root.mode === Mode.REJECT_ONLY)) {
+    // Bounded, as a forged snapshot could make the awaiting frames a cycle.
+    const settles = (frame: Frame) => frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY
+    for (let hops = 0; shown < 10 && hops < 100 && root !== undefined && settles(root); hops++) {
       root = awaiter((root.target as Resolving).promise)
       if (root !== undefined) add(root, this.scheduler.parked.get(root)?.node, true)
     }

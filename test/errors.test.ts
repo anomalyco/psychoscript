@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
+import { Code } from "../src/code.js"
 import { Host } from "../src/effect/host-function.js"
 import { execute, search } from "./run.js"
 
@@ -267,6 +268,63 @@ await main()`)).toMatchObject({
       await hosted(`try { await edit({}) } catch (e) { return e.stack }`),
     ).toBe("Error: edit failed\n    at <program>:1:13")
     expect(await hosted(`try { await refuse() } catch (e) { return e.stack }`)).toBe("Error: nope\n    at <program>:1:13")
+  })
+})
+
+describe("failure stacks", () => {
+  test("a promise rejected in one function and awaited in another has only the line that rejected it", async () => {
+    expect(
+      await error(`function maker() { return Promise.reject(42) }
+const p = maker()
+async function unrelated() { await p }
+await unrelated()`),
+    ).toEqual({ kind: "ExecutionFailure", message: "Uncaught 42\n    at <program>:1:27", location: { line: 1, column: 27 } })
+    expect((await error(`let rej
+const p = new Promise((_, r) => { rej = r })
+function later() { rej(42) }
+later()
+async function unrelated() { await p }
+await unrelated()`)).message).toBe("Uncaught 42\n    at <program>:2:11")
+    expect((await error(`const p = Promise.any([Promise.reject(1)])
+async function unrelated() { await p }
+await unrelated()`)).message).toBe("AggregateError: All promises were rejected\n    at <program>:1:11")
+  })
+
+  test("reads only the frames it shows", async () => {
+    const siteAt = Code.prototype.siteAt
+    let reads = 0
+    Code.prototype.siteAt = function (pc) {
+      reads++
+      return siteAt.call(this, pc)
+    }
+    try {
+      expect(await value(`function f(n) { if (n === 0) { try { null.x } catch (e) { return e.stack.split("\\n").length } } return f(n - 1) }
+return f(2000)`)).toBe(11)
+    } finally {
+      Code.prototype.siteAt = siteAt
+    }
+    expect(reads).toBeLessThan(200)
+  })
+
+  test("a function's name is one short line", async () => {
+    const forged = await error(`function f() { throw new Error("x") }
+Object.defineProperty(f, "name", { value: "legit (<program>:1:1)\\n    at fake (/etc/passwd:9:9)" })
+f()`)
+    expect(forged.message).toBe(
+      "Error: x\n    at legit (<program>:1:1)     at fake (/etc/passwd:9:9) (<program>:1:22)\n    at <program>:3:1",
+    )
+    expect(forged.location).toEqual({ line: 1, column: 22 })
+    const long = await error(`function f() { throw new Error("x") }
+Object.defineProperty(f, "name", { value: "a".repeat(100_000) })
+f()`)
+    expect(long.message).toBe(`Error: x\n    at ${"a".repeat(200)} (<program>:1:22)\n    at <program>:3:1`)
+  })
+
+  test("a stack the program wrote naming no real line has no location", async () => {
+    for (const at of ["0:0", `${"9".repeat(400)}:1`]) {
+      const failure = await error(`const e = new Error("x"); e.stack = "Error: x\\n    at <program>:${at}"; throw e`)
+      expect(failure).toEqual({ kind: "ExecutionFailure", message: `Error: x\n    at <program>:${at}` })
+    }
   })
 })
 
