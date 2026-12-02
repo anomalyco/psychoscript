@@ -88,7 +88,10 @@ fn each_call_gets_the_whole_timeout() {
         timeout_ms: Some(200),
         ..Default::default()
     });
-    let (mut s, started) = rt.session("return { f: () => 1 }", &ProgramOptions::new());
+    let (mut s, started) = rt.session(
+        "return { f() { let n = 0; for (let i = 0; i < 100000; i++) n++; return 1 } }",
+        &ProgramOptions::new(),
+    );
     ok(&started);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(ok(&s.call("f", &[])), json!(1));
@@ -380,7 +383,12 @@ fn direct_functions_are_host_calls() {
             ..Default::default()
         });
     // The host's time is not the program's; the program's time in a call the host makes is.
-    assert_eq!(ok(&rt.execute("slept(); slept(); return 1")), json!(1));
+    assert_eq!(
+        ok(&rt.execute(
+            "slept(); slept(); let n = 0; for (let i = 0; i < 100000; i++) n++; return 1"
+        )),
+        json!(1)
+    );
     let spin = rt.execute("callsBack(() => { for (;;) {} })");
     assert_eq!(failed(&spin).kind, DiagnosticKind::SliceExceeded);
     // A host function and the program calling each other run out of stack as a program does.
