@@ -26,7 +26,7 @@
 //!   time. Marking ends when nothing is grey or released and every live `WeakMap` is scanned: what still waits has a
 //!   key nothing reached. That end needs no further pass, of the roots or of the tables. `SweepWeak` then deletes the
 //!   entries with white keys from the live `WeakMap`s and `WeakSet`s, a part at a time, before `Sweep` frees any
-//!   object.
+//!   object. A run that has made no weak table (`Heap::weak`) marks with a loop of its own, which does none of this.
 //! - Work is counted in slots traced, and an object's long part (properties, elements, entries) is traced, a weak
 //!   table scanned and swept, `CHUNK` slots at a time, and a key's waiting values marked one at a time, so a step stays
 //!   short whatever the objects' and tables' sizes. Only the barrier traces a whole object at once.

@@ -43,6 +43,8 @@ and gc-arena.
   - `SweepWeak` then deletes the entries with white keys from the live `WeakMap`s and `WeakSet`s, 4,096 slots at a
     time, before `Sweep` frees anything. A table left mostly tombstones compacts then if it has at most 4,096 slots,
     and otherwise at the program's next insert that would grow it, or its next delete.
+  - A run that has made no `WeakMap` or `WeakSet` marks with a loop of its own, the one it had before them, so they
+    cost it nothing.
 - **Atoms:** an atom lives exactly as long as its own string. Atoms of the fresh runtime and of the compiled program
   are permanent.
   - Map and Set keep a string key as its atom's string, so tracing an entry keeps the atom alive.
@@ -183,7 +185,7 @@ each table's sweep, in one step.
 
 The longest steps of the strong and bounded builds are ordinary steps of 64k units in a heap of a million objects,
 whose strings marking reaches out of cache. Instructions per process, against strong entries: the seven programs
-above stay within 0.8% (the same step counts); `weakmap` runs 0.4% fewer.
+above stay within 0.1% (the same step counts); `weakmap` runs 0.6% fewer.
 
 ## Trials
 
