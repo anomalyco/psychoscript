@@ -873,9 +873,7 @@ fn weak_ctor(vm: &mut Vm, this: Value, args: &[Value], pairs: bool, callee: Id) 
         Kind::WeakSet(Box::default())
     };
     let id = vm.alloc(Obj::new(Some(proto), kind));
-    if vm.heap.marking {
-        vm.gc_register_weak(id);
-    }
+    vm.gc_new_weak(id);
     let src = arg(args, 0);
     if src.is_nullish() {
         return Ok(Value::Obj(id));

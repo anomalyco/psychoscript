@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::object::{Kind, Obj};
 use crate::reach::Ref;
-use crate::strings::Atom;
+use crate::strings::{Atom, StrId};
 use crate::value::{Id, Value};
 use crate::vm::Vm;
 
@@ -98,12 +98,10 @@ impl Vm {
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
         let str_left = self.atoms.gc.free.len().min(str_free.len());
         for &id in &str_free[str_left..] {
-            if let Some(b) = self.atoms.bufs.get_mut(id as usize) {
-                b.builtin = true;
-            }
+            self.atoms.set_builtin(id);
         }
-        for b in &mut self.atoms.bufs[str_len..] {
-            b.builtin = true;
+        for id in str_len..self.atoms.bufs.len() {
+            self.atoms.set_builtin(id as StrId);
         }
     }
 
@@ -379,10 +377,7 @@ impl Walk<'_> {
         if s == crate::strings::NO_ATOM {
             return;
         }
-        let Some(b) = self.vm.atoms.bufs.get(s as usize) else {
-            return;
-        };
-        if b.builtin {
+        if s as usize >= self.vm.atoms.bufs.len() || self.vm.atoms.is_builtin(s) {
             return;
         }
         self.string(s);

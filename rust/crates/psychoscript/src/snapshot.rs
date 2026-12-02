@@ -2106,8 +2106,14 @@ impl Dec<'_> {
             }
             "m" => Kind::Map(self.map(vm, f(1)?, false, false)?),
             "s" => Kind::Set(self.map(vm, f(1)?, false, false)?),
-            "wm" => Kind::WeakMap(self.map(vm, f(1)?, true, false)?),
-            "ws" => Kind::WeakSet(self.map(vm, f(1)?, true, true)?),
+            "wm" => {
+                vm.heap.weak = true;
+                Kind::WeakMap(self.map(vm, f(1)?, true, false)?)
+            }
+            "ws" => {
+                vm.heap.weak = true;
+                Kind::WeakSet(self.map(vm, f(1)?, true, true)?)
+            }
             "gen" => Kind::Generator(self.gen_state(vm, f(1)?)?),
             "ai" | "mi" | "xi" => {
                 let target = self.id(f(1)?)?;

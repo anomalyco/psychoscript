@@ -43,10 +43,10 @@ pub struct StrBuf {
     pub ascii: bool,
     /// Only one local slot holds this string, so `+=` may append in place.
     pub builder: bool,
-    /// Created by built-in / lazy built-in setup; skipped when billing dynamic property-key atoms.
-    pub(crate) builtin: bool,
     /// When not `NO_GROW`, the text is the `len` bytes at `aux` in `Strings::grow[grow]` rather than `s`.
     pub(crate) grow: u32,
+    /// For a string in a `grow` buffer, its length. Otherwise `BUILTIN` for one built-in setup made, which the heap
+    /// limit doesn't count as a property key (`Strings::is_builtin`), and 0 for the rest.
     len: u32,
     /// For a string in a `grow` buffer, its offset there. Otherwise, when not `NO_WTF`, the text is a carrier and
     /// `Strings::wtf[aux]` holds the code units.
@@ -57,6 +57,8 @@ pub(crate) const NO_GROW: u32 = u32::MAX;
 /// The string of a freed atom.
 pub(crate) const NO_ATOM: StrId = StrId::MAX;
 const NO_WTF: u32 = u32::MAX;
+/// `StrBuf::len` of a string with text of its own that built-in setup made.
+const BUILTIN: u32 = u32::MAX;
 
 impl StrBuf {
     /// The entry of a freed string, or of one whose entry moved to another id.
@@ -65,7 +67,6 @@ impl StrBuf {
             s: Cow::Borrowed(""),
             ascii: true,
             builder: false,
-            builtin: false,
             grow: NO_GROW,
             len: 0,
             aux: NO_WTF,
@@ -339,9 +340,8 @@ impl Strings {
             s: Cow::Borrowed(s),
             ascii: s.is_ascii(),
             builder: false,
-            builtin: true,
             grow: NO_GROW,
-            len: 0,
+            len: BUILTIN,
             aux: NO_WTF,
         });
         (self.bufs.len() - 1) as StrId
@@ -352,7 +352,6 @@ impl Strings {
             s,
             ascii,
             builder: false,
-            builtin: false,
             grow: NO_GROW,
             len: 0,
             aux: NO_WTF,
@@ -436,7 +435,6 @@ impl Strings {
     }
 
     /// A string of the text `buf` got from `start` on, `buf` going back to `grow[g]` it was taken from.
-    #[inline(always)]
     fn push_grown(&mut self, buf: String, g: usize, start: usize, ascii: bool) -> StrId {
         let len = (buf.len() - start) as u32;
         self.grow[g] = buf;
@@ -444,7 +442,6 @@ impl Strings {
             s: Cow::Borrowed(""),
             ascii,
             builder: false,
-            builtin: false,
             grow: g as u32,
             len,
             aux: start as u32,
@@ -641,6 +638,23 @@ impl Strings {
         self.bufs.len() >= max && self.live_len() >= max
     }
 
+    /// Whether built-in setup made string `id` (`StrBuf::len`).
+    pub(crate) fn is_builtin(&self, id: StrId) -> bool {
+        let b = &self.bufs[id as usize];
+        b.grow == NO_GROW && b.len == BUILTIN
+    }
+
+    /// Notes that built-in setup made string `id`, giving it text of its own first if it is in a shared buffer.
+    pub(crate) fn set_builtin(&mut self, id: StrId) {
+        if self.bufs[id as usize].grow != NO_GROW {
+            let text = self.get(id).to_owned();
+            let b = &mut self.bufs[id as usize];
+            b.s = Cow::Owned(text);
+            b.set_own();
+        }
+        self.bufs[id as usize].len = BUILTIN;
+    }
+
     /// How many strings and atoms there are, for a snapshot's base.
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.bufs.len(), self.atom_str.len())
@@ -657,7 +671,7 @@ impl Strings {
             .map(|i| SavedStr {
                 text: self.get(i as StrId).to_owned(),
                 builder: self.bufs[i].builder,
-                builtin: self.bufs[i].builtin,
+                builtin: self.is_builtin(i as StrId),
             })
             .collect();
         let atoms = self.atom_str[atoms..]
@@ -681,7 +695,9 @@ impl Strings {
         {
             let id = self.alloc(text);
             self.bufs[id as usize].builder = builder;
-            self.bufs[id as usize].builtin = builtin;
+            if builtin {
+                self.set_builtin(id);
+            }
         }
         for id in atoms {
             let Some(id) = id else {

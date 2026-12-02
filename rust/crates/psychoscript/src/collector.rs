@@ -101,8 +101,9 @@ const STRESS_WORK: usize = 64;
 pub(crate) enum Phase {
     #[default]
     Idle,
+    /// Marking, then, with `Heap::marking` off, sweeping the weak tables (`SweepWeak`), which colours what it allocates
+    /// as marking does. One variant for both keeps the allocation paths' matches as they are.
     Mark,
-    SweepWeak,
     Sweep,
 }
 
@@ -156,8 +157,10 @@ pub struct Heap {
     base: Base,
     len: usize,
     pub(crate) marking: bool,
-    /// Boxed: keeps `Vm::stack` within arm64's paired-load offset (`vm::layout::stack_is_near`).
-    marks: Box<Marks>,
+    /// The run has made a `WeakMap` or `WeakSet`: marking looks for the tables it reaches and the keys values wait for,
+    /// and a run with none pays nothing for them.
+    pub(crate) weak: bool,
+    marks: Marks,
 }
 
 enum Base {
@@ -183,12 +186,17 @@ struct Marks {
     resume: Option<(Id, usize)>,
     /// Strings, cells and atoms the barrier reached, which the next step marks: their colours are not the heap's.
     pending: Vec<Ref>,
+}
+
+/// A cycle's weak tables and the values waiting for their keys, made when marking reaches the first table.
+#[derive(Default)]
+pub(crate) struct Weak {
     /// The live `WeakMap`s and `WeakSet`s, in the order marking reached them: marking scans the maps' entries, and
     /// `SweepWeak` sweeps them all.
-    weak: Vec<Id>,
-    /// Where the scan of `weak` is, and later the weak sweep: the index of a table, and the logical position of its
+    tables: Vec<Id>,
+    /// Where the scan of `tables` is, and later the weak sweep: the index of a table, and the logical position of its
     /// next entry.
-    weak_at: (usize, u64),
+    at: (usize, u64),
     /// Per object, the first of the `WeakMap` values waiting for it, a white key, to be marked (`parked`, from 1; 0
     /// for none). Empty until a value waits.
     waiting: Vec<u32>,
@@ -198,15 +206,7 @@ struct Marks {
     released: Vec<u32>,
 }
 
-impl Marks {
-    /// Object `id` was traced: the values waiting for it are released to be marked.
-    #[inline(always)]
-    fn traced(&mut self, id: Id) {
-        if !self.waiting.is_empty() {
-            self.release(id);
-        }
-    }
-
+impl Weak {
     #[inline(never)]
     fn release(&mut self, id: Id) {
         if let Some(first) = self.waiting.get_mut(id as usize)
@@ -216,13 +216,9 @@ impl Marks {
         }
     }
 
-    /// Whether marking has nothing left: nothing grey, no released value, and every live `WeakMap` scanned.
+    /// Whether every value released is marked and every table scanned.
     fn done(&self) -> bool {
-        self.grey.is_empty()
-            && self.resume.is_none()
-            && self.pending.is_empty()
-            && self.released.is_empty()
-            && self.weak_at.0 >= self.weak.len()
+        self.released.is_empty() && self.at.0 >= self.tables.len()
     }
 }
 
@@ -233,7 +229,8 @@ impl Heap {
             base: Base::Own(Vec::new()),
             len: 0,
             marking: false,
-            marks: Box::default(),
+            weak: false,
+            marks: Marks::default(),
         }
     }
 
@@ -379,8 +376,11 @@ impl Heap {
         if !matches!(m.color.get(i), Some(&WHITE | &GREY)) {
             return;
         }
+        // In a run with weak tables, marking sees the object again: it may be a table, or a key values wait for.
+        if self.weak && m.color[i] == WHITE {
+            m.grey.push(i as Id);
+        }
         m.color[i] = BLACK;
-        m.traced(i as Id);
         // Objects are greyed here; strings, cells and atoms wait for the next step.
         let o = {
             let base = self.base.get();
@@ -392,9 +392,6 @@ impl Heap {
                 }
             }
         };
-        if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
-            m.weak.push(i as Id);
-        }
         crate::reach::children(o, &mut |r| match r {
             Ref::Obj(id) => {
                 if m.color.get(id as usize) == Some(&WHITE) {
@@ -411,12 +408,12 @@ impl Heap {
     ///
     /// Marking is over, so no table changes colour, and what the program adds meanwhile has a black key: an entry
     /// inserted behind the sweep is kept, and deletes and compaction keep the logical position it resumes from.
-    fn sweep_weak(&mut self, budget: usize) -> bool {
+    fn sweep_weak(&mut self, weak: &mut Weak, budget: usize) -> bool {
         let chunk = if stress() { STRESS_CHUNK } else { CHUNK };
         let color = std::mem::take(&mut self.marks.color);
-        let (mut at, mut pos) = self.marks.weak_at;
+        let (mut at, mut pos) = weak.at;
         let mut work = 0;
-        while let Some(&id) = self.marks.weak.get(at)
+        while let Some(&id) = weak.tables.get(at)
             && work < budget
         {
             let n = match &mut self.slot_mut(id as usize).kind {
@@ -440,8 +437,8 @@ impl Heap {
             }
         }
         self.marks.color = color;
-        self.marks.weak_at = (at, pos);
-        at >= self.marks.weak.len()
+        weak.at = (at, pos);
+        at >= weak.tables.len()
     }
 }
 
@@ -488,6 +485,8 @@ pub struct Gc {
     cell_sweep: (usize, usize),
     /// The cycle's last stage after a spike, while it runs (`Vm::gc_trim`).
     trim: Option<Box<Trim>>,
+    /// The weak tables the cycle reached, from the first.
+    weak: Option<Box<Weak>>,
     /// The freed slots allocations reuse while `Vm::making_builtins` records them.
     made: Option<Vec<Id>>,
 }
@@ -555,6 +554,7 @@ impl Gc {
             obj_sweep: (0, 0),
             cell_sweep: (0, 0),
             trim: None,
+            weak: None,
             made: None,
         }
     }
@@ -787,7 +787,7 @@ impl Strings {
         let gc = &mut *self.gc;
         let unswept = match gc.phase {
             Phase::Idle => false,
-            Phase::Mark | Phase::SweepWeak => true,
+            Phase::Mark => true,
             Phase::Sweep => a as usize >= gc.atom_sweep.0 || id >= gc.sweep.0,
         };
         if !unswept || gc.color.get(id) != Some(&WHITE) {
@@ -854,7 +854,7 @@ impl Strings {
 fn reused_color(phase: Phase, id: usize, swept_to: usize, marked: u8) -> u8 {
     match phase {
         Phase::Idle => WHITE,
-        Phase::Mark | Phase::SweepWeak => marked,
+        Phase::Mark => marked,
         Phase::Sweep if id < swept_to => WHITE,
         Phase::Sweep => BLACK,
     }
@@ -867,6 +867,7 @@ struct Marker<'v> {
     cells: Vec<u8>,
     strs: Vec<u8>,
     grow_live: Vec<bool>,
+    weak: Option<Box<Weak>>,
     work: usize,
 }
 
@@ -925,10 +926,20 @@ impl Marker<'_> {
     /// marks the values released by their keys and scans the live `WeakMap`s' entries (`ephemerons`). Returns whether
     /// nothing is left.
     fn propagate(&mut self, budget: usize) -> bool {
-        let vm = self.vm;
         for r in std::mem::take(&mut self.marks.pending) {
             self.mark(r);
         }
+        if self.vm.heap.weak {
+            self.trace::<true>(budget)
+        } else {
+            self.trace::<false>(budget)
+        }
+    }
+
+    /// `propagate`'s loop, made twice: with `WEAK`, for a run that has made weak tables, and without, for one that has
+    /// made none, which traces as it did before weak tables were (`reach::bulk_of`).
+    fn trace<const WEAK: bool>(&mut self, budget: usize) -> bool {
+        let vm = self.vm;
         while self.work < budget {
             let next = self
                 .marks
@@ -941,30 +952,56 @@ impl Marker<'_> {
                 }
                 return true;
             };
-            // Black already when the barrier traced it.
+            // Black already when the barrier traced it, which in a run with weak tables queued it for this.
             if self.marks.color[id as usize] != GREY {
+                if WEAK && from == 0 {
+                    self.traced(id, &vm.heap[id as usize]);
+                }
                 continue;
             }
             let o = &vm.heap[id as usize];
             if from == 0 {
                 self.work += 1;
-                self.marks.traced(id);
-                if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
-                    self.marks.weak.push(id);
+                if WEAK {
+                    self.traced(id, o);
                 }
                 crate::reach::head(o, &mut |r| self.mark(r));
             }
-            let len = crate::reach::bulk_len(o);
+            let len = crate::reach::bulk_len_of::<WEAK>(o);
             let to = from + if stress() { STRESS_CHUNK } else { CHUNK };
             self.work += to.min(len).saturating_sub(from);
-            crate::reach::bulk(o, from, to, &mut |r| self.mark(r));
+            crate::reach::bulk_of::<WEAK>(o, from, to, &mut |r| self.mark(r));
             if to < len {
                 self.marks.resume = Some((id, to));
                 continue;
             }
             self.marks.color[id as usize] = BLACK;
         }
-        self.marks.done()
+        let m = &self.marks;
+        m.grey.is_empty()
+            && m.resume.is_none()
+            && m.pending.is_empty()
+            && self.weak.as_deref().is_none_or(Weak::done)
+    }
+
+    /// Object `id` was traced, in a run with weak tables: the values waiting for it are released to be marked, and if
+    /// it is a table, marking scans it and `SweepWeak` sweeps it.
+    #[inline(always)]
+    fn traced(&mut self, id: Id, o: &Obj) {
+        if let Some(w) = self.weak.as_deref_mut()
+            && !w.waiting.is_empty()
+        {
+            w.release(id);
+        }
+        if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
+            self.reached_weak(id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reached_weak(&mut self, id: Id) {
+        self.weak.get_or_insert_default().tables.push(id);
     }
 
     fn mark_val(&mut self, v: Value) {
@@ -980,15 +1017,18 @@ impl Marker<'_> {
     /// whether there was either to do. Out of line, so the loop that traces objects stays as it is without weak tables.
     #[inline(never)]
     fn ephemerons(&mut self, budget: usize) -> bool {
-        if let Some(n) = self.marks.released.pop() {
-            let (v, next) = self.marks.parked[n as usize - 1];
+        let Some(w) = self.weak.as_deref_mut() else {
+            return false;
+        };
+        if let Some(n) = w.released.pop() {
+            let (v, next) = w.parked[n as usize - 1];
             if next != 0 {
-                self.marks.released.push(next);
+                w.released.push(next);
             }
             self.mark_val(v);
             return true;
         }
-        if self.marks.weak_at.0 < self.marks.weak.len() {
+        if w.at.0 < w.tables.len() {
             self.scan_weak(budget);
             return true;
         }
@@ -1007,8 +1047,11 @@ impl Marker<'_> {
     /// `WeakMap` was shaded then (`Vm::gc_shade_value`).
     fn scan_weak(&mut self, budget: usize) {
         let vm = self.vm;
-        let (at, mut pos) = self.marks.weak_at;
-        let id = self.marks.weak[at];
+        let Some(w) = self.weak.as_deref() else {
+            return;
+        };
+        let (at, mut pos) = w.at;
+        let id = w.tables[at];
         let chunk = if stress() { STRESS_CHUNK } else { CHUNK };
         let n = match &vm.heap[id as usize].kind {
             Kind::WeakMap(m) => m.scan(&mut pos, chunk.min(budget - self.work), |k, v| {
@@ -1017,7 +1060,9 @@ impl Marker<'_> {
             _ => 0,
         };
         self.work += n.max(1);
-        self.marks.weak_at = if n == 0 { (at + 1, 0) } else { (at, pos) };
+        if let Some(w) = self.weak.as_deref_mut() {
+            w.at = if n == 0 { (at + 1, 0) } else { (at, pos) };
+        }
     }
 
     fn ephemeron(&mut self, k: Value, v: Value) {
@@ -1033,19 +1078,19 @@ impl Marker<'_> {
             self.mark_val(k);
             return self.mark_val(v);
         };
-        let m = &mut self.marks;
-        if m.color.get(key as usize) != Some(&WHITE) {
-            return self.mark_val(v);
-        }
-        if m.waiting.is_empty() {
-            // Zeroed, so the allocator hands out untouched pages: no step pays for the whole heap.
-            m.waiting = vec![0; m.color.len()];
-        }
-        let Some(first) = m.waiting.get_mut(key as usize) else {
+        let color = &self.marks.color;
+        let (Some(&WHITE), Some(w)) = (color.get(key as usize), self.weak.as_deref_mut()) else {
             return self.mark_val(v);
         };
-        m.parked.push((v, *first));
-        *first = m.parked.len() as u32;
+        if w.waiting.is_empty() {
+            // Zeroed, so the allocator hands out untouched pages: no step pays for the whole heap.
+            w.waiting = vec![0; color.len()];
+        }
+        let Some(first) = w.waiting.get_mut(key as usize) else {
+            return self.mark_val(v);
+        };
+        w.parked.push((v, *first));
+        *first = w.parked.len() as u32;
     }
 
     fn roots(&mut self) {
@@ -1083,7 +1128,7 @@ impl Vm {
                 }
                 // Past the sweep's end, so the sweep never sees it.
                 match phase {
-                    Phase::Mark | Phase::SweepWeak => self.heap.marks.color.push(BLACK),
+                    Phase::Mark => self.heap.marks.color.push(BLACK),
                     Phase::Sweep => self.heap.marks.color.push(WHITE),
                     Phase::Idle => {}
                 }
@@ -1100,7 +1145,7 @@ impl Vm {
         let i = id as usize;
         let unswept = match self.gc.phase {
             Phase::Idle => false,
-            Phase::Mark | Phase::SweepWeak => true,
+            Phase::Mark => true,
             Phase::Sweep => i >= self.gc.obj_sweep.0 && i < self.gc.obj_sweep.1,
         };
         if unswept && self.heap.marks.color.get(i) == Some(&WHITE) {
@@ -1129,11 +1174,15 @@ impl Vm {
         c
     }
 
-    /// A `WeakMap` or `WeakSet` allocated while marking, black already: marking scans it and `SweepWeak` sweeps it.
+    /// A new `WeakMap` or `WeakSet`: from now on marking looks for weak tables; one made while marking is black
+    /// already, so marking scans it and `SweepWeak` sweeps it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn gc_register_weak(&mut self, id: Id) {
-        self.heap.marks.weak.push(id);
+    pub(crate) fn gc_new_weak(&mut self, id: Id) {
+        self.heap.weak = true;
+        if self.heap.marking {
+            self.gc.weak.get_or_insert_default().tables.push(id);
+        }
     }
 
     /// Shades a value (from a cell write or a `WeakMap` read) while marking so it survives the cycle.
@@ -1359,8 +1408,8 @@ impl Vm {
         self.atoms.gc.debt = 0;
         match self.gc.phase {
             Phase::Idle => self.gc_start(),
-            Phase::Mark => self.gc_mark(budget),
-            Phase::SweepWeak => self.gc_sweep_weak(budget),
+            Phase::Mark if self.heap.marking => self.gc_mark(budget),
+            Phase::Mark => self.gc_sweep_weak(budget),
             Phase::Sweep => self.gc_sweep(budget),
         }
         if self.gc.phase != Phase::Idle && (stress() || self.gc.debt >= STEP) {
@@ -1377,8 +1426,7 @@ impl Vm {
         self.gc.phase = Phase::Mark;
         self.gc.obj_limit = 0;
         self.gc.cell_limit = 0;
-        self.heap.marks.weak.clear();
-        self.heap.marks.weak_at = (0, 0);
+        self.gc.weak = None;
         self.heap.marks.color.resize(self.heap.len(), WHITE);
         self.gc.cell_color.resize(self.cells.len(), WHITE);
         self.atoms.start_cycle(self.snapshot_base.bufs);
@@ -1395,27 +1443,30 @@ impl Vm {
         if !self.with_marker(|m| m.propagate(budget)) {
             return;
         }
+        // `SweepWeak` follows, in the same phase, if marking reached weak tables. The values still parked wait for keys
+        // marking did not reach: their entries go then. Each list holds plain values, so dropping it is a free.
         self.heap.marking = false;
-        // The values still parked wait for keys marking did not reach: their entries go in `SweepWeak`. Each table
-        // holds plain values, so dropping them is a free apiece.
-        let m = &mut *self.heap.marks;
-        m.waiting = Vec::new();
-        m.parked = Vec::new();
-        if m.weak.is_empty() {
+        let Some(w) = self.gc.weak.as_deref_mut() else {
             return self.start_sweep();
-        }
-        m.weak_at = (0, 0);
-        self.gc.phase = Phase::SweepWeak;
-        self.atoms.gc.phase = Phase::SweepWeak;
+        };
+        w.waiting = Vec::new();
+        w.parked = Vec::new();
+        w.at = (0, 0);
     }
 
     fn gc_sweep_weak(&mut self, budget: usize) {
-        if self.heap.sweep_weak(budget) {
+        let Some(mut weak) = self.gc.weak.take() else {
+            return self.start_sweep();
+        };
+        let done = self.heap.sweep_weak(&mut weak, budget);
+        self.gc.weak = Some(weak);
+        if done {
             self.start_sweep();
         }
     }
 
     fn start_sweep(&mut self) {
+        self.gc.weak = None;
         self.gc.live = self.gc_used();
         self.gc.phase = Phase::Sweep;
         self.atoms.gc.phase = Phase::Sweep;
@@ -1428,16 +1479,18 @@ impl Vm {
 
     /// Runs `f` with the colours taken out of the VM, then puts them back.
     fn with_marker<R>(&mut self, f: impl FnOnce(&mut Marker) -> R) -> R {
-        let marks = std::mem::take(&mut *self.heap.marks);
+        let marks = std::mem::take(&mut self.heap.marks);
         let cells = std::mem::take(&mut self.gc.cell_color);
         let strs = std::mem::take(&mut self.atoms.gc.color);
         let grow_live = std::mem::take(&mut self.atoms.gc.grow_live);
+        let weak = self.gc.weak.take();
         let mut m = Marker {
             vm: self,
             marks,
             cells,
             strs,
             grow_live,
+            weak,
             work: 0,
         };
         let r = f(&mut m);
@@ -1446,9 +1499,11 @@ impl Vm {
             cells,
             strs,
             grow_live,
+            weak,
             ..
         } = m;
-        *self.heap.marks = marks;
+        self.gc.weak = weak;
+        self.heap.marks = marks;
         self.gc.cell_color = cells;
         self.atoms.gc.color = strs;
         self.atoms.gc.grow_live = grow_live;
@@ -2066,18 +2121,21 @@ mod tests {
     ];
 
     fn reached(vm: &Vm, stop: Stop) -> bool {
-        let m = &vm.heap.marks;
+        let w = vm.gc.weak.as_deref();
+        let marking = vm.gc.phase == Phase::Mark && vm.heap.marking;
         match stop {
-            Stop::MarkScan => {
-                vm.gc.phase == Phase::Mark
-                    && m.weak_at.1 > 0
-                    && !m.parked.is_empty()
-                    && m.weak
-                        .get(m.weak_at.0)
+            Stop::MarkScan => w.is_some_and(|w| {
+                marking
+                    && w.at.1 > 0
+                    && !w.parked.is_empty()
+                    && w.tables
+                        .get(w.at.0)
                         .is_some_and(|&id| matches!(vm.heap[id as usize].kind, Kind::WeakMap(_)))
+            }),
+            Stop::MarkReleased => marking && w.is_some_and(|w| !w.released.is_empty()),
+            Stop::SweepWeak => {
+                vm.gc.phase == Phase::Mark && !vm.heap.marking && w.is_some_and(|w| w.at.1 > 0)
             }
-            Stop::MarkReleased => vm.gc.phase == Phase::Mark && !m.released.is_empty(),
-            Stop::SweepWeak => vm.gc.phase == Phase::SweepWeak && m.weak_at.1 > 0,
             Stop::Sweep => {
                 let (at, end) = vm.gc.obj_sweep;
                 vm.gc.phase == Phase::Sweep && at > vm.snapshot_base.heap && at < end
@@ -2089,8 +2147,8 @@ mod tests {
     fn step(vm: &mut Vm, budget: usize) {
         match vm.gc.phase {
             Phase::Idle => vm.gc_start(),
-            Phase::Mark => vm.gc_mark(budget),
-            Phase::SweepWeak => vm.gc_sweep_weak(budget),
+            Phase::Mark if vm.heap.marking => vm.gc_mark(budget),
+            Phase::Mark => vm.gc_sweep_weak(budget),
             Phase::Sweep => vm.gc_sweep(budget),
         }
     }

@@ -180,9 +180,20 @@ pub fn head(o: &Obj, visit: &mut impl FnMut(Ref)) {
     Tracer(visit).head(o);
 }
 
-/// The slots of `o` from `from` to `to`, of the [`bulk_len`] there are: its properties (key and value), then its
+/// The slots of `o` from `from` to `to`, of the [`bulk_len_of::<true>`] there are: its properties (key and value), then its
 /// elements or entries. These are what may be long, which the collector traces a range at a time.
 pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
+    bulk_of::<true>(o, from, to, visit)
+}
+
+/// [`bulk`], with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`: the collector's marking
+/// traces so in a run that has made no weak table, where it is the same thing, at what tracing cost before weak tables.
+pub fn bulk_of<const EPHEMERONS: bool>(
+    o: &Obj,
+    from: usize,
+    to: usize,
+    visit: &mut impl FnMut(Ref),
+) {
     let mut t = Tracer(visit);
     let props = &o.props.items;
     for p in range(props, from, to) {
@@ -202,18 +213,25 @@ pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
                 t.val(v);
             }
         }
+        Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => {
+            for (k, v) in range(m.slots(), from, to).iter().flatten() {
+                t.val(k);
+                t.val(v);
+            }
+        }
         // WeakMap and WeakSet entries are ephemerons, traced by the collector and heap meter.
         _ => {}
     }
 }
 
-/// How many slots [`bulk`] has for `o`.
-pub fn bulk_len(o: &Obj) -> usize {
+/// How many slots [`bulk_of`] has for `o`.
+pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj) -> usize {
     o.props.items.len()
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
             Kind::Map(m) | Kind::Set(m) => m.slots().len(),
+            Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => m.slots().len(),
             _ => 0,
         }
 }
