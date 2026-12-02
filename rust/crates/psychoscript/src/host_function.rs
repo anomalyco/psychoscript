@@ -319,6 +319,67 @@ pub enum HostValue {
     Interrupt,
 }
 
+/// How deep `HostValue::discard` recurses at a time, as `Data::discard`.
+const LEVELS: usize = 64;
+
+impl HostValue {
+    /// Drops the value recursing at most `LEVELS` deep at a time: a value the host makes may nest deeper than a
+    /// recursive drop gets on any stack, so what the run drops of the host's, it drops with this.
+    #[inline(never)]
+    pub(crate) fn discard(self) {
+        let mut deeper = Vec::new();
+        self.drop_within(LEVELS, &mut deeper);
+        while let Some(v) = deeper.pop() {
+            v.drop_within(LEVELS, &mut deeper);
+        }
+    }
+
+    /// Drops `levels` levels of the value, leaving what is deeper in `deeper`.
+    fn drop_within(self, levels: usize, deeper: &mut Vec<HostValue>) {
+        match self {
+            v if levels == 0 && v.holds_values() => deeper.push(v),
+            HostValue::Array(items) => items
+                .into_iter()
+                .flatten()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            HostValue::Object(fields) => fields
+                .into_iter()
+                .for_each(|(_, v)| v.drop_within(levels - 1, deeper)),
+            HostValue::Map(entries) => entries.into_iter().for_each(|(k, v)| {
+                k.drop_within(levels - 1, deeper);
+                v.drop_within(levels - 1, deeper);
+            }),
+            HostValue::Set(items) => items
+                .into_iter()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            HostValue::Error(e) | HostValue::Located(e) => {
+                let HostError { cause, fields, .. } = *e;
+                if let Some(c) = cause {
+                    (*c).drop_within(levels - 1, deeper);
+                }
+                fields
+                    .into_iter()
+                    .for_each(|(_, v)| v.drop_within(levels - 1, deeper));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether it holds other values.
+    #[inline]
+    fn holds_values(&self) -> bool {
+        matches!(
+            self,
+            HostValue::Array(_)
+                | HostValue::Object(_)
+                | HostValue::Map(_)
+                | HostValue::Set(_)
+                | HostValue::Error(_)
+                | HostValue::Located(_)
+        )
+    }
+}
+
 impl HostValue {
     pub fn object<K: Into<HostString>>(fields: impl IntoIterator<Item = (K, HostValue)>) -> Self {
         HostValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())

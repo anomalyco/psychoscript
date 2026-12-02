@@ -8,8 +8,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use psychoscript::{
-    Data, DurableFunction, HostFunction, HostValue, Limits, MAX_VALUE_DEPTH_LIMIT, ProgramOptions,
-    RunOutcome, Runtime, Snapshot, from_bytes, to_bytes,
+    Data, DurableFunction, HostError, HostFunction, HostResult, HostValue, Limits,
+    MAX_VALUE_DEPTH_LIMIT, ProgramOptions, RunOutcome, Runtime, Snapshot, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -19,6 +19,8 @@ const MOBILE_THREAD: usize = 1 << 20;
 const HALF: usize = 512 << 10;
 /// The thread a run moves to past 1 ms of compute: the run's stack budget and room beyond it.
 const WORKER_THREAD: usize = 768 << 10;
+/// Deeper than a recursive drop of a `HostValue` gets on a thread's usual stack.
+const DEEPEST: usize = 100_000;
 
 /// A program value nested `depth` levels: objects and arrays in turn around a number.
 fn build(depth: usize) -> String {
@@ -360,8 +362,8 @@ fn giving(depth: usize, hold: Arc<AtomicBool>, given: Option<mpsc::Sender<()>>) 
 }
 
 /// What a host call returned is the host's until the program takes it, so a suspend before that saves it however
-/// deep it is, and the program meets `Limits::max_value_depth` when it takes it, as it does without a suspend. (A
-/// `HostValue` drops recursively, which bounds how deep a run holds one at all, suspended or not.)
+/// deep it is, and the program meets `Limits::max_value_depth` when it takes it, as it does without a suspend. The run
+/// drops it without recursing, suspended or not.
 #[test]
 fn a_result_saved_before_the_program_takes_it_moves_through_bytes() {
     let code = r#"const p = give(); while (held()) {} try { await p; return "taken" } catch (e) { return String(e) }"#;
@@ -370,6 +372,7 @@ fn a_result_saved_before_the_program_takes_it_moves_through_bytes() {
         MAX_VALUE_DEPTH_LIMIT + 1,
         2_000,
         5_000,
+        DEEPEST,
     ] {
         let unheld = || Arc::new(AtomicBool::new(false));
         let (given, _) = mpsc::channel();
@@ -401,4 +404,84 @@ fn a_result_saved_before_the_program_takes_it_moves_through_bytes() {
             .unwrap();
         assert_eq!(outcome.result.unwrap(), expected, "{n}");
     }
+}
+
+/// Host calls whose value, `depth` deep, the program refuses: returned, thrown, held with functions a suspend keeps it
+/// for, by an async function, and by a durable one; and an error whose cause it is.
+fn refused(depth: usize) {
+    let rt = Runtime::make()
+        .limits(limited(MAX_VALUE_DEPTH_LIMIT))
+        .globals(move |_| {
+            [
+                (
+                    "give",
+                    HostValue::from(HostFunction::new(move |_, _| host(depth))),
+                ),
+                (
+                    "fail",
+                    HostFunction::new(move |_, _| -> HostResult { Err(host(depth)) }).into(),
+                ),
+                (
+                    "kept",
+                    HostFunction::new(move |_, _| {
+                        let f = HostFunction::new(|_, _| HostValue::Undefined);
+                        HostValue::array([f.into(), host(depth)])
+                    })
+                    .snapshot(|v| Ok(v.clone()), |v| v)
+                    .into(),
+                ),
+                (
+                    "caused",
+                    HostFunction::new(move |_, _| {
+                        let mut e = HostError::new("deep");
+                        e.cause = Some(Box::new(host(depth)));
+                        HostValue::Error(Box::new(e))
+                    })
+                    .into(),
+                ),
+                (
+                    "later",
+                    HostFunction::new_async(move |_, _| async move { Ok(host(depth)) }).into(),
+                ),
+                (
+                    "job",
+                    DurableFunction::new(
+                        |_, _| async { Ok(Data::Null) },
+                        move |_, _| async move { Ok(host(depth)) },
+                        |_, _| async {},
+                    )
+                    .into(),
+                ),
+            ]
+        });
+    // An error crosses without the cause it can't take.
+    let outcome = rt.execute("const e = caused(); return [String(e), 'cause' in e]");
+    assert_eq!(outcome.json().unwrap(), json!(["Error: deep", false]));
+    let refusal = format!(" exceeds the maximum value depth of {MAX_VALUE_DEPTH_LIMIT}.");
+    for call in ["give()", "fail()", "kept()", "await later()", "await job()"] {
+        let outcome =
+            rt.execute(format!("try {{ {call} }} catch (e) {{ return String(e) }}").as_str());
+        let result = outcome.result.unwrap();
+        let message = result.as_string().unwrap().to_string_lossy();
+        assert!(message.ends_with(&refusal), "{call}: {message}");
+    }
+}
+
+/// What a host call returns or throws is the host's, but the run drops it, without recursing: however deep it is, the
+/// program gets its refusal and the process goes on.
+#[test]
+fn a_result_of_any_depth_is_refused() {
+    refused(DEEPEST);
+    refused(1_000_000);
+}
+
+/// A durable call's data restored from bytes is dropped without recursing when the run is dropped before it resumes.
+#[test]
+fn restored_durable_data_of_any_depth_drops() {
+    let (waiting, started) = mpsc::channel();
+    let rt = holding(0, DEEPEST, true, waiting);
+    let program = rt.program("return await job()", &ProgramOptions::new());
+    let state = from_bytes(&to_bytes(&suspend(program, started))).unwrap();
+    let (waiting, _) = mpsc::channel();
+    drop(holding(0, 0, false, waiting).resume(&state).unwrap());
 }

@@ -105,13 +105,47 @@ pub enum Settlement {
 
 /// A host call's outcome, with what converting it needs.
 pub struct Settled {
-    pub result: HostResult,
+    pub result: Held,
     /// Names the call in conversion errors.
     pub label: String,
     /// The global host function whose `snapshot` hooks save functions in the value, by label.
     pub owner: Option<String>,
     /// The source offset of the call, where an error converting its value points.
     pub site: Option<u32>,
+}
+
+/// A host call's outcome, which the host makes and may nest at any depth: dropped without recursing. Taken out, it
+/// leaves `undefined` behind, which holds nothing to drop.
+pub struct Held(std::mem::ManuallyDrop<HostResult>);
+
+impl Held {
+    #[inline]
+    pub fn take(&mut self) -> HostResult {
+        std::mem::replace(&mut *self.0, Ok(HostValue::Undefined))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = HostResult;
+
+    fn deref(&self) -> &HostResult {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    #[inline]
+    fn drop(&mut self) {
+        let (Ok(v) | Err(v)) = &mut *self.0;
+        if !matches!(v, HostValue::Undefined) {
+            dispose(v);
+        }
+    }
+}
+
+#[cold]
+fn dispose(v: &mut HostValue) {
+    std::mem::take(v).discard();
 }
 
 impl Settlement {
@@ -122,7 +156,7 @@ impl Settlement {
         site: Option<u32>,
     ) -> Self {
         Settlement::Host(Box::new(Settled {
-            result,
+            result: Held(std::mem::ManuallyDrop::new(result)),
             label,
             owner,
             site,
@@ -231,6 +265,13 @@ pub struct ResultRoot {
     pub functions: std::ops::Range<usize>,
 }
 
+// What it keeps is a host's result, which may nest at any depth past what the program took of it.
+impl Drop for ResultRoot {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.value).discard();
+    }
+}
+
 /// A run's id, shared by its calls and made the first time it is read, when the host gave none.
 pub(crate) type RunId = Arc<std::sync::OnceLock<String>>;
 
@@ -322,6 +363,9 @@ pub struct RunHost {
     pub(crate) promise_like: Option<Id>,
     /// Whether a call interrupted the run.
     pub interrupted: bool,
+    /// Set when a host value copied in had an error, whose cause and fields the copy may leave out: the value may then
+    /// nest past `Limits::max_value_depth`.
+    pub(crate) partial: bool,
     /// Moving long stretches of compute to a worker thread, for a run driven as a future. Boxed: the VM's hot fields
     /// sit after this struct, and a few more bytes here measurably slow its dispatch loop.
     pub(crate) offload: Option<Box<crate::offload::Offload>>,
@@ -414,6 +458,7 @@ impl RunHost {
             suggestions: FxHashMap::default(),
             promise_like: None,
             interrupted: false,
+            partial: false,
             unhandled: Vec::new(),
             offload: None,
             modules_loaded: FxHashMap::default(),
@@ -649,7 +694,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, length: u8, f: NativeFn, data: Val
 pub enum Start {
     Call,
     Again,
-    Wait(Data),
+    Wait(Kept),
 }
 
 /// A promise was rejected with nothing to handle it: a warning, unless something handles it before the run ends.
@@ -693,12 +738,10 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
             locate_settled(vm, &e, site, Some(p));
             vm.reject(p, e);
         }
-        Settlement::Host(settled) => {
+        Settlement::Host(mut settled) => {
+            let result = settled.result.take();
             let Settled {
-                result,
-                label,
-                owner,
-                site,
+                label, owner, site, ..
             } = *settled;
             match result {
                 Ok(v) => {
@@ -715,6 +758,7 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
                 Err(HostValue::Interrupt) => interrupt(vm),
                 Err(thrown) => {
                     let e = thrown_value(vm, &thrown, &label, site, Some(p));
+                    thrown.discard();
                     vm.reject(p, e);
                 }
             }
@@ -1047,7 +1091,9 @@ fn sync_result(
         }
         Returned::Now(Err(thrown)) => {
             let site = vm.call_offset();
-            Err(thrown_value(vm, &thrown, &target.label, site, None))
+            let e = thrown_value(vm, &thrown, &target.label, site, None);
+            thrown.discard();
+            Err(e)
         }
         Returned::Pending(work) => {
             let site = vm.call_offset();
@@ -1259,7 +1305,7 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
             };
             let (d2, phase, waiting) = (d.clone(), data.clone(), durable.clone());
             let started: BoxFuture<'static, Result<Data, HostValue>> = match again {
-                Some(data) => Box::pin(async move { Ok(data) }),
+                Some(data) => Box::pin(async move { Ok(data.into_inner()) }),
                 None => match &home {
                     None => (d.start)(r.args.clone(), call),
                     Some(home) => {
@@ -2001,6 +2047,7 @@ fn error_proto(vm: &mut Vm, name: &str) -> Id {
 }
 
 fn error_from_host(vm: &mut Vm, e: &HostError, label: &str, depth: usize) -> Result<Value, Value> {
+    vm.host.partial = true;
     let next = |key: &str| format!("{label}.{key}");
     let proto = error_proto(vm, e.name.as_str().unwrap_or_default());
     let err = vm.make_error(proto, &e.message.to_run_text());
@@ -2345,6 +2392,11 @@ fn result_from_host(
             value: v,
             functions: start..end,
         });
+    } else if out.is_err() || vm.host.partial {
+        // Not copied in whole, it may nest at any depth; copied in whole, it is no deeper than `max_value_depth`, and
+        // drops as Rust drops it.
+        vm.host.partial = false;
+        v.discard();
     }
     out
 }
