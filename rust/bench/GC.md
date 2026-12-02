@@ -16,7 +16,7 @@ and gc-arena.
 - **Pacing:** work is paid by allocation debt, in steps of bounded size. A run that doesn't allocate does nothing, so
   an idle run costs nothing. There are no threads and no timers.
 - **Where it runs:** only at safe points, where every live value is in the VM's own structures:
-  - loop back-edges and function entries of the outermost run;
+  - loop back-edges of the outermost run;
   - job boundaries;
   - the stop for the host.
 

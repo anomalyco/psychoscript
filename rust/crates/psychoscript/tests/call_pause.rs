@@ -1,5 +1,7 @@
 //! A suspend lands at a function's entry too, so recursion without loops can be paused and resumed from bytes.
 
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,6 +62,25 @@ fn recursion_without_loops_pauses_promptly_under_a_slice() {
     };
     let took = pause_and_resume(&format!("{FIB} return f(28)"), limits);
     assert!(took < Duration::from_millis(50), "{took:?}");
+}
+
+#[test]
+fn recursion_without_loops_moves_off_the_executor() {
+    let code = format!("{FIB} return f(28)");
+    let rt = Runtime::make();
+    let mut run = Box::pin(rt.program(&code, &ProgramOptions::new()).run_async());
+    let mut cx = Context::from_waker(Waker::noop());
+    let start = Instant::now();
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(50), "{took:?}");
+    let outcome = loop {
+        if let Poll::Ready(o) = run.as_mut().poll(&mut cx) {
+            break o.unwrap();
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(outcome.result.unwrap(), json!(317811));
 }
 
 #[test]
