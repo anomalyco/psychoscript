@@ -97,11 +97,9 @@ impl Vm {
         });
     }
 
-    /// Runs `setup`, a lazy group's, noting the objects it makes as built-ins when the run has a heap meter.
+    /// Runs `setup`, a lazy group's, noting the objects it makes as built-ins, meter or not: a state saved without one
+    /// may resume with one.
     pub(crate) fn making_builtins(&mut self, setup: fn(&mut Vm)) {
-        if self.heap_meter.is_none() {
-            return setup(self);
-        }
         let len = self.heap.len();
         let outer = self.gc.record_made();
         setup(self);
