@@ -321,6 +321,8 @@ built-ins/Array/prototype/findLastIndex/return-abrupt-from-this-length.js  # Exp
 built-ins/Array/prototype/flat/array-like-objects.js  # TypeError: Array.prototype.flat called on incompatible receiver an Arguments.
 built-ins/Array/prototype/flat/call-with-boolean.js  # TypeError: Array.prototype.flat called on incompatible receiver a boolean.
 built-ins/Array/prototype/flat/non-object-ctor-throws.js  # null value Expected a TypeError to be thrown but no exception was thrown at all
+built-ins/Array/prototype/flatMap/array-like-objects-nested.js  # TypeError: Array.prototype.flatMap called on incompatible receiver a data object.
+built-ins/Array/prototype/flatMap/array-like-objects-typedarrays.js  # TypeError: Array.prototype.flatMap called on incompatible receiver an Int32Array.
 built-ins/Array/prototype/flatMap/array-like-objects.js  # TypeError: Array.prototype.flatMap called on incompatible receiver a data object.
 built-ins/Array/prototype/flatMap/call-with-boolean.js  # TypeError: Array.prototype.flatMap called on incompatible receiver a boolean.
 built-ins/Array/prototype/forEach/15.4.4.18-1-10.js  # TypeError: Array.prototype.forEach called on incompatible receiver a data object.
@@ -1478,6 +1480,7 @@ built-ins/Array/prototype/with/length-exceeding-array-length-limit.js  # Expecte
 built-ins/Array/prototype/with/length-tolength.js  # TypeError: Array.prototype.with called on incompatible receiver a data object.
 built-ins/Array/prototype/with/this-value-boolean.js  # TypeError: Array.prototype.with called on incompatible receiver a boolean.
 built-ins/ArrayBuffer/isView/arg-is-dataview-subclass-instance.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
+built-ins/ArrayBuffer/isView/arg-is-typedarray-subclass-instance.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
 built-ins/AsyncFunction/AsyncFunction-construct.js  # TypeError: The Function constructor is not supported; write the function inline.
 built-ins/AsyncFunction/instance-construct-throws.js  # TypeError: The Function constructor is not supported; write the function inline.
 built-ins/AsyncGeneratorFunction/has-instance.js  # TypeError: The Function constructor is not supported; write the function inline.
@@ -2294,6 +2297,138 @@ built-ins/ThrowTypeError/property-order.js  # TypeError: Cannot read properties 
 built-ins/ThrowTypeError/throws-type-error.js  # TypeError: Cannot read properties of undefined (reading '…').
 built-ins/ThrowTypeError/unique-per-realm-non-simple.js  # TypeError: Cannot read properties of undefined (reading '…').
 built-ins/ThrowTypeError/unique-per-realm-unmapped-args.js  # TypeError: Cannot read properties of undefined (reading '…').
+built-ins/TypedArray/from/arylk-get-length-error.js  # Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/arylk-to-length-error.js  # Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-access-error.js  # Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-invoke-error.js  # Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-next-error.js  # Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-next-value-error.js  # Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iterated-array-changed-by-tonumber.js  # Expected SameValue(«0», «100») to be true
+built-ins/TypedArray/prototype/every/BigInt/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/every/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/filter/BigInt/arraylength-internal.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/filter/BigInt/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/filter/BigInt/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/filter/BigInt/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/filter/arraylength-internal.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/filter/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/filter/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/filter/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/find/BigInt/get-length-ignores-length-prop.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/find/get-length-ignores-length-prop.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/findIndex/BigInt/get-length-ignores-length-prop.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/findIndex/get-length-ignores-length-prop.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/findLast/BigInt/get-length-ignores-length-prop.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/findLast/get-length-ignores-length-prop.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/findLastIndex/BigInt/get-length-ignores-length-prop.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/findLastIndex/get-length-ignores-length-prop.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/forEach/BigInt/arraylength-internal.js  # data descriptor Expected SameValue(«1», «42») to be true (Testing with BigInt64Array and makePassthr
+built-ins/TypedArray/prototype/forEach/arraylength-internal.js  # data descriptor Expected SameValue(«1», «42») to be true (Testing with Float64Array and makePassthro
+built-ins/TypedArray/prototype/includes/BigInt/length-zero-returns-false.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/includes/length-zero-returns-false.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/indexOf/BigInt/length-zero-returns-minus-one.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/indexOf/length-zero-returns-minus-one.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/join/BigInt/custom-separator-result-from-tostring-on-each-simple-value.js  # Expected SameValue(«"1[object Object]0[object Object]2[object Object]3[object Object]42[object Objec
+built-ins/TypedArray/prototype/join/BigInt/return-abrupt-from-separator.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/join/custom-separator-result-from-tostring-on-each-simple-value.js  # Expected SameValue(«"1[object Object]0[object Object]2[object Object]3[object Object]42[object Objec
+built-ins/TypedArray/prototype/join/custom-separator-result-from-tostring-on-each-value.js  # using: foo Expected SameValue(«"-2[object Object]Infinity[object Object]NaN[object Object]-Infinity[
+built-ins/TypedArray/prototype/join/return-abrupt-from-separator.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/lastIndexOf/BigInt/length-zero-returns-minus-one.js  #  (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/lastIndexOf/length-zero-returns-minus-one.js  #  (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/map/BigInt/arraylength-internal.js  # data descriptor Expected SameValue(«1», «42») to be true (Testing with BigInt64Array and makePassthr
+built-ins/TypedArray/prototype/map/BigInt/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error but got a TypeError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/map/BigInt/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/map/BigInt/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/map/arraylength-internal.js  # data descriptor Expected SameValue(«1», «42») to be true (Testing with Float64Array and makePassthro
+built-ins/TypedArray/prototype/map/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/map/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/map/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/reduce/BigInt/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/reduce/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/reduceRight/BigInt/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/reduceRight/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-src-get-value.js  # values are set until exception (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-src-length.js  # valueOf Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-src-tonumber-value.js  # Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/array-arg-set-values-in-order.js  # values are set in order (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/array-arg-src-tonumber-value-type-conversions.js  # SyntaxError: Cannot convert "[object Object]" to a BigInt.
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-src-get-value.js  # values are set until exception (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-src-length.js  # valueOf Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float6
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-src-tonumber-value.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/set/array-arg-set-values-in-order.js  # values are set in order (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/array-arg-src-tonumber-value-type-conversions.js  # sample: [1,0,0,1,0,NaN,NaN,0,1], expected: [1,0,0,1,0,42,42,0,1] (Testing with Float64Array and make
+built-ins/TypedArray/prototype/slice/BigInt/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/slice/BigInt/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/slice/BigInt/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/slice/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/slice/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/slice/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/some/BigInt/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/some/get-length-uses-internal-arraylength.js  # ignores length properties Expected SameValue(«1», «0») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/subarray/BigInt/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/subarray/BigInt/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/subarray/BigInt/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with BigInt64A
+built-ins/TypedArray/prototype/subarray/speciesctor-get-ctor-abrupt.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/subarray/speciesctor-get-ctor-inherited.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/subarray/speciesctor-get-ctor.js  # called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing with Float64Ar
+built-ins/TypedArray/prototype/toLocaleString/BigInt/calls-tolocalestring-from-each-value.js  # returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Testing with BigI
+built-ins/TypedArray/prototype/toLocaleString/BigInt/calls-tostring-from-each-value.js  # returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Testing with BigI
+built-ins/TypedArray/prototype/toLocaleString/BigInt/calls-valueof-from-each-value.js  # returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Testing with BigI
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-firstelement-tolocalestring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-firstelement-tostring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-firstelement-valueof.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-nextelement-tolocalestring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-nextelement-tostring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-nextelement-valueof.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/toLocaleString/calls-tolocalestring-from-each-value.js  # returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Testing with Floa
+built-ins/TypedArray/prototype/toLocaleString/calls-tostring-from-each-value.js  # returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Testing with Floa
+built-ins/TypedArray/prototype/toLocaleString/calls-valueof-from-each-value.js  # returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Testing with Floa
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-firstelement-tolocalestring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-firstelement-tostring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-firstelement-valueof.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-nextelement-tolocalestring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-nextelement-tostring.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-nextelement-valueof.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArray/prototype/toLocaleString/this-is-not-typedarray-instance.js  # this is an Object Expected a TypeError to be thrown but no exception was thrown at all
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-obj-tostring.js  # abrupt completion from ToBigInt(sample) Expected a Test262Error to be thrown but no exception was th
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-obj-valueof-typeerror.js  # abrupt completion from ToBigInt(sample) Expected a TypeError to be thrown but no exception was throw
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-obj-valueof.js  # abrupt completion from ToBigInt(sample) Expected a Test262Error to be thrown but no exception was th
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-property.js  # Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/ctors/object-arg/iterated-array-changed-by-tonumber.js  # Expected SameValue(«NaN», «100») to be true (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-obj-tostring.js  # abrupt completion from ToNumber(sample) Expected a Test262Error to be thrown but no exception was th
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-obj-valueof-typeerror.js  # abrupt completion from ToNumber(sample) Expected a TypeError to be thrown but no exception was throw
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-obj-valueof.js  # abrupt completion from ToNumber(sample) Expected a Test262Error to be thrown but no exception was th
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-property.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArrayConstructors/from/BigInt/arylk-to-length-error.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with BigInt64Array 
+built-ins/TypedArrayConstructors/from/BigInt/custom-ctor-returns-other-instance.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/from/BigInt/custom-ctor.js  # Expected a Test262Error but got a TypeError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/from/BigInt/new-instance-using-custom-ctor.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/from/BigInt/set-value-abrupt-completion.js  # Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/from/arylk-to-length-error.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArrayConstructors/from/custom-ctor-returns-other-instance.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/from/custom-ctor.js  # Expected a Test262Error but got a TypeError (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/from/new-instance-using-custom-ctor.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/from/set-value-abrupt-completion.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/BigInt/desc-value-throws.js  # Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/BigInt/key-is-not-numeric-index-throws.js  # Expected a TypeError to be thrown but no exception was thrown at all (Testing with BigInt64Array and
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/desc-value-throws.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/key-is-not-numeric-index-throws.js  # Expected a TypeError to be thrown but no exception was thrown at all (Testing with Float64Array and 
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-not-integer.js  # OrdinaryGet was called! Ref: 9.1.8.1 3.c (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-not-minus-zero.js  # OrdinaryGet was called! Ref: 9.1.8.1 3.c (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-out-of-bounds.js  # OrdinaryGet was called! Ref: 9.1.8.1 3.c (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/Get/key-is-not-integer.js  # OrdinaryGet was called! Ref: 9.1.8.1 3.c (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/Get/key-is-not-minus-zero.js  # OrdinaryGet was called! Ref: 9.1.8.1 3.c (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/Get/key-is-out-of-bounds.js  # OrdinaryGet was called! Ref: 9.1.8.1 3.c (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/internals/Set/BigInt/tonumber-value-throws.js  # `sample["0"] = obj` throws Test262Error Expected a Test262Error but got a SyntaxError (Testing with 
+built-ins/TypedArrayConstructors/internals/Set/tonumber-value-throws.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArrayConstructors/of/BigInt/argument-number-value-throws.js  # Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/of/BigInt/custom-ctor-returns-other-instance.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/of/BigInt/custom-ctor.js  # Expected a Test262Error but got a TypeError (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/of/BigInt/new-instance-using-custom-ctor.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/of/argument-number-value-throws.js  # Expected a Test262Error to be thrown but no exception was thrown at all (Testing with Float64Array a
+built-ins/TypedArrayConstructors/of/custom-ctor-returns-other-instance.js  # TypeError: a function is not a typed array constructor.
+built-ins/TypedArrayConstructors/of/custom-ctor.js  # Expected a Test262Error but got a TypeError (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArrayConstructors/of/new-instance-using-custom-ctor.js  # TypeError: a function is not a typed array constructor.
 built-ins/WeakMap/get-set-method-failure.js  # Expected a Test262Error to be thrown but no exception was thrown at all
 built-ins/WeakMap/iterable-with-object-keys.js  # Called WeakMap#set for each object Expected SameValue(«0», «2») to be true
 built-ins/WeakMap/iterator-close-after-set-failure.js  # Expected a Test262Error but got a TypeError
@@ -2369,8 +2504,17 @@ language/expressions/bitwise-xor/S11.10.2_A3_T1.5.js  # TypeError: Binary operat
 language/expressions/class/elements/fields-run-once-on-double-super.js  # Expected a ReferenceError but got a SyntaxError
 language/expressions/class/scope-name-lex-open-heritage.js  # TypeError: Class extends value a function is not a constructor or null.
 language/expressions/class/subclass-builtins/subclass-Array.js  # TypeError: Extending the built-in Array is not supported. Only classes and Error types can be extend
+language/expressions/class/subclass-builtins/subclass-ArrayBuffer.js  # TypeError: Extending the built-in ArrayBuffer is not supported. Only classes and Error types can be 
+language/expressions/class/subclass-builtins/subclass-BigInt64Array.js  # TypeError: Extending the built-in BigInt64Array is not supported. Only classes and Error types can b
+language/expressions/class/subclass-builtins/subclass-BigUint64Array.js  # TypeError: Extending the built-in BigUint64Array is not supported. Only classes and Error types can 
 language/expressions/class/subclass-builtins/subclass-Boolean.js  # TypeError: Class extends value a function is not a constructor or null.
+language/expressions/class/subclass-builtins/subclass-DataView.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
 language/expressions/class/subclass-builtins/subclass-Date.js  # TypeError: Extending the built-in Date is not supported. Only classes and Error types can be extende
+language/expressions/class/subclass-builtins/subclass-Float32Array.js  # TypeError: Extending the built-in Float32Array is not supported. Only classes and Error types can be
+language/expressions/class/subclass-builtins/subclass-Float64Array.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
+language/expressions/class/subclass-builtins/subclass-Int16Array.js  # TypeError: Extending the built-in Int16Array is not supported. Only classes and Error types can be e
+language/expressions/class/subclass-builtins/subclass-Int32Array.js  # TypeError: Extending the built-in Int32Array is not supported. Only classes and Error types can be e
+language/expressions/class/subclass-builtins/subclass-Int8Array.js  # TypeError: Extending the built-in Int8Array is not supported. Only classes and Error types can be ex
 language/expressions/class/subclass-builtins/subclass-Map.js  # TypeError: Extending the built-in Map is not supported. Only classes and Error types can be extended
 language/expressions/class/subclass-builtins/subclass-Number.js  # TypeError: Class extends value a function is not a constructor or null.
 language/expressions/class/subclass-builtins/subclass-Object.js  # TypeError: Extending the built-in Object is not supported. Only classes and Error types can be exten
@@ -2378,6 +2522,10 @@ language/expressions/class/subclass-builtins/subclass-Promise.js  # TypeError: E
 language/expressions/class/subclass-builtins/subclass-RegExp.js  # TypeError: Extending the built-in RegExp is not supported. Only classes and Error types can be exten
 language/expressions/class/subclass-builtins/subclass-Set.js  # TypeError: Extending the built-in Set is not supported. Only classes and Error types can be extended
 language/expressions/class/subclass-builtins/subclass-String.js  # TypeError: Class extends value a function is not a constructor or null.
+language/expressions/class/subclass-builtins/subclass-Uint16Array.js  # TypeError: Extending the built-in Uint16Array is not supported. Only classes and Error types can be 
+language/expressions/class/subclass-builtins/subclass-Uint32Array.js  # TypeError: Extending the built-in Uint32Array is not supported. Only classes and Error types can be 
+language/expressions/class/subclass-builtins/subclass-Uint8Array.js  # TypeError: Extending the built-in Uint8Array is not supported. Only classes and Error types can be e
+language/expressions/class/subclass-builtins/subclass-Uint8ClampedArray.js  # TypeError: Extending the built-in Uint8ClampedArray is not supported. Only classes and Error types c
 language/expressions/class/subclass-builtins/subclass-WeakMap.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/expressions/class/subclass-builtins/subclass-WeakSet.js  # TypeError: Extending the built-in WeakSet is not supported. Only classes and Error types can be exte
 language/expressions/compound-assignment/S11.13.2_A7.10_T1.js  # Expected a DummyError but got a TypeError
@@ -2527,8 +2675,17 @@ language/statements/class/poisoned-underscore-proto.js  # TypeError: Extending t
 language/statements/class/scope-name-lex-open-heritage.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/strict-mode/arguments-callee.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass-builtins/subclass-Array.js  # TypeError: Extending the built-in Array is not supported. Only classes and Error types can be extend
+language/statements/class/subclass-builtins/subclass-ArrayBuffer.js  # TypeError: Extending the built-in ArrayBuffer is not supported. Only classes and Error types can be 
+language/statements/class/subclass-builtins/subclass-BigInt64Array.js  # TypeError: Extending the built-in BigInt64Array is not supported. Only classes and Error types can b
+language/statements/class/subclass-builtins/subclass-BigUint64Array.js  # TypeError: Extending the built-in BigUint64Array is not supported. Only classes and Error types can 
 language/statements/class/subclass-builtins/subclass-Boolean.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass-builtins/subclass-DataView.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
 language/statements/class/subclass-builtins/subclass-Date.js  # TypeError: Extending the built-in Date is not supported. Only classes and Error types can be extende
+language/statements/class/subclass-builtins/subclass-Float32Array.js  # TypeError: Extending the built-in Float32Array is not supported. Only classes and Error types can be
+language/statements/class/subclass-builtins/subclass-Float64Array.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
+language/statements/class/subclass-builtins/subclass-Int16Array.js  # TypeError: Extending the built-in Int16Array is not supported. Only classes and Error types can be e
+language/statements/class/subclass-builtins/subclass-Int32Array.js  # TypeError: Extending the built-in Int32Array is not supported. Only classes and Error types can be e
+language/statements/class/subclass-builtins/subclass-Int8Array.js  # TypeError: Extending the built-in Int8Array is not supported. Only classes and Error types can be ex
 language/statements/class/subclass-builtins/subclass-Map.js  # TypeError: Extending the built-in Map is not supported. Only classes and Error types can be extended
 language/statements/class/subclass-builtins/subclass-Number.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass-builtins/subclass-Object.js  # TypeError: Extending the built-in Object is not supported. Only classes and Error types can be exten
@@ -2536,6 +2693,10 @@ language/statements/class/subclass-builtins/subclass-Promise.js  # TypeError: Ex
 language/statements/class/subclass-builtins/subclass-RegExp.js  # TypeError: Extending the built-in RegExp is not supported. Only classes and Error types can be exten
 language/statements/class/subclass-builtins/subclass-Set.js  # TypeError: Extending the built-in Set is not supported. Only classes and Error types can be extended
 language/statements/class/subclass-builtins/subclass-String.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass-builtins/subclass-Uint16Array.js  # TypeError: Extending the built-in Uint16Array is not supported. Only classes and Error types can be 
+language/statements/class/subclass-builtins/subclass-Uint32Array.js  # TypeError: Extending the built-in Uint32Array is not supported. Only classes and Error types can be 
+language/statements/class/subclass-builtins/subclass-Uint8Array.js  # TypeError: Extending the built-in Uint8Array is not supported. Only classes and Error types can be e
+language/statements/class/subclass-builtins/subclass-Uint8ClampedArray.js  # TypeError: Extending the built-in Uint8ClampedArray is not supported. Only classes and Error types c
 language/statements/class/subclass-builtins/subclass-WeakMap.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/statements/class/subclass-builtins/subclass-WeakSet.js  # TypeError: Extending the built-in WeakSet is not supported. Only classes and Error types can be exte
 language/statements/class/subclass/binding.js  # TypeError: new f(...) is not supported; call f(...) without new instead.
@@ -2570,6 +2731,8 @@ language/statements/class/subclass/builtin-objects/Set/regular-subclassing.js  #
 language/statements/class/subclass/builtin-objects/Set/super-must-be-called.js  # TypeError: Extending the built-in Set is not supported. Only classes and Error types can be extended
 language/statements/class/subclass/builtin-objects/String/regular-subclassing.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass/builtin-objects/String/super-must-be-called.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass/builtin-objects/TypedArray/regular-subclassing.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
+language/statements/class/subclass/builtin-objects/TypedArray/super-must-be-called.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
 language/statements/class/subclass/builtin-objects/WeakMap/regular-subclassing.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/statements/class/subclass/builtin-objects/WeakMap/super-must-be-called.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/statements/class/subclass/builtin-objects/WeakSet/regular-subclassing.js  # TypeError: Extending the built-in WeakSet is not supported. Only classes and Error types can be exte

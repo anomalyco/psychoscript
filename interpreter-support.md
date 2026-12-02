@@ -25,11 +25,11 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       The table, where a value cannot be JSON but what the program meant is clear: a promise is awaited (a rejection
       fails the program), a Set crosses as an array, a URLSearchParams as its query string, an Error as
       `{ name, message, ...own enumerable }`, and own `__proto__` keys are dropped so merging results cannot replace a
-      prototype. An ArrayBuffer, Uint8Array or DataView in the result is rejected with a hint to encode it as text. Host function arguments
+      prototype. An ArrayBuffer, typed array or DataView in the result is rejected with a hint to encode it as text. Host function arguments
       cross as copies (see Host functions); a promise or function inside an argument fails the call unless the runtime's
       `translate` option awaits promises or drops functions. In-program `JSON.stringify` keeps JS behavior except for the Error form and a
       promise, which is a `TypeError` with an await hint rather than a silent `{}`.
-- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and Uint8Array values inside
+- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and typed array values inside
       psychoscript.
 - [x] Host access only through the globals a host provides with `Runtime.make`.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
@@ -125,7 +125,7 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] `if`/`else` and conditional expressions.
 - [x] `switch`, including default clauses and fallthrough.
 - [x] `for`, `while`, and `do...while`.
-- [x] `for...of` over arrays, strings, Maps, Sets, URLSearchParams, Headers, Uint8Arrays, built-in iterators, custom
+- [x] `for...of` over arrays, strings, Maps, Sets, URLSearchParams, Headers, typed arrays, built-in iterators, custom
       synchronous iterators, and confined synchronous generators. Abrupt completion invokes the iterator's optional `return()`.
 - [x] `for...in` over own keys of plain objects, arrays, strings, and host namespaces. `null`, `undefined`, and other
       non-objects iterate nothing. An un-awaited promise throws rather than iterating.
@@ -294,8 +294,8 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
       hint (`"abc".indexOf({ toString() { return "b" } })` is `1`, `(255).toString({ valueOf() { return 16 } })` is
       `"ff"`, `String.prototype.trim.call({ toString() { return " a " } })` is `"a"`). Only consumed positions
       convert; a RegExp pattern is used as is, and `includes`/`startsWith`/`endsWith` reject one before converting.
-- [ ] ToPrimitive elsewhere: `Error.prototype.toString` on an object `message` and numeric arguments of the Array and
-      Uint8Array methods (`at`, `indexOf` start, `slice`) still use the built-in form (`NaN`, `"[object Object]"`) and
+- [ ] ToPrimitive elsewhere: `Error.prototype.toString` on an object `message` and numeric arguments of the Array
+      methods (`at`, `indexOf` start, `slice`) still use the built-in form (`NaN`, `"[object Object]"`) and
       ignore own methods.
 - [x] Property keys follow ToPropertyKey: `x[null]` and `x[true]` become string keys, and a data object key
       converts through its own `toString`/`valueOf` (string hint) exactly once per access, in reads, writes,
@@ -645,7 +645,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] URL values are their href in `JSON.stringify` and at the host boundary. URLSearchParams are `{}` in
       `JSON.stringify` and their query string at the host boundary.
 
-## ArrayBuffer, DataView and Uint8Array
+## ArrayBuffer, DataView and typed arrays
 
 The binary types. Bytes stay inside the program or cross to host functions as copies; the result boundary rejects them
 with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
@@ -655,35 +655,48 @@ with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
       holds at most 10,000,000 bytes, the cap on what one built-in may allocate (as for array lengths).
 - [ ] Resizable buffers (`maxByteLength` in the options is a `TypeError`), `resize`, `transfer` and
       `transferToFixedLength` (no buffer is ever detached), `SharedArrayBuffer`, and `Atomics`.
-- [x] `new Uint8Array(length | array | iterable | array-like | Uint8Array | ArrayBuffer)`, `Uint8Array.from`, `Uint8Array.of`, `fromBase64`
-      (with the `alphabet` and `lastChunkHandling` options), and `fromHex`. Lengths are capped like arrays. The
-      `Uint8Array.from` mapper and `thisArg` see the original values, so
-      `Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))` decodes base64. `BYTES_PER_ELEMENT` is 1 on the
-      constructor, its instances, and `Buffer`. A fractional length truncates and `NaN` is 0, as `ToIndex` gives.
-- [x] Index reads and writes with JS byte semantics: values wrap modulo 256, out-of-range writes are ignored, indexes
-      cannot be deleted. `buffer`, `length`, `byteLength` and `byteOffset` are prototype accessors, so `Object.keys` lists
+- [x] `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+      `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array` and `BigUint64Array`. Each constructor inherits
+      from an abstract `%TypedArray%` (`Object.getPrototypeOf(Int8Array)`), which holds `from`, `of` and the shared
+      prototype methods; `BYTES_PER_ELEMENT` is on each constructor and prototype.
+- [x] `new Int16Array(length | array | iterable | array-like | typed array | ArrayBuffer)`, `from` and `of`, and
+      Uint8Array's own `fromBase64` (with the `alphabet` and `lastChunkHandling` options) and `fromHex`. A buffer's
+      offset and length must line up with the element size. Mixing BigInt and number typed arrays is a `TypeError`.
+      A typed array holds at most 10,000,000 bytes, like a buffer. The `from` mapper and `thisArg` see the original
+      values, so `Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))` decodes base64. A fractional length truncates
+      and `NaN` is 0, as `ToIndex` gives.
+- [x] Index reads and writes with JS semantics for the kind (an Int8Array wraps, a Uint8ClampedArray clamps and
+      rounds, a Float32Array rounds, a BigInt64Array takes BigInts): out-of-range writes are ignored, indexes cannot
+      be deleted. `buffer`, `length`, `byteLength` and `byteOffset` are prototype accessors, so `Object.keys` lists
       only indexes.
-- [x] Every Uint8Array sits on an `ArrayBuffer`, its `buffer` (always the same one). `new Uint8Array(buffer, offset,
+- [x] Every typed array sits on an `ArrayBuffer`, its `buffer` (always the same one). `new Int32Array(buffer, offset,
       length)` and `subarray` make views on its memory: views over one buffer see each other's writes, share its
       identity (`a.buffer === b.buffer`), and keep both across a suspend and resume.
 - [x] `at`, `slice`, `subarray` (a view on the same bytes), `set`, `fill`, `reverse`, `copyWithin`, `toReversed`,
-      `toSorted`, `with`, `indexOf`, `lastIndexOf`, `includes`, `join`, `toString`, `toBase64` (with `alphabet` and
-      `omitPadding`), `toHex`, `setFromBase64`, `setFromHex`, and live `keys`, `values`, `entries`, and `[Symbol.iterator]`
-      iterators. Start indexes coerce as for arrays, search values do not (`bytes.includes("1")` is `false`), and
+      `toSorted`, `with`, `indexOf`, `lastIndexOf`, `includes`, `join`, `toString`, and live `keys`, `values`,
+      `entries`, and `[Symbol.iterator]` iterators, and Uint8Array's own `toBase64` (with `alphabet` and
+      `omitPadding`), `toHex`, `setFromBase64` and `setFromHex`. Index and length arguments convert through a program
+      `valueOf`, in order, as in JS, search values do not (`bytes.includes("1")` is `false`), and
       `lastIndexOf(x, undefined)` searches from index 0 while `lastIndexOf(x)` searches from the end, as in JS.
 - [x] Spread, destructuring, `for...of`, `yield*`, `Array.from`, and `new Set(bytes)`. `Array.isArray` is false.
 - [x] String coercion joins with commas; `JSON.stringify` gives `{"0":1,...}`; `console.log` prints
-      `Uint8Array(n) [...]`.
+      `Int16Array(n) [...]`.
 - [x] Callback methods `forEach`, `map`, `filter`, `find`, `findIndex`, `findLast`, `findLastIndex`, `some`, `every`,
-      `reduce`, and `reduceRight`, sharing the Array implementations; the callback receives `(byte, index, bytes)`.
-      `map` and `filter` return new Uint8Arrays with results clamped like index writes (`map((b) => b * 100)` on
-      `[1, 2, 3]` is `[100, 200, 44]`); `reduce` on an empty Uint8Array without an initial value is a `TypeError`.
+      `reduce`, and `reduceRight`, sharing the Array implementations; the callback receives `(value, index, array)`.
+      `map` and `filter` return typed arrays of the receiver's kind, converted like index writes (`map((b) => b * 100)` on
+      `[1, 2, 3]` is `[100, 200, 44]`); `reduce` on an empty typed array without an initial value is a `TypeError`.
 - [x] `sort` in place, numeric ascending by default (`[10, 9, 1]` sorts to `[1, 9, 10]`) or by comparator.
 - [x] `DataView`: `new DataView(buffer, offset, length)`, the `buffer`, `byteLength` and `byteOffset` accessors, and
       `get`/`set` for Int8, Uint8, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64 and BigUint64
       in either byte order. The index and value convert before the bounds are checked, and reading or writing past the
       end is a `RangeError`. It shares memory with the buffer's other views.
-- [ ] The other typed arrays.
+- [ ] Subclassing a typed array or `DataView`, and `Symbol.species`: `map`, `filter`, `slice` and `subarray` make the
+      receiver's own kind (a Buffer makes a Buffer), and `from` and `of` take only the built-in constructors.
+- [ ] A typed array converts an element without calling the object's own `valueOf` when it is written by index or
+      `defineProperty`, or read from an array, iterable or array-like by the constructor, `from` or `set`. The
+      callback methods read `length` through the property, `join` converts an object separator without its own
+      `toString`, there is no `toLocaleString`, and numeric keys that are not indexes (`"-0"`, `"1.5"`) are ordinary
+      properties.
 
 ## Buffer
 
@@ -712,15 +725,15 @@ method works on it, and its text conversions default to UTF-8.
 
 - [x] `atob` and `btoa` with forgiving-base64 decoding and WebIDL string conversion; invalid input throws a
       `TypeError`, since there is no `DOMException`.
-- [x] `crypto.randomUUID()` and `crypto.getRandomValues(uint8Array)`.
+- [x] `crypto.randomUUID()` and `crypto.getRandomValues(typedArray)` for the integer kinds.
 - [x] `structuredClone(value)` deep-copies primitives, plain objects (own enumerable string keys onto a plain object;
       the prototype is not kept), arrays (holes and extra keys kept), Map, Set, Date, RegExp (`lastIndex` reset to 0),
-      ArrayBuffer, Uint8Array, DataView (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
+      ArrayBuffer, typed arrays, DataView (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
       fields drop). Shared references stay shared in the copy, and the copy is extensible even when the source was
       frozen. Functions, symbols, promises, iterators, URL, Headers, and host references cannot be cloned; without a
       `DOMException`, the failure is a `TypeError` whose message starts with `DataCloneError:`.
 - [x] `TextEncoder` and `TextDecoder` for UTF-8 only: any other label is a `RangeError`. `TextDecoder` accepts the
-      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a Uint8Array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
+      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a typed array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
       `decode()` flushes the stream. `encodeInto(text, bytes)` returns `{ read, written }`.
 - [x] `new Headers()` from records, synchronous iterables of pairs, and Headers, wrapping the host's `Headers`: names
       fold to lowercase, values are normalized and combined, and invalid names or values throw a `TypeError`.
@@ -748,9 +761,9 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       running across a suspend through `start`, `wait`, and `cancel`.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
-      their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy
+      their contents converted (a program `ArrayBuffer`, typed array or `DataView` reaches a host function as a `Uint8Array` copy
       of exactly the bytes it holds or views, a `Buffer` as a `Buffer`; a host `ArrayBuffer` comes in as a
-      `Uint8Array`; other typed arrays cannot come out),
+      `Uint8Array`; host typed arrays of other kinds cannot come in),
       errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is
       dropped. Functions, generators,
       un-awaited promises, and symbols cannot be passed in; a class instance, a symbol, or a BigInt cannot come out.

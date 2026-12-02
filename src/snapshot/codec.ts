@@ -26,6 +26,11 @@ import {
   Bytes,
   changed,
   DataViewObj,
+  type HostTypedArray,
+  hostKind,
+  typedArrayNames,
+  type TypedArrayKind,
+  TypedArrayObj,
   DateObj,
   ErrorObj,
   StackSlot,
@@ -275,8 +280,9 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "HeadersObj", ctor: HeadersObj, fields: ["headers"], obj: true, constants: { tag: "Headers" } },
   { name: "URLObj", ctor: URLObj, fields: ["searchParams", "url"], obj: true, constants: { tag: "URL" } },
   { name: "ArrayBufferObj", ctor: ArrayBufferObj, fields: ["data"], obj: true, constants: { tag: "ArrayBuffer" } },
-  { name: "Bytes", ctor: Bytes, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
-  { name: "BufferObj", ctor: BufferObj, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
+  { name: "TypedArrayObj", ctor: TypedArrayObj, fields: ["array", "buffer"], obj: true, reset: checkTypedArray },
+  { name: "Bytes", ctor: Bytes, fields: ["array", "buffer"], obj: true, reset: checkTypedArray },
+  { name: "BufferObj", ctor: BufferObj, fields: ["array", "buffer"], obj: true, reset: checkTypedArray },
   {
     name: "DataViewObj",
     ctor: DataViewObj,
@@ -583,11 +589,12 @@ class Encoder {
     if (object instanceof Date) return { t: "Date", v: this.value(object.getTime()) }
     if (object instanceof RegExp) return { t: "RegExp", s: object.source, f: object.flags }
     if (object instanceof Headers) return { t: "Headers", e: [...object].map(([key, item]) => [key, item]) }
-    if (object instanceof Uint8Array) {
-      return { t: "Uint8Array", b: this.ref(object.buffer), o: object.byteOffset, l: object.length }
-    }
     if (object instanceof DataView) {
       return { t: "DataView", b: this.ref(object.buffer), o: object.byteOffset, l: object.byteLength }
+    }
+    if (ArrayBuffer.isView(object)) {
+      const array = object as HostTypedArray
+      return { t: array[Symbol.toStringTag], b: this.ref(array.buffer), o: array.byteOffset, l: array.length }
     }
     if (object instanceof ArrayBuffer) return { t: "ArrayBuffer", d: base64(new Uint8Array(object)) }
     if (object instanceof TextDecoder) return { t: "TextDecoder", f: object.fatal, i: object.ignoreBOM }
@@ -707,6 +714,23 @@ const invalid = (message: string): never => {
   throw new SnapshotError(`Invalid snapshot: ${message}`)
 }
 
+/** A host typed array's or DataView's record type. */
+const isView = (type: string): type is TypedArrayKind | "DataView" =>
+  type === "DataView" || (typedArrayNames as ReadonlyArray<string>).includes(type)
+
+// A typed array's host array is of its kind (a Uint8Array exactly for Bytes), and its buffer, if it has one yet, holds it.
+function checkTypedArray(value: { array: unknown; buffer: unknown; tag: unknown }): void {
+  const array = value.array
+  if (
+    !ArrayBuffer.isView(array) ||
+    array instanceof DataView ||
+    value instanceof Bytes !== array instanceof Uint8Array ||
+    (value.buffer !== undefined && !(value.buffer instanceof ArrayBufferObj && value.buffer.data === array.buffer))
+  )
+    invalid("a typed array is not a view of its buffer.")
+  value.tag = (array as HostTypedArray)[Symbol.toStringTag]
+}
+
 const isRecord = (value: unknown): value is { readonly t: string; readonly [field: string]: unknown } =>
   typeof value === "object" &&
   value !== null &&
@@ -775,6 +799,18 @@ class Decoder {
   }
 
   private make(record: { readonly t: string; readonly [field: string]: unknown }, id: number): object {
+    if (isView(record.t)) {
+      const buffer = this.value(record.b)
+      if (!(buffer instanceof ArrayBuffer)) return invalid(`record ${id} names no buffer.`)
+      const offset = count(record.o, "a byte offset")
+      const length = count(record.l, "a length")
+      const size = record.t === "DataView" ? 1 : hostKind(record.t).BYTES_PER_ELEMENT
+      if (offset % size !== 0 || offset + length * size > buffer.byteLength) {
+        return invalid(`record ${id} is not a view within its buffer.`)
+      }
+      if (record.t === "DataView") return new DataView(buffer, offset, length)
+      return new (hostKind(record.t))(buffer, offset, length)
+    }
     switch (record.t) {
       case "Array":
         return []
@@ -834,15 +870,6 @@ class Decoder {
       }
       case "ArrayBuffer":
         return fromBase64(text(record.d, "bytes")).buffer
-      case "Uint8Array":
-      case "DataView": {
-        const buffer = this.value(record.b)
-        if (!(buffer instanceof ArrayBuffer)) return invalid(`record ${id} names no buffer.`)
-        const offset = count(record.o, "a byte offset")
-        const length = count(record.l, "a byte length")
-        if (offset + length > buffer.byteLength) return invalid(`record ${id} reaches past its buffer.`)
-        return record.t === "DataView" ? new DataView(buffer, offset, length) : new Uint8Array(buffer, offset, length)
-      }
       case "TextDecoder":
         return new TextDecoder("utf-8", { fatal: record.f === true, ignoreBOM: record.i === true })
     }
@@ -953,11 +980,10 @@ class Decoder {
       case "URLSearchParams":
       case "Headers":
       case "ArrayBuffer":
-      case "Uint8Array":
-      case "DataView":
       case "TextDecoder":
         return
     }
+    if (isView(record.t)) return
     const spec = this.classSpec(record.t)
     this.fillClass(target, record, spec, false)
   }

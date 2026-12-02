@@ -6,7 +6,6 @@ import { invalidData, rangeError, typeError } from "../runtime/model.js"
 import {
   Arr,
   Builtin,
-  ArrayBufferObj,
   binaryBytes,
   Callable,
   coerceToNumber,
@@ -47,7 +46,7 @@ import { type Vm, VmInternalFn } from "../vm.js"
 /** The failure for bytes reaching the result boundary, which takes text. */
 const binaryAtBoundary = (value: Obj) =>
   invalidData(
-    `${value instanceof ArrayBufferObj ? "An ArrayBuffer" : `A ${value.tag}`} cannot cross to the host; pass text instead, e.g. \`new TextDecoder().decode(bytes)\` or \`bytes.toBase64()\`.`,
+    `${value.describe.replace(/^a/, "A")} cannot cross to the host; pass text instead, e.g. \`new TextDecoder().decode(bytes)\` or \`bytes.toBase64()\`.`,
   )
 
 /**

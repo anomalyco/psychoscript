@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The typed arrays: `Int8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+  `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array` and `BigUint64Array`, beside `Uint8Array`. They share
+  one `%TypedArray%` with the prototype methods `Uint8Array` had, and views of any kind over one buffer see each other's
+  writes, also after a resume. Their index and length arguments now call a program `valueOf`, and a few `Uint8Array`
+  errors take V8's wording (`offset is out of bounds`, `Invalid typed array index`); the callback and sort errors name
+  `TypedArray`. `crypto.getRandomValues` takes any integer typed array.
 - `DataView`: get and set every integer, float and BigInt type in either byte order, over part of an `ArrayBuffer`
   whose other views see its writes. It round-trips through a suspend and resume.
 - A failed run's diagnostic message reads as Node prints an uncaught error: `name: message` and the program's stack,

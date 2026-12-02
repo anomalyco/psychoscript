@@ -9,6 +9,7 @@ import {
   binaryBytes,
   Bytes,
   define,
+  type HostTypedArray,
   get,
   hidden,
   Obj,
@@ -27,8 +28,8 @@ export class BufferObj extends Bytes {
   override toHost() {
     return Buffer.from(this.bytes)
   }
-  override derive(builtins: Builtins, bytes: Uint8Array, buffer?: ArrayBufferObj) {
-    return new BufferObj(builtins.Buffer, bytes, buffer)
+  override derive(builtins: Builtins, bytes: HostTypedArray, buffer?: ArrayBufferObj) {
+    return new BufferObj(builtins.Buffer, bytes as Uint8Array, buffer)
   }
   override inspect() {
     const shown = Array.from(this.bytes.subarray(0, 50), (byte) => byte.toString(16).padStart(2, "0")).join(" ")

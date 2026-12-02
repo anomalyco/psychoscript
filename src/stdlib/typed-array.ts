@@ -1,19 +1,33 @@
-import { MAX_ARRAY_LENGTH } from "../runtime/limits.js"
-import { constructor, methods, prototypeFrom, receiver, requiresNew } from "../runtime/native.js"
-import { rangeError, typeError } from "../runtime/model.js"
+import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH } from "../runtime/limits.js"
+import { constructor, iteratorMethods, methods, prototypeFrom, receiver, requiresNew } from "../runtime/native.js"
+import { IteratorSymbol, rangeError, typeError } from "../runtime/model.js"
 import {
   ArrayBufferObj,
-  Bytes,
+  coerceToString,
   DataViewObj,
+  define,
   defineAccessor,
+  frozen,
   get,
+  hidden,
+  type HostTypedArray,
+  hostKind,
   Native,
+  type NativeResult,
   Obj,
   coerceToNumber,
+  toElement,
+  typedArray,
+  typedArrayNames,
+  type TypedArrayKind,
+  TypedArrayObj,
   type Value,
 } from "../runtime/objects.js"
-import { withPrimitives, withReads } from "../runtime/callback.js"
+import { describeValue } from "../runtime/references.js"
+import { Invoke } from "../runtime/signals.js"
+import { requireCallback, withPrimitives, withReads } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
+import { sortArray } from "./array.js"
 import { toBigInt } from "./number.js"
 
 const MAX_INDEX = 2 ** 53 - 1
@@ -40,18 +54,23 @@ const relative = (raw: Value, value: number, length: number, fallback: number): 
 }
 
 // InitializeTypedArrayFromArrayBuffer: a view that shares the buffer's memory.
-export const viewOf = (buffer: ArrayBufferObj, args: Array<Value>, proto: Obj) =>
+const viewOf = (kind: TypedArrayKind, buffer: ArrayBufferObj, args: Array<Value>, proto: Obj) =>
   numbers([args[1]], ([rawOffset]) => {
+    const size = hostKind(kind).BYTES_PER_ELEMENT
     const offset = toIndex(rawOffset!, "typed array offset")
+    if (offset % size !== 0) throw rangeError(`start offset of ${kind} should be a multiple of ${size}`)
     return numbers([args[2]], ([rawLength]) => {
       const length = args[2] === undefined ? undefined : toIndex(rawLength!, "typed array length")
       const available = buffer.data.byteLength
+      if (length === undefined && available % size !== 0) {
+        throw rangeError(`byte length of ${kind} should be a multiple of ${size}`)
+      }
       if (length === undefined && offset > available) {
         throw rangeError(`Start offset ${offset} is outside the bounds of the buffer`)
       }
-      const bytes = length ?? available - offset
-      if (offset + bytes > available) throw rangeError(`Invalid typed array length: ${bytes}`)
-      return new Bytes(proto, new Uint8Array(buffer.data, offset, bytes), buffer)
+      const count = length ?? (available - offset) / size
+      if (offset + count * size > available) throw rangeError(`Invalid typed array length: ${count}`)
+      return typedArray(proto, new (hostKind(kind))(buffer.data, offset, count), buffer)
     })
   })
 
@@ -75,7 +94,9 @@ export const arrayBufferGlobal = <R>(ctx: Interpreter<R>): Native => {
         })
       }),
   })
-  methods(builtins, ctor, [["isView", 1, (_, args) => args[0] instanceof Bytes || args[0] instanceof DataViewObj]])
+  methods(builtins, ctor, [
+    ["isView", 1, (_, args) => args[0] instanceof TypedArrayObj || args[0] instanceof DataViewObj],
+  ])
   const self = (thisValue: Value, name: string) => receiver(ArrayBufferObj, thisValue, `ArrayBuffer.prototype.${name}`)
   defineAccessor(proto, "byteLength", (thisValue) => self(thisValue, "byteLength").data.byteLength)
   defineAccessor(proto, "maxByteLength", (thisValue) => self(thisValue, "maxByteLength").data.byteLength)
@@ -195,5 +216,313 @@ export const dataViewGlobal = <R>(ctx: Interpreter<R>): Native => {
       ] as const
     }),
   )
+  return ctor
+}
+
+const isBigInt = (kind: TypedArrayKind) => kind === "BigInt64Array" || kind === "BigUint64Array"
+
+/** The TypedArray constructor kind `ctor` makes, or the TypeError for anything else. */
+const kindOf = (builtins: Interpreter<unknown>["builtins"], ctor: Value): TypedArrayKind => {
+  const slot = ctor instanceof Native ? ctor.props.get("prototype") : undefined
+  const proto = slot !== undefined && "value" in slot ? slot.value : undefined
+  const kind = typedArrayNames.find((name) => builtins[name] === proto)
+  if (kind === undefined) throw typeError(`${describeValue(ctor)} is not a typed array constructor.`)
+  return kind
+}
+
+/**
+ * The elements a typed array, array, iterable or array-like holds, read in the prelude (see `collectBytes`): a new
+ * typed array of `kind` with prototype `into`, or set into the typed array `into` at `offset`.
+ */
+const collect = <R>(
+  ctx: Interpreter<R>,
+  kind: TypedArrayKind,
+  source: Value,
+  name: string,
+  into: Obj,
+  offset: number,
+  mapper?: Value,
+  thisArg?: Value,
+) => {
+  const callback = mapper === undefined ? undefined : requireCallback(mapper, name)
+  if (source instanceof TypedArrayObj && callback === undefined) return finishElements(source.array, kind, into, offset)
+  return new Invoke(
+    ctx.prelude.fn("collectBytes"),
+    undefined,
+    [source, name, callback, thisArg, into, offset, kind],
+    undefined,
+  )
+}
+
+/**
+ * A new typed array of `kind` with prototype `into` holding `source` (values, or another typed array's elements),
+ * or `source` written into the typed array `into` at `offset`. The host array converts the elements.
+ */
+export const finishElements = (
+  source: HostTypedArray | ReadonlyArray<Value>,
+  kind: TypedArrayKind,
+  into: Obj,
+  offset: number,
+): Value => {
+  if (!Array.isArray(source) && isBigInt(kind) !== isBigInt((source as HostTypedArray)[Symbol.toStringTag])) {
+    throw typeError("Cannot mix BigInt and other types, use explicit conversions")
+  }
+  const array = Array.isArray(source) ? elementsOf(kind, source) : (source as HostTypedArray)
+  if (!(into instanceof TypedArrayObj)) {
+    if (array !== source) return typedArray(into, array)
+    checkArrayLength(array.length * hostKind(kind).BYTES_PER_ELEMENT)
+    return typedArray(into, new (hostKind(kind))(array))
+  }
+  if (!Number.isInteger(offset) || offset < 0 || array.length + offset > into.array.length) {
+    throw rangeError("offset is out of bounds")
+  }
+  into.array.set(array as never, offset)
+  return undefined
+}
+
+/** A host typed array of `kind` holding `values`, each converted as an element write converts it. */
+export const elementsOf = (kind: TypedArrayKind, values: ReadonlyArray<Value>): HostTypedArray => {
+  const Kind = hostKind(kind)
+  checkArrayLength(values.length * Kind.BYTES_PER_ELEMENT)
+  const array = new Kind(values.length)
+  values.forEach((value, at) => {
+    ;(array as unknown as Array<number | bigint>)[at] = toElement(array, value)
+  })
+  return array
+}
+
+// InitializeTypedArray: from a length, a buffer, another typed array, or the values an object holds.
+const construct = <R>(ctx: Interpreter<R>, kind: TypedArrayKind, args: Array<Value>, proto: Obj) => {
+  const source = args[0]
+  if (source instanceof ArrayBufferObj) return viewOf(kind, source, args, proto)
+  if (source !== null && typeof source === "object") return collect(ctx, kind, source, `new ${kind}(...)`, proto, 0)
+  // ToIndex: fractions truncate and NaN is 0.
+  const length = source === undefined ? 0 : Math.trunc(coerceToNumber(source)) || 0
+  if (!Number.isFinite(length) || length < 0) throw rangeError(`Invalid typed array length: ${coerceToString(source)}`)
+  const Kind = hostKind(kind)
+  checkArrayLength(length * Kind.BYTES_PER_ELEMENT)
+  return typedArray(proto, new Kind(length))
+}
+
+/** One typed array constructor: `Int8Array`, `Float64Array` and the rest, inheriting from %TypedArray%. */
+export const typedArrayGlobal = <R>(ctx: Interpreter<R>, kind: TypedArrayKind): Native => {
+  const builtins = ctx.builtins
+  const proto = builtins[kind]
+  const ctor = constructor(builtins, proto, {
+    name: kind,
+    length: 3,
+    call: requiresNew(kind),
+    construct: (args, newTarget) => construct(ctx, kind, args, prototypeFrom(newTarget, proto)),
+  })
+  ctor.proto = get(builtins.TypedArray, "constructor") as Obj
+  define(ctor, "BYTES_PER_ELEMENT", hostKind(kind).BYTES_PER_ELEMENT, frozen)
+  define(proto, "BYTES_PER_ELEMENT", hostKind(kind).BYTES_PER_ELEMENT, frozen)
+  return ctor
+}
+
+/** %TypedArray%, which no program can construct, and the prototype methods every typed array kind shares. */
+export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
+  const builtins = ctx.builtins
+  const proto = builtins.TypedArray
+  const abstract = () => {
+    throw typeError("Abstract class TypedArray not directly constructable")
+  }
+  const ctor = constructor(builtins, proto, { name: "TypedArray", length: 0, call: abstract, construct: abstract })
+  methods(builtins, ctor, [
+    [
+      "from",
+      1,
+      (thisValue, args) => {
+        const kind = kindOf(builtins, thisValue)
+        return collect(ctx, kind, args[0], `${kind}.from`, builtins[kind], 0, args[1], args[2])
+      },
+    ],
+    [
+      "of",
+      0,
+      (thisValue, args) => {
+        const kind = kindOf(builtins, thisValue)
+        return finishElements(args, kind, builtins[kind], 0)
+      },
+    ],
+  ])
+
+  const self = (thisValue: Value, name: string) => receiver(TypedArrayObj, thisValue, `%TypedArray%.prototype.${name}`)
+  // ToIntegerOrInfinity on each argument after ToPrimitive, in order; an undefined one stays undefined.
+  const integers = (values: Array<Value>, body: (integers: Array<number | undefined>) => NativeResult) =>
+    numbers(values, (converted) =>
+      body(converted.map((value, at) => (values[at] === undefined ? undefined : integer(value)))),
+    )
+  // An element value after ToPrimitive, then ToNumber or ToBigInt for `array`.
+  const element = (array: HostTypedArray, value: Value, body: (element: number | bigint) => NativeResult) =>
+    withPrimitives("number", [value], ([primitive]) => body(toElement(array, primitive)))
+  // TypedArrayCreateSameType: the receiver's kind, never a subclass (a Buffer's are Uint8Arrays).
+  const same = (target: TypedArrayObj, array: HostTypedArray) => typedArray(builtins[target.tag], array)
+  defineAccessor(proto, "buffer", (thisValue) => self(thisValue, "buffer").bufferObj(builtins))
+  defineAccessor(proto, "length", (thisValue) => self(thisValue, "length").array.length)
+  defineAccessor(proto, "byteLength", (thisValue) => self(thisValue, "byteLength").array.byteLength)
+  defineAccessor(proto, "byteOffset", (thisValue) => self(thisValue, "byteOffset").array.byteOffset)
+  methods(builtins, proto, [
+    [
+      "at",
+      1,
+      (thisValue, args) => {
+        const array = self(thisValue, "at").array
+        return integers([args[0]], ([index]) => array.at(index ?? 0))
+      },
+    ],
+    [
+      "slice",
+      2,
+      (thisValue, args) => {
+        const target = self(thisValue, "slice")
+        return integers([args[0], args[1]], ([start, end]) => target.derive(builtins, target.array.slice(start, end)))
+      },
+    ],
+    // A view on the same memory, as in JS: writes through one are visible through the other.
+    [
+      "subarray",
+      2,
+      (thisValue, args) => {
+        const target = self(thisValue, "subarray")
+        return integers([args[0], args[1]], ([start, end]) =>
+          target.derive(builtins, target.array.subarray(start, end), target.bufferObj(builtins)),
+        )
+      },
+    ],
+    [
+      "set",
+      1,
+      (thisValue, args) => {
+        const target = self(thisValue, "set")
+        return integers([args[1]], ([offset = 0]) => {
+          if (offset < 0) throw rangeError("offset is out of bounds")
+          return collect(ctx, target.tag, args[0], "%TypedArray%.prototype.set", target, offset)
+        })
+      },
+    ],
+    [
+      "fill",
+      1,
+      (thisValue, args) => {
+        const target = self(thisValue, "fill")
+        return element(target.array, args[0], (value) =>
+          integers([args[1], args[2]], ([start, end]) => {
+            target.array.fill(value as never, start, end)
+            return target
+          }),
+        )
+      },
+    ],
+    [
+      "reverse",
+      0,
+      (thisValue) => {
+        const target = self(thisValue, "reverse")
+        target.array.reverse()
+        return target
+      },
+    ],
+    [
+      "sort",
+      1,
+      (thisValue, args) => {
+        const target = self(thisValue, "sort")
+        // Without a comparator, typed arrays sort numerically rather than by string.
+        if (args[0] === undefined) {
+          target.array.sort()
+          return target
+        }
+        return sortArray(ctx, target, args[0], "TypedArray.sort")
+      },
+    ],
+    [
+      "toSorted",
+      1,
+      (thisValue, args) => {
+        const target = self(thisValue, "toSorted")
+        const copy = same(target, target.array.slice())
+        if (args[0] === undefined) {
+          copy.array.sort()
+          return copy
+        }
+        return sortArray(ctx, copy, args[0], "TypedArray.toSorted")
+      },
+    ],
+    [
+      "toReversed",
+      0,
+      (thisValue) => {
+        const target = self(thisValue, "toReversed")
+        return same(target, target.array.toReversed())
+      },
+    ],
+    [
+      "with",
+      2,
+      (thisValue, args) => {
+        const target = self(thisValue, "with")
+        const array = target.array
+        // The value is converted before the index is checked, as in JS.
+        return integers([args[0]], ([index = 0]) =>
+          element(array, args[1], (value) => {
+            const resolved = index < 0 ? array.length + index : index
+            if (resolved < 0 || resolved >= array.length) throw rangeError("Invalid typed array index")
+            return same(target, array.with(resolved, value as never))
+          }),
+        )
+      },
+    ],
+    [
+      "copyWithin",
+      2,
+      (thisValue, args) => {
+        const target = self(thisValue, "copyWithin")
+        return integers([args[0], args[1], args[2]], ([to = 0, start = 0, end]) => {
+          target.array.copyWithin(to, start, end)
+          return target
+        })
+      },
+    ],
+    // The host compares strictly, so a value of another type never matches.
+    [
+      "indexOf",
+      1,
+      (thisValue, args) => {
+        const array = self(thisValue, "indexOf").array
+        return integers([args[1]], ([from]) => array.indexOf(args[0] as never, from))
+      },
+    ],
+    [
+      "lastIndexOf",
+      1,
+      (thisValue, args) => {
+        const array = self(thisValue, "lastIndexOf").array
+        if (args.length < 2) return array.lastIndexOf(args[0] as never)
+        return integers([args[1]], ([from]) => array.lastIndexOf(args[0] as never, from ?? 0))
+      },
+    ],
+    [
+      "includes",
+      1,
+      (thisValue, args) => {
+        const array = self(thisValue, "includes").array
+        return integers([args[1]], ([from]) => array.includes(args[0] as never, from))
+      },
+    ],
+    [
+      "join",
+      1,
+      (thisValue, args) => {
+        const joined = self(thisValue, "join").array.join(args[0] === undefined ? "," : coerceToString(args[0]))
+        checkStringLength(joined.length)
+        return joined
+      },
+    ],
+    ["toString", 0, (thisValue) => self(thisValue, "toString").array.join(",")],
+    ...iteratorMethods(builtins, self),
+    // The callback methods are the prelude's.
+  ])
+  define(proto, IteratorSymbol, get(proto, "values"), hidden)
   return ctor
 }
