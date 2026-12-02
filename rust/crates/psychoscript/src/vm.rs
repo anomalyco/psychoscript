@@ -3147,7 +3147,19 @@ impl Vm {
         r.map(|_| ())
     }
 
-    /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
+    /// A suspend is wanted at a function's entry: stops there when `resumable`, as at a back-edge.
+    #[cold]
+    #[inline(never)]
+    fn pause_at_entry(&mut self, resumable: bool) -> bool {
+        if !resumable || self.gc_point() {
+            return false;
+        }
+        self.suspended = true;
+        true
+    }
+
+    /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge or a function's entry, leaving its frames
+    /// for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
         'outer: loop {
             let fi = self.frames.len() - 1;
@@ -3170,6 +3182,10 @@ impl Vm {
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
+            // A function's entry stops for a suspend as a back-edge does, so recursion without loops stops too.
+            if self.suspend_wanted && pc == 0 && self.pause_at_entry(resumable) {
+                return Ok(Exit::Suspend);
+            }
 
             macro_rules! throw {
                 ($e:expr) => {{
