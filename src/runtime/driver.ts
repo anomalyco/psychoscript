@@ -5,6 +5,8 @@ import {
   HostDefect,
   HostWork,
   Interrupted,
+  type ObservedCall,
+  type ObservedSlot,
   promiseControllers,
   type Reported,
   type Settled,
@@ -57,6 +59,9 @@ export class Driver {
   // Durable calls whose `wait` reported its end to an observer's `after`, by call id; `cancel` reports nothing
   // then. Kept here, not in a wrapper, so a rebuilt function sees it too (see `Host.observe` and `Reported`).
   private readonly reported = new Set<number>()
+  // The object each durable call's observer saw in `start`, by call id, so its `wait` or `cancel` gives `after` the
+  // same one; kept here for the same reason (see `Host.observe` and `ObservedSlot`).
+  private readonly observed = new Map<number, ObservedCall>()
   // Calls stopped to suspend or end the run: their outcomes are not reported.
   private readonly detached = new Set<number>()
   private wake: (() => void) | undefined
@@ -182,7 +187,8 @@ export class Driver {
     }
     // A suspended run's durable work keeps running, to be waited on at resume.
     if (this.suspending) return
-    for (const call of this.vm.calls()) {
+    const calls = this.vm.calls()
+    for (const call of calls) {
       if (call.status !== "started") continue
       call.status = "completed"
       const fn = this.function(call)
@@ -196,6 +202,8 @@ export class Driver {
         }
       })
     }
+    // `wait` or `cancel` has run by now, and its `after` with it.
+    for (const call of calls) this.ended(call.id)
   }
 
   /** Starts calls that were queued (including idempotent ones) and waits on durable calls in `started`. */
@@ -225,7 +233,7 @@ export class Driver {
         (context) => fn.start(call.args, context),
         (data) => {
           const current = this.vm.call(call.id)
-          if (current === undefined) return
+          if (current === undefined) return this.ended(call.id)
           current.status = "started"
           current.data = data as Json
           if (this.stopping || this.detached.has(call.id)) return
@@ -254,7 +262,17 @@ export class Driver {
       get: () => this.reported.has(call.id),
       set: () => void this.reported.add(call.id),
     }
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context, reported)
+    const observed: ObservedSlot = {
+      get: () => this.observed.get(call.id),
+      set: (value) => void this.observed.set(call.id, value),
+    }
+    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context, reported, observed)
+  }
+
+  // A call is over: its observer state is not needed again, and `after` has run by now.
+  private ended(id: number): void {
+    this.observed.delete(id)
+    this.reported.delete(id)
   }
 
   // Runs `make` now, so host functions run before the VM runs another job, and settles what it gives. A success goes
@@ -282,10 +300,11 @@ export class Driver {
 
   private report(id: number, settled: Settled, next: ((value: unknown) => void) | undefined): void {
     if (next !== undefined && settled.ok) return next(settled.value)
-    // Stopped to end or suspend the run: nothing is left to settle.
+    // Stopped to end or suspend the run: nothing is left to settle. `stop` drops the observer state once `cancel`
+    // has run; a suspend keeps it, because the call was detached, not ended.
     if (this.stopping || this.detached.has(id)) return
     const call = this.vm.call(id)
-    if (call === undefined) return
+    if (call === undefined) return this.ended(id)
     const interrupted = !settled.ok && settled.error instanceof Interrupted
     if (call.blocking && interrupted) {
       // Blocking work interrupted on its own interrupts the execution.
@@ -306,6 +325,7 @@ export class Driver {
           ),
     )
     this.wake?.()
+    this.ended(id)
   }
 
   private settled(): Promise<void> {
@@ -328,6 +348,7 @@ class CallContext {
     private readonly entry: Pending,
     readonly context: unknown,
     readonly reported: Reported,
+    readonly observed: ObservedSlot,
   ) {}
   get signal(): AbortSignal {
     return this.entry.signal

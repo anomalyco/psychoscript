@@ -14,6 +14,24 @@ export type Call = {
   readonly signal: AbortSignal
   /** The run's opaque context, as given to `execute`, `run` or `resume`. */
   readonly context: unknown
+  /**
+   * Where the driver keeps the object an observed durable call's `before` saw (see `ObservedSlot`); absent when no
+   * driver made the call. `start` puts it, and `wait` or `cancel` take it, so `after` sees the same object.
+   */
+  readonly observed?: ObservedSlot | undefined
+}
+
+/**
+ * The object an observed durable call's `before` saw, kept by the driver by call id, not in a wrapper: a
+ * round-tripped run rebuilds host functions mid-run, and a namespace builds fresh wrappers per lookup. A resumed run
+ * in a fresh runtime has none, because no `start` ran there; `wait` or `cancel` then builds a fresh object, so the
+ * identity holds within a run but not across a resume.
+ */
+export type ObservedSlot = {
+  /** The object this call's `start` gave `before` in this runtime, if a `start` ran. */
+  readonly get: () => ObservedCall | undefined
+  /** Keeps the object `before` saw, so `wait` or `cancel` gives `after` the same one. */
+  readonly set: (call: ObservedCall) => void
 }
 
 /**

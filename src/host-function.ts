@@ -6,6 +6,7 @@ import {
   type CallResult,
   DurableFn,
   type DurableCall as RunDurableCall,
+  type ObservedCall as RunObservedCall,
   Fn,
   HostDefect,
   HostWork,
@@ -244,6 +245,18 @@ const observedCall = (call: Call, args: ReadonlyArray<unknown>, path: ReadonlyAr
     return call.signal
   },
 })
+
+// The object a durable call's `before` saw in `start`, kept on the driver by call id so a rebuilt wrapper (a round
+// trip, a namespace lookup) still gives `after` the same one. A run resumed into a fresh runtime has no `start`, so
+// `wait` or `cancel` builds a fresh object there: identity cannot hold across a resume.
+const durableObserved = (call: DurableCall, path: ReadonlyArray<string>): ObservedCall => {
+  const seen = call.observed?.get()
+  if (seen !== undefined) return seen
+  const observed = observedCall(call, call.args, path)
+  // The Promise API's call has no `context`; the driver keeps whatever shape this API's hooks are given.
+  call.observed?.set(observed as unknown as RunObservedCall)
+  return observed
+}
 
 // One call: `before`, the function, and `after` when it really ends. A sync function with sync hooks stays synchronous;
 // anything else leaves the program a value, a pending promise, or work to block on.
@@ -630,13 +643,15 @@ const startRun = (
   path: ReadonlyArray<string>,
 ): unknown => {
   const observed = observedCall(call, args, path)
+  call.observed?.set(observed as unknown as RunObservedCall)
   return phase(
     observed,
     call,
     hooks,
     hooks.before?.(observed),
     () => run(args, call),
-    (settled) => (settled.ok ? undefined : outcome(settled)),
+    // A success ends the call in `wait`, which reports it; a suspend detaches the start, so it reports nothing.
+    (settled) => (settled.ok || call.suspending() ? undefined : outcome(settled)),
   )
 }
 
@@ -649,7 +664,7 @@ const waitRun = (
   hooks: ObserveHooks,
   path: ReadonlyArray<string>,
 ): unknown => {
-  const observed = observedCall(call, call.args, path)
+  const observed = durableObserved(call, path)
   return phase(
     observed,
     call,
@@ -670,7 +685,7 @@ const cancelRun = (
   hooks: ObserveHooks,
   path: ReadonlyArray<string>,
 ): unknown => {
-  const observed = observedCall(call, call.args, path)
+  const observed = durableObserved(call, path)
   return phase(
     observed,
     call,

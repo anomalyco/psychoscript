@@ -49,6 +49,7 @@ describe("Host.observe for Fn", () => {
   test("before runs before a sync call, which blocks through it, and after sees its value", async () => {
     const events: Array<string> = []
     const keys: Array<string> = []
+    const calls: Array<Host.ObservedCall> = []
     const double = Host.fn(([n]: ReadonlyArray<number>) => n * 2)
     const runtime = Runtime.make({
       globals: () => ({
@@ -56,11 +57,13 @@ describe("Host.observe for Fn", () => {
           before: (call) =>
             Effect.sync(() => {
               keys.push(call.key)
+              calls.push(call)
               events.push(`before ${call.args[0]} path:${call.path.length}`)
             }),
           after: (call, ended) =>
             Effect.sync(() => {
               keys.push(call.key)
+              calls.push(call)
               events.push(`after ${ended.status} ${result(ended)?.value}`)
             }),
         }),
@@ -70,6 +73,7 @@ describe("Host.observe for Fn", () => {
     expect(events).toEqual(["before 21 path:0", "after success 42"])
     expect(keys).toHaveLength(2)
     expect(keys[0]).toBe(keys[1])
+    expect(calls[1]).toBe(calls[0])
   })
 
   test("before and after surround an async call", async () => {
@@ -823,6 +827,8 @@ describe("Host.observe for DurableFn", () => {
   test("before runs once before start, never on a resume, and after runs once when the resumed wait ends", async () => {
     const events: Array<string> = []
     const keys: Array<string> = []
+    let beforeCall: Host.ObservedCall | undefined
+    let afterCall: Host.ObservedCall | undefined
     let release: (value: string) => void = () => {}
     const make = () =>
       Runtime.make({
@@ -845,11 +851,13 @@ describe("Host.observe for DurableFn", () => {
               before: (call) =>
                 Effect.sync(() => {
                   keys.push(call.key)
+                  beforeCall = call
                   events.push(`before ${call.args[0]} path:${call.path.length}`)
                 }),
               after: (call, ended) =>
                 Effect.sync(() => {
                   keys.push(call.key)
+                  afterCall = call
                   events.push(`after ${ended.status} ${shown(ended)}`)
                 }),
             },
@@ -873,6 +881,12 @@ describe("Host.observe for DurableFn", () => {
     expect(events.filter((event) => event.startsWith("after"))).toEqual(["after success done"])
     expect(new Set(keys).size).toBe(1)
     expect(events[0]).toBe("before 7 path:0")
+    // No start ran in the resumed runtime, so after builds a fresh object: identity cannot hold across a resume.
+    expect(beforeCall).toBeDefined()
+    expect(afterCall).toBeDefined()
+    expect(afterCall).not.toBe(beforeCall)
+    expect(afterCall?.key).toBe(beforeCall?.key)
+    expect(afterCall?.args).toEqual(beforeCall?.args)
   })
 
   test("a failing before stops the call: no start, no data, no cancel, no after", async () => {
@@ -944,6 +958,115 @@ describe("Host.observe for DurableFn", () => {
       value: "wait nope",
     })
     expect(events).toEqual(["after success fine", "after failure wait nope"])
+  })
+
+  test("a durable call's before and after get the same call object", async () => {
+    let before: Host.ObservedCall | undefined
+    let after: Host.ObservedCall | undefined
+    let status: string | undefined
+    const hooks: Host.ObserveHooks = {
+      before: (call) => Effect.sync(() => void (before = call)),
+      after: (call, ended) =>
+        Effect.sync(() => {
+          after = call
+          status = ended.status
+        }),
+    }
+    const done = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed("fine"),
+      cancel: () => Effect.void,
+    })
+    const bad = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.fail(new Error("wait nope")),
+      cancel: () => Effect.void,
+    })
+    const runtime = Runtime.make({
+      globals: () => ({ done: Host.observe(done, hooks), bad: Host.observe(bad, hooks) }),
+    })
+    expect(await run(runtime.execute("return await done()"))).toMatchObject({ ok: true, value: "fine" })
+    expect(status).toBe("success")
+    expect(after).toBe(before)
+    before = after = undefined
+    expect(await run(runtime.execute("try { await bad() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "wait nope",
+    })
+    expect(status).toBe("failure")
+    expect(after).toBe(before)
+  })
+
+  test("a durable call aborted in wait gives after the start's call object", async () => {
+    let before: Host.ObservedCall | undefined
+    let after: Host.ObservedCall | undefined
+    let status: string | undefined
+    const waiting = Promise.withResolvers<void>()
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.andThen(Effect.sync(() => waiting.resolve()), Effect.never),
+      cancel: () => Effect.void,
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: (call) => Effect.sync(() => void (before = call)),
+          after: (call, ended) =>
+            Effect.sync(() => {
+              after = call
+              status = ended.status
+            }),
+        }),
+      }),
+    })
+    await run(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
+        yield* Effect.promise(() => waiting.promise)
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+    expect(status).toBe("interrupted")
+    expect(after).toBe(before)
+  })
+
+  test("a suspend that stops a pending start fires no after and no cancel", async () => {
+    const events: Array<string> = []
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<string>()
+    const job = Host.durableFn({
+      start: () => Effect.promise(() => gate.promise),
+      wait: () => Effect.succeed("done"),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const observed = Host.observe(job, {
+      before: () =>
+        Effect.sync(() => {
+          events.push("before")
+          started.resolve()
+        }),
+      after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status}`)),
+    })
+    let suspending = false
+    const call: Host.Call = {
+      key: "test:0",
+      suspending: () => suspending,
+      signal: new AbortController().signal,
+      context: undefined,
+    }
+    const work = observed.start([], call) as HostWork
+    const stopper: { stop?: () => void } = {}
+    const settled = new Promise<Settled>((resolve) => {
+      stopper.stop = work.start(undefined, resolve) ?? undefined
+    })
+    await started.promise
+    // A suspend detaches a start still pending: the driver stops it while suspending() is true.
+    suspending = true
+    stopper.stop?.()
+    const final = await settled
+    expect(final.ok).toBe(false)
+    if (!final.ok) expect(final.error).toBeInstanceOf(Interrupted)
+    expect(events).toEqual(["before"])
   })
 
   test("a real abort during wait reports interrupted once, and cancel does not report again", async () => {

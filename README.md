@@ -151,7 +151,9 @@ template's host tag receives both the cooked strings and their original `raw` st
   work (returning a Promise or Effect in the respective API), and `after` runs once when the call really ends, with
   `success`, `failure` or `interrupted` (a suspend fires it not at all). For a durable function `before` runs once,
   before `start` and never on a resume, and `after` runs when `wait` ends, or when `cancel` ends a real abort that
-  `wait` did not report. A namespace observes whatever `resolve(path)` gives (a `HostFailure` still throws), and the
+  `wait` did not report; a `start` stopped by a suspend reports nothing. Within a run, `before` and `after` get the
+  same call object; a run resumed in a fresh runtime has no `start`, so its `after` gets a new object with the same
+  `key` and `args`. A namespace observes whatever `resolve(path)` gives (a `HostFailure` still throws), and the
   function members of properties are observed too. The hook's call has the `args`, the call's `key`, and the `path`
   (`[]` for a direct call, the namespace's resolved path, or a property's key and those below it); in the Promise API
   it has no `context`, and in the Effect API it has the run's context. Every option and property key stays the

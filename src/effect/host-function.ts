@@ -298,6 +298,17 @@ const observedCall = (call: Call, args: ReadonlyArray<unknown>, path: ReadonlyAr
   context: call.context,
 })
 
+// The object a durable call's `before` saw in `start`, kept on the driver by call id so a rebuilt wrapper (a round
+// trip, a namespace lookup) still gives `after` the same one. A run resumed into a fresh runtime has no `start`, so
+// `wait` or `cancel` builds a fresh object there: identity cannot hold across a resume.
+const durableObserved = (call: DurableCall, path: ReadonlyArray<string>): ObservedCall => {
+  const seen = call.observed?.get()
+  if (seen !== undefined) return seen
+  const observed = observedCall(call, call.args, path)
+  call.observed?.set(observed)
+  return observed
+}
+
 // A durable `start` as one Effect: `before` once, then the raw start. A failing start reports `after(failure)`; a
 // failing `before` ends the call without one, and without starting anything.
 const startRun = <R1, R2>(
@@ -309,16 +320,21 @@ const startRun = <R1, R2>(
 ): Effect.Effect<unknown, unknown, R1 | R2> =>
   Effect.gen(function* () {
     const observed = observedCall(call, args, path)
+    call.observed?.set(observed)
     if (hooks.before !== undefined) yield* hooks.before(observed)
     let value: unknown
     try {
       value = run(args, call)
     } catch (error) {
-      yield* Effect.uninterruptible(ended(observed, call, hooks.after, { status: "failure", error }))
+      // A suspend detaches a pending start: no `after`, as `wait` already does.
+      if (!call.suspending()) yield* Effect.uninterruptible(ended(observed, call, hooks.after, { status: "failure", error }))
       return yield* Effect.fail(error)
     }
     return yield* Effect.onExit(settleAll(value), (exit) =>
-      Exit.isSuccess(exit) ? Effect.void : Effect.uninterruptible(ended(observed, call, hooks.after, outcome(exit))),
+      // A success ends the call in `wait`, which reports it; a suspend detaches the start, so it reports nothing.
+      Exit.isSuccess(exit) || call.suspending()
+        ? Effect.void
+        : Effect.uninterruptible(ended(observed, call, hooks.after, outcome(exit))),
     )
   })
 
@@ -331,7 +347,7 @@ const waitRun = <R1, R2>(
   path: ReadonlyArray<string>,
 ): Effect.Effect<unknown, unknown, R1 | R2> =>
   Effect.gen(function* () {
-    const observed = observedCall(call, call.args, path)
+    const observed = durableObserved(call, path)
     let value: unknown
     try {
       value = run(data, call)
@@ -364,7 +380,7 @@ const cancelRun = <R1, R2>(
   path: ReadonlyArray<string>,
 ): Effect.Effect<unknown, unknown, R1 | R2> =>
   Effect.gen(function* () {
-    const observed = observedCall(call, call.args, path)
+    const observed = durableObserved(call, path)
     let value: unknown
     try {
       value = run(data, call)
