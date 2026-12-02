@@ -21,8 +21,9 @@ let outcome = runtime.execute("return double(21)");
 The API is the Rust form of `src/index.ts`; host work is a `Future` instead of an Effect, and values cross the
 boundary as copies (`HostValue`, with strings as lossless `HostString`s), except typed arrays.
 
-Programs always have `ArrayBuffer`, `Uint16Array`, `Uint32Array`, `Int32Array`, `Float32Array` and `Float64Array`
-besides Uint8Array (Rust only), set up only when a program uses them. An `ArrayBuffer` or a typed array other than
+Programs always have `ArrayBuffer` and the other standard typed arrays besides Uint8Array (`Int8Array`,
+`Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array`, `Float32Array`,
+`Float64Array`, `BigInt64Array`, `BigUint64Array`), set up only when a program uses them. An `ArrayBuffer` or a typed array other than
 Uint8Array crosses as `HostValue::TypedArray(TypedArray)`. A synchronous
 host function borrows the program's own bytes for the duration of the call, with no copy: read them in place with
 `with_bytes(|bytes: &[u8]| ..)` (for instance to upload them to a GPU) or write them with `with_bytes_mut`; `kind()`,
@@ -49,10 +50,13 @@ let mesh = HostFunction::new(|_, _| HostValue::TypedArray(TypedArray::from_f32(&
 | `Runtime.make({ globals, modules, limits, translate })` | `Runtime::make().globals(..).modules(..).limits(..).translate(..)` |
 | `Host.fn`, `Host.durableFn`, `Host.namespace` | `HostFunction`, `DurableFunction`, `Namespace` |
 | `Host.fail`, `Host.missing` | `Failure::new`, `Failure::missing` |
+| `properties` of `Host.fn`, `Host.durableFn` | `HostFunction::properties`, `DurableFunction::properties` |
 | `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_async`, `program`, `compile`, `resume`/`resume_bytes` |
 | `toBytes`, `fromBytes` | `to_bytes`, `from_bytes` |
-| `limits.timeoutMs`, `limits.maxOutputBytes` | `Limits::timeout_ms`, `Limits::max_output_bytes` |
+| `limits.timeoutMs`, `limits.maxOutputBytes`, `limits.maxValueDepth` | `Limits::timeout_ms`, `Limits::max_output_bytes`, `Limits::max_value_depth` |
+| a host tag's `strings.raw` | `Call::raw_strings` |
 | `translate: { functions, promises }` | `Translate { functions, promises }` |
+| `Host.functionMarker` (`functions: "mark"`) | `HostValue::FunctionMarker`, `Data::FunctionMarker` |
 | an `AbortSignal` | dropping the future or the `Program` |
 
 ## Differences from the TypeScript implementation
@@ -62,12 +66,11 @@ Only Rust has:
 - A heap cap: [`Limits::max_heap_bytes`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), measured in the size model of [`heap.rs`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/heap.rs); over it, `MemoryLimitExceeded`.
 - CPU-time budgets: [`Limits::clock`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs) `Clock::ThreadCpu` for `timeout_ms` (also [`thread_clock`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/thread_clock.rs) for hosts).
 - The interpreter slice: [`Limits::slice_ms`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), the longest stretch between awaits of the host; past it, `SliceExceeded`.
-- The function marker: [`TranslateFunctions::Mark`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs), giving `HostValue::FunctionMarker` and `Data::FunctionMarker`.
-- A value depth limit: [`Limits::max_value_depth`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), at most [`MAX_VALUE_DEPTH_LIMIT`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/convert.rs).
 - Located host errors: [`HostError::located`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs) (`HostValue::Located`), caught as a standard error at the call, with the host error's own fields.
 - The program's own lines: [`Runtime::program_lines`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs); an error raised in the host's code around them (a prelude), or by a host function called from there, is located at the nearest frame of the program, as is [`Call::location`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs).
-- Always-on typed arrays: `ArrayBuffer`, `Uint16Array`, `Uint32Array`, `Int32Array`, `Float32Array`, `Float64Array`, as [`HostValue::TypedArray`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs): lent without a copy to sync host functions, copied for async and durable ones.
+- Always-on typed arrays: `ArrayBuffer` and every standard typed array besides Uint8Array, as [`HostValue::TypedArray`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/host_function.rs): lent without a copy to sync host functions, copied for async and durable ones.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
+- Optional `locale` feature (`default = ["locale"]`): disable it with `default-features = false` to drop ICU4X's compiled CLDR tables (~5 MB) in lean embedded or `wasm32` builds. With `locale` off, `locales` and `options` are ignored: `Date.prototype.toLocale*String` returns UTC ISO-8601 strings (`YYYY-MM-DDTHH:mm:ss.sssZ`, date slice, or time slice, or `"Invalid Date"`), `Number`/`BigInt.prototype.toLocaleString` use decimal `toString`, and `String.prototype.localeCompare` compares NFC-normalized UTF-16 code units.
 
 Only TypeScript has:
 
@@ -91,6 +94,7 @@ Run from `rust/`, after `bun install` at the repository root:
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace                                         # includes every conformance recording
+cargo test --locked -p psychoscript --no-default-features --test locale_fallback
                                             # on a Mac: --features psychoscript-gpu/metal (its GPU tests, else Vulkan)
 PSYCHOSCRIPT_ROUNDTRIP=1 cargo test --locked -p psychoscript-bench --test conformance
 bash test262/run.sh                                                     # test262, both ways
@@ -121,12 +125,15 @@ reference, never from hand:
 - test262, both ways: `test262/rust-skipped.txt` (fails here, passes in the reference) and `test262/reference-gaps.txt`
   (passes here, fails in the reference) are empty and may only stay so.
 
-There is no Rust CI job: run the commands above, and the generators with no diff, before pushing. The cases marked
-`@platform "linux"` depend on the system libm and are recorded only on Linux.
+CI (`check-rust`) runs fmt, clippy and the tests without the GPU tests; `ci.yml` fails when the four TypeScript-only
+generators leave a diff. The GPU tests run locally, not in CI. test262 runs on demand, through the `test262-rust`
+workflow. The cases marked `@platform "linux"` depend on the system libm and are recorded only on Linux.
 
 Known differences:
 
 - A saved state resumes only in the implementation and build that saved it: the snapshot formats differ.
+- A `DataView` reaches a host function as the typed arrays do, a `HostValue::TypedArray` (`TypedKind::DataView`) lent
+  without a copy to a sync one; the reference passes a `Uint8Array` copy of its bytes.
 - Date's `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` format any locale and `Intl.DateTimeFormat`
   options through ICU4X rather than the host ICU4C: the common cases — and every error kind and message — match, and
   the rest render ICU4X's closest output. The differences are recorded by `conformance/date-locale.ts` in

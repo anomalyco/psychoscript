@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `translate: { functions: "mark" }`: a program function inside a host call's argument, or in the run's result,
+  crosses as `Host.functionMarker`, which the host can detect but not call, instead of failing the call or being left
+  out. A host can't give a marker back to the program.
+- `limits.maxValueDepth`: how deep a value may nest where it crosses to or from the host and in `JSON.stringify`; 32
+  by default as before, at most 256. A saved run keeps its depth.
+- **Breaking:** `runtime.compile(code)` gives a `Script`, as `{ ok: true, value }` like a run's `Result`, and a
+  `Script` has its syntax tree as `script.ast` (the tree `parseProgram` gives), so a host that walks a program before
+  running it no longer parses it twice. To migrate: `Compiled` is now `Script`, and `result.compiled` is
+  `result.value`. `execute` and `program` take `string | Script`.
+- `DataView`: get and set every integer, float and BigInt type in either byte order, over part of an `ArrayBuffer`
+  whose other views see its writes. It round-trips through a suspend and resume.
 - A failed run's diagnostic message reads as Node prints an uncaught error: `name: message` and the program's stack,
   as `err.stack` gives it (`Error: edit failed\n    at <program>:2:9`), in place of a `(line 2, col 9)` suffix. This
   holds for psychoscript's own errors, syntax errors, uncaught throws (a value that is not an Error reports as

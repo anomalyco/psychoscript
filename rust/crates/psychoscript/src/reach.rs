@@ -65,6 +65,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.params,
         std.headers,
         std.array_buffer,
+        std.data_view,
     ]
     .into_iter()
     .chain(std.typed)
@@ -76,7 +77,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     }
     for j in &vm.jobs {
         match j {
-            Job::Reaction(r, o) => {
+            Job::Reaction(r, o, _) => {
                 t.reaction(r);
                 t.outcome(o);
             }

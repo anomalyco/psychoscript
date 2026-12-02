@@ -171,8 +171,8 @@ impl SharedBytes {
 
 /// An `ArrayBuffer` or typed array on the host's side.
 ///
-/// A host function gets one for each `ArrayBuffer`, Uint16Array, Uint32Array, Int32Array, Float32Array and
-/// Float64Array among its arguments (a Uint8Array still arrives as [`HostValue::Bytes`], a copy). A synchronous host
+/// A host function gets one for each `ArrayBuffer`, `DataView` and typed array other than Uint8Array among its
+/// arguments (a Uint8Array still arrives as [`HostValue::Bytes`], a copy). A synchronous host
 /// function borrows the program's own bytes for the duration of the call, with no copy: read them with
 /// [`TypedArray::with_bytes`], for instance to upload them to a GPU, or write them with [`TypedArray::with_bytes_mut`].
 /// After the call returns the handle is empty: the bytes are the program's again. An async or durable host function
@@ -448,7 +448,7 @@ impl HostValue {
             ),
             HostValue::Buffer(data) => serde_json::json!({ "type": "Buffer", "data": data }),
             HostValue::TypedArray(t) => match t.kind() {
-                TypedKind::ArrayBuffer => Json::Object(Default::default()),
+                TypedKind::ArrayBuffer | TypedKind::DataView => Json::Object(Default::default()),
                 _ => Json::Object(
                     t.values()
                         .into_iter()
@@ -673,6 +673,7 @@ pub struct Call {
     suspending: Arc<AtomicBool>,
     /// The call's site, and the source it is in.
     site: Option<(u32, Arc<str>)>,
+    raw: Option<Vec<HostString>>,
 }
 
 impl Call {
@@ -687,7 +688,19 @@ impl Call {
             call,
             suspending,
             site,
+            raw: None,
         }
+    }
+
+    pub(crate) fn with_raw(mut self, raw: Option<Vec<HostString>>) -> Self {
+        self.raw = raw;
+        self
+    }
+
+    /// For a tagged template's tag, the source text of its strings (`strings.raw`), where its first argument has the
+    /// cooked ones: `None` when the first argument is no template strings array. Not kept across a resume.
+    pub fn raw_strings(&self) -> Option<Vec<HostString>> {
+        self.raw.clone()
     }
 
     /// The 1-based line and column of the call in the program, or with
@@ -776,6 +789,14 @@ pub struct HostFunction {
     pub(crate) snapshot: Option<SnapshotHooks>,
     /// Whether its name is its own, even when empty; otherwise an unnamed function is named by where it is.
     pub(crate) own_name: bool,
+    pub(crate) properties: Properties,
+}
+
+/// A host function's own properties in the program (see [`HostFunction::properties`]).
+pub(crate) type Properties = Arc<[(HostString, HostValue)]>;
+
+fn properties<K: Into<HostString>>(items: impl IntoIterator<Item = (K, HostValue)>) -> Properties {
+    items.into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
 impl HostFunction {
@@ -838,6 +859,7 @@ impl HostFunction {
             takes_functions: false,
             snapshot: None,
             own_name: false,
+            properties: Arc::new([]),
         }
     }
 
@@ -928,6 +950,17 @@ impl HostFunction {
         self
     }
 
+    /// Own properties the function has in the program (methods, nested objects, constants), so one global or returned
+    /// value is both callable and has members: `agent(prompt)` and `agent.start(options)`. They cross into the program
+    /// as a result's values do.
+    pub fn properties<K: Into<HostString>>(
+        mut self,
+        properties: impl IntoIterator<Item = (K, HostValue)>,
+    ) -> Self {
+        self.properties = self::properties(properties);
+        self
+    }
+
     /// Lets a saved run keep the functions inside values this function returned: `encode` gets such a value and gives
     /// plain data (JSON values and bytes); `decode` gets that data back on resume and gives a value of the same shape,
     /// whose functions the program's copies call from then on. Without it, those functions are lost on resume.
@@ -1009,6 +1042,7 @@ pub struct DurableFunction {
     pub(crate) start: Arc<StartFn>,
     pub(crate) wait: Arc<WaitFn>,
     pub(crate) cancel: Arc<CancelFn>,
+    pub(crate) properties: Properties,
 }
 
 impl DurableFunction {
@@ -1026,7 +1060,17 @@ impl DurableFunction {
             start: Arc::new(move |args, call| Box::pin(start(args, call))),
             wait: Arc::new(move |data, call| Box::pin(wait(data, call))),
             cancel: Arc::new(move |data, call| Box::pin(cancel(data, call))),
+            properties: Arc::new([]),
         }
+    }
+
+    /// Own properties the function has in the program, as [`HostFunction::properties`].
+    pub fn properties<K: Into<HostString>>(
+        mut self,
+        properties: impl IntoIterator<Item = (K, HostValue)>,
+    ) -> Self {
+        self.properties = self::properties(properties);
+        self
     }
 }
 

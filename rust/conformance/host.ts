@@ -173,17 +173,17 @@ const execute = async (entry: Entry) => {
     const result = await Effect.runPromise(made.runtime.execute(entry.code, options))
     return { ...named(entry), compile: compiled, outcome: result, log: made.log }
   }
-  const outcome = await Effect.runPromise(made.runtime.execute(compiled.compiled, options))
-  const again = await Effect.runPromise(made.runtime.execute(compiled.compiled, options))
+  const outcome = await Effect.runPromise(made.runtime.execute(compiled.value, options))
+  const again = await Effect.runPromise(made.runtime.execute(compiled.value, options))
   return { ...named(entry), compile: { ok: true }, outcome, again, log: made.log }
 }
 
 // The program an entry runs: its source, or with `compiled`, what `runtime.compile` made of it.
-const code = (runtime: { compile: (code: string) => { ok: boolean; compiled?: unknown } }, entry: Entry) => {
+const code = (runtime: { compile: (code: string) => { ok: boolean; value?: unknown } }, entry: Entry) => {
   if (entry.compiled !== true) return entry.code
   const compiled = runtime.compile(entry.code)
   if (!compiled.ok) throw new Error(`${entry.code} doesn't compile`)
-  return compiled.compiled
+  return compiled.value
 }
 
 const suspend = async (entry: Entry) => {
@@ -314,6 +314,10 @@ return [thrown instanceof RangeError, thrown.message, sent instanceof Promise, a
   { code: `console.log("1"); console.log("2"); console.log("3"); return 1`, limits: { maxOutputBytes: 4 } },
   { code: `count(); console.log("x".repeat(30)); throw new Error("y".repeat(30))`, limits: { maxOutputBytes: 8 } },
   { code: `for (let i = 0; i < 5; i++) Promise.reject(new Error("e" + i)); return 1`, limits: { maxOutputBytes: 100 } },
+  {
+    code: `const deep = (n) => { let v = 0; for (let i = 0; i < n; i++) v = i % 2 ? [v] : { c: v }; return v }; note(deep(4)); try { note(deep(5)) } catch (e) { return [e.name, e.message] }`,
+    limits: { maxValueDepth: 4 },
+  },
   // A result that holds a promise takes a walk, which allows at least 100 levels.
   { code: `const deep = (n) => { let v = 0; for (let i = 0; i < n; i++) v = i % 2 ? [v] : { c: v }; return v }; return [Promise.resolve(1), deep(101)]` },
   // Warnings: rejections nothing handled.
@@ -412,6 +416,8 @@ const suspensions: Array<Entry> = [
   { code: `return (await job()) + 1`, runId: "d" },
   { code: `return (await job()) + 1`, runId: "d", compiled: true },
   { code: `const a = job(1, { b: [2] }); const b = job(); return [await a, await b, count()]`, runId: "d" },
+  // functions: "mark" keeps a call's function markers across a suspend.
+  { code: `return (await job({ on() {} }, [() => 1, 2])) + 1`, runId: "d", translate: { functions: "mark" } },
   // promises: "await" keeps waiting across a suspend.
   { code: `return [note({ n: wait() }), await wait()]`, runId: "t", translate: wait },
   // Accessors and their halves are saved with the run.

@@ -131,7 +131,8 @@ built-ins); resuming it in another build, or from malformed bytes, rejects with 
 
 `globals` is called for each run (and again on resume) with the `Run`: its `id`, and `metadata`, JSON the host keeps
 with the run. It returns the program's globals; they shadow built-ins of the same name, and plain objects of host
-functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back.
+functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back. A tagged
+template's host tag receives both the cooked strings and their original `raw` strings, followed by the substitutions.
 
 - **`Host.fn(f, options)`**: `f(args, call)` returns a value or a Promise, or throws. `call` has the call's `key`, a
   `signal`, and `suspending()`. `options.type`:
@@ -153,7 +154,8 @@ functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies
   body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`).
 - **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
   fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
-  promises.
+  promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
+  result, so the host sees where they were; it can't call them, and can't pass a marker back.
 
 ```ts
 import { Host, Runtime } from "psychoscript"
@@ -256,9 +258,14 @@ defects become an `ExecutionFailure`.
 | ---------------- | ------- | -------------------------------------------------------------------------------------------- |
 | `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
 | `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
+| `maxValueDepth`  | 32      | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
+
+A value nested deeper than `maxValueDepth` fails with a `TypeError` in a host call's arguments or what it returns, and
+a `RangeError` in the result and `JSON.stringify`. The walk a result takes when it holds a promise or a `toJSON` (and
+`JSON.stringify` with a replacer) allows at least 100. A saved run keeps its depth when resumed.
 
 Fixed caps: a string at most 2^24 characters, a BigInt at most 2^20 − 64 bits, an array at most 10,000,000 elements,
-at most 10,000 pending promises, and values nested at most 32 deep when they cross to or from the host. Exceeding one throws a `RangeError` in the
+and at most 10,000 pending promises. Exceeding one throws a `RangeError` in the
 program. There is no separate memory or step-count limit: bound runs with `timeoutMs`.
 
 ### Engine
@@ -281,7 +288,9 @@ keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` m
 
 Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
-that compiled. A text that failed to compile is compiled again next time.
+that compiled. A text that failed to compile is compiled again next time. `runtime.compile(code)` gives a
+`Script` as its `value`, with its syntax tree as `script.ast`, so a host that checks a program's tree before running it
+parses it only once. Every run of the script and the cache share that tree: read it and don't change it.
 
 ## Security model
 
@@ -302,7 +311,7 @@ async generators and `for await`), classes (fields, static members, getters and 
 literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
 globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
 `Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
-`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `Uint8Array`, Node's `Buffer`, and
+`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, `Uint8Array`, Node's `Buffer`, and
 `console`.
 
 [`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
@@ -338,7 +347,7 @@ Unsupported syntax fails before the program runs, with a hint.
   and host functions marked `constructible` can be constructed).
 - **Symbols:** `Symbol()` (only `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive`, and
   `Symbol.toStringTag` exist).
-- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, `DataView`, resizable or shared
+- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, resizable or shared
   buffers, `WeakRef`, and `FinalizationRegistry`.
 - **TypeScript syntax:** programs must be plain JavaScript.
 

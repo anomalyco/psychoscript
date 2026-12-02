@@ -1,5 +1,5 @@
 import type { Builtins } from "./intrinsics.js"
-import { checkArrayLength } from "./limits.js"
+import { checkArrayLength, checkStringLength } from "./limits.js"
 import {
   type AstNode,
   IteratorSymbol,
@@ -232,8 +232,25 @@ export class Arr extends Obj {
   override get describe() {
     return "an array"
   }
+  // Arrays can share sub-arrays, so the text can be exponentially longer than the arrays it is made of: it is written
+  // in one pass that counts toward the string limit as it goes, a nested array as one character so that chains of
+  // one-item arrays count too.
   override toString() {
-    return this.items.map((item) => (item === null || item === undefined ? "" : coerceToString(item))).join(",")
+    const parts: Array<string> = []
+    let length = 0
+    const write = (items: Array<Value>) => {
+      for (let at = 0; at < items.length; at++) {
+        const item = items[at]
+        if (at > 0) parts.push(",")
+        const text = item instanceof Arr || item === null || item === undefined ? "" : coerceToString(item)
+        length += (at > 0 ? 1 : 0) + (item instanceof Arr ? 1 : text.length)
+        checkStringLength(length)
+        if (item instanceof Arr) write(item.items)
+        else parts.push(text)
+      }
+    }
+    write(this.items)
+    return parts.join("")
   }
   override inspect(item: (value: Value) => string) {
     return `[${this.items.map(item).join(",")}]`
@@ -904,6 +921,27 @@ export class ArrayBufferObj extends Wrapper {
   }
 }
 
+/** A `DataView`: numbers of any width and byte order read and written on part of an ArrayBuffer's memory. */
+export class DataViewObj extends Wrapper {
+  override readonly tag = "DataView"
+  constructor(
+    proto: Obj,
+    readonly view: DataView,
+    readonly buffer: ArrayBufferObj,
+  ) {
+    super(proto)
+  }
+  override toString() {
+    return "[object DataView]"
+  }
+  override inspect() {
+    return `DataView { byteLength: ${this.view.byteLength}, byteOffset: ${this.view.byteOffset} }`
+  }
+  override toHost() {
+    return new Uint8Array(this.view.buffer.slice(this.view.byteOffset, this.view.byteOffset + this.view.byteLength))
+  }
+}
+
 /**
  * A `Uint8Array`: the host array does the byte clamping and ignores out-of-range writes, as JS does. It owns its
  * memory, unless it was made as a view over an `ArrayBuffer` the program has, which is then its `buffer`.
@@ -962,10 +1000,13 @@ export class Bytes extends Wrapper {
   }
 }
 
-/** The memory an ArrayBuffer holds or a Uint8Array views, as bytes (not a copy); undefined for others. */
+/** The memory an ArrayBuffer holds or a Uint8Array or DataView views, as bytes (not a copy); undefined for others. */
 export const binaryBytes = (value: Value): Uint8Array | undefined => {
   if (value instanceof ArrayBufferObj) return new Uint8Array(value.data)
   if (value instanceof Bytes) return value.bytes
+  if (value instanceof DataViewObj) {
+    return new Uint8Array(value.view.buffer, value.view.byteOffset, value.view.byteLength)
+  }
   return undefined
 }
 
