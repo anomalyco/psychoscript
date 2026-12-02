@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use crate::data::Kept;
 use crate::host::RunId;
 use crate::{
-    Code, Compiled, Data, Diagnostic, HostString, HostValue, Interrupted, Json, Limits, Program,
-    Snapshot, SnapshotError, from_bytes,
+    Code, CompileOptions, Compiled, CompiledModule, Data, Diagnostic, HostString, HostValue,
+    Interrupted, Json, Limits, Program, Snapshot, SnapshotError, from_bytes,
 };
 
 /// How a run ended: its value or failure, with what it logged and its metadata.
@@ -223,6 +223,7 @@ pub(crate) struct Setup {
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
     pub measure_heap: bool,
     pub offload: bool,
+    pub typescript: bool,
 }
 
 impl Default for Setup {
@@ -236,6 +237,7 @@ impl Default for Setup {
             locale: None,
             measure_heap: false,
             offload: true,
+            typescript: false,
         }
     }
 }
@@ -370,6 +372,18 @@ impl Runtime {
         self
     }
 
+    /// Enables or disables opt-in erasable TypeScript type-stripping (default: `false`).
+    ///
+    /// When enabled, `execute`, `session`, `compile`, `compile_with` (unless overridden),
+    /// `compile_module`, `compile_module_with` (unless overridden), and `eval_module` accept
+    /// erasable TypeScript syntax and strip type-only constructs at compile time. Note that
+    /// TypeScript grammar changes the parse of ambiguous JavaScript expressions such as
+    /// `f(a < b, c > (d))` (parsed as generic type arguments in TypeScript).
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        Arc::make_mut(&mut self.setup).typescript = enabled;
+        self
+    }
+
     /// Parses, compiles and runs `code` on the calling thread, blocking on asynchronous host work. An interrupted
     /// run ends with an `ExecutionFailure` saying so; [`Program::run`] tells the two apart.
     pub fn execute<'c>(&self, code: impl Into<Code<'c>>) -> Outcome {
@@ -419,7 +433,58 @@ impl Runtime {
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program(code, self.setup.limits.source_limit())
+        let opts = CompileOptions::new()
+            .typescript(self.setup.typescript)
+            .max_source_bytes(self.setup.limits.source_limit());
+        crate::run::compile_program_with(code, &opts)
+    }
+
+    /// Parses and compiles a program once with explicit [`CompileOptions`] (e.g. a module name for
+    /// stack traces, opt-in TypeScript stripping, or a custom source size limit). When
+    /// `options.typescript` or `options.max_source_bytes` is `None`, it inherits from this
+    /// runtime's configuration.
+    pub fn compile_with(
+        &self,
+        code: &str,
+        options: &CompileOptions,
+    ) -> Result<Compiled, Diagnostic> {
+        let mut resolved = options.clone();
+        if resolved.typescript.is_none() {
+            resolved.typescript = Some(self.setup.typescript);
+        }
+        if resolved.max_source_bytes.is_none() {
+            resolved.max_source_bytes = Some(self.setup.limits.source_limit());
+        }
+        crate::run::compile_program_with(code, &resolved)
+    }
+
+    /// Parses and compiles a synchronous named module once off-thread into an immutable, `Send + Sync`
+    /// [`CompiledModule`] ready to be executed in any [`Session`](crate::Session) via
+    /// [`Session::eval_compiled`](crate::Session::eval_compiled) or
+    /// [`HostCtx::eval_compiled`](crate::HostCtx::eval_compiled).
+    pub fn compile_module(&self, source: &str, name: &str) -> Result<CompiledModule, Diagnostic> {
+        let opts = CompileOptions::new()
+            .typescript(self.setup.typescript)
+            .max_source_bytes(self.setup.limits.source_limit());
+        crate::run::compile_module_with(source, name, &opts)
+    }
+
+    /// [`Runtime::compile_module`] with explicit [`CompileOptions`]. When `options.typescript` or
+    /// `options.max_source_bytes` is `None`, it inherits from this runtime's configuration.
+    pub fn compile_module_with(
+        &self,
+        source: &str,
+        name: &str,
+        options: &CompileOptions,
+    ) -> Result<CompiledModule, Diagnostic> {
+        let mut resolved = options.clone();
+        if resolved.typescript.is_none() {
+            resolved.typescript = Some(self.setup.typescript);
+        }
+        if resolved.max_source_bytes.is_none() {
+            resolved.max_source_bytes = Some(self.setup.limits.source_limit());
+        }
+        crate::run::compile_module_with(source, name, &resolved)
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals

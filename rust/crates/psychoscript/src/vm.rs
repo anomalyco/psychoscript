@@ -368,6 +368,8 @@ pub struct Vm {
     pub(crate) console: Option<Box<crate::builtins::object::ConsoleState>>,
     /// A session's state (`session.rs`): what its top level returned, which its calls call. Saved with the run.
     pub(crate) session: Option<Box<crate::session::SessionState>>,
+    /// Whether this VM's runtime enables opt-in erasable TypeScript type-stripping for `eval_module`.
+    pub(crate) typescript: bool,
 }
 
 impl Vm {
@@ -516,6 +518,7 @@ impl Vm {
             slice: None,
             console: None,
             session: None,
+            typescript: false,
         }
     }
 
@@ -544,6 +547,206 @@ impl Vm {
         if let Value::Obj(f) = self.get_obj(gp, next) {
             self.realm.generator_next = f;
         }
+    }
+
+    /// Merges a precompiled module into this live VM without re-parsing or re-compiling,
+    /// remapping its interned atoms/strings and exhaustively rebasing all bytecode table indices.
+    /// Returns the index of the module's entry prototype in `self.protos`.
+    pub(crate) fn load_module(
+        &mut self,
+        module: &crate::run::CompiledModule,
+    ) -> Result<usize, Value> {
+        if self.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+        let (program, module_atoms) = module.parts();
+
+        // Step 1: Install any missing lazy built-ins and host globals using borrowed `&str` names
+        // BEFORE populating any local unrooted atom cache, while preserving pre-existing
+        // `self.global_map` entries (e.g. `Session::set_global("console", ...)`, `"Map"`, `"require"`).
+        let saved_globals: Vec<(Atom, Value)> =
+            self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
+        let saved_keys: rustc_hash::FxHashSet<Atom> =
+            saved_globals.iter().map(|&(k, _)| k).collect();
+        let referenced_globals: rustc_hash::FxHashSet<Atom> =
+            self.global_names.iter().copied().collect();
+
+        for &a in &program.globals {
+            crate::builtins::ensure_global(self, module_atoms.text(a));
+        }
+        if program.names_constructor {
+            crate::builtins::ensure(self, crate::builtins::LAZY_COLLECTIONS);
+            crate::builtins::ensure(self, crate::builtins::LAZY_SYMBOLS);
+            crate::builtins::ensure(self, crate::builtins::LAZY_FROM_ASYNC);
+        }
+        for &(k, v) in &saved_globals {
+            self.gc_shade_atom(k);
+            self.gc_shade(v);
+            self.global_map.insert(k, v);
+        }
+        for &a in &program.globals {
+            let name = module_atoms.text(a);
+            let existing = self.atoms.lookup(name);
+            let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
+            let first_host_override = crate::host::has_host_global(self, name)
+                && existing.is_none_or(|k| !referenced_globals.contains(&k));
+            if unmapped || first_host_override {
+                crate::host::define_host_global_by_name(self, name);
+            }
+        }
+        if self.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+
+        // Step 2: Check u32 table capacities AFTER lazy built-in setup (which can append protos such
+        // as `Array.fromAsync`) and BEFORE mutating VM bytecode tables.
+        let (Some(proto_base), Some(const_base), Some(global_base), Some(template_base)) = (
+            u32::try_from(self.protos.len()).ok(),
+            u32::try_from(self.consts.len()).ok(),
+            u32::try_from(self.globals.len()).ok(),
+            u32::try_from(self.templates.len()).ok(),
+        ) else {
+            return Err(self.range_error("Module exceeds VM bytecode table capacity."));
+        };
+        let fits = u32::try_from(program.protos.len())
+            .ok()
+            .and_then(|n| proto_base.checked_add(n))
+            .is_some()
+            && u32::try_from(program.consts.len())
+                .ok()
+                .and_then(|n| const_base.checked_add(n))
+                .is_some()
+            && u32::try_from(program.globals.len())
+                .ok()
+                .and_then(|n| global_base.checked_add(n))
+                .is_some()
+            && u32::try_from(program.templates.len())
+                .ok()
+                .and_then(|n| template_base.checked_add(n))
+                .is_some();
+        if !fits {
+            return Err(self.range_error("Module exceeds VM bytecode table capacity."));
+        }
+        if self.atoms.bufs.len() >= MAX_STRINGS {
+            self.strings_full();
+            if self.fatal.is_some() {
+                return Err(Value::Undef);
+            }
+        }
+
+        // Step 3: Intern atoms, constants, templates, and rebased protos. No `gc_point` runs below,
+        // and every newly allocated value/atom is shaded and appended to GC-traced VM tables.
+        let mut atom_cache: FxHashMap<Atom, Atom> = FxHashMap::default();
+        let mut remap_atom = |vm: &mut Vm, a: Atom| -> Atom {
+            if a <= crate::strings::SYM_LAST {
+                return a;
+            }
+            if let Some(&mapped) = atom_cache.get(&a) {
+                return mapped;
+            }
+            if vm.atoms.bufs.len() >= MAX_STRINGS {
+                vm.strings_full();
+            }
+            let mapped = vm.atoms.intern(module_atoms.text(a));
+            vm.gc_shade_atom(mapped);
+            atom_cache.insert(a, mapped);
+            mapped
+        };
+
+        // Append remapped constants and materialize BigInt constants.
+        self.consts.reserve(program.consts.len());
+        for &v in &program.consts {
+            let mapped = match v {
+                Value::Str(s) => {
+                    let sv = self.string_val(module_atoms.get(s).to_owned());
+                    self.gc_shade(sv);
+                    sv
+                }
+                other => other,
+            };
+            self.consts.push(mapped);
+        }
+        for (i, n) in &program.bigints {
+            let bv = self.big_val(n.clone());
+            self.gc_shade(bv);
+            self.consts[(const_base + *i) as usize] = bv;
+        }
+
+        // Append remapped tagged template sites.
+        self.templates.reserve(program.templates.len());
+        self.template_objs.reserve(program.templates.len());
+        for site in &program.templates {
+            let cooked = site
+                .cooked
+                .iter()
+                .map(|opt| {
+                    opt.map(|v| match v {
+                        Value::Str(s) => {
+                            let sv = self.string_val(module_atoms.get(s).to_owned());
+                            self.gc_shade(sv);
+                            sv
+                        }
+                        other => other,
+                    })
+                })
+                .collect();
+            let raw = site
+                .raw
+                .iter()
+                .map(|&v| match v {
+                    Value::Str(s) => {
+                        let sv = self.string_val(module_atoms.get(s).to_owned());
+                        self.gc_shade(sv);
+                        sv
+                    }
+                    other => other,
+                })
+                .collect();
+            self.templates
+                .push(crate::bytecode::TemplateSite { cooked, raw });
+            self.template_objs.push(None);
+        }
+
+        // Append remapped global slots.
+        self.global_names.reserve(program.globals.len());
+        self.globals.reserve(program.globals.len());
+        for &a in &program.globals {
+            let mapped = remap_atom(self, a);
+            let v = self
+                .global_map
+                .get(&mapped)
+                .copied()
+                .unwrap_or(Value::Uninit);
+            self.gc_shade(v);
+            self.gc_shade_atom(mapped);
+            self.global_names.push(mapped);
+            self.globals.push(v);
+        }
+
+        // Clone and rebase every FuncProto with exhaustive checked opcode rebasing.
+        self.protos.reserve(program.protos.len());
+        for proto in &program.protos {
+            let mut p = (**proto).clone();
+            p.name = remap_atom(self, p.name);
+            for op in &mut p.code {
+                if !crate::bytecode::rebase_op(
+                    op,
+                    proto_base,
+                    const_base,
+                    global_base,
+                    template_base,
+                    &mut |a| remap_atom(self, a),
+                ) {
+                    return Err(self.range_error("Module exceeds VM bytecode table capacity."));
+                }
+            }
+            self.protos.push(Arc::new(p));
+        }
+
+        if self.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+        Ok(proto_base as usize)
     }
 
     // ---------- allocation ----------
@@ -749,6 +952,7 @@ impl Vm {
                 kind,
                 message: msg.to_owned(),
                 offset: None,
+                source: None,
                 site: Default::default(),
                 host: false,
                 trace: None,
@@ -1170,6 +1374,10 @@ impl Vm {
 
     pub fn template_objs_ref(&self) -> &Vec<Option<Id>> {
         &self.template_objs
+    }
+
+    pub(crate) fn templates_ref(&self) -> &[TemplateSite] {
+        &self.templates
     }
 
     pub fn template_objs_mut(&mut self) -> &mut Vec<Option<Id>> {
@@ -1937,16 +2145,30 @@ impl Vm {
 
     /// The source offset of that call, where an error about what it returns points.
     pub(crate) fn call_offset(&self) -> Option<u32> {
-        let own = self
+        self.call_location().map(|s| s.offset)
+    }
+
+    pub(crate) fn call_location(&self) -> Option<crate::bytecode::CallSite> {
+        let frame = self
             .frames
             .iter()
             .rev()
-            .find(|f| !matches!(f.kind, FrameKind::Native(..)))
-            .and_then(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied());
-        match (self.program, own) {
-            (Some(_), Some(o)) if !self.in_program(o) => self.program_site().or(own),
-            _ => own,
+            .find(|f| !matches!(f.kind, FrameKind::Native(..)))?;
+        let offset = frame.func.pos.get(frame.pc.wrapping_sub(1)).copied()?;
+        if frame.func.source.is_some() {
+            return Some(crate::bytecode::CallSite {
+                offset,
+                source: frame.func.source.clone(),
+            });
         }
+        let offset = match self.program {
+            Some(_) if !self.in_program(offset) => self.program_site().unwrap_or(offset),
+            _ => offset,
+        };
+        Some(crate::bytecode::CallSite {
+            offset,
+            source: None,
+        })
     }
 
     /// Whether `offset` is in the program's own lines (`Runtime::program_lines`; every offset without them).
@@ -1960,7 +2182,7 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .filter(|f| !matches!(f.kind, FrameKind::Native(..)))
+            .filter(|f| !matches!(f.kind, FrameKind::Native(..)) && f.func.source.is_none())
             .filter_map(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied())
             .find(|&o| self.in_program(o))
     }
@@ -2112,17 +2334,19 @@ impl Vm {
         // An error the program made, thrown in the host's code (`Runtime::program_lines`): a failure at the nearest
         // frame of the program, as an error the VM raises there is.
         if self.program.is_some()
+            && func.source.is_none()
             && let Value::Obj(id) = *e
             && matches!(self.heap[id as usize].kind, Kind::Error(None))
             && (func.pos.get(pc.saturating_sub(1))).is_some_and(|&o| !self.in_program(o))
             && let Some(p) = self.program_site()
         {
             let (_, message) = crate::convert::error_parts(self, id);
-            let trace = Some(self.stack_trace_at(Some(p), None));
+            let trace = Some(self.stack_trace_at(Some(p), None, None));
             self.heap[id as usize].kind = Kind::Error(Some(Box::new(Failure {
                 kind: DiagnosticKind::ExecutionFailure,
                 message,
                 offset: Some(p),
+                source: None,
                 site: Default::default(),
                 host: false,
                 trace,
@@ -2142,6 +2366,9 @@ impl Vm {
         {
             let at = pc.saturating_sub(1);
             f.offset = func.site(at, f.site).or_else(|| func.pos.get(at).copied());
+            if f.offset.is_some() {
+                f.source = func.source.clone();
+            }
             // Built-in code has no positions (see `builtins::array::from_async_code`): it fails at the program's call
             // of it, which its function keeps.
             if func.pos.is_empty()
@@ -2157,9 +2384,11 @@ impl Vm {
                 && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
             {
                 f.offset = Some(o as u32);
+                f.source = None;
             }
             // Raised in the host's code: at the nearest frame of the program.
             if let Kind::Error(Some(f)) = &self.heap[*id as usize].kind
+                && f.source.is_none()
                 && let Some(o) = f.offset
                 && !self.in_program(o)
                 && let Some(p) = self.program_site()
@@ -2172,7 +2401,8 @@ impl Vm {
             };
             if let Some(o) = f.offset {
                 let id = *id;
-                self.locate_stack(id, o);
+                let source = f.source.clone();
+                self.locate_stack(id, o, source.as_deref());
             }
         }
     }

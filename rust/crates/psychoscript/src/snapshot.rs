@@ -564,9 +564,17 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
     // The run accepted its source when it started: it compiles again whatever its size.
-    let fresh = &mut crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
+    let opts = crate::CompileOptions::new()
+        .typescript(vm.typescript)
+        .max_source_bytes(c.code.len());
+    let program = crate::run::compile_with(
+        c.code,
+        &mut crate::strings::Strings::fresh(),
+        &opts,
+        false,
+        None,
+    )
+    .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
     let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
@@ -614,6 +622,9 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     }
     if let Some(n) = limits.max_value_depth {
         header["limits"]["maxValueDepth"] = json!(n);
+    }
+    if vm.typescript {
+        header["source"]["typescript"] = json!(true);
     }
     Ok(Snapshot(
         json!({ "format": FORMAT, "header": header, "state": state }),
@@ -757,7 +768,7 @@ impl Enc<'_> {
                 call.path.as_deref().map(texts),
                 args,
                 call.owner,
-                call.site
+                call.site.as_ref().map(|s| s.offset)
             ]);
             // A tag's raw strings, only for a call that has them.
             if let (Some(raw), J::Array(entry)) = (&call.raw, &mut entry) {
@@ -1028,7 +1039,9 @@ impl Enc<'_> {
                 let (kind, message, suggestions) = f.parts();
                 json!([p, "fail", kind.name(), text(message), texts(suggestions)])
             }
-            Settlement::Lost(message, site) => json!([p, "lost", message, site]),
+            Settlement::Lost(message, site) => {
+                json!([p, "lost", message, site.as_ref().map(|s| s.offset)])
+            }
             Settlement::Host(h) => {
                 let Settled {
                     result,
@@ -1053,9 +1066,18 @@ impl Enc<'_> {
                 if ok && let Some(at_label) = lost_path(data, label) {
                     let message =
                         format!("{at_label} produced a Lost, which the program cannot hold.");
-                    return Ok(json!([p, "lost", message, site]));
+                    return Ok(json!([p, "lost", message, site.as_ref().map(|s| s.offset)]));
                 }
-                json!([p, "host", ok, label, owner, hooked, host_value(data), site])
+                json!([
+                    p,
+                    "host",
+                    ok,
+                    label,
+                    owner,
+                    hooked,
+                    host_value(data),
+                    site.as_ref().map(|s| s.offset)
+                ])
             }
             Settlement::Interrupted => json!([p, "interrupted"]),
         })
@@ -1156,7 +1178,10 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
 fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program = crate::run::compile(code, &mut atoms, code.len())
+    let opts = crate::CompileOptions::new()
+        .typescript(vm.typescript)
+        .max_source_bytes(code.len());
+    let program = crate::run::compile_with(code, &mut atoms, &opts, false, None)
         .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
     let host = host::RunHost::new(
@@ -2270,6 +2295,7 @@ impl Dec<'_> {
                     kind: kind_named(&string(at(e, 0)?)?)?,
                     message: string(at(e, 1)?)?,
                     offset: opt_u32(at(e, 2)?)?,
+                    source: None,
                     site: Default::default(),
                     host: e.get(3).is_some_and(|h| h == &J::Bool(true)),
                     trace: trace_from(e.get(4))?,
@@ -2519,6 +2545,7 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
     pub code: String,
+    pub typescript: bool,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2560,6 +2587,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     };
     Ok(Restored {
         code,
+        typescript: source
+            .get("typescript")
+            .and_then(J::as_bool)
+            .unwrap_or(false),
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -2858,7 +2889,13 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             let owner = opt_string(at(j, 4)?)?;
             let hooked = boolean(at(j, 5)?)?;
             let saved = at(j, 6)?;
-            let site = j.get(7).and_then(J::as_u64).map(|s| s as u32);
+            let site = j
+                .get(7)
+                .and_then(J::as_u64)
+                .map(|s| crate::bytecode::CallSite {
+                    offset: s as u32,
+                    source: None,
+                });
             // What a call returned is the host's until the program takes it, and may nest at any depth: the program
             // meets `max_value_depth` when it takes it, as it would have without a suspend.
             let mut v = host_value_within(saved, usize::MAX)?;
@@ -2869,7 +2906,12 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
         }
         Some("lost") => Settlement::Lost(
             string(at(j, 2)?)?,
-            j.get(3).and_then(J::as_u64).map(|s| s as u32),
+            j.get(3)
+                .and_then(J::as_u64)
+                .map(|s| crate::bytecode::CallSite {
+                    offset: s as u32,
+                    source: None,
+                }),
         ),
         Some("interrupted") => Settlement::Interrupted,
         _ => return Err(invalid("a settlement is unknown.")),
@@ -3004,7 +3046,10 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                 .map(host_value_from)
                 .collect::<R<_>>()?,
             owner: opt_string(at(c, 6)?)?,
-            site: at(c, 7)?.as_u64().map(|s| s as u32),
+            site: at(c, 7)?.as_u64().map(|s| crate::bytecode::CallSite {
+                offset: s as u32,
+                source: None,
+            }),
             start,
             raw: c.get(8).map(texts_from).transpose()?,
         };

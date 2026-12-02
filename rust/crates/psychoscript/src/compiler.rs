@@ -17,8 +17,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DiagnosticKind;
 use crate::bytecode::{
-    Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op,
-    Program, TemplateSite,
+    Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF,
+    ModuleSource, Op, Program, TemplateSite,
 };
 use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
 use crate::strings::{Atom, Strings};
@@ -39,15 +39,69 @@ const MAX_NESTING: u32 = 2_000;
 /// (256 KiB); `run::compile` refuses a larger one.
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
+/// Options controlling how source code is parsed and compiled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Override erasable TypeScript type-stripping (`None` inherits from
+    /// [`Runtime::typescript`](crate::Runtime::typescript), which defaults to `false`).
+    pub typescript: Option<bool>,
+    /// Optional module name attached to compiled functions for `module:line:col` stack traces.
+    pub module_name: Option<String>,
+    /// Optional maximum source size in bytes (`None` uses the default 256 KiB limit).
+    pub max_source_bytes: Option<usize>,
+}
+
+impl CompileOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables or disables erasable TypeScript type-stripping for this compilation.
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = Some(enabled);
+        self
+    }
+
+    /// Sets the module name shown in stack traces for functions compiled from this source.
+    pub fn module_name(mut self, name: impl Into<String>) -> Self {
+        self.module_name = Some(name.into());
+        self
+    }
+
+    /// Sets the maximum source size in bytes accepted for this compilation.
+    pub fn max_source_bytes(mut self, bytes: usize) -> Self {
+        self.max_source_bytes = Some(bytes);
+        self
+    }
+}
+
+#[cfg(feature = "test262")]
 pub fn compile(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, false)
+    compile_as(
+        source,
+        atoms,
+        false,
+        &CompileOptions::default(),
+        false,
+        None,
+    )
+}
+
+pub(crate) fn compile_with(
+    source: &str,
+    atoms: &mut Strings,
+    options: &CompileOptions,
+    sync_module: bool,
+    module_source: Option<Arc<ModuleSource>>,
+) -> R<Program> {
+    compile_as(source, atoms, false, options, sync_module, module_source)
 }
 
 /// Compiles a built-in the reference writes in its bytecode prelude, from the reference's source: its `$Call(f,
 /// thisArg, ...args)` is a call of `f` with that receiver and `$ArraySet(array, index, value)` an element write, as
 /// the reference lowers them; any other `$` helper is a global the caller binds.
 pub(crate) fn compile_internal(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, true)
+    compile_as(source, atoms, true, &CompileOptions::default(), false, None)
 }
 
 /// The offset of the first token after a class element's leading `static`.
@@ -59,7 +113,14 @@ fn skip_static(source: &str, start: u32) -> u32 {
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
 const ARENA_KEEP_BYTES: usize = 256 * 1024;
 
-fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
+fn compile_as(
+    source: &str,
+    atoms: &mut Strings,
+    internal: bool,
+    options: &CompileOptions,
+    sync_module: bool,
+    module_source: Option<Arc<ModuleSource>>,
+) -> R<Program> {
     thread_local! {
         /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
         /// a short program's compile then allocates no arena of its own.
@@ -67,7 +128,15 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
     }
     ARENA.with(|arena| match arena.try_borrow_mut() {
         Ok(mut arena) => {
-            let r = compile_in(&arena, source, atoms, internal);
+            let r = compile_in(
+                &arena,
+                source,
+                atoms,
+                internal,
+                options,
+                sync_module,
+                module_source,
+            );
             match arena.capacity() > ARENA_KEEP_BYTES {
                 true => *arena = Allocator::default(),
                 false => arena.reset(),
@@ -75,7 +144,15 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
             r
         }
         // A compile within a compile on one thread: none is, but it would only cost an arena.
-        Err(_) => compile_in(&Allocator::default(), source, atoms, internal),
+        Err(_) => compile_in(
+            &Allocator::default(),
+            source,
+            atoms,
+            internal,
+            options,
+            sync_module,
+            module_source,
+        ),
     })
 }
 
@@ -84,6 +161,9 @@ fn compile_in(
     source: &str,
     atoms: &mut Strings,
     internal: bool,
+    options: &CompileOptions,
+    sync_module: bool,
+    module_source: Option<Arc<ModuleSource>>,
 ) -> R<Program> {
     if source.trim().is_empty() {
         return Err(CompileError {
@@ -92,18 +172,25 @@ fn compile_in(
             offset: None,
         });
     }
+    let typescript = options.typescript.unwrap_or(false);
     let renamed: String;
     let mut await_alias = None;
-    let mut parsed = parse(allocator, source, SourceType::mjs());
+    let initial_type = if typescript {
+        SourceType::ts()
+    } else {
+        SourceType::mjs()
+    };
+    let mut parsed = parse(allocator, source, initial_type);
     // The reference parses a script that allows top-level `await`: `await` is a plain name there, read as the
     // operator only where an expression starts with it. A program whose first error is naming something `await` is
     // parsed again as a script, unless it also uses `await` as an expression at the top level; then the names are
     // renamed for the parse instead, keeping the expressions.
-    if parsed
-        .diagnostics
-        .errors()
-        .next()
-        .is_some_and(|d| names_await(source, d))
+    if !typescript
+        && parsed
+            .diagnostics
+            .errors()
+            .next()
+            .is_some_and(|d| names_await(source, d))
     {
         let script = parse(allocator, source, SourceType::script());
         if script.diagnostics.errors().next().is_none()
@@ -155,13 +242,24 @@ fn compile_in(
     }
     // Parsed as a module for top-level `await`, but bound as a script, like the reference: top-level functions and
     // `var`s share one scope, so redeclaring one as the other is allowed.
-    parsed.program.source_type = SourceType::script();
+    parsed.program.source_type = if typescript {
+        SourceType::ts().with_script(true)
+    } else {
+        SourceType::script()
+    };
     let program = &parsed.program;
-    if let Some(export) = program
-        .body
-        .iter()
-        .find(|s| s.is_module_declaration() && !matches!(s, Statement::ImportDeclaration(_)))
-    {
+    if typescript && let Some((msg, at)) = find_non_erasable_ts(program) {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("SyntaxError: {msg}"),
+            offset: Some(at),
+        });
+    }
+    if let Some(export) = program.body.iter().find(|s| {
+        s.is_module_declaration()
+            && !matches!(s, Statement::ImportDeclaration(_))
+            && !(typescript && is_type_only_module_decl(s))
+    }) {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
             message: "SyntaxError: Exports aren't available. Return the result instead.".into(),
@@ -209,6 +307,9 @@ fn compile_in(
     let mut c = Compiler::new(scoping, semantic.semantic.nodes(), atoms);
     c.await_alias = await_alias;
     c.internal = internal;
+    c.typescript = typescript;
+    c.sync_module = sync_module;
+    c.module_source = module_source;
     c.source = program.source_text;
     c.find_unbound(program);
     c.find_field_values(program);
@@ -233,6 +334,173 @@ fn parse<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -
     Parser::new(allocator, text, source_type)
         .with_options(options)
         .parse()
+}
+
+/// Rejects runtime-emitting TypeScript syntax (enums, non-ambient namespaces/modules, constructor
+/// parameter properties, non-type `import =`, and `export =`) so only erasable TypeScript passes.
+fn find_non_erasable_ts(program: &oxc_ast::ast::Program<'_>) -> Option<(&'static str, u32)> {
+    struct Check(Option<(&'static str, u32)>);
+    impl Check {
+        fn record(&mut self, msg: &'static str, at: u32) {
+            if self.0.is_none_or(|(_, cur)| at < cur) {
+                self.0 = Some((msg, at));
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Check {
+        fn visit_class(&mut self, it: &Class<'a>) {
+            if !it.declare {
+                walk::walk_class(self, it);
+            }
+        }
+        fn visit_ts_global_declaration(&mut self, _it: &TSGlobalDeclaration<'a>) {}
+        fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+            if !it.declare {
+                self.record(
+                    "TypeScript `enum` is not supported; only erasable TypeScript syntax is supported.",
+                    it.span.start,
+                );
+            }
+        }
+        fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+            if !it.declare {
+                self.record(
+                    "TypeScript `namespace` is not supported; only erasable TypeScript syntax is supported.",
+                    it.span.start,
+                );
+            }
+        }
+        fn visit_ts_external_module_declaration(&mut self, it: &TSExternalModuleDeclaration<'a>) {
+            if !it.declare {
+                self.record(
+                    "TypeScript `module` declaration is not supported; only erasable TypeScript syntax is supported.",
+                    it.span.start,
+                );
+            }
+        }
+        fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
+            if it.accessibility.is_some() || it.readonly || it.r#override {
+                self.record(
+                    "TypeScript parameter properties are not supported; only erasable TypeScript syntax is supported.",
+                    it.span.start,
+                );
+            }
+            walk::walk_formal_parameter(self, it);
+        }
+        fn visit_ts_import_equals_declaration(&mut self, it: &TSImportEqualsDeclaration<'a>) {
+            if !it.import_kind.is_type() {
+                self.record(
+                    "TypeScript `import =` is not supported; only erasable TypeScript syntax is supported.",
+                    it.span.start,
+                );
+            }
+        }
+        fn visit_ts_export_assignment(&mut self, it: &TSExportAssignment<'a>) {
+            self.record(
+                "TypeScript `export =` is not supported; only erasable TypeScript syntax is supported.",
+                it.span.start,
+            );
+        }
+    }
+    let mut check = Check(None);
+    check.visit_program(program);
+    check.0
+}
+
+fn is_type_only_export_decl(d: &ExportDeclaration<'_>) -> bool {
+    match &d.declaration {
+        Declaration::TSTypeAliasDeclaration(_)
+        | Declaration::TSInterfaceDeclaration(_)
+        | Declaration::TSGlobalDeclaration(_) => true,
+        Declaration::VariableDeclaration(v) => v.declare,
+        Declaration::FunctionDeclaration(f) => f.declare || f.body.is_none(),
+        Declaration::ClassDeclaration(c) => c.declare,
+        Declaration::TSNamespaceDeclaration(n) => n.declare,
+        Declaration::TSExternalModuleDeclaration(m) => m.declare,
+        Declaration::TSImportEqualsDeclaration(i) => i.import_kind.is_type(),
+        Declaration::TSEnumDeclaration(e) => e.declare,
+    }
+}
+
+fn is_type_only_export_named(d: &ExportNamedDeclaration<'_>) -> bool {
+    // Also allows empty `export {}`, the standard TypeScript module-scoping marker.
+    d.export_kind.is_type() || d.specifiers.iter().all(|s| s.export_kind.is_type())
+}
+
+fn is_type_only_export_from(d: &ExportFromDeclaration<'_>) -> bool {
+    d.export_kind.is_type()
+        || (!d.specifiers.is_empty() && d.specifiers.iter().all(|s| s.export_kind.is_type()))
+}
+
+fn is_type_only_export_default(d: &ExportDefaultDeclaration<'_>) -> bool {
+    matches!(
+        d.declaration,
+        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+    )
+}
+
+fn is_type_only_module_decl(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::ExportDeclaration(d) => is_type_only_export_decl(d),
+        Statement::ExportNamedDeclaration(d) => is_type_only_export_named(d),
+        Statement::ExportFromDeclaration(d) => is_type_only_export_from(d),
+        Statement::ExportDefaultDeclaration(d) => is_type_only_export_default(d),
+        Statement::ExportAllDeclaration(d) => d.export_kind.is_type(),
+        Statement::TSNamespaceExportDeclaration(_) => true,
+        _ => false,
+    }
+}
+
+fn is_erased_class_element(m: &ClassElement<'_>) -> bool {
+    match m {
+        ClassElement::TSIndexSignature(_) => true,
+        ClassElement::PropertyDefinition(p) => {
+            p.declare || p.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition
+        }
+        ClassElement::MethodDefinition(d) => {
+            d.value.body.is_none() || d.r#type == MethodDefinitionType::TSAbstractMethodDefinition
+        }
+        ClassElement::AccessorProperty(a) => {
+            a.r#type == AccessorPropertyType::TSAbstractAccessorProperty
+        }
+        _ => false,
+    }
+}
+
+/// Unwraps erasable TypeScript expression wrappers (and parens around them) while preserving
+/// non-wrapper expressions such as `SequenceExpression` (`(0, o.m)()`).
+fn strip_ts_expr<'a>(mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        e = match e {
+            Expression::ParenthesizedExpression(p) => &p.expression,
+            Expression::TSAsExpression(x) => &x.expression,
+            Expression::TSSatisfiesExpression(x) => &x.expression,
+            Expression::TSNonNullExpression(x) => &x.expression,
+            Expression::TSTypeAssertion(x) => &x.expression,
+            Expression::TSInstantiationExpression(x) => &x.expression,
+            _ => return e,
+        };
+    }
+}
+
+enum ResolvedTarget<'a> {
+    Ident(&'a IdentifierReference<'a>),
+    Static(&'a StaticMemberExpression<'a>),
+    Computed(&'a ComputedMemberExpression<'a>),
+    Super(&'a MemberExpression<'a>),
+}
+
+fn resolve_expr_target<'a>(e: &'a Expression<'a>) -> Option<ResolvedTarget<'a>> {
+    let e = strip_ts_expr(e);
+    if let Some(m) = Compiler::super_member(e.as_member_expression()) {
+        return Some(ResolvedTarget::Super(m));
+    }
+    match e {
+        Expression::Identifier(id) => Some(ResolvedTarget::Ident(id)),
+        Expression::StaticMemberExpression(m) => Some(ResolvedTarget::Static(m)),
+        Expression::ComputedMemberExpression(m) => Some(ResolvedTarget::Computed(m)),
+        _ => None,
+    }
 }
 
 /// The source with each `await` the reference reads as a name replaced by the returned five-letter identifier, which
@@ -1276,6 +1544,12 @@ struct Compiler<'a, 's> {
     last_home: bool,
     /// Compiling a prelude built-in (see `compile_internal`).
     internal: bool,
+    /// Strip erasable TypeScript syntax during compilation.
+    typescript: bool,
+    /// Compile top-level program as a synchronous module (`is_async = false; is_program = false`).
+    sync_module: bool,
+    /// Optional per-module source metadata attached to every compiled `FuncProto`.
+    module_source: Option<Arc<ModuleSource>>,
     /// The text the program was parsed from, which spans index.
     source: &'a str,
 }
@@ -1321,6 +1595,9 @@ impl<'a, 's> Compiler<'a, 's> {
             pseudo: 0,
             last_home: false,
             internal: false,
+            typescript: false,
+            sync_module: false,
+            module_source: None,
             source: "",
         }
     }
@@ -1697,6 +1974,9 @@ impl<'a, 's> Compiler<'a, 's> {
             let Statement::ImportDeclaration(d) = st else {
                 continue;
             };
+            if self.typescript && d.import_kind.is_type() {
+                continue;
+            }
             if d.import_kind.is_type() || d.phase.is_some() {
                 return Err(unsupported("This form of `import`", d.span));
             }
@@ -1728,6 +2008,12 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Pop);
             }
             for spec in specifiers {
+                if self.typescript
+                    && let ImportDeclarationSpecifier::ImportSpecifier(x) = spec
+                    && x.import_kind.is_type()
+                {
+                    continue;
+                }
                 let (kind, name, local, pos) = match spec {
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(x) => {
                         (0, None, &x.local, x.span.start)
@@ -1787,6 +2073,9 @@ impl<'a, 's> Compiler<'a, 's> {
     fn hoist_functions(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
         for st in stmts {
             if let Statement::FunctionDeclaration(f) = st {
+                if self.typescript && (f.declare || f.body.is_none()) {
+                    continue;
+                }
                 self.closure_for_function(f, None)?;
                 let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
                 match id {
@@ -1909,6 +2198,16 @@ impl<'a, 's> Compiler<'a, 's> {
         impl<'a> Visit<'a> for Withs {
             fn visit_with_statement(&mut self, it: &WithStatement<'a>) {
                 self.0.push(it.body.span());
+            }
+        }
+        if self.typescript {
+            for sym in self.scoping.symbol_ids() {
+                let flags = self.scoping.symbol_flags(sym);
+                if flags.contains(SymbolFlags::Ambient)
+                    || !flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
+                {
+                    self.unbound.insert(sym);
+                }
             }
         }
         let mut withs = Withs(Vec::new());
@@ -2067,7 +2366,7 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn compile_program(&mut self, program: &'a oxc_ast::ast::Program<'a>) -> R<()> {
         self.fns.push(FnState::new(false));
-        self.f().is_async = true;
+        self.f().is_async = !self.sync_module;
         let name = self.atom("");
         let syms = match program.scope_id.get() {
             Some(scope) => self.declare_scope(scope),
@@ -2108,10 +2407,11 @@ impl<'a, 's> Compiler<'a, 's> {
                 length: 0,
                 nlocals: f.nlocals,
                 captures: Vec::new(),
-                is_async: true,
+                is_async: !self.sync_module,
                 is_generator: false,
                 is_arrow: false,
-                is_program: true,
+                is_program: !self.sync_module,
+                is_module_entry: self.sync_module,
                 class: 0,
                 home: false,
                 needs_extra: false,
@@ -2119,6 +2419,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 callees: f.callees,
                 sites: f.sites,
                 text: None,
+                source: self.module_source.clone(),
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
@@ -2366,6 +2667,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_generator: spec.is_generator,
             is_arrow: spec.is_arrow,
             is_program: false,
+            is_module_entry: false,
             class: spec.class,
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
@@ -2374,6 +2676,7 @@ impl<'a, 's> Compiler<'a, 's> {
             sites: f.sites,
             // A prelude built-in's offsets are in its own source, not the program's.
             text: spec.text.filter(|_| !self.internal),
+            source: self.module_source.clone(),
         });
         Ok(self.protos.len() as u32 - 1)
     }
@@ -2404,6 +2707,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Statement::EmptyStatement(_) => Ok(()),
             Statement::DebuggerStatement(d) => self.throw_syntax("DebuggerStatement", d.span),
             Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression),
+            Statement::VariableDeclaration(d) if self.typescript && d.declare => Ok(()),
             Statement::VariableDeclaration(d) => self.var_decl(d),
             Statement::FunctionDeclaration(_) => Ok(()),
             Statement::IfStatement(s) => {
@@ -2454,6 +2758,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Statement::LabeledStatement(l) => self.labeled(l),
             Statement::SwitchStatement(s) => self.switch(s, Vec::new()),
             Statement::TryStatement(t) => self.try_stmt(t),
+            Statement::ClassDeclaration(c) if self.typescript && c.declare => Ok(()),
             Statement::ClassDeclaration(c) => self.class_declaration(c),
             Statement::WithStatement(w) => self.throw_syntax("WithStatement", w.span),
             // Bound before the body runs (see `imports`); one below the top level of the program does nothing there,
@@ -2465,6 +2770,43 @@ impl<'a, 's> Compiler<'a, 's> {
                     );
                     self.emit_at(d.span.start, Op::ThrowSyntax(msg));
                 }
+                Ok(())
+            }
+            Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSInterfaceDeclaration(_)
+            | Statement::TSGlobalDeclaration(_)
+            | Statement::TSNamespaceExportDeclaration(_)
+                if self.typescript =>
+            {
+                Ok(())
+            }
+            Statement::TSEnumDeclaration(d) if self.typescript && d.declare => Ok(()),
+            Statement::TSNamespaceDeclaration(d) if self.typescript && d.declare => Ok(()),
+            Statement::TSExternalModuleDeclaration(d) if self.typescript && d.declare => Ok(()),
+            Statement::TSImportEqualsDeclaration(d)
+                if self.typescript && d.import_kind.is_type() =>
+            {
+                Ok(())
+            }
+            Statement::ExportAllDeclaration(d) if self.typescript && d.export_kind.is_type() => {
+                Ok(())
+            }
+            Statement::ExportDefaultDeclaration(d)
+                if self.typescript && is_type_only_export_default(d) =>
+            {
+                Ok(())
+            }
+            Statement::ExportNamedDeclaration(d)
+                if self.typescript && is_type_only_export_named(d) =>
+            {
+                Ok(())
+            }
+            Statement::ExportDeclaration(d) if self.typescript && is_type_only_export_decl(d) => {
+                Ok(())
+            }
+            Statement::ExportFromDeclaration(d)
+                if self.typescript && is_type_only_export_from(d) =>
+            {
                 Ok(())
             }
             // Only reached below the top level: `compile` refuses an export at the top.
@@ -2893,6 +3235,15 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn for_of(&mut self, f: &'a ForOfStatement<'a>, labels: Vec<&'a str>) -> R<()> {
         if f.r#await {
+            if !self.f().is_async {
+                return Err(CompileError {
+                    kind: DiagnosticKind::ParseError,
+                    message:
+                        "SyntaxError: Top-level `for await` is not supported in synchronous modules."
+                            .into(),
+                    offset: Some(f.span.start),
+                });
+            }
             return self.for_await(f, labels);
         }
         let syms = match f.scope_id.get() {
@@ -3417,13 +3768,66 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    fn assign_simple(&mut self, s: &'a SimpleAssignmentTarget<'a>) -> R<()> {
+    fn resolve_simple_target(
+        &self,
+        s: &'a SimpleAssignmentTarget<'a>,
+    ) -> Option<ResolvedTarget<'a>> {
         if let Some(m) = Self::super_member(s.as_member_expression()) {
-            return self.super_target(m.object().span());
+            return Some(ResolvedTarget::Super(m));
         }
         match s {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.store_ident(id),
-            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                Some(ResolvedTarget::Ident(id))
+            }
+            SimpleAssignmentTarget::StaticMemberExpression(m) => Some(ResolvedTarget::Static(m)),
+            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                Some(ResolvedTarget::Computed(m))
+            }
+            SimpleAssignmentTarget::TSAsExpression(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            SimpleAssignmentTarget::TSSatisfiesExpression(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            SimpleAssignmentTarget::TSNonNullExpression(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            SimpleAssignmentTarget::TSTypeAssertion(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_assign_target(&self, t: &'a AssignmentTarget<'a>) -> Option<ResolvedTarget<'a>> {
+        if let Some(m) = Self::super_member(t.as_member_expression()) {
+            return Some(ResolvedTarget::Super(m));
+        }
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => Some(ResolvedTarget::Ident(id)),
+            AssignmentTarget::StaticMemberExpression(m) => Some(ResolvedTarget::Static(m)),
+            AssignmentTarget::ComputedMemberExpression(m) => Some(ResolvedTarget::Computed(m)),
+            AssignmentTarget::TSAsExpression(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            AssignmentTarget::TSSatisfiesExpression(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            AssignmentTarget::TSNonNullExpression(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            AssignmentTarget::TSTypeAssertion(x) if self.typescript => {
+                resolve_expr_target(&x.expression)
+            }
+            _ => None,
+        }
+    }
+
+    fn assign_simple(&mut self, s: &'a SimpleAssignmentTarget<'a>) -> R<()> {
+        match self.resolve_simple_target(s) {
+            Some(ResolvedTarget::Super(m)) => self.super_target(m.object().span()),
+            Some(ResolvedTarget::Ident(id)) => self.store_ident(id),
+            Some(ResolvedTarget::Static(m)) => {
                 self.expr(&m.object)?;
                 self.emit(Op::Swap);
                 let a = self.atom(m.property.name.as_str());
@@ -3431,7 +3835,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Pop);
                 Ok(())
             }
-            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+            Some(ResolvedTarget::Computed(m)) => {
                 self.expr(&m.object)?;
                 self.expr(&m.expression)?;
                 self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
@@ -3440,13 +3844,14 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Pop);
                 Ok(())
             }
-            other => Err(unsupported("This assignment target", other.span())),
+            None => Err(unsupported("This assignment target", s.span())),
         }
     }
 
     // ---------- expressions ----------
 
     fn expr_named(&mut self, e: &'a Expression<'a>, name: Option<&str>) -> R<()> {
+        let e = if self.typescript { strip_ts_expr(e) } else { e };
         match e {
             Expression::ClassExpression(c) if c.id.is_none() => {
                 self.pos = c.span.start;
@@ -3570,6 +3975,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.chains.push(Vec::new());
                 match &c.expression {
                     ChainElement::CallExpression(call) => self.call(call)?,
+                    ChainElement::TSNonNullExpression(x) if self.typescript => {
+                        self.expr(&x.expression)?;
+                    }
                     other => match other.as_member_expression() {
                         Some(m) => self.expr(m_as_expr(m))?,
                         None => return Err(unsupported("TypeScript syntax", other.span())),
@@ -3581,6 +3989,15 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
             }
             Expression::AwaitExpression(a) => {
+                if !self.f().is_async {
+                    return Err(CompileError {
+                        kind: DiagnosticKind::ParseError,
+                        message:
+                            "SyntaxError: Top-level `await` is not supported in synchronous modules."
+                                .into(),
+                        offset: Some(a.span.start),
+                    });
+                }
                 self.expr(&a.argument)?;
                 self.emit(Op::Await);
             }
@@ -3636,6 +4053,13 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::PrivateInExpression(p) => {
                 return Err(unsupported("Private fields", p.span));
             }
+            Expression::TSAsExpression(x) if self.typescript => self.expr(&x.expression)?,
+            Expression::TSSatisfiesExpression(x) if self.typescript => self.expr(&x.expression)?,
+            Expression::TSNonNullExpression(x) if self.typescript => self.expr(&x.expression)?,
+            Expression::TSTypeAssertion(x) if self.typescript => self.expr(&x.expression)?,
+            Expression::TSInstantiationExpression(x) if self.typescript => {
+                self.expr(&x.expression)?;
+            }
             other => return Err(unsupported("This syntax", other.span())),
         }
         Ok(())
@@ -3686,7 +4110,17 @@ impl<'a, 's> Compiler<'a, 's> {
 
     /// `tag\`...\``: calls the tag, read like a callee, with the site's strings array and the substitutions.
     fn tagged_template(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<()> {
-        match &t.tag {
+        let tag = if self.typescript {
+            strip_ts_expr(&t.tag)
+        } else {
+            &t.tag
+        };
+        match tag {
+            tag if Self::super_member(tag.as_member_expression()).is_some() => {
+                if let Some(m) = tag.as_member_expression() {
+                    self.super_get(m, true)?;
+                }
+            }
             Expression::StaticMemberExpression(m) => {
                 self.expr(&m.object)?;
                 let a = self.atom(m.property.name.as_str());
@@ -3881,7 +4315,11 @@ impl<'a, 's> Compiler<'a, 's> {
     /// `delete`: a member expression deletes, optionally; an identifier fails when it runs, as in the reference;
     /// anything else is evaluated and gives true.
     fn delete(&mut self, argument: &'a Expression<'a>) -> R<()> {
-        let argument = argument.without_parentheses();
+        let argument = if self.typescript {
+            strip_ts_expr(argument)
+        } else {
+            argument.without_parentheses()
+        };
         if let Expression::Identifier(id) = argument {
             let msg = self.str_const("Only data fields may be deleted.");
             self.pos = id.span.start;
@@ -3889,7 +4327,12 @@ impl<'a, 's> Compiler<'a, 's> {
             return Ok(());
         }
         let member = match argument {
-            Expression::ChainExpression(c) => c.expression.as_member_expression(),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::TSNonNullExpression(x) if self.typescript => {
+                    strip_ts_expr(&x.expression).as_member_expression()
+                }
+                other => other.as_member_expression(),
+            },
             other => other.as_member_expression(),
         };
         let Some(member) = member else {
@@ -3971,7 +4414,12 @@ impl<'a, 's> Compiler<'a, 's> {
                 _ => {}
             }
         }
-        match &c.callee {
+        let callee = if self.typescript {
+            strip_ts_expr(&c.callee)
+        } else {
+            &c.callee
+        };
+        match callee {
             callee if Self::super_member(callee.as_member_expression()).is_some() => {
                 if let Some(m) = callee.as_member_expression() {
                     self.super_get(m, true)?;
@@ -4032,7 +4480,12 @@ impl<'a, 's> Compiler<'a, 's> {
     fn unary(&mut self, u: &'a UnaryExpression<'a>) -> R<()> {
         match u.operator {
             UnaryOperator::Typeof => {
-                if let Expression::Identifier(id) = &u.argument
+                let arg = if self.typescript {
+                    strip_ts_expr(&u.argument)
+                } else {
+                    &u.argument
+                };
+                if let Expression::Identifier(id) = arg
                     && self.ident_symbol(id).is_none()
                     && id.name.as_str() != "undefined"
                     && id.name.as_str() != "arguments"
@@ -4070,40 +4523,48 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn assignment(&mut self, a: &'a AssignmentExpression<'a>) -> R<()> {
-        if let Some(m) = Self::super_member(a.left.as_member_expression()) {
+        let op = a.operator;
+        if op == AssignmentOperator::Assign
+            && matches!(
+                a.left,
+                AssignmentTarget::ArrayAssignmentTarget(_)
+                    | AssignmentTarget::ObjectAssignmentTarget(_)
+            )
+        {
+            self.expr(&a.right)?;
+            self.emit(Op::Dup);
+            return self.assign_target(&a.left);
+        }
+        let Some(target) = self.resolve_assign_target(&a.left) else {
+            return Err(unsupported("This assignment target", a.left.span()));
+        };
+        if let ResolvedTarget::Super(m) = target {
             return self.super_assign(m, a);
         }
-        let op = a.operator;
         if op == AssignmentOperator::Assign {
-            match &a.left {
-                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            return match target {
+                ResolvedTarget::Ident(id) => {
                     self.expr_named(&a.right, Some(id.name.as_str()))?;
                     self.emit(Op::Dup);
-                    return self.store_ident(id);
+                    self.store_ident(id)
                 }
-                AssignmentTarget::StaticMemberExpression(m) => {
+                ResolvedTarget::Static(m) => {
                     self.expr(&m.object)?;
                     self.expr(&a.right)?;
                     let at = self.atom(m.property.name.as_str());
                     self.emit_member(Op::SetProp(at), &m.object, None);
-                    return Ok(());
+                    Ok(())
                 }
-                AssignmentTarget::ComputedMemberExpression(m) => {
+                ResolvedTarget::Computed(m) => {
                     self.expr(&m.object)?;
                     self.expr(&m.expression)?;
                     self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
                     self.expr(&a.right)?;
                     self.emit_member(Op::SetElem, &m.object, Some(&m.expression));
-                    return Ok(());
+                    Ok(())
                 }
-                AssignmentTarget::ArrayAssignmentTarget(_)
-                | AssignmentTarget::ObjectAssignmentTarget(_) => {
-                    self.expr(&a.right)?;
-                    self.emit(Op::Dup);
-                    return self.assign_target(&a.left);
-                }
-                other => return Err(unsupported("This assignment target", other.span())),
-            }
+                ResolvedTarget::Super(_) => unreachable!(),
+            };
         }
         let logical = match op {
             AssignmentOperator::LogicalAnd => Some(Op::JumpIfFalseKeep(0)),
@@ -4111,8 +4572,8 @@ impl<'a, 's> Compiler<'a, 's> {
             AssignmentOperator::LogicalNullish => Some(Op::JumpIfNotNullishKeep(0)),
             _ => None,
         };
-        match &a.left {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+        match target {
+            ResolvedTarget::Ident(id) => {
                 if let Some(jop) = logical {
                     self.load_ident(id)?;
                     let j = self.emit(jop);
@@ -4128,7 +4589,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Dup);
                 self.store_ident(id)
             }
-            AssignmentTarget::StaticMemberExpression(m) => {
+            ResolvedTarget::Static(m) => {
                 let at = self.atom(m.property.name.as_str());
                 self.expr(&m.object)?;
                 self.emit(Op::Dup);
@@ -4149,7 +4610,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit_member(Op::SetProp(at), &m.object, None);
                 Ok(())
             }
-            AssignmentTarget::ComputedMemberExpression(m) => {
+            ResolvedTarget::Computed(m) => {
                 self.expr(&m.object)?;
                 self.expr(&m.expression)?;
                 self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
@@ -4172,12 +4633,15 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit_member(Op::SetElem, &m.object, Some(&m.expression));
                 Ok(())
             }
-            other => Err(unsupported("This assignment target", other.span())),
+            ResolvedTarget::Super(_) => unreachable!(),
         }
     }
 
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<()> {
-        if let Some(m) = Self::super_member(u.argument.as_member_expression()) {
+        let Some(target) = self.resolve_simple_target(&u.argument) else {
+            return Err(unsupported("This update target", u.argument.span()));
+        };
+        if let ResolvedTarget::Super(m) = target {
             return self.super_update(m, u);
         }
         let step = if u.operator == UpdateOperator::Increment {
@@ -4185,8 +4649,8 @@ impl<'a, 's> Compiler<'a, 's> {
         } else {
             Op::Dec
         };
-        match &u.argument {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+        match target {
+            ResolvedTarget::Ident(id) => {
                 self.load_ident(id)?;
                 if u.prefix {
                     self.emit(step);
@@ -4198,7 +4662,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 self.store_ident(id)
             }
-            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+            ResolvedTarget::Static(m) => {
                 let at = self.atom(m.property.name.as_str());
                 self.expr(&m.object)?;
                 self.emit(Op::Dup);
@@ -4216,7 +4680,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Ok(())
             }
-            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+            ResolvedTarget::Computed(m) => {
                 self.expr(&m.object)?;
                 self.expr(&m.expression)?;
                 self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
@@ -4237,7 +4701,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Ok(())
             }
-            other => Err(unsupported("This update target", other.span())),
+            ResolvedTarget::Super(_) => unreachable!(),
         }
     }
 }
@@ -4474,7 +4938,10 @@ impl<'a, 's> Compiler<'a, 's> {
         struct Fields(Vec<oxc_span::Span>);
         impl<'a> Visit<'a> for Fields {
             fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
-                if let Some(v) = &it.value {
+                if !it.declare
+                    && it.r#type != PropertyDefinitionType::TSAbstractPropertyDefinition
+                    && let Some(v) = &it.value
+                {
                     self.0.push(v.span());
                 }
                 walk::walk_property_definition(self, it);
@@ -4577,7 +5044,11 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn class_declaration(&mut self, c: &'a Class<'a>) -> R<()> {
-        if c.body.body.iter().any(|m| !supported_member(m)) {
+        if c.body
+            .body
+            .iter()
+            .any(|m| !(self.typescript && is_erased_class_element(m)) && !supported_member(m))
+        {
             return self.compile_class(c, None);
         }
         self.compile_class(c, None)?;
@@ -4593,7 +5064,12 @@ impl<'a, 's> Compiler<'a, 's> {
     /// A class definition, which leaves its constructor on the stack (see `classes.rs`). `name` is an anonymous
     /// class's NamedEvaluation name.
     fn compile_class(&mut self, c: &'a Class<'a>, name: Option<&str>) -> R<()> {
-        if let Some(m) = c.body.body.iter().find(|m| !supported_member(m)) {
+        if let Some(m) = c
+            .body
+            .body
+            .iter()
+            .find(|m| !(self.typescript && is_erased_class_element(m)) && !supported_member(m))
+        {
             return self.throw_syntax(class_syntax_name(m), m.span());
         }
         let saved_pos = self.pos;
@@ -4615,6 +5091,9 @@ impl<'a, 's> Compiler<'a, 's> {
         };
         // A computed field's key is evaluated once, in order, into a binding of its own.
         for m in &c.body.body {
+            if self.typescript && is_erased_class_element(m) {
+                continue;
+            }
             if let ClassElement::PropertyDefinition(p) = m
                 && p.computed
             {
@@ -4629,7 +5108,10 @@ impl<'a, 's> Compiler<'a, 's> {
             self.expr(sc)?;
         }
         let ctor = c.body.body.iter().find_map(|m| match m {
-            ClassElement::MethodDefinition(d) if d.kind == MethodDefinitionKind::Constructor => {
+            ClassElement::MethodDefinition(d)
+                if d.kind == MethodDefinitionKind::Constructor
+                    && (!self.typescript || d.value.body.is_some()) =>
+            {
                 Some(d)
             }
             _ => None,
@@ -4639,7 +5121,11 @@ impl<'a, 's> Compiler<'a, 's> {
             .body
             .iter()
             .filter_map(|m| match m {
-                ClassElement::PropertyDefinition(p) if !p.r#static => Some(&**p),
+                ClassElement::PropertyDefinition(p)
+                    if !p.r#static && !(self.typescript && is_erased_class_element(m)) =>
+                {
+                    Some(&**p)
+                }
                 _ => None,
             })
             .collect();
@@ -4648,7 +5134,11 @@ impl<'a, 's> Compiler<'a, 's> {
             .body
             .iter()
             .filter_map(|m| match m {
-                ClassElement::PropertyDefinition(p) if p.r#static => Some(&**p),
+                ClassElement::PropertyDefinition(p)
+                    if p.r#static && !(self.typescript && is_erased_class_element(m)) =>
+                {
+                    Some(&**p)
+                }
                 _ => None,
             })
             .collect();
@@ -4699,6 +5189,9 @@ impl<'a, 's> Compiler<'a, 's> {
         let at = heritage.map_or(c.span.start, |s| s.without_parentheses().span().start);
         self.emit_at(at, Op::Class(derived));
         for m in &c.body.body {
+            if self.typescript && is_erased_class_element(m) {
+                continue;
+            }
             match m {
                 ClassElement::PropertyDefinition(p) if p.computed => {
                     let Some(e) = p.key.as_expression() else {

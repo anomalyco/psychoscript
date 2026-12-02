@@ -291,6 +291,213 @@ pub enum Capture {
 pub const CLASS_BASE: u8 = 1;
 pub const CLASS_DERIVED: u8 = 2;
 
+/// Per-module source metadata attached to [`FuncProto`]s compiled as named modules.
+#[derive(Clone, Debug)]
+pub struct ModuleSource {
+    pub name: Arc<str>,
+    pub code: Arc<str>,
+}
+
+/// A bytecode source site: byte offset plus optional named module source (`None` = `Vm::code`).
+#[derive(Clone, Debug)]
+pub(crate) struct CallSite {
+    pub offset: u32,
+    pub source: Option<Arc<ModuleSource>>,
+}
+
+/// Rebases table indices and remaps interned atoms in a single instruction when merging a
+/// precompiled module into a live VM. Returns `false` on `u32` table index overflow.
+///
+/// Intentionally exhaustive (no wildcard arm): adding a new [`Op`] variant forces classification
+/// here so proto/const/global/template/atom operands can never be silently corrupted.
+pub(crate) fn rebase_op(
+    op: &mut Op,
+    proto_base: u32,
+    const_base: u32,
+    global_base: u32,
+    template_base: u32,
+    remap_atom: &mut impl FnMut(Atom) -> Atom,
+) -> bool {
+    match op {
+        // Proto index
+        Op::Closure(i) => {
+            let Some(next) = i.checked_add(proto_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Constant pool index
+        Op::Const(i)
+        | Op::ThrowType(i)
+        | Op::ThrowUnsupported(i)
+        | Op::ThrowSyntax(i)
+        | Op::ThrowRange(i)
+        | Op::ThrowReference(i) => {
+            let Some(next) = i.checked_add(const_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Global slot index
+        Op::GetGlobal(i) | Op::TypeofGlobal(i) => {
+            let Some(next) = i.checked_add(global_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Tagged template site index
+        Op::Template(i) => {
+            let Some(next) = i.checked_add(template_base) else {
+                return false;
+            };
+            *i = next;
+        }
+        // Interned property/binding name atoms
+        Op::GetLocalChk(_, a)
+        | Op::GetCellChk(_, a)
+        | Op::GetUpvalChk(_, a)
+        | Op::ThrowConst(a)
+        | Op::ThrowRef(a)
+        | Op::GetProp(a)
+        | Op::SetProp(a)
+        | Op::DestructProp(a)
+        | Op::GetPropW(a)
+        | Op::GetMethod(a)
+        | Op::DelProp(a)
+        | Op::DefineField(a)
+        | Op::DefineAccessor(a, _)
+        | Op::DefineMethod(a, _)
+        | Op::GetSuper(a, _)
+        | Op::PutSuper(a, _)
+        | Op::DefineClassField(a, _) => *a = remap_atom(*a),
+        // Instructions carrying no table indices or atoms
+        Op::Nop
+        | Op::Pop
+        | Op::Dup
+        | Op::Dup2
+        | Op::Swap
+        | Op::Rot3
+        | Op::Rot3Back
+        | Op::Undef
+        | Op::Null
+        | Op::True
+        | Op::False
+        | Op::Uninit
+        | Op::Int(_)
+        | Op::GetLocal(_)
+        | Op::GetLocal2(_, _)
+        | Op::SetLocal(_)
+        | Op::NewCell(_)
+        | Op::GetCell(_)
+        | Op::SetCell(_)
+        | Op::GetUpval(_)
+        | Op::SetUpval(_)
+        | Op::This
+        | Op::Callee
+        | Op::Arguments
+        | Op::Rest(_)
+        | Op::GetElem
+        | Op::SetElem
+        | Op::DestructElem
+        | Op::WriteKey
+        | Op::DelElem
+        | Op::In
+        | Op::InstanceOf
+        | Op::DefineElem
+        | Op::DefineAccessorElem(_)
+        | Op::NameByKey(_)
+        | Op::Class(_)
+        | Op::SetFields
+        | Op::InitFields
+        | Op::InitStatic
+        | Op::SuperCall(_, _)
+        | Op::SuperBind
+        | Op::SetHome(_)
+        | Op::Home
+        | Op::CtorReturn(_)
+        | Op::NewObject(_)
+        | Op::NewArray(_)
+        | Op::ArrayPush
+        | Op::ArraySpread
+        | Op::ObjectSpread
+        | Op::ObjRest(_)
+        | Op::RequireCoercible
+        | Op::ToKey
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::UShr
+        | Op::Eq
+        | Op::Ne
+        | Op::StrictEq
+        | Op::StrictNe
+        | Op::Lt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::ArithI(_, _)
+        | Op::Neg
+        | Op::ToNumber
+        | Op::ToNumeric
+        | Op::Not
+        | Op::BitNot
+        | Op::Typeof
+        | Op::RegExp
+        | Op::Inc
+        | Op::Dec
+        | Op::ToStr
+        | Op::Concat(_)
+        | Op::AddLocal(_)
+        | Op::IncLocal(_)
+        | Op::Jump(_)
+        | Op::JumpIfFalse(_)
+        | Op::JumpIfTrue(_)
+        | Op::JumpUnless(_, _)
+        | Op::JumpUnlessI(_, _, _)
+        | Op::JumpIfFalseKeep(_)
+        | Op::JumpIfTrueKeep(_)
+        | Op::JumpIfNotNullishKeep(_)
+        | Op::JumpIfNotUndef(_)
+        | Op::OptChain(_)
+        | Op::OptCall(_)
+        | Op::Call(_)
+        | Op::CallSpread
+        | Op::New(_)
+        | Op::NewSpread
+        | Op::Return
+        | Op::GeneratorStart
+        | Op::Await
+        | Op::Yield(_)
+        | Op::YieldDrop(_)
+        | Op::YieldStar(_)
+        | Op::Throw
+        | Op::PushCatch(_)
+        | Op::PushFinally(_)
+        | Op::PopTry
+        | Op::GetIter(_, _)
+        | Op::IterNext(_, _)
+        | Op::DelegateCall(_, _, _)
+        | Op::DelegateResult(_, _)
+        | Op::GetAsyncIter(_, _)
+        | Op::AsyncClose(_, _)
+        | Op::CheckObject
+        | Op::IterStep(_)
+        | Op::IterRest(_)
+        | Op::IterClose(_)
+        | Op::IterCloseQuiet(_)
+        | Op::ForIn(_) => {}
+    }
+    true
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncProto {
     pub name: Atom,
@@ -305,6 +512,8 @@ pub struct FuncProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_program: bool,
+    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
+    pub(crate) is_module_entry: bool,
     /// A class constructor: `CLASS_BASE` or `CLASS_DERIVED`, else 0. Only `new` may call it.
     pub class: u8,
     /// An arrow that reads its method's home object (`super`): it takes it when it is made.
@@ -323,6 +532,9 @@ pub struct FuncProto {
     /// Where the function's source text starts and ends in the program, as `Function.prototype.toString` returns
     /// it; `None` for built-in or compiler-made code.
     pub text: Option<[u32; 2]>,
+    /// Source metadata for functions compiled as a named module; `None` for single-file runs so
+    /// existing single-file programs incur zero overhead.
+    pub(crate) source: Option<Arc<ModuleSource>>,
 }
 
 impl FuncProto {

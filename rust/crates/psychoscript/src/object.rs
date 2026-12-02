@@ -302,6 +302,8 @@ pub struct Failure {
     pub message: String,
     /// Source offset of the instruction that raised it, filled in when first thrown.
     pub offset: Option<u32>,
+    /// Module source `offset` belongs to when raised in a named module (`None` uses `Vm::code`).
+    pub source: Option<Arc<crate::bytecode::ModuleSource>>,
     /// The part of the raising member expression the offset is taken from when it is filled in.
     pub site: crate::bytecode::Site,
     /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, uncaught it fails as an
