@@ -49,9 +49,11 @@ let mesh = HostFunction::new(|_, _| HostValue::TypedArray(TypedArray::from_f32(&
 | `Runtime.make({ globals, modules, limits, translate })` | `Runtime::make().globals(..).modules(..).limits(..).translate(..)` |
 | `Host.fn`, `Host.durableFn`, `Host.namespace` | `HostFunction`, `DurableFunction`, `Namespace` |
 | `Host.fail`, `Host.missing` | `Failure::new`, `Failure::missing` |
+| `properties` of `Host.fn`, `Host.durableFn` | `HostFunction::properties`, `DurableFunction::properties` |
 | `runtime.execute`, `runtime.program`, `runtime.compile`, `runtime.resume` | `execute`/`execute_async`, `program`, `compile`, `resume`/`resume_bytes` |
 | `toBytes`, `fromBytes` | `to_bytes`, `from_bytes` |
 | `limits.timeoutMs`, `limits.maxOutputBytes` | `Limits::timeout_ms`, `Limits::max_output_bytes` |
+| a host tag's `strings.raw` | `Call::raw_strings` |
 | `translate: { functions, promises }` | `Translate { functions, promises }` |
 | an `AbortSignal` | dropping the future or the `Program` |
 
