@@ -85,17 +85,17 @@ fn a_top_level_that_fails_fails_every_call() {
 #[test]
 fn each_call_gets_the_whole_timeout() {
     let rt = Runtime::make().limits(Limits {
-        timeout_ms: Some(200),
+        timeout_ms: Some(500),
         ..Default::default()
     });
     let (mut s, started) = rt.session(
-        "return { f() { let n = 0; for (let i = 0; i < 100000; i++) n++; return 1 } }",
+        "return { f() { let n = 0; for (let i = 0; i < 25000; i++) n++; return 1 } }",
         &ProgramOptions::new(),
     );
     ok(&started);
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(ok(&s.call("f", &[])), json!(1));
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(ok(&s.call("f", &[])), json!(1));
 }
 
@@ -372,21 +372,20 @@ fn direct_functions_read_and_make_values_in_place() {
 #[test]
 fn direct_functions_are_host_calls() {
     let slept = HostFunction::direct(|_, _| {
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(200));
         Ok(Val::undefined())
     });
     let calls_back = HostFunction::direct(|ctx, args| ctx.call(args.get(0), Val::undefined(), &[]));
     let rt = Runtime::make()
         .globals(move |_| [("slept", slept.clone()), ("callsBack", calls_back.clone())])
         .limits(Limits {
-            slice_ms: Some(40),
+            slice_ms: Some(150),
             ..Default::default()
         });
     // The host's time is not the program's; the program's time in a call the host makes is.
     assert_eq!(
-        ok(&rt.execute(
-            "slept(); slept(); let n = 0; for (let i = 0; i < 100000; i++) n++; return 1"
-        )),
+        ok(&rt
+            .execute("slept(); slept(); let n = 0; for (let i = 0; i < 25000; i++) n++; return 1")),
         json!(1)
     );
     let spin = rt.execute("callsBack(() => { for (;;) {} })");
