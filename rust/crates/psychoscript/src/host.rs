@@ -2392,6 +2392,7 @@ fn result_from_host(
             value: std::mem::take(v),
             functions: start..end,
         });
+        vm.host.partial = false;
     } else if vm.host.partial {
         // An error copied without parts it couldn't take: it may nest at any depth. Copied in whole, it is no deeper
         // than `max_value_depth`, and drops as Rust drops it.
