@@ -136,7 +136,7 @@ const make = (entry: Entry) => {
           ([strings]: ReadonlyArray<unknown>, call: { key: string }) =>
             Effect.suspend(() => {
               const tag = Array.isArray(strings) && Object.hasOwn(strings, "raw")
-              log.push(tag ? ["wait", call.key, describe((strings as { raw: unknown }).raw)] : ["wait", call.key])
+              log.push(["wait", call.key, ...(tag ? [describe(Reflect.get(strings, "raw"))] : [])])
               return state.resumed ? Effect.succeed(7) : pending()
             }),
           { type: "async", idempotent: true },
