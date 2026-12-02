@@ -32,16 +32,8 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         t.frame(f);
     }
     t.vals(vm.globals.iter());
-    if let Some(roots) = vm.host_roots.as_deref() {
-        t.val(&roots.session_exports);
-        for slot in &roots.pinned {
-            if let Some(v) = &slot.value {
-                t.val(v);
-            }
-        }
-        for &a in &roots.host_atoms {
-            t.atom(a);
-        }
+    if let Some(s) = &vm.session {
+        t.vals(s.exports.iter());
     }
     for (k, v) in &vm.global_map {
         t.atom(*k);
@@ -77,7 +69,6 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.headers,
         std.array_buffer,
         std.data_view,
-        std.bigint,
     ]
     .into_iter()
     .chain(std.typed)

@@ -504,7 +504,7 @@ impl Enc<'_> {
         global_map.sort_by_key(|(a, _)| **a);
         let host = self.host(c)?;
         let std = &vm.realm.std;
-        Ok(json!({
+        let mut state = json!({
             "strings": texts.iter().map(|(t, b)| json!([t, b])).collect::<Vec<_>>(),
             "atoms": atoms,
             "cells": vm.cells[base.cells.min(vm.cells.len())..].iter().map(slot).collect::<Vec<_>>(),
@@ -533,7 +533,12 @@ impl Enc<'_> {
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
                     std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.data_view],
             "host": host,
-        }))
+        });
+        // Only a session's state has one (`session.rs`).
+        if let Some(s) = &vm.session {
+            state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
+        }
+        Ok(state)
     }
 
     fn host(&mut self, _c: &Capture) -> R<J> {
@@ -555,23 +560,20 @@ impl Enc<'_> {
         }
         let functions: Vec<J> = h.functions[base.functions.min(h.functions.len())..]
             .iter()
-            .map(|slot| match slot {
-                Some(f) => {
-                    let (name, length, own) = match &f.f {
-                        Callee::Fn(hf) => (hf.name(), hf.length, hf.own_name),
-                        Callee::Durable(_) => ("", 0, false),
-                    };
-                    json!([
-                        f.label,
-                        f.path.as_deref().map(texts),
-                        f.owner,
-                        f.installed,
-                        name,
-                        length,
-                        own
-                    ])
-                }
-                None => J::Null,
+            .map(|f| {
+                let (name, length, own) = match &f.f {
+                    Callee::Fn(hf) => (hf.name(), hf.length, hf.own_name),
+                    Callee::Durable(_) => ("", 0, false),
+                };
+                json!([
+                    f.label,
+                    f.path.as_deref().map(texts),
+                    f.owner,
+                    f.installed,
+                    name,
+                    length,
+                    own
+                ])
             })
             .collect();
         let mut suggestions: Vec<(&Id, &Vec<crate::HostString>)> = h.suggestions.iter().collect();
@@ -2521,6 +2523,15 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             }))
         }
     };
+    vm.session = match st.get("session") {
+        None => None,
+        Some(s) => Some(Box::new(crate::session::SessionState {
+            exports: match field(s, "exports")? {
+                J::Null => None,
+                j => Some(dec.val(j)?),
+            },
+        })),
+    };
     vm.rng = field(st, "rng")?
         .as_str()
         .and_then(|r| r.parse().ok())
@@ -2660,16 +2671,8 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
         });
     }
     vm.host.functions.truncate(base.functions);
-    vm.host
-        .free_functions
-        .retain(|&idx| (idx as usize) < base.functions);
     for (i, f) in field_list(j, "functions")?.iter().enumerate() {
         let index = base.functions + i;
-        if f.is_null() {
-            vm.host.functions.push(None);
-            vm.host.free_functions.push(index as u32);
-            continue;
-        }
         let label = string(at(f, 0)?)?;
         let path = opt_path(at(f, 1)?)?;
         let owner = opt_string(at(f, 2)?)?;
@@ -2683,31 +2686,13 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             Some(path) => vm.host.resolve(path),
             None => from_root.map(Callee::Fn),
         };
-        vm.host.functions.push(Some(FnEntry {
+        vm.host.functions.push(FnEntry {
             f: found.unwrap_or_else(|| Callee::Fn(host::lost_function(&name))),
             label,
             path,
             owner,
             installed,
-            reclaimable: false,
-            local_slot: None,
-        }));
-    }
-    for o in vm.heap.iter() {
-        if let Kind::Native { f, data, .. } = &o.kind
-            && std::ptr::fn_addr_eq(*f, crate::host::host_native as crate::vm::NativeFn)
-        {
-            let valid = matches!(
-                data,
-                Value::Num(n)
-                    if *n >= 0.0
-                        && n.fract() == 0.0
-                        && vm.host.functions.get(*n as usize).is_some_and(Option::is_some)
-            );
-            if !valid {
-                return Err(invalid("a host function slot is missing."));
-            }
-        }
+        });
     }
     vm.host.suggestions.clear();
     for s in field_list(j, "suggestions")? {

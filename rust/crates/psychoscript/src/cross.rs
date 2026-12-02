@@ -408,6 +408,14 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Json> {
 
 /// The program returned `v`: its result once it has crossed.
 pub fn program_result(vm: &mut Vm, v: Value) -> Result<(), Value> {
+    // A session's top level returns what its calls call, which stays in the run uncrossed (`session.rs`).
+    if let Some(s) = vm.session.as_deref_mut()
+        && s.exports.is_none()
+    {
+        s.exports = Some(v);
+        vm.outcome = Some(Ok(Value::Undef));
+        return Ok(());
+    }
     if !thenable(vm, &v) {
         match fast(vm, &v) {
             Ok(Fast::Json(j)) => {

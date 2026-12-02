@@ -743,19 +743,13 @@ impl std::ops::Deref for DurableCall {
 
 type SyncFn = dyn Fn(Vec<HostValue>, &Call) -> Returned + Send + Sync;
 type AsyncFn = dyn Fn(Vec<HostValue>, Call) -> BoxFuture<'static, HostResult> + Send + Sync;
-type DirectFn = dyn Fn(
-        &mut crate::session::HostCtx<'_>,
-        crate::session::DirectArgs<'_>,
-    ) -> Result<crate::session::Val, crate::session::Val>
-    + Send
-    + Sync;
 
 #[derive(Clone)]
 pub(crate) enum Body {
     Sync(Arc<SyncFn>),
     Async(Arc<AsyncFn>),
-    /// A zero-copy synchronous host function operating directly on VM values via [`HostCtx`](crate::HostCtx).
-    Direct(Arc<DirectFn>),
+    /// A synchronous function working on the program's values in place (`session.rs`).
+    Direct(Arc<crate::session::DirectFn>),
     /// A function a resumed run lost: calling it throws this message at the call.
     Lost(Arc<str>),
     /// A live response's state, read with no call of the host (the reference's `hostGetter`).
@@ -816,14 +810,16 @@ impl HostFunction {
         Self::with_body(Body::Sync(Arc::new(move |args, call| f(args, call).into())))
     }
 
-    /// A zero-copy synchronous host function that reads and constructs VM values directly through
-    /// [`HostCtx`](crate::HostCtx) without deep-copying through [`HostValue`].
+    /// A synchronous function that works on the program's own values, with no copy: it reads its receiver and
+    /// arguments ([`Args`](crate::Args)) and makes its value through the [`HostCtx`](crate::HostCtx) of the call, and
+    /// its `Err` is what the call throws. The values are the call's only (nothing collects them meanwhile). It runs
+    /// where the run computes, which for a run driven as a future may be the run's worker thread.
     pub fn direct<F>(f: F) -> Self
     where
-        F: Fn(
-                &mut crate::session::HostCtx<'_>,
-                crate::session::DirectArgs<'_>,
-            ) -> Result<crate::session::Val, crate::session::Val>
+        F: for<'a> Fn(
+                &mut crate::HostCtx<'a>,
+                crate::Args<'a>,
+            ) -> Result<crate::Val<'a>, crate::Val<'a>>
             + Send
             + Sync
             + 'static,

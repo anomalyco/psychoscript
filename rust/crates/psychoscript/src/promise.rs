@@ -329,14 +329,6 @@ impl Vm {
     }
 
     pub fn run_job(&mut self, job: Job) -> Result<(), Value> {
-        let prev_gc_safe = self.session_gc_safe;
-        self.session_gc_safe = false;
-        let r = self.run_job_inner(job);
-        self.session_gc_safe = prev_gc_safe;
-        r
-    }
-
-    fn run_job_inner(&mut self, job: Job) -> Result<(), Value> {
         match job {
             Job::Thenable {
                 promise,

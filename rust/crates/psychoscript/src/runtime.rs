@@ -319,19 +319,22 @@ impl Runtime {
         Program::new(self, code.into(), options)
     }
 
-    /// Compiles and runs `code`'s top-level setup, returning a persistent [`Session`](crate::Session) for repeated
-    /// low-latency calls into guest functions.
-    pub fn session<'c>(&self, code: impl Into<Code<'c>>) -> Result<crate::Session, Box<Outcome>> {
-        crate::Session::start(self, code.into(), &ProgramOptions::default())
-    }
-
-    /// [`Runtime::session`] with [`ProgramOptions`].
-    pub fn session_with<'c>(
+    /// Runs `code`'s top level, as a run of it would, and keeps the run as a [`Session`](crate::Session) to call the
+    /// functions in what the top level returns (an object of them), which stays in the run instead of crossing back:
+    /// the session, and how its top level ended (its logs; `null` for its value). A session whose top level failed
+    /// fails every call the same way.
+    pub fn session<'c>(
         &self,
         code: impl Into<Code<'c>>,
         options: &ProgramOptions,
-    ) -> Result<crate::Session, Box<Outcome>> {
+    ) -> (crate::Session<'_>, Outcome) {
         crate::Session::start(self, code.into(), options)
+    }
+
+    /// A session continuing from the state [`Session::save`](crate::Session::save) gave, here or in another process
+    /// built from the same version; checked as [`Runtime::resume`] checks a suspended run's.
+    pub fn restore_session(&self, state: &Snapshot) -> Result<crate::Session<'_>, SnapshotError> {
+        crate::Session::restore(self, state)
     }
 
     /// Parses and compiles a program once, for [`Runtime::program`] and the `execute` methods to run many times
