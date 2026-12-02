@@ -297,8 +297,9 @@ impl Program {
 
     /// Runs the program as a future on any executor. Asynchronous host calls run on that executor; a timeout wakes
     /// the run from a shared timer thread. Dropping the future interrupts the run and every host call in flight. A
-    /// stretch of compute longer than a millisecond continues on a worker thread, so the executor's thread is free
-    /// meanwhile; every host function, namespace and accessor still runs on the executor.
+    /// stretch of compute longer than a millisecond continues on a worker thread, unless [`Runtime::offload`] is
+    /// `false`, so the executor's thread is free meanwhile; every host function, namespace and accessor still runs on
+    /// the executor.
     pub async fn run_async(self) -> Result<Outcome, Interrupted> {
         self.run_resumable_async().await.map(done_or_suspended)
     }
