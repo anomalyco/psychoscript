@@ -556,8 +556,8 @@ impl OrderedMap {
     }
 
     /// `scan` for the collector's weak sweep: deletes each entry whose object key is not `live`, and leaves the
-    /// tombstones to `compact_within`, or to a later insert (`compact_before_growing`) or delete. Returns how many slots it looked at, 0 at the
-    /// end.
+    /// tombstones to `compact_within`, or to a later insert (`compact_before_growing`) or delete. Returns how many
+    /// slots it looked at, 0 at the end.
     pub fn sweep_weak(&mut self, at: &mut u64, max: usize, live: impl Fn(Id) -> bool) -> usize {
         let from = self.slot_at(*at);
         let to = from.saturating_add(max).min(self.entries.len());

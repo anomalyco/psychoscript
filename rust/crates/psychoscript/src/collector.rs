@@ -2,9 +2,9 @@
 //!
 //! Objects, closure cells and strings keep their ids: a freed slot goes on a free list and a later allocation reuses
 //! it. A cycle runs Idle → Mark → SweepWeak → Sweep → Idle (skipping SweepWeak when marking reached no `WeakMap` or
-//! `WeakSet`), a bounded step at a time, and only at safe points (`Vm::gc_point`), where every live value is in the VM's
-//! structures. Steps are paid for by allocation: a run that allocates nothing does no collector work, and a run that
-//! never reaches the first threshold never collects at all.
+//! `WeakSet`, and ending Sweep with `Trim` after a spike), a bounded step at a time, and only at safe points
+//! (`Vm::gc_point`), where every live value is in the VM's structures. Steps are paid for by allocation: a run that
+//! allocates nothing does no collector work, and a run that never reaches the first threshold never collects at all.
 //!
 //! - Allocation stays a compare and a push. Each arena compares its length with a limit, which is the room left
 //!   before the next cycle; at the limit, or whenever a free list holds slots or a cycle runs, the limit is 0 and the
