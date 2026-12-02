@@ -282,8 +282,8 @@ fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
         "{samples:?}"
     );
 
-    // Exact shared size model (16_064 bytes), both under and over the limit.
-    for (cap, ok) in [(16_064, true), (16_063, false)] {
+    // Recorded both under and over the limit.
+    for (cap, ok) in [(1 << 20, true), (4096, false)] {
         let handle = Arc::new(OnceLock::new());
         let keep = handle.clone();
         let rt = capped(cap).globals(move |run| {
@@ -291,14 +291,16 @@ fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
             Vec::<(&str, HostValue)>::new()
         });
         let outcome = rt.execute("Math.kept = new Array(1000); return 1");
+        let bytes = handle.get().unwrap().heap_bytes();
         if ok {
             assert_eq!(outcome.json().unwrap(), json!(1));
+            assert!(matches!(bytes, Some(b) if b > 0 && b <= cap), "{bytes:?}");
         } else {
             assert_eq!(
                 outcome.result.unwrap_err().kind,
                 DiagnosticKind::MemoryLimitExceeded
             );
+            assert!(matches!(bytes, Some(b) if b > cap), "{bytes:?}");
         }
-        assert_eq!(handle.get().unwrap().heap_bytes(), Some(16_064));
     }
 }

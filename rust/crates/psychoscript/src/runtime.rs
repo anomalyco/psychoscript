@@ -44,10 +44,10 @@ impl Outcome {
     }
 }
 
-/// The run a runtime's globals are made for, the reference's `Run`: its id, and metadata its host functions may keep
-/// across a suspend. A clone is the same run.
 const UNMEASURED: u64 = u64::MAX;
 
+/// The run a runtime's globals are made for, the reference's `Run`: its id, and metadata its host functions may keep
+/// across a suspend. A clone is the same run.
 #[derive(Clone)]
 pub struct Run {
     pub(crate) id: RunId,
