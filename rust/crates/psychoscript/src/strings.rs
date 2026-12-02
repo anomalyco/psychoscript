@@ -436,6 +436,7 @@ impl Strings {
     }
 
     /// A string of the text `buf` got from `start` on, `buf` going back to `grow[g]` it was taken from.
+    #[inline(always)]
     fn push_grown(&mut self, buf: String, g: usize, start: usize, ascii: bool) -> StrId {
         let len = (buf.len() - start) as u32;
         self.grow[g] = buf;

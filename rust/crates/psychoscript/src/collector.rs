@@ -202,6 +202,13 @@ impl Marks {
     /// Object `id` was traced: the values waiting for it are released to be marked.
     #[inline(always)]
     fn traced(&mut self, id: Id) {
+        if !self.waiting.is_empty() {
+            self.release(id);
+        }
+    }
+
+    #[inline(never)]
+    fn release(&mut self, id: Id) {
         if let Some(first) = self.waiting.get_mut(id as usize)
             && *first != 0
         {
@@ -914,31 +921,22 @@ impl Marker<'_> {
         }
     }
 
-    /// Marks what the barrier reached, then, until the work reaches `budget` or nothing is left: marks the values
-    /// released by their keys, traces grey objects, and scans the live `WeakMap`s' entries (`scan_weak`). Returns
-    /// whether nothing is left.
+    /// Marks what the barrier reached, then, until the work reaches `budget` or nothing is left: traces grey objects,
+    /// marks the values released by their keys and scans the live `WeakMap`s' entries (`ephemerons`). Returns whether
+    /// nothing is left.
     fn propagate(&mut self, budget: usize) -> bool {
         let vm = self.vm;
         for r in std::mem::take(&mut self.marks.pending) {
             self.mark(r);
         }
         while self.work < budget {
-            if let Some(n) = self.marks.released.pop() {
-                let (v, next) = self.marks.parked[n as usize - 1];
-                if next != 0 {
-                    self.marks.released.push(next);
-                }
-                self.mark_val(v);
-                continue;
-            }
             let next = self
                 .marks
                 .resume
                 .take()
                 .or_else(|| self.marks.grey.pop().map(|id| (id, 0)));
             let Some((id, from)) = next else {
-                if self.marks.weak_at.0 < self.marks.weak.len() {
-                    self.scan_weak(budget);
+                if self.ephemerons(budget) {
                     continue;
                 }
                 return true;
@@ -976,6 +974,25 @@ impl Marker<'_> {
             Value::Str(s) => self.mark(Ref::Str(s)),
             _ => self.work += 1,
         }
+    }
+
+    /// With nothing grey: marks a value its key released, or else scans the next part of a live `WeakMap`. Returns
+    /// whether there was either to do. Out of line, so the loop that traces objects stays as it is without weak tables.
+    #[inline(never)]
+    fn ephemerons(&mut self, budget: usize) -> bool {
+        if let Some(n) = self.marks.released.pop() {
+            let (v, next) = self.marks.parked[n as usize - 1];
+            if next != 0 {
+                self.marks.released.push(next);
+            }
+            self.mark_val(v);
+            return true;
+        }
+        if self.marks.weak_at.0 < self.marks.weak.len() {
+            self.scan_weak(budget);
+            return true;
+        }
+        false
     }
 
     /// Scans up to `CHUNK` entries of the next live `WeakMap` (Hayes's ephemerons): an entry whose key is marked

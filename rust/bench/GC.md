@@ -83,6 +83,7 @@ Still unbounded:
   - `gc_bench all --events 20000 --frames 4000`;
   - `gc_bench loop palette --events 100000`;
   - `gc_bench loop large --events 20000`.
+  - `gc_bench loop weakmap --events 5000`, for the pauses with weak tables (below).
 - **What gc_bench does:** it drives each program in `bench/gc/` as a future on one thread, looping on
   `await nextEvent()` as an OpenTUI plugin does. It reports:
   - event (or frame) latency;
@@ -165,6 +166,24 @@ Notes:
 - The 1.1 ms maximum on the large live set is a single macOS `free()` inside a sweep step; a program without the VM
   shows the same stalls.
 - Live memory in the small programs is mostly the 64k-slot first threshold.
+
+### WeakMap pauses
+
+`bench/gc/weakmap.js`: a WeakMap of a million entries, half of whose keys die, and two chains of 100,000 entries
+(each value the next entry's key), one inserted in order and one in reverse; 5,000 events then add entries whose keys
+die. Linux, an 8-core x86-64 VM shared with other work, five alternating runs of each build, medians (max: the range).
+The build before is the first weak-collecting version, which ran the ephemeron fixpoint at the end of marking, and
+each table's sweep, in one step.
+
+| Build | GC steps | GC ms | Pause µs p99 | Pause µs max | Objects live at the end |
+|---|---:|---:|---:|---:|---:|
+| strong entries (`dev`) | 1,563 | 224 | 571 | 6,865 (4,561–10,215) | 1,400,985 |
+| whole-table steps | 1,672 | 411 | 2,795 | 35,012 (28,363–38,844) | 723,799 |
+| bounded steps | 2,400 | 382 | 741 | 4,612 (1,942–6,304) | 709,897 |
+
+The longest steps of the strong and bounded builds are ordinary steps of 64k units in a heap of a million objects,
+whose strings marking reaches out of cache. Instructions per process, against strong entries: the seven programs
+above stay within 0.8% (the same step counts); `weakmap` runs 0.4% fewer.
 
 ## Trials
 

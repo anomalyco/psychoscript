@@ -65,6 +65,13 @@ fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     }
 }
 
+/// A `WeakMap`'s or `WeakSet`'s table, to insert into.
+fn weak_table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
+    let m = table(vm, id);
+    m.compact_before_growing();
+    m
+}
+
 fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
     match &vm.heap[id as usize].kind {
         Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m,
@@ -144,7 +151,11 @@ fn get_or_insert_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Valu
             let key = vm.map_key(&k);
             let v = r.get();
             let entry_key = vm.map_entry_key(key, k);
-            table(vm, id).set(key, entry_key, v);
+            if matches!(vm.heap[id as usize].kind, Kind::WeakMap(_)) {
+                weak_table(vm, id).set(key, entry_key, v);
+            } else {
+                table(vm, id).set(key, entry_key, v);
+            }
             fuel::native(vm);
             vm.bytecode_builtin();
             Ok(Step::Done(v))
@@ -830,12 +841,12 @@ impl ForOf for WeakFill {
             weak_key(vm, &k, "as weak map key")?;
             let key = vm.map_key(&k);
             let entry_key = vm.map_entry_key(key, k);
-            table(vm, id).set(key, entry_key, v);
+            weak_table(vm, id).set(key, entry_key, v);
         } else {
             weak_key(vm, &item, "in weak set")?;
             let key = vm.map_key(&item);
             let entry_key = vm.map_entry_key(key, item);
-            table(vm, id).set(key, entry_key, Value::Undef);
+            weak_table(vm, id).set(key, entry_key, Value::Undef);
         }
         fuel::native(vm);
         Ok(Flow::Next)
@@ -918,7 +929,7 @@ fn weak_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     weak_key(vm, &k, "as weak map key")?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, arg(args, 1));
+    weak_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(this)
 }
 
@@ -959,7 +970,7 @@ fn weak_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     weak_key(vm, &k, "in weak set")?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, Value::Undef);
+    weak_table(vm, id).set(key, entry_key, Value::Undef);
     Ok(this)
 }
 
@@ -975,7 +986,7 @@ fn weak_get_or_insert(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Ok(v);
     }
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, arg(args, 1));
+    weak_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(arg(args, 1))
 }
 

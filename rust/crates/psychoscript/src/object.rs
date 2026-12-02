@@ -495,13 +495,6 @@ impl OrderedMap {
     }
 
     pub fn set(&mut self, key: MapKey, k: Value, v: Value) {
-        // Before the storage grows, the tombstones the collector left in a weak table go, when they are most of it.
-        if self.entries.len() == self.entries.capacity()
-            && self.entries.len() - self.live > self.live.max(32)
-            && !self.index.contains_key(&key)
-        {
-            self.compact();
-        }
         let next = (self.entries.len() as u32).wrapping_add(self.shift);
         match self.index.entry(key) {
             std::collections::hash_map::Entry::Occupied(i) => {
@@ -563,7 +556,7 @@ impl OrderedMap {
     }
 
     /// `scan` for the collector's weak sweep: deletes each entry whose object key is not `live`, and leaves the
-    /// tombstones to `compact_within`, or to a later insert or delete. Returns how many slots it looked at, 0 at the
+    /// tombstones to `compact_within`, or to a later insert (`compact_before_growing`) or delete. Returns how many slots it looked at, 0 at the
     /// end.
     pub fn sweep_weak(&mut self, at: &mut u64, max: usize, live: impl Fn(Id) -> bool) -> usize {
         let from = self.slot_at(*at);
@@ -581,6 +574,16 @@ impl OrderedMap {
             *at = self.position(to - 1) + 1;
         }
         to - from
+    }
+
+    /// Before an insert into a weak table: if the storage is full and tombstones the collector left are most of it,
+    /// compacts it rather than let it grow.
+    pub fn compact_before_growing(&mut self) {
+        if self.entries.len() == self.entries.capacity()
+            && self.entries.len() - self.live > self.live.max(32)
+        {
+            self.compact();
+        }
     }
 
     /// Compacts the storage if tombstones are most of it, as a delete would, when that touches at most `max` slots;
