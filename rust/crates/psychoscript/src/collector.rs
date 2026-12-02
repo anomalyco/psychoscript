@@ -286,23 +286,18 @@ impl Heap {
         self.chunks.len()
     }
 
-    /// Whether the heap currently holds more than one backing chunk.
-    pub(crate) fn has_multiple_chunks(&self) -> bool {
-        self.chunks.len() > 1
-    }
-
-    /// Whether the highest slot past `min_len` (and `base.len()`) is currently `FREE`.
-    pub(crate) fn has_trailing_free(&self, min_len: usize) -> bool {
-        let floor = min_len.max(self.base.get().len()).min(self.len);
+    /// Whether the highest slot past `min_floor` (and `base.len()`) is currently `FREE`.
+    pub(crate) fn has_trailing_free(&self, min_floor: usize) -> bool {
+        let floor = min_floor.max(self.base.get().len()).min(self.len);
         self.len > floor && self.marks.color.get(self.len - 1) == Some(&FREE)
     }
 
-    /// Shrinks the heap by dropping trailing slots marked `FREE` down to `min_len` (at least `base.len()`),
+    /// Shrinks the heap by dropping trailing slots marked `FREE` down to `min_floor` (at least `base.len()`),
     /// releasing any completely empty trailing 256 KiB chunks back to the Rust allocator and truncating the last kept
     /// chunk and `marks.color` to match. Always keeps `chunks[0]`. Returns the new heap length.
-    pub(crate) fn truncate_trailing(&mut self, min_len: usize) -> usize {
+    pub(crate) fn truncate_trailing(&mut self, min_floor: usize) -> usize {
         let base_len = self.base.get().len();
-        let floor = min_len.max(base_len).min(self.len);
+        let floor = min_floor.max(base_len).min(self.len);
         let mut new_len = self.len;
         while new_len > floor && self.marks.color.get(new_len - 1) == Some(&FREE) {
             new_len -= 1;
@@ -1016,10 +1011,8 @@ impl Vm {
         self.gc_finish_cycle();
     }
 
-    /// Runs a complete mark-sweep cycle at a safe point (finishing any cycle already in progress first), releasing
-    /// empty trailing 256 KiB heap chunks back to the Rust allocator. No-op while unrooted values live in Rust locals.
     #[cfg(test)]
-    pub(crate) fn gc_collect_full(&mut self) {
+    fn test_collect_full(&mut self) {
         if self.gc_busy() {
             return;
         }
@@ -1029,10 +1022,8 @@ impl Vm {
         self.gc_finish_cycle();
     }
 
-    /// Advances the collector by one bounded incremental step when a cycle is in progress or due, returning whether a
-    /// step ran.
     #[cfg(test)]
-    pub(crate) fn gc_step_once(&mut self) -> bool {
+    fn test_step_once(&mut self) -> bool {
         if self.gc_busy() {
             return false;
         }
@@ -1199,22 +1190,13 @@ impl Vm {
         if work >= budget {
             return;
         }
-        let need_truncate = self.heap.has_trailing_free(self.snapshot_base.heap);
-        let need_order_free = self.heap.has_multiple_chunks() && self.gc.free.len() > 1;
-        if need_truncate || need_order_free {
-            // Charge scanning/reordering `gc.free` against this step's budget; if sweep work already ran and this
-            // would push past `budget`, defer finishing to the next step so pauses stay bounded.
+        if self.heap.has_trailing_free(self.snapshot_base.heap) {
+            // Charge scanning `gc.free` against this step's budget; if sweep work already ran and truncation would
+            // push past `budget`, defer finishing to the next step so pauses stay bounded.
             if work > 0 && work + self.gc.free.len() > budget {
                 return;
             }
-            if need_truncate {
-                self.gc_truncate_trailing();
-            }
-            // If trailing chunks remain pinned (e.g. by a live object near the tail), order `gc.free` descending so
-            // `pop()` hands out low-index slots first and trailing chunks drain naturally on the next cycle.
-            if self.heap.has_multiple_chunks() && self.gc.free.len() > 1 {
-                self.gc.free.sort_unstable_by(|a, b| b.cmp(a));
-            }
+            self.gc_truncate_trailing();
         }
         self.atoms.end_cycle();
         self.gc.phase = Phase::Idle;
@@ -1274,16 +1256,16 @@ mod tests {
     }
 
     #[test]
-    fn gc_collect_full_and_step_once_reclaim_transient_spike_chunks() {
+    fn gc_full_and_incremental_cycles_reclaim_transient_spike_chunks() {
         let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
         vm.setup();
         vm.snapshot_base = Base::of(&vm);
         let base_len = vm.heap.len();
         assert_eq!(vm.heap.chunk_count(), 1);
 
-        // Quiet heap below trigger: gc_step_once does nothing when not in stress mode.
+        // Quiet heap below trigger: stepping does nothing when not in stress mode.
         if !stress() {
-            assert!(!vm.gc_step_once());
+            assert!(!vm.test_step_once());
         }
 
         // Transient spike spanning multiple 256 KiB chunks, with nothing rooted.
@@ -1292,7 +1274,7 @@ mod tests {
         }
         assert!(vm.heap.chunk_count() >= 4);
 
-        vm.gc_collect_full();
+        vm.test_collect_full();
         assert_eq!(vm.gc.phase, Phase::Idle);
         assert_eq!(vm.heap.len(), base_len);
         assert_eq!(vm.heap.chunk_count(), 1);
@@ -1305,10 +1287,10 @@ mod tests {
         assert!(vm.heap.chunk_count() > 2);
 
         let mut steps = 0usize;
-        assert!(vm.gc_step_once());
+        assert!(vm.test_step_once());
         steps += 1;
         while vm.gc.phase != Phase::Idle {
-            assert!(vm.gc_step_once());
+            assert!(vm.test_step_once());
             steps += 1;
         }
         assert!(
@@ -1334,7 +1316,7 @@ mod tests {
         }
         assert!(vm.heap.chunk_count() >= 5);
 
-        vm.gc_collect_full();
+        vm.test_collect_full();
         assert_eq!(vm.heap.len(), live_id as usize + 1);
         assert_eq!(vm.heap.chunk_count(), 1);
         assert_eq!(vm.gc.free_objects(), &[hole_id]);
@@ -1379,7 +1361,7 @@ mod tests {
                 vm.alloc(Obj::new(None, Kind::Ordinary));
             }
             assert!(vm.heap.chunk_count() >= 3);
-            vm.gc_collect_full();
+            vm.test_collect_full();
             assert_eq!(vm.heap.len(), base_len);
             assert_eq!(vm.heap.chunk_count(), 1);
             vm.heap_point(0);

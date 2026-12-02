@@ -143,6 +143,7 @@ fn accessor_halves_survive_the_cycle() {
 #[test]
 fn transient_spike_is_reclaimed_and_live_data_survives() {
     use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
 
     use psychoscript::{HostFunction, HostValue};
 
@@ -153,46 +154,91 @@ fn transient_spike_is_reclaimed_and_live_data_survives() {
           for (let i = 0; i < count; i++) spike.push({ i, pair: [i, i + 1] })
           return spike.length
         }
+        // Create the gate promise before the spike so it sits in chunk 0; open() wakes it only after the spike dies,
+        // leaving every trailing 256 KiB chunk FREE when await p stops for gc_idle().
+        const p = gate()
         const n = makeSpike(25000)
-        // First stop collects the spike; its own awaited promise still sits at the tail until it settles.
-        await tick()
+        open()
+        await p
         const after = []
         for (let i = 0; i < 200; i++) after.push({ i })
-        // Allocate enough temporary work (reusing low-index slots) to cross IDLE_ROOM so the second stop sweeps the
-        // first tick's settled promise and truncates all trailing 256 KiB chunks.
-        makeSpike(5000)
         await tick()
         return [keep.label, keep.items[2], n, after.length, after[199].i]
     "#;
     let counts = Arc::new(Mutex::new(Vec::<(u64, u64, u64)>::new()));
+    let gate_state = Arc::new(Mutex::new((false, Option::<Waker>::None)));
     let seen = counts.clone();
     let rt = Runtime::make().globals(move |run| {
-        let (run, seen) = (run.clone(), seen.clone());
-        [(
-            "tick",
-            HostFunction::new_async(move |_, _| {
-                let (run, seen) = (run.clone(), seen.clone());
-                async move {
-                    // Yield once so the VM stops for the host and runs `gc_idle` + `publish_stats`.
-                    let mut yielded = false;
-                    std::future::poll_fn(|cx| {
-                        if yielded {
-                            std::task::Poll::Ready(())
-                        } else {
-                            yielded = true;
-                            cx.waker().wake_by_ref();
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                    let s = run.heap_stats();
-                    seen.lock()
-                        .unwrap()
-                        .push((s.objects, s.heap_len, s.peak_objects));
-                    Ok(HostValue::Undefined)
-                }
-            }),
-        )]
+        let (run1, seen1, g1) = (run.clone(), seen.clone(), gate_state.clone());
+        let g2 = gate_state.clone();
+        let (run2, seen2) = (run.clone(), seen.clone());
+        [
+            (
+                "gate",
+                HostFunction::new_async(move |_, _| {
+                    let (run, seen, g) = (run1.clone(), seen1.clone(), g1.clone());
+                    async move {
+                        // Stay pending until `open()` runs AND yield once after opening so the host stop runs
+                        // `gc_idle` + `publish_stats` first.
+                        let mut armed = false;
+                        std::future::poll_fn(|cx| {
+                            let mut st = g.lock().unwrap();
+                            if !st.0 {
+                                st.1 = Some(cx.waker().clone());
+                                return Poll::Pending;
+                            }
+                            if !armed {
+                                armed = true;
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(())
+                        })
+                        .await;
+                        let s = run.heap_stats();
+                        seen.lock()
+                            .unwrap()
+                            .push((s.objects, s.heap_len, s.peak_objects));
+                        Ok(HostValue::Undefined)
+                    }
+                }),
+            ),
+            (
+                "open",
+                HostFunction::new(move |_, _| {
+                    let mut st = g2.lock().unwrap();
+                    st.0 = true;
+                    if let Some(w) = st.1.take() {
+                        w.wake();
+                    }
+                    HostValue::Undefined
+                }),
+            ),
+            (
+                "tick",
+                HostFunction::new_async(move |_, _| {
+                    let (run, seen) = (run2.clone(), seen2.clone());
+                    async move {
+                        let mut yielded = false;
+                        std::future::poll_fn(|cx| {
+                            if yielded {
+                                Poll::Ready(())
+                            } else {
+                                yielded = true;
+                                cx.waker().wake_by_ref();
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        let s = run.heap_stats();
+                        seen.lock()
+                            .unwrap()
+                            .push((s.objects, s.heap_len, s.peak_objects));
+                        Ok(HostValue::Undefined)
+                    }
+                }),
+            ),
+        ]
     });
     let outcome = rt.execute(code);
     assert_eq!(
@@ -211,10 +257,9 @@ fn transient_spike_is_reclaimed_and_live_data_survives() {
             seen[0].0 < 5_000 && seen[1].0 < 5_000,
             "expected spike live objects reclaimed, saw (objects, heap_len, peak) = {seen:?}"
         );
-        // `heap_len` drops from >50_000 down to ~10_500 (the second tick's promise sits right after the 10_000
-        // temporary objects of `makeSpike(5000)`) only when `Heap::truncate_trailing` actually shrinks the arena.
+        // `heap_len` drops from >50_000 straight back below 5_000 only when `Heap::truncate_trailing` shrinks the arena.
         assert!(
-            seen[1].1 < 15_000 && seen[1].1 < seen[0].1 / 3,
+            seen[0].1 < 5_000 && seen[1].1 < 5_000,
             "expected heap_len truncated after spike, saw (objects, heap_len, peak) = {seen:?}"
         );
     }
