@@ -17,9 +17,9 @@ pub struct Limits {
     pub max_value_depth: Option<usize>,
     /// The most bytes of source code [`Runtime::compile`](crate::Runtime::compile) and
     /// [`Runtime::execute`](crate::Runtime::execute) accept; `None` (the default) is
-    /// [`DEFAULT_MAX_SOURCE_BYTES`](crate::DEFAULT_MAX_SOURCE_BYTES) (256 KiB). It bounds what compiling can cost:
-    /// the parser recurses once a level of syntax, a source nests no deeper than it has bytes, and the stack for it is
-    /// made to fit. In a debug build 256 KiB of `[` takes 1 GiB and 1 s to refuse, and 1 MiB of it 4 GiB and 4 s.
+    /// [`DEFAULT_MAX_SOURCE_BYTES`](crate::DEFAULT_MAX_SOURCE_BYTES) (256 KiB). What compiling costs grows with it:
+    /// a source nested past `MAX_COMPILE_LEVELS` is refused before it is parsed, which for 1 MiB of `[` takes 16 ms
+    /// and 48 MiB in a release build.
     pub max_source_bytes: Option<usize>,
     /// What `timeout_ms` and `slice_ms` count; [`Clock::Wall`] by default.
     pub clock: Clock,

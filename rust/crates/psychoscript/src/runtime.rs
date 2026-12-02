@@ -281,7 +281,7 @@ impl Runtime {
         );
         assert!(
             limits.max_source_bytes != Some(0),
-            "maxSourceBytes must be a safe integer greater than or equal to 1."
+            "max_source_bytes must be at least 1."
         );
         self.setup.limits = limits;
         self
