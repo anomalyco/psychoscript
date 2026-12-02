@@ -110,6 +110,8 @@ impl Vm {
             (!self.atoms.gc.free.is_empty()).then(|| std::mem::take(&mut self.atoms.gc.free));
         setup(self);
         if let Some(free) = str_free {
+            // Only a collection step frees strings, and steps run only at safe points, never inside setup.
+            debug_assert!(self.atoms.gc.free.is_empty());
             self.atoms.gc.free = free;
         }
         let made = self.gc.made(outer);
