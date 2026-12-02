@@ -136,3 +136,52 @@ fn accessor_halves_survive_the_cycle() {
     let outcome = Runtime::make().execute(code);
     assert_eq!(outcome.json().unwrap(), serde_json::json!(0));
 }
+
+/// A transient spike of objects across multiple 256 KiB heap chunks is collected and its trailing chunks truncated at
+/// the host stop, while live objects allocated before and after the spike stay intact.
+#[cfg(feature = "gc-stats")]
+#[test]
+fn transient_spike_is_reclaimed_and_live_data_survives() {
+    use std::sync::{Arc, Mutex};
+
+    use psychoscript::{HostFunction, HostValue};
+
+    let code = r#"
+        const keep = { label: "before", items: [1, 2, 3] }
+        {
+          const spike = []
+          for (let i = 0; i < 20000; i++) spike.push({ i, pair: [i, i + 1] })
+        }
+        await tick()
+        const after = []
+        for (let i = 0; i < 200; i++) after.push({ i })
+        await tick()
+        return [keep.label, keep.items[2], after.length, after[199].i]
+    "#;
+    let counts = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen = counts.clone();
+    let rt = Runtime::make().globals(move |run| {
+        let (run, seen) = (run.clone(), seen.clone());
+        [(
+            "tick",
+            HostFunction::new_async(move |_, _| {
+                seen.lock().unwrap().push(run.heap_stats().objects);
+                async { Ok(HostValue::Undefined) }
+            }),
+        )]
+    });
+    let outcome = rt.execute(code);
+    assert_eq!(
+        outcome.json().unwrap(),
+        serde_json::json!(["before", 3, 200, 199])
+    );
+    let seen = counts.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    // Under `PSYCHOSCRIPT_GC_STRESS=1`, `gc_idle` is disabled in favour of tiny allocation-paced steps.
+    if std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_none_or(|v| v != "1") {
+        assert!(
+            seen[0] < 5_000 && seen[1] < 5_000,
+            "expected spike objects reclaimed, saw live counts {seen:?}"
+        );
+    }
+}

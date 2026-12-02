@@ -37,13 +37,19 @@ pub(crate) const SLICE_SLACK: u32 = 16;
 /// the thread's clock.
 pub(crate) const WAIT_BACKSTOP: u32 = 10;
 
+fn current_cpu() -> Duration {
+    ThreadClock::current_thread_ns().map_or(Duration::ZERO, Duration::from_nanos)
+}
+
 pub(crate) struct CpuMeter {
     /// CPU time used before the stretch in progress, and before the run was resumed, without host calls.
     used: Duration,
     /// CPU time used since the run started or resumed, with host calls.
     total: Duration,
-    /// The stretch in progress: its thread's clock, and that clock and the wall clock at its last reading.
-    mark: Option<(ThreadClock, Duration, Instant)>,
+    /// The stretch in progress: the calling thread's CPU time and the wall clock at its last reading. Every stretch
+    /// enters, folds and leaves on the same thread, so it reads the calling thread's clock directly without
+    /// duplicating or allocating a cross-thread `ThreadClock` handle.
+    mark: Option<(Duration, Instant)>,
     /// The wall-clock time of the host calls since the last reading.
     host: Duration,
     /// Wall-clock time spent waiting on host calls.
@@ -79,9 +85,8 @@ impl CpuMeter {
             self.waited += since.elapsed();
         }
         if self.mark.is_none() {
-            let clock = ThreadClock::current();
-            let cpu = clock.now();
-            self.mark = Some((clock, cpu, Instant::now()));
+            let cpu = current_cpu();
+            self.mark = Some((cpu, Instant::now()));
             self.host = Duration::ZERO;
         }
     }
@@ -102,8 +107,8 @@ impl CpuMeter {
 
     /// Adds the CPU time the stretch in progress used since its last reading, less its host calls' wall time.
     fn fold(&mut self) {
-        if let Some((clock, cpu, wall)) = &mut self.mark {
-            let now = clock.now();
+        if let Some((cpu, wall)) = &mut self.mark {
+            let now = current_cpu();
             let spent = now.saturating_sub(*cpu);
             self.used += spent.saturating_sub(self.host);
             self.total += spent;
@@ -142,7 +147,7 @@ impl CpuMeter {
             return true;
         }
         let backstop = limit * WAIT_BACKSTOP;
-        if let Some((_, _, wall)) = &self.mark {
+        if let Some((_, wall)) = &self.mark {
             let passed = wall.elapsed();
             if self.used + passed < limit && self.total + passed < backstop {
                 return false;
