@@ -257,6 +257,74 @@ fn huge_dynamic_property_keys_trip_memory_limit() {
 }
 
 #[test]
+fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
+    use std::sync::{Mutex, OnceLock};
+
+    let sample_at_tick = |rt: Runtime, code: &str| {
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let seen = samples.clone();
+        let rt = rt.globals(move |run| {
+            let (run, seen) = (run.clone(), seen.clone());
+            [(
+                "tick",
+                HostFunction::new_async(move |_, _| {
+                    seen.lock().unwrap().push(run.heap_bytes());
+                    async { Ok(HostValue::Undefined) }
+                }),
+            )]
+        });
+        assert!(rt.execute(code).result.is_ok());
+        samples.lock().unwrap().clone()
+    };
+
+    assert_eq!(
+        sample_at_tick(Runtime::make(), "await tick(); return 1"),
+        [None]
+    );
+
+    // `measure_heap` measures at the waits, without a limit or under one too large to be due.
+    for rt in [Runtime::make(), capped(1 << 40)] {
+        let samples = sample_at_tick(
+            rt.measure_heap(true),
+            "const small = [1, 2, 3]; await tick();
+             const big = new Array(200_000).fill(0);
+             for (let i = 0; i < 4; i++) new Array(40_000).fill(i);
+             await tick(); return small.length + big.length",
+        );
+        assert!(
+            matches!(samples[0], Some(b) if b > 0 && b < 100_000),
+            "{samples:?}"
+        );
+        assert!(
+            matches!((samples[0], samples[1]), (Some(a), Some(b)) if b > a),
+            "{samples:?}"
+        );
+    }
+
+    // A limit alone reports what it measures, both under and over it.
+    for (cap, ok) in [(1 << 20, true), (4096, false)] {
+        let handle = Arc::new(OnceLock::new());
+        let keep = handle.clone();
+        let rt = capped(cap).globals(move |run| {
+            let _ = keep.set(run.clone());
+            Vec::<(&str, HostValue)>::new()
+        });
+        let outcome = rt.execute("Math.kept = new Array(1000); return 1");
+        let bytes = handle.get().unwrap().heap_bytes();
+        if ok {
+            assert_eq!(outcome.json().unwrap(), json!(1));
+            assert!(matches!(bytes, Some(b) if b > 0 && b <= cap), "{bytes:?}");
+        } else {
+            assert_eq!(
+                outcome.result.unwrap_err().kind,
+                DiagnosticKind::MemoryLimitExceeded
+            );
+            assert!(matches!(bytes, Some(b) if b > cap), "{bytes:?}");
+        }
+    }
+}
+
+#[test]
 fn weak_map_heap_limit_counts_live_keys_only() {
     // 50 distinct ~200 KB strings (~10 MB total) exceed the 1 MB limit when their keys stay live.
     assert_eq!(
@@ -281,29 +349,42 @@ fn snapshot_round_trip_preserves_builtin_and_dynamic_atom_accounting() {
     use psychoscript::{ProgramOptions, RunOutcome, from_bytes, to_bytes};
 
     // Exercise lazy built-in setup (RegExp + URL) before suspending deterministically, then verify that resuming from
-    // snapshot bytes neither bills lazy built-in atoms nor drops dynamic property-key accounting.
-    let suspend_and_resume = |bytes: u64, code: &str| {
+    // snapshot bytes neither bills lazy built-in atoms nor drops dynamic property-key accounting. `heap()` is the run's
+    // last measured heap size.
+    let suspend_and_resume = |save: Runtime, resume: Runtime, code: &str| {
         let should_block = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::sync_channel::<()>(1);
-        let flag = should_block.clone();
-        let rt = capped(bytes).globals(move |_| {
-            let (flag, tx) = (flag.clone(), tx.clone());
-            [(
-                "pause",
-                HostFunction::new_async(move |_, _| {
-                    let block = flag.swap(false, Ordering::SeqCst);
-                    let tx = tx.clone();
-                    async move {
-                        if block {
-                            let _ = tx.send(());
-                            std::future::pending::<()>().await;
-                        }
-                        Ok(HostValue::Undefined)
-                    }
-                })
-                .idempotent(),
-            )]
-        });
+        let host = |rt: Runtime| {
+            let (flag, tx) = (should_block.clone(), tx.clone());
+            rt.globals(move |run| {
+                let (flag, tx, run) = (flag.clone(), tx.clone(), run.clone());
+                [
+                    (
+                        "pause",
+                        HostFunction::new_async(move |_, _| {
+                            let block = flag.swap(false, Ordering::SeqCst);
+                            let tx = tx.clone();
+                            async move {
+                                if block {
+                                    let _ = tx.send(());
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(HostValue::Undefined)
+                            }
+                        })
+                        .idempotent(),
+                    ),
+                    (
+                        "heap",
+                        HostFunction::new(move |_, _| {
+                            run.heap_bytes()
+                                .map_or(HostValue::Null, |b| HostValue::Number(b as f64))
+                        }),
+                    ),
+                ]
+            })
+        };
+        let (rt, resume) = (host(save), host(resume));
         let program = rt.program(code, &ProgramOptions::new());
         let suspender = program.suspender();
         let outcome = std::thread::scope(|s| {
@@ -319,7 +400,7 @@ fn snapshot_round_trip_preserves_builtin_and_dynamic_atom_accounting() {
             panic!("expected deterministic suspend");
         };
         let state = from_bytes(&to_bytes(&saved.state)).unwrap();
-        rt.resume(&state).unwrap().run().unwrap()
+        resume.resume(&state).unwrap().run().unwrap()
     };
 
     // A tight cap with lazy built-ins loaded passes identically across snapshot round-trip.
@@ -341,7 +422,9 @@ fn snapshot_round_trip_preserves_builtin_and_dynamic_atom_accounting() {
         json!([true, "example.com", 1000])
     );
     assert_eq!(
-        suspend_and_resume(20_000, ok_code).result.unwrap(),
+        suspend_and_resume(capped(20_000), capped(20_000), ok_code)
+            .result
+            .unwrap(),
         json!([true, "example.com", 1000])
     );
 
@@ -354,10 +437,42 @@ fn snapshot_round_trip_preserves_builtin_and_dynamic_atom_accounting() {
         return Object.keys(o).length
     "#;
     assert_eq!(
-        suspend_and_resume(1_000_000, oom_code)
+        suspend_and_resume(capped(1_000_000), capped(1_000_000), oom_code)
             .result
             .unwrap_err()
             .kind,
         DiagnosticKind::MemoryLimitExceeded
+    );
+
+    // A state saved without a meter counts the strings lazy built-in setup made as one saved with it: `require` sets up
+    // `TextEncoder` once the loop freed strings, and `keys` holds its "utf-8" as a property key.
+    let measured_code = r#"
+        for (let i = 0; i < 300000; i++) String(i)
+        const { TextEncoder } = require("util")
+        const keys = {}
+        keys[new TextEncoder().encoding] = 1
+        await pause()
+        const pad = new Array(100000).fill(0)
+        await pause()
+        return [heap(), Object.keys(keys).length, pad.length]
+    "#;
+    let measuring = || Runtime::make().measure_heap(true);
+    let throughout = suspend_and_resume(measuring(), measuring(), measured_code)
+        .json()
+        .unwrap();
+    let resumed = suspend_and_resume(Runtime::make(), measuring(), measured_code)
+        .json()
+        .unwrap();
+    assert_eq!(resumed, throughout);
+    assert!(
+        throughout[0].as_u64().is_some_and(|b| b > 0),
+        "{throughout}"
+    );
+}
+
+#[test]
+fn run_heap_bytes_in_the_round_trip_mode() {
+    support::in_round_trip_mode(
+        "run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats",
     );
 }

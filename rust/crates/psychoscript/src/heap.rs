@@ -40,9 +40,11 @@ pub(crate) const STRING_BYTES: u64 = 16;
 /// What a unit of fuel is assumed to allocate, for growth nothing else counts (`push`, a property added).
 pub(crate) const FUEL_BYTES: u64 = 2;
 
-/// One run's pacing of measurements against its limit.
+/// One run's pacing of measurements against its limit, or at its waits for the host when it has none.
 pub(crate) struct HeapMeter {
-    pub(crate) limit: u64,
+    pub(crate) limit: Option<u64>,
+    /// Measures at the run's waits for the host too ([`Runtime::measure_heap`](crate::Runtime::measure_heap)).
+    waits: bool,
     /// Roughly what the run allocated since the last measurement.
     pub(crate) debt: u64,
     /// The last measurement, or `None` before the first one of a restored run.
@@ -54,9 +56,21 @@ pub(crate) struct HeapMeter {
 
 impl HeapMeter {
     fn due(&self) -> bool {
+        let Some(limit) = self.limit else {
+            return false;
+        };
         match self.live {
             None => true,
-            Some(live) => self.debt >= self.limit.saturating_sub(live).max(self.limit / 16),
+            Some(live) => self.debt >= limit.saturating_sub(live).max(limit / 16),
+        }
+    }
+
+    /// At a wait for the host: once the run allocated a sixteenth of what it last reached, the pacing of a limit's
+    /// last stretch.
+    fn due_at_wait(&self) -> bool {
+        match self.live {
+            None => true,
+            Some(live) => self.debt > 0 && self.debt >= live / 16,
         }
     }
 
@@ -69,12 +83,14 @@ impl HeapMeter {
 }
 
 impl Vm {
-    /// Starts pacing measurements once the run is set up, if it has a heap limit; a restored run measures at its
-    /// first safe point.
-    pub(crate) fn start_heap_meter(&mut self, restored: bool) {
-        self.heap_meter = self.limits.max_heap_bytes.map(|limit| {
+    /// Starts pacing measurements once the run is set up, if it has a heap limit or measures at its waits; a restored
+    /// run measures at its first safe point under a limit, else at its first wait.
+    pub(crate) fn start_heap_meter(&mut self, restored: bool, waits: bool) {
+        let limit = self.limits.max_heap_bytes;
+        self.heap_meter = (limit.is_some() || waits).then(|| {
             Box::new(HeapMeter {
                 limit,
+                waits,
                 debt: 0,
                 live: if restored { None } else { Some(0) },
                 objects: self.heap.len(),
@@ -83,23 +99,22 @@ impl Vm {
         });
     }
 
-    /// Runs `setup`, a lazy group's, noting the objects and strings it makes as built-ins when the run has a heap
-    /// limit.
+    /// Runs `setup`, a lazy group's, noting the objects and strings it makes as built-ins, meter or not: a state saved
+    /// without one may resume with one.
     pub(crate) fn making_builtins(&mut self, setup: fn(&mut Vm)) {
-        if self.heap_meter.is_none() {
-            return setup(self);
-        }
         let len = self.heap.len();
         let outer = self.gc.record_made();
-        let (str_len, str_free) = (self.atoms.bufs.len(), self.atoms.gc.free.clone());
+        // Its strings go at the end, as built-in names do, so they are the ones past `str_len`: freed slots wait.
+        let str_len = self.atoms.bufs.len();
+        let str_free =
+            (!self.atoms.gc.free.is_empty()).then(|| std::mem::take(&mut self.atoms.gc.free));
         setup(self);
+        if let Some(free) = str_free {
+            self.atoms.gc.free = free;
+        }
         let made = self.gc.made(outer);
         self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
-        let str_left = self.atoms.gc.free.len().min(str_free.len());
-        for &id in &str_free[str_left..] {
-            self.atoms.set_builtin(id);
-        }
         for id in str_len..self.atoms.bufs.len() {
             self.atoms.set_builtin(id as StrId);
         }
@@ -153,7 +168,7 @@ impl Vm {
     /// `v` among them, as they are as it ends.
     #[cold]
     pub(crate) fn heap_body_end(&mut self, v: Value) {
-        if self.fatal.is_some() {
+        if self.fatal.is_some() || !self.heap_limited() {
             return;
         }
         self.heap_charge(0);
@@ -162,25 +177,57 @@ impl Vm {
         self.pop();
     }
 
-    /// The run ended: what it leaves reachable, its value among it, is measured once more.
-    pub(crate) fn heap_final(&mut self) {
-        if self.fatal.is_none() && self.heap_meter.is_some() {
+    /// The run stopped to wait for the host: with [`Runtime::measure_heap`](crate::Runtime::measure_heap), measures
+    /// when it allocated enough since the last measurement, so [`Run::heap_bytes`](crate::Run::heap_bytes) stays
+    /// current for an idle run.
+    #[cold]
+    pub(crate) fn heap_wait(&mut self) {
+        if self.fatal.is_some()
+            || self.outcome.is_some()
+            || self.replay_meter.is_some()
+            || !self.heap_meter.as_deref().is_some_and(|m| m.waits)
+        {
+            return;
+        }
+        self.heap_charge(0);
+        if self
+            .heap_meter
+            .as_deref()
+            .is_some_and(HeapMeter::due_at_wait)
+        {
             self.heap_measure();
         }
+    }
+
+    /// The run ended: what it leaves reachable, its value among it, is measured once more against the limit.
+    pub(crate) fn heap_final(&mut self) {
+        if self.fatal.is_none() && self.heap_limited() {
+            self.heap_measure();
+        }
+    }
+
+    fn heap_limited(&self) -> bool {
+        self.heap_meter
+            .as_deref()
+            .is_some_and(|m| m.limit.is_some())
     }
 
     /// Measures the heap; over the limit, the run stops at its next check, which no handler sees.
     fn heap_measure(&mut self) {
         let bytes = measure(self);
+        self.host.run.set_heap_bytes(bytes);
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
         m.live = Some(bytes);
         m.debt = 0;
-        if bytes <= m.limit || self.fatal.is_some() {
+        let Some(limit) = m.limit else {
+            return;
+        };
+        if bytes <= limit || self.fatal.is_some() {
             return;
         }
-        let message = format!("Execution exceeded its memory limit of {} bytes.", m.limit);
+        let message = format!("Execution exceeded its memory limit of {limit} bytes.");
         self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
         self.stop_soon();
     }
