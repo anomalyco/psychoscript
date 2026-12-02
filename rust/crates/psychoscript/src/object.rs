@@ -531,6 +531,36 @@ impl OrderedMap {
         true
     }
 
+    /// Drops entries whose object key is no longer live (for `WeakMap` and `WeakSet`).
+    pub fn retain_weak(&mut self, mut live_obj: impl FnMut(Id) -> bool) -> usize {
+        let mut removed = 0;
+        self.index.retain(|key, slot| {
+            let keep = match *key {
+                MapKey::Obj(id) => live_obj(id),
+                _ => true,
+            };
+            if !keep {
+                self.entries[slot.wrapping_sub(self.shift) as usize] = None;
+                removed += 1;
+            }
+            keep
+        });
+        self.live -= removed;
+        if self.live == 0 && !self.entries.is_empty() {
+            self.clear();
+        } else if removed > 0 && self.entries.len() - self.live > self.live.max(32) {
+            self.compact();
+        }
+        let target = self.live.max(32);
+        if self.entries.capacity() > target * 4 {
+            self.entries.shrink_to(target);
+        }
+        if self.index.capacity() > target * 4 {
+            self.index.shrink_to(target);
+        }
+        removed
+    }
+
     /// Entries added after a `clear()` follow every position handed out before it, so iterators continue with them.
     pub fn clear(&mut self) {
         let end = self.end();

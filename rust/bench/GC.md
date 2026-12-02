@@ -25,8 +25,12 @@ and gc-arena.
   - The roots are scanned once, at cycle start.
   - While a cycle marks, the first write to an object that isn't yet black traces it first. That is one branch in
     `Heap`'s `IndexMut`, which every heap write goes through.
-  - Overwriting a cell shades the old value. Everything allocated during a cycle is black.
-  - Marking ends when nothing is grey; there is no atomic rescan.
+  - Overwriting a cell shades the old value, and reading a value from a `WeakMap` while marking shades it
+    idempotently. Everything allocated during a cycle is black.
+  - Marking ends when nothing is grey, followed by an atomic O(N + E) waiting-key ephemeron fixpoint for live
+    `WeakMap`s; there is no atomic root rescan. An incremental `SweepWeak` phase then sweeps live `WeakMap` and
+    `WeakSet` tables table-by-table (charging each table's slots and removed entries against the step budget) before
+    `Sweep` frees any object.
   - Properties, elements and Map entries are traced 4,096 slots at a time, so one step stays short whatever an
     object's size.
 - **Atoms:** an atom lives exactly as long as its own string. Atoms of the fresh runtime and of the compiled program
@@ -48,7 +52,8 @@ and gc-arena.
 Still unbounded:
 - A single macOS `free()` during a sweep step can take about 1 ms; see the large live set below.
 - The barrier traces one huge object in a single go: about 0.8 ms for 2M slots.
-- WeakMap and WeakSet hold their entries strongly, as in the reference.
+- The end-of-mark ephemeron fixpoint (O(N + E) via the waiting-key index) and sweeping a single huge `WeakMap` or
+  `WeakSet` table run atomically.
 
 ## Method
 

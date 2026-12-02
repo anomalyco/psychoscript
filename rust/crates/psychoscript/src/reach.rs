@@ -1,6 +1,7 @@
 //! Which heap objects a run can still reach. [`roots`] lists every reference the VM holds outside its heap, and
 //! [`children`] every reference one object holds: a walk over the two (the collector's marking) sees everything a run
-//! can reach.
+//! can reach. `WeakMap` and `WeakSet` entries are ephemerons, so [`bulk`] omits them and the collector and heap meter
+//! trace them separately.
 
 use crate::object::*;
 use crate::strings::{Atom, StrId};
@@ -39,14 +40,14 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for a in &vm.global_names {
         t.atom(*a);
     }
-    // Built-in code compiled during the run (`Array.fromAsync`'s, which has no positions): its atoms were made after
-    // the permanent ones, so they live by its code.
-    for p in vm.protos.iter().filter(|p| p.pos.is_empty()) {
-        for a in p.atoms() {
-            t.atom(a);
-        }
-    }
     if !measuring {
+        // Built-in code compiled during the run (`Array.fromAsync`'s, which has no positions): its atoms were made
+        // after the permanent ones, so they live by its code, but do not bill the run's heap limit.
+        for p in vm.protos.iter().filter(|p| p.pos.is_empty()) {
+            for a in p.atoms() {
+                t.atom(a);
+            }
+        }
         t.vals(vm.consts.iter());
     }
     let std = &vm.realm.std;
@@ -195,12 +196,13 @@ pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
     match &o.kind {
         Kind::Array(items) | Kind::Arguments(items) => t.vals(range(items, from, to)),
         Kind::ListIter { items, .. } => t.vals(range(items, from, to)),
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
+        Kind::Map(m) | Kind::Set(m) => {
             for (k, v) in range(m.slots(), from, to).iter().flatten() {
                 t.val(k);
                 t.val(v);
             }
         }
+        // WeakMap and WeakSet entries are ephemerons, traced by the collector and heap meter.
         _ => {}
     }
 }
@@ -211,7 +213,7 @@ pub fn bulk_len(o: &Obj) -> usize {
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
-            Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m.slots().len(),
+            Kind::Map(m) | Kind::Set(m) => m.slots().len(),
             _ => 0,
         }
 }

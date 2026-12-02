@@ -624,7 +624,7 @@ impl Vm {
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn concat_strs(&mut self, parts: &[StrId]) -> Value {
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.at_limit(MAX_STRINGS) {
             self.out_of_memory();
         }
         if self.heap_meter.is_some() {
@@ -652,7 +652,7 @@ impl Vm {
 
     #[inline]
     pub fn string_val(&mut self, s: String) -> Value {
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.at_limit(MAX_STRINGS) {
             self.out_of_memory();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -663,7 +663,7 @@ impl Vm {
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
     pub fn string_of_str(&mut self, s: &str) -> Value {
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.at_limit(MAX_STRINGS) {
             self.out_of_memory();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {

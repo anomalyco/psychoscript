@@ -239,3 +239,125 @@ fn finished_async_functions_dont_pile_up() {
         assert_eq!(result, Ok(json!(100000)), "{code}");
     }
 }
+
+#[test]
+fn huge_dynamic_property_keys_trip_memory_limit() {
+    let rt = capped(2 * 1024 * 1024);
+    for code in [
+        r#"const o = {}; for (let i = 0; i < 1000; i++) o["x".repeat(500_000) + i] = 1; return Object.keys(o).length"#,
+        r#"const e = new Error("e"); for (let i = 0; i < 1000; i++) e["x".repeat(500_000) + i] = 1; return 1"#,
+        r#"for (let i = 0; i < 1000; i++) Math["x".repeat(500_000) + i] = 1; return 1"#,
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn weak_map_heap_limit_counts_live_keys_only() {
+    // 50 distinct ~200 KB strings (~10 MB total) exceed the 1 MB limit when their keys stay live.
+    assert_eq!(
+        kind(
+            &capped(1_000_000),
+            r#"const wm = new WeakMap(); const keys = []; for (let i = 0; i < 50; i++) { const k = {}; keys.push(k); wm.set(k, "x".repeat(100_000) + i) } return keys.length"#,
+        ),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    // The exact same 50 distinct ~200 KB strings stay under the 1 MB limit when their keys are unreachable.
+    let o = capped(1_000_000).execute(
+        r#"const wm = new WeakMap(); for (let i = 0; i < 50; i++) wm.set({}, "x".repeat(100_000) + i); return 1"#,
+    );
+    assert_eq!(o.result.unwrap(), json!(1));
+}
+
+#[test]
+fn snapshot_round_trip_preserves_builtin_and_dynamic_atom_accounting() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use psychoscript::{ProgramOptions, RunOutcome, from_bytes, to_bytes};
+
+    // Exercise lazy built-in setup (RegExp + URL) before suspending deterministically, then verify that resuming from
+    // snapshot bytes neither bills lazy built-in atoms nor drops dynamic property-key accounting.
+    let suspend_and_resume = |bytes: u64, code: &str| {
+        let should_block = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let flag = should_block.clone();
+        let rt = capped(bytes).globals(move |_| {
+            let (flag, tx) = (flag.clone(), tx.clone());
+            [(
+                "pause",
+                HostFunction::new_async(move |_, _| {
+                    let block = flag.swap(false, Ordering::SeqCst);
+                    let tx = tx.clone();
+                    async move {
+                        if block {
+                            let _ = tx.send(());
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Undefined)
+                    }
+                })
+                .idempotent(),
+            )]
+        });
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected deterministic suspend");
+        };
+        let state = from_bytes(&to_bytes(&saved.state)).unwrap();
+        rt.resume(&state).unwrap().run().unwrap()
+    };
+
+    // A tight cap with lazy built-ins loaded passes identically across snapshot round-trip.
+    let ok_code = r#"
+        const re = /abc/g
+        const u = new URL("https://example.com/?a=1")
+        const kept = new Array(1000)
+        await pause()
+        return [re.test("abc"), u.hostname, kept.length]
+    "#;
+    let rt_direct = capped(20_000).globals(|_| {
+        [(
+            "pause",
+            HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+        )]
+    });
+    assert_eq!(
+        rt_direct.execute(ok_code).result.unwrap(),
+        json!([true, "example.com", 1000])
+    );
+    assert_eq!(
+        suspend_and_resume(20_000, ok_code).result.unwrap(),
+        json!([true, "example.com", 1000])
+    );
+
+    // Dynamic property keys created before/after suspend still trip MemoryLimitExceeded on resume.
+    let oom_code = r#"
+        const o = {}
+        o["x".repeat(300_000) + 0] = 1
+        await pause()
+        for (let i = 1; i < 10; i++) o["x".repeat(300_000) + i] = 1
+        return Object.keys(o).length
+    "#;
+    assert_eq!(
+        suspend_and_resume(1_000_000, oom_code)
+            .result
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::MemoryLimitExceeded
+    );
+}
