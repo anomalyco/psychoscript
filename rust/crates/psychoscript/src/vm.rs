@@ -5,14 +5,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::accessors::Read;
 use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
 use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
 use crate::conversion::code;
 use crate::object::*;
-use crate::strings::{StrId, Strings};
+use crate::strings::{Atom, StrId, Strings};
 use crate::value::{Id, Slot, Value};
 use crate::{DiagnosticKind, Limits};
 
@@ -25,7 +25,7 @@ pub type NativeFn = fn(&mut Vm, Value, &[Value], Id) -> Res;
 pub const MAX_DEPTH: usize = 10_000;
 pub(crate) const MAX_OBJECTS: usize = 2_000_000;
 pub(crate) const MAX_STRINGS: usize = 4_000_000;
-const MAX_NATIVE_DEPTH: usize = 400;
+pub(crate) const MAX_NATIVE_DEPTH: usize = 400;
 pub(crate) const FUEL: i32 = 20_000;
 /// The reference's fuel: it starts the host calls a program queued whenever this runs out, so streaming responses
 /// count it the same way. A loop back-edge, a function call or a job costs one, a call of a native function fifty.
@@ -282,7 +282,7 @@ pub struct Vm {
     /// A host call waiting for promises in its arguments parks its frames (see `park_frames`) with this coroutine.
     pub(crate) park: bool,
     pub(crate) park_coroutine: u32,
-    native_depth: usize,
+    pub(crate) native_depth: usize,
     /// Address near the bottom of the native stack this run started on, and how much of it calls may use.
     pub stack_base: usize,
     pub stack_budget: usize,
@@ -366,6 +366,36 @@ pub struct Vm {
     pub(crate) slice: Option<Box<crate::cpu::Slice>>,
     /// What `console.count`, `group` and `time` remember, once one is called. Saved with the run.
     pub(crate) console: Option<Box<crate::builtins::object::ConsoleState>>,
+    /// Lazily boxed host/session GC roots (pinned handles, rooted host atoms, session exports),
+    /// keeping `Vm` compact and `Vm::stack` near the top of the struct.
+    pub(crate) host_roots: Option<Box<HostRoots>>,
+    /// Unique non-zero VM instance id used to scope pinned handles and per-`Session` TLS state.
+    pub(crate) session_id: u64,
+    /// Explicitly `true` ONLY while executing a top-level `Session::call_val` JS frame with no
+    /// unrooted Rust locals on the call stack, permitting back-edge `gc_point()` steps.
+    pub(crate) session_gc_safe: bool,
+}
+
+/// Host- and session-owned GC roots boxed out of `Vm` so standalone runs pay zero overhead.
+#[derive(Default)]
+pub(crate) struct HostRoots {
+    /// Guest values pinned by an embedder (`Session` / `HostCtx::pin_fn` / `HostCtx::pin_val`).
+    pub(crate) pinned: Vec<PinSlot>,
+    /// Free slot indices in `pinned` available for reuse.
+    pub(crate) pinned_free: Vec<u32>,
+    /// Property key atoms interned by the host (`HostCtx::key` / `Session::key`), traced as permanent GC roots.
+    pub(crate) host_atoms: Vec<Atom>,
+    /// Deduplication set for `host_atoms`.
+    pub(crate) host_atom_set: FxHashSet<Atom>,
+    /// Top-level export value kept rooted for a persistent `Session` (separate from user `pinned` slots).
+    pub(crate) session_exports: Value,
+}
+
+/// One generation-tagged slot in `HostRoots::pinned`, preventing ABA reuse bugs and `undefined` pin leaks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PinSlot {
+    pub(crate) value: Option<Value>,
+    pub(crate) generation: u32,
 }
 
 impl Vm {
@@ -513,6 +543,9 @@ impl Vm {
             cpu: None,
             slice: None,
             console: None,
+            host_roots: None,
+            session_id: crate::session::next_session_id(),
+            session_gc_safe: false,
         }
     }
 
@@ -823,7 +856,7 @@ impl Vm {
 
     /// A back-edge, a function call or a job.
     #[inline]
-    fn tick(&mut self) -> Result<(), Value> {
+    pub(crate) fn tick(&mut self) -> Result<(), Value> {
         self.budget -= 1;
         if self.budget <= 0 {
             return self.budget_out(true);
@@ -891,7 +924,7 @@ impl Vm {
         self.host.meter.start = self.budget;
     }
 
-    fn rebudget(&mut self) {
+    pub(crate) fn rebudget(&mut self) {
         let b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
         self.budget = b;
         self.host.meter.start = b;
@@ -968,6 +1001,8 @@ impl Vm {
                     if self.native_depth >= MAX_NATIVE_DEPTH {
                         return Err(self.range_error("Maximum call stack size exceeded"));
                     }
+                    let prev_gc_safe = self.session_gc_safe;
+                    self.session_gc_safe = false;
                     self.native_depth += 1;
                     self.host.meter.counted = true;
                     self.reads.fault = None;
@@ -976,9 +1011,11 @@ impl Vm {
                     if self.entered {
                         let r = self.drive_entered(true);
                         self.native_depth -= 1;
+                        self.session_gc_safe = prev_gc_safe;
                         return r;
                     }
                     self.native_depth -= 1;
+                    self.session_gc_safe = prev_gc_safe;
                     let r = r?;
                     self.native_spent();
                     return Ok(r);
@@ -1326,6 +1363,165 @@ impl Vm {
         }
     }
 
+    /// Lazily allocates and returns mutable access to the VM's boxed host/session GC roots.
+    #[inline]
+    pub(crate) fn host_roots_mut(&mut self) -> &mut HostRoots {
+        self.host_roots.get_or_insert_with(Box::default)
+    }
+
+    /// Reads a generation-checked pinned value, or `Value::Undef` if freed or stale.
+    #[inline(always)]
+    pub(crate) fn get_pinned(&self, idx: u32, generation: u32) -> Value {
+        self.host_roots
+            .as_deref()
+            .and_then(|r| r.pinned.get(idx as usize))
+            .filter(|slot| slot.generation == generation)
+            .and_then(|slot| slot.value)
+            .unwrap_or(Value::Undef)
+    }
+
+    /// Validates that a host-supplied `Value` still points to a live heap object, string, or BigInt,
+    /// returning `Value::Undef` for stale or `Uninit` values so post-GC writes cannot poison the VM.
+    #[inline]
+    pub(crate) fn sanitize_val(&self, v: Value) -> Value {
+        match v {
+            Value::Obj(id) => {
+                if self.is_live_obj(id) {
+                    v
+                } else {
+                    Value::Undef
+                }
+            }
+            Value::Str(id) => {
+                if self.atoms.get_opt(id).is_some() {
+                    v
+                } else {
+                    Value::Undef
+                }
+            }
+            Value::Big(id) if crate::builtins::bigint::on_heap(id) => {
+                if self.is_live_obj(id) {
+                    v
+                } else {
+                    Value::Undef
+                }
+            }
+            Value::Uninit => Value::Undef,
+            _ => v,
+        }
+    }
+
+    /// Calls a guest function synchronously from a [`Session`](crate::Session) without copying `args` or cloning `func`.
+    #[inline]
+    pub(crate) fn call_direct(
+        &mut self,
+        f: &Value,
+        this: Value,
+        args: &[crate::session::Val],
+        cached: &mut Arc<FuncProto>,
+    ) -> Result<Slot, Slot> {
+        if self.fatal.is_some() {
+            return Err(Slot::UNDEF);
+        }
+        let f = self.sanitize_val(*f);
+        let this = self.sanitize_val(this);
+        // Write barrier: if incremental GC is mid-mark, shade the callee, receiver, and arguments
+        // before pushing them onto the VM stack so an unrooted WHITE Val cannot be stored into an
+        // already-BLACK container and swept.
+        if self.gc_is_marking() {
+            self.gc_shade(f);
+            self.gc_shade(this);
+            for arg in args {
+                let v = self.sanitize_val(arg.0);
+                self.gc_shade(v);
+            }
+        }
+        let probe = 0u8;
+        if self.native_depth == 0 {
+            self.stack_base = &probe as *const u8 as usize;
+            self.stack_budget = crate::run::RUN_STACK_BUDGET;
+        }
+        if let Value::Obj(id) = f
+            && let Some(obj) = self.live_obj(id)
+            && matches!(obj.kind, Kind::Closure(_))
+            && self.native_depth < MAX_NATIVE_DEPTH
+            && self.stack_base.abs_diff(&probe as *const u8 as usize) <= self.stack_budget
+        {
+            let fpos = self.stack.len();
+            self.push(f);
+            self.push(this);
+            for arg in args {
+                let v = self.sanitize_val(arg.0);
+                self.stack.push(Slot::pack(v));
+            }
+            self.push_simple_or_full(id, fpos, args.len(), true)
+                .map_err(Slot::pack)?;
+            let prev_gc_safe = self.session_gc_safe;
+            self.session_gc_safe = self.run_depth == 0 && self.native_depth == 0;
+            self.native_depth += 1;
+            let r = self.run_callback_with(cached);
+            self.native_depth -= 1;
+            self.session_gc_safe = prev_gc_safe;
+            return match r {
+                Ok(Exit::Return(v)) | Ok(Exit::Yield(v)) => Ok(v),
+                Ok(Exit::Suspend) => Ok(Slot::UNDEF),
+                Err(e) => Err(Slot::pack(e)),
+            };
+        }
+        let raw: Vec<Value> = args.iter().map(|v| self.sanitize_val(v.0)).collect();
+        self.call_slow(&f, this, &raw)
+            .map(Slot::pack)
+            .map_err(Slot::pack)
+    }
+
+    /// Fast inline closure frame push for plain sync non-class closures with a spare frame and budget left.
+    #[inline(always)]
+    fn push_simple_or_full(
+        &mut self,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+        is_base: bool,
+    ) -> Result<(), Value> {
+        if self.budget > 1
+            && self.frames.len() <= MAX_DEPTH
+            && let Kind::Closure(c) = &self.heap[id as usize].kind
+            && c.proto.class == 0
+            && !c.proto.is_async
+            && !c.proto.is_generator
+            && !c.proto.needs_extra
+            && argc <= c.proto.nparams as usize
+            && let Some(mut spare) = self.spare_frames.pop()
+        {
+            self.budget -= 1;
+            if c.proto.is_arrow {
+                self.stack[fpos + 1] = Slot::pack(c.this);
+            }
+            let base = fpos + 2;
+            let nlocals = c.proto.nlocals as usize;
+            if nlocals > argc {
+                self.stack.resize(base + nlocals, Slot::UNDEF);
+            }
+            if !Arc::ptr_eq(&spare.func, &c.proto) {
+                spare.func = c.proto.clone();
+            }
+            if !Arc::ptr_eq(&spare.upvals, &c.upvals) {
+                spare.upvals = c.upvals.clone();
+            }
+            spare.pc = 0;
+            spare.base = base;
+            spare.hbase = self.handlers.len() as u32;
+            spare.extra = Box::default();
+            spare.argc = argc as u32;
+            spare.kind = FrameKind::Normal;
+            spare.is_base = is_base;
+            spare.yield_pc = NO_YIELD;
+            self.push_frame(spare);
+            return Ok(());
+        }
+        self.push_closure_frame(id, fpos, argc, is_base)
+    }
+
     /// `call` with each outcome packed in one word, so it comes back in registers: a two-word `Value` returned
     /// through memory stalls the caller's reload on store forwarding, measurably on short callbacks.
     #[inline(never)]
@@ -1364,6 +1560,14 @@ impl Vm {
     }
 
     fn call_slow(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        let prev_gc_safe = self.session_gc_safe;
+        self.session_gc_safe = false;
+        let r = self.call_slow_inner(f, this, args);
+        self.session_gc_safe = prev_gc_safe;
+        r
+    }
+
+    fn call_slow_inner(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
         if self.stack_spent() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
@@ -1371,7 +1575,10 @@ impl Vm {
             return Err(self.type_error("The called value is not a function."));
         };
         let id = *id;
-        match &self.heap[id as usize].kind {
+        let Some(obj) = self.live_obj(id) else {
+            return Err(self.type_error("The called value is not a function."));
+        };
+        match &obj.kind {
             Kind::Closure(_) => {
                 if self.native_depth >= MAX_NATIVE_DEPTH {
                     return Err(self.range_error("Maximum call stack size exceeded"));
@@ -1626,7 +1833,10 @@ impl Vm {
             self.stack.truncate(fpos);
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        self.tick()?;
+        if let Err(err) = self.tick() {
+            self.stack.truncate(fpos);
+            return Err(err);
+        }
         let Kind::Closure(c) = &self.heap[id as usize].kind else {
             return Ok(());
         };
@@ -1711,8 +1921,62 @@ impl Vm {
                 self.push_closure_frame(id, fpos, argc, false)?;
                 Ok(true)
             }
-            Kind::Native { f, .. } => {
+            Kind::Native { f, data, .. } => {
                 let f = *f;
+                if std::ptr::fn_addr_eq(f, crate::host::host_native as NativeFn)
+                    && let Value::Num(index) = *data
+                    && let Some(Some(entry)) = self.host.functions.get(index as usize)
+                    && let crate::host::Callee::Fn(hf) = &entry.f
+                    && let crate::host_function::Body::Direct(d) = &hf.body
+                {
+                    if self.native_depth >= MAX_NATIVE_DEPTH || self.stack_spent() {
+                        self.stack.truncate(fpos);
+                        return Err(self.range_error("Maximum call stack size exceeded"));
+                    }
+                    let d = d.clone();
+                    let this = self.stack[fpos + 1].get();
+                    let prev_gc_safe = self.session_gc_safe;
+                    self.session_gc_safe = false;
+                    let r = if argc <= 8 {
+                        let mut stack_args = [Value::Undef; 8];
+                        for (dst, slot) in stack_args.iter_mut().zip(&self.stack[fpos + 2..]) {
+                            *dst = slot.get();
+                        }
+                        self.stack.truncate(fpos);
+                        self.native_depth += 1;
+                        let mut ctx = crate::session::HostCtx::new(self);
+                        let r = d(
+                            &mut ctx,
+                            crate::session::DirectArgs::with_this(this, &stack_args[..argc]),
+                        );
+                        self.native_depth -= 1;
+                        r
+                    } else {
+                        let mut args = self.arg_pool.pop().unwrap_or_default();
+                        args.extend(self.stack.drain(fpos + 2..).map(Slot::get));
+                        self.stack.truncate(fpos);
+                        self.native_depth += 1;
+                        let mut ctx = crate::session::HostCtx::new(self);
+                        let r = d(&mut ctx, crate::session::DirectArgs::with_this(this, &args));
+                        self.native_depth -= 1;
+                        args.clear();
+                        self.arg_pool.push(args);
+                        r
+                    };
+                    self.session_gc_safe = prev_gc_safe;
+                    if self.fatal.is_some() {
+                        return Err(Value::Undef);
+                    }
+                    match r {
+                        Ok(v) => {
+                            let v = self.sanitize_val(v.0);
+                            self.push(v);
+                            self.native_spent();
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(self.sanitize_val(e.0)),
+                    }
+                }
                 if id == self.realm.generator_next
                     && let Some(g) = self.suspended_generator(self.stack[fpos + 1])
                 {
@@ -2314,23 +2578,30 @@ impl Vm {
             self.handlers.truncate(frame.hbase as usize);
             self.stack.truncate(frame.base - 2);
             match frame.kind {
-                FrameKind::Async(c) if !fatal => {
-                    let result = match self.coroutines[c as usize].promise {
-                        Some(p) => {
-                            self.free_coroutine(c);
-                            self.reject(p, e);
-                            Value::Obj(p)
+                FrameKind::Async(c) => {
+                    if fatal {
+                        self.free_coroutine(c);
+                        if frame.is_base {
+                            return Err(Err(e));
                         }
-                        None => {
-                            self.outcome = Some(Err(e));
-                            Value::Undef
+                    } else {
+                        let result = match self.coroutines[c as usize].promise {
+                            Some(p) => {
+                                self.free_coroutine(c);
+                                self.reject(p, e);
+                                Value::Obj(p)
+                            }
+                            None => {
+                                self.outcome = Some(Err(e));
+                                Value::Undef
+                            }
+                        };
+                        if frame.is_base {
+                            return Err(Ok(Exit::Return(Slot::pack(result))));
                         }
-                    };
-                    if frame.is_base {
-                        return Err(Ok(Exit::Return(Slot::pack(result))));
+                        self.push(result);
+                        return Ok(());
                     }
-                    self.push(result);
-                    return Ok(());
                 }
                 FrameKind::Generator(g, _) => {
                     self.leave_generator(g, None);
@@ -3136,6 +3407,17 @@ impl Vm {
         r
     }
 
+    #[inline(always)]
+    fn run_callback_with(&mut self, cached: &mut Arc<FuncProto>) -> Result<Exit, Value> {
+        if self.resumable_run {
+            return self.run();
+        }
+        self.run_depth += 1;
+        let r = self.run_frames_with(false, cached);
+        self.run_depth -= 1;
+        r
+    }
+
     /// Continues frames a suspend left on the job stack, as the entry point that started them would have.
     pub fn continue_frames(&mut self) -> Result<(), Value> {
         if self.frames.is_empty() {
@@ -3149,6 +3431,15 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
+        let mut cached = self.frames.last().expect("frame").func.clone();
+        self.run_frames_with(resumable, &mut cached)
+    }
+
+    fn run_frames_with(
+        &mut self,
+        resumable: bool,
+        func: &mut Arc<FuncProto>,
+    ) -> Result<Exit, Value> {
         'outer: loop {
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
@@ -3166,7 +3457,9 @@ impl Vm {
                     }
                 }
             }
-            let func = self.frames[fi].func.clone();
+            if !Arc::ptr_eq(func, &self.frames[fi].func) {
+                *func = self.frames[fi].func.clone();
+            }
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
@@ -4177,10 +4470,19 @@ impl Vm {
                     Op::Jump(t) => {
                         if (t as usize) < pc {
                             tri!(self.tick());
-                            if self.suspend_wanted && resumable && !self.gc_point() {
-                                self.frames[fi].pc = t as usize;
-                                self.suspended = true;
-                                return Ok(Exit::Suspend);
+                            if self.suspend_wanted {
+                                if resumable {
+                                    if !self.gc_point() {
+                                        self.frames[fi].pc = t as usize;
+                                        self.suspended = true;
+                                        return Ok(Exit::Suspend);
+                                    }
+                                } else if self.session_gc_safe
+                                    && self.run_depth == 1
+                                    && self.gc.owns_suspend()
+                                {
+                                    self.gc_point();
+                                }
                             }
                         }
                         pc = t as usize;
@@ -4228,10 +4530,19 @@ impl Vm {
                         if self.truthy(&v) {
                             if (t as usize) < pc {
                                 tri!(self.tick());
-                                if self.suspend_wanted && resumable && !self.gc_point() {
-                                    self.frames[fi].pc = t as usize;
-                                    self.suspended = true;
-                                    return Ok(Exit::Suspend);
+                                if self.suspend_wanted {
+                                    if resumable {
+                                        if !self.gc_point() {
+                                            self.frames[fi].pc = t as usize;
+                                            self.suspended = true;
+                                            return Ok(Exit::Suspend);
+                                        }
+                                    } else if self.session_gc_safe
+                                        && self.run_depth == 1
+                                        && self.gc.owns_suspend()
+                                    {
+                                        self.gc_point();
+                                    }
                                 }
                             }
                             pc = t as usize;

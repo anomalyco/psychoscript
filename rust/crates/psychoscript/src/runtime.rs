@@ -319,6 +319,21 @@ impl Runtime {
         Program::new(self, code.into(), options)
     }
 
+    /// Compiles and runs `code`'s top-level setup, returning a persistent [`Session`](crate::Session) for repeated
+    /// low-latency calls into guest functions.
+    pub fn session<'c>(&self, code: impl Into<Code<'c>>) -> Result<crate::Session, Box<Outcome>> {
+        crate::Session::start(self, code.into(), &ProgramOptions::default())
+    }
+
+    /// [`Runtime::session`] with [`ProgramOptions`].
+    pub fn session_with<'c>(
+        &self,
+        code: impl Into<Code<'c>>,
+        options: &ProgramOptions,
+    ) -> Result<crate::Session, Box<Outcome>> {
+        crate::Session::start(self, code.into(), options)
+    }
+
     /// Parses and compiles a program once, for [`Runtime::program`] and the `execute` methods to run many times
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.

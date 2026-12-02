@@ -555,20 +555,23 @@ impl Enc<'_> {
         }
         let functions: Vec<J> = h.functions[base.functions.min(h.functions.len())..]
             .iter()
-            .map(|f| {
-                let (name, length, own) = match &f.f {
-                    Callee::Fn(hf) => (hf.name(), hf.length, hf.own_name),
-                    Callee::Durable(_) => ("", 0, false),
-                };
-                json!([
-                    f.label,
-                    f.path.as_deref().map(texts),
-                    f.owner,
-                    f.installed,
-                    name,
-                    length,
-                    own
-                ])
+            .map(|slot| match slot {
+                Some(f) => {
+                    let (name, length, own) = match &f.f {
+                        Callee::Fn(hf) => (hf.name(), hf.length, hf.own_name),
+                        Callee::Durable(_) => ("", 0, false),
+                    };
+                    json!([
+                        f.label,
+                        f.path.as_deref().map(texts),
+                        f.owner,
+                        f.installed,
+                        name,
+                        length,
+                        own
+                    ])
+                }
+                None => J::Null,
             })
             .collect();
         let mut suggestions: Vec<(&Id, &Vec<crate::HostString>)> = h.suggestions.iter().collect();
@@ -2657,8 +2660,16 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
         });
     }
     vm.host.functions.truncate(base.functions);
+    vm.host
+        .free_functions
+        .retain(|&idx| (idx as usize) < base.functions);
     for (i, f) in field_list(j, "functions")?.iter().enumerate() {
         let index = base.functions + i;
+        if f.is_null() {
+            vm.host.functions.push(None);
+            vm.host.free_functions.push(index as u32);
+            continue;
+        }
         let label = string(at(f, 0)?)?;
         let path = opt_path(at(f, 1)?)?;
         let owner = opt_string(at(f, 2)?)?;
@@ -2672,13 +2683,31 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             Some(path) => vm.host.resolve(path),
             None => from_root.map(Callee::Fn),
         };
-        vm.host.functions.push(FnEntry {
+        vm.host.functions.push(Some(FnEntry {
             f: found.unwrap_or_else(|| Callee::Fn(host::lost_function(&name))),
             label,
             path,
             owner,
             installed,
-        });
+            reclaimable: false,
+            local_slot: None,
+        }));
+    }
+    for o in vm.heap.iter() {
+        if let Kind::Native { f, data, .. } = &o.kind
+            && std::ptr::fn_addr_eq(*f, crate::host::host_native as crate::vm::NativeFn)
+        {
+            let valid = matches!(
+                data,
+                Value::Num(n)
+                    if *n >= 0.0
+                        && n.fract() == 0.0
+                        && vm.host.functions.get(*n as usize).is_some_and(Option::is_some)
+            );
+            if !valid {
+                return Err(invalid("a host function slot is missing."));
+            }
+        }
     }
     vm.host.suggestions.clear();
     for s in field_list(j, "suggestions")? {

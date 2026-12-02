@@ -701,6 +701,34 @@ impl Strings {
         self.get(self.atom_str[a as usize])
     }
 
+    /// Bounds- and liveness-checked string lookup returning `None` for out-of-range, freed, or
+    /// unswept dead (`WHITE` during `Phase::Sweep`) string ids.
+    #[inline]
+    pub(crate) fn get_opt(&self, id: StrId) -> Option<&str> {
+        let idx = id as usize;
+        let b = self.bufs.get(idx)?;
+        if !self.gc.is_live(idx) {
+            return None;
+        }
+        if b.grow == NO_GROW {
+            return Some(&b.s);
+        }
+        let off = b.aux as usize;
+        self.grow
+            .get(b.grow as usize)?
+            .get(off..off + b.len as usize)
+    }
+
+    /// Bounds-checked atom lookup returning `None` for invalid or freed (`NO_ATOM`) atoms.
+    #[inline]
+    pub(crate) fn text_opt(&self, a: Atom) -> Option<&str> {
+        let &sid = self.atom_str.get(a as usize)?;
+        if sid == NO_ATOM {
+            return None;
+        }
+        self.get_opt(sid)
+    }
+
     /// The array index an atom names, if it is canonical.
     #[inline]
     pub fn index(&self, a: Atom) -> Option<u32> {

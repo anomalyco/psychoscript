@@ -190,6 +190,10 @@ pub struct FnEntry {
     /// Whether it is among the globals, even where no path leads (inside an array): such a function never crosses
     /// back to the host as itself.
     pub(crate) installed: bool,
+    /// Whether GC may reclaim this slot when its JS wrapper object is swept (true for direct/local host fns).
+    pub(crate) reclaimable: bool,
+    /// Owning `(session_id, local_idx, generation)` in `SESSION_STORES` when created by `HostCtx::new_local_fn`.
+    pub(crate) local_slot: Option<(u64, usize, u32)>,
 }
 
 /// A host call in flight, as a suspend sees it.
@@ -302,7 +306,9 @@ pub struct RunHost {
     pub(crate) run: Run,
     pub(crate) next_call: u64,
     pub tasks: Tasks<'static, Settlement>,
-    pub(crate) functions: Vec<FnEntry>,
+    pub(crate) functions: Vec<Option<FnEntry>>,
+    /// Free indices in `functions` reclaimed when direct/local host functions are swept by GC.
+    pub(crate) free_functions: Vec<u32>,
     /// Host calls in flight.
     pub calls: Vec<InFlight>,
     /// Results whose functions survive a suspend through their owner's hooks.
@@ -404,6 +410,7 @@ impl RunHost {
             next_call: 0,
             tasks: Tasks::default(),
             functions: Vec::new(),
+            free_functions: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             restarts: Vec::new(),
@@ -889,6 +896,31 @@ struct Target {
 /// A synchronous one is called now: its value crosses back at once, and work it left pending is a promise. When the
 /// runtime awaits promises in arguments and one hasn't fulfilled, the call waits for them first.
 fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Value) -> Res {
+    if let Callee::Fn(hf) = f
+        && let Body::Direct(d) = &hf.body
+    {
+        if vm.native_depth >= crate::vm::MAX_NATIVE_DEPTH || vm.stack_spent() {
+            return Err(vm.range_error("Maximum call stack size exceeded"));
+        }
+        let d = d.clone();
+        let prev_gc_safe = vm.session_gc_safe;
+        vm.session_gc_safe = false;
+        vm.native_depth += 1;
+        let mut ctx = crate::session::HostCtx::new(vm);
+        let res = d(
+            &mut ctx,
+            crate::session::DirectArgs::with_this(Value::Undef, args),
+        );
+        vm.native_depth -= 1;
+        vm.session_gc_safe = prev_gc_safe;
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+        return match res {
+            Ok(v) => Ok(vm.sanitize_val(v.0)),
+            Err(e) => Err(vm.sanitize_val(e.0)),
+        };
+    }
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
     let raw = template_raw(vm, args);
     vm.lends.clear();
@@ -1508,9 +1540,9 @@ fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
     if !std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn) {
         return None;
     }
-    let entry = vm.host.functions.get(*index as usize)?;
+    let entry = vm.host.functions.get(*index as usize)?.as_ref()?;
     match &entry.f {
-        Callee::Fn(f) if !entry.installed => Some(f.clone()),
+        Callee::Fn(f) if !entry.installed && entry.local_slot.is_none() => Some(f.clone()),
         _ => None,
     }
 }
@@ -2402,13 +2434,15 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
     };
     let length = f.length();
     let index = vm.host.functions.len();
-    vm.host.functions.push(FnEntry {
+    vm.host.functions.push(Some(FnEntry {
         f,
         label: label.to_owned(),
         path: place.global.clone(),
         owner,
         installed: place.installed,
-    });
+        reclaimable: false,
+        local_slot: None,
+    }));
     let made = native(vm, &name, length, host_native, Value::Num(index as f64));
     if constructible
         && let Value::Obj(id) = made
@@ -2419,11 +2453,97 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
     made
 }
 
-fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+/// Wraps a synchronous direct [`HostFunction`] into a callable JS function inside a live VM,
+/// reusing reclaimed slots from `free_functions` so per-render closures never leak.
+pub(crate) fn wrap_direct(vm: &mut Vm, f: HostFunction) -> Value {
+    wrap_direct_with_local(vm, f, None)
+}
+
+/// Like [`wrap_direct`], tagging the entry with a session-local closure slot to release on GC sweep.
+pub(crate) fn wrap_direct_with_local(
+    vm: &mut Vm,
+    f: HostFunction,
+    local_slot: Option<(u64, usize, u32)>,
+) -> Value {
+    let constructible = f.constructible;
+    let label = f.name.to_string();
+    let name = f.name().to_owned();
+    let length = f.length;
+    let entry = FnEntry {
+        f: Callee::Fn(f),
+        label,
+        path: None,
+        owner: None,
+        installed: false,
+        reclaimable: true,
+        local_slot,
+    };
+    let index = if let Some(slot) = vm.host.free_functions.pop() {
+        vm.host.functions[slot as usize] = Some(entry);
+        slot as usize
+    } else {
+        let idx = vm.host.functions.len();
+        vm.host.functions.push(Some(entry));
+        idx
+    };
+    let made = native(vm, &name, length, host_native, Value::Num(index as f64));
+    if constructible
+        && let Value::Obj(id) = made
+        && let Kind::Native { ctor, .. } = &mut vm.heap[id as usize].kind
+    {
+        *ctor = true;
+    }
+    made
+}
+
+impl RunHost {
+    /// Reclaims a direct/local host function slot when its JS `Kind::Native` wrapper is swept by GC.
+    pub(crate) fn reclaim_function(&mut self, index: usize) {
+        if let Some(slot) = self.functions.get_mut(index)
+            && slot.as_ref().is_some_and(|e| e.reclaimable)
+        {
+            if let Some(entry) = slot.take()
+                && let Some((session_id, local_idx, generation)) = entry.local_slot
+            {
+                crate::session::release_local_fn(session_id, local_idx, generation);
+            }
+            self.free_functions.push(index as u32);
+        }
+    }
+}
+
+pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
-    let entry = &vm.host.functions[index as usize];
+    let Some(entry) = vm
+        .host
+        .functions
+        .get(index as usize)
+        .and_then(|e| e.as_ref())
+    else {
+        return Err(vm.type_error("host function is no longer alive"));
+    };
+    if let Callee::Fn(f) = &entry.f
+        && let Body::Direct(d) = &f.body
+    {
+        if vm.native_depth > crate::vm::MAX_NATIVE_DEPTH || vm.stack_spent() {
+            return Err(vm.range_error("Maximum call stack size exceeded"));
+        }
+        let d = d.clone();
+        let prev_gc_safe = vm.session_gc_safe;
+        vm.session_gc_safe = false;
+        let mut ctx = crate::session::HostCtx::new(vm);
+        let res = d(&mut ctx, crate::session::DirectArgs::with_this(this, args));
+        vm.session_gc_safe = prev_gc_safe;
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+        return match res {
+            Ok(v) => Ok(vm.sanitize_val(v.0)),
+            Err(e) => Err(vm.sanitize_val(e.0)),
+        };
+    }
     if let Callee::Fn(f) = &entry.f
         && let Body::Lost(message) = &f.body
     {

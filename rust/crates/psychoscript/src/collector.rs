@@ -480,6 +480,12 @@ impl Gc {
         std::mem::replace(&mut self.made, outer).unwrap_or_default()
     }
 
+    /// Whether the collector alone set `suspend_wanted` so a top-level call may take a GC step at a back-edge.
+    #[inline(always)]
+    pub(crate) fn owns_suspend(&self) -> bool {
+        self.owns_suspend
+    }
+
     /// Someone other than the collector asks the run to stop.
     pub(crate) fn disown_suspend(&mut self) {
         self.owns_suspend = false;
@@ -543,6 +549,18 @@ impl StrGc {
             grow_live: Vec::new(),
             retired: Vec::new(),
             grow_free: Vec::new(),
+        }
+    }
+
+    /// Whether string slot `idx` is live and not scheduled to be swept in an active post-mark phase.
+    #[inline(always)]
+    pub(crate) fn is_live(&self, idx: usize) -> bool {
+        match self.color.get(idx) {
+            Some(&FREE) => false,
+            Some(&WHITE) if matches!(self.phase, Phase::Idle | Phase::Mark) => true,
+            Some(&WHITE) if self.phase == Phase::Sweep => idx < self.sweep.0 || idx >= self.sweep.1,
+            Some(&WHITE) => false,
+            _ => true,
         }
     }
 }
@@ -1122,9 +1140,169 @@ impl Vm {
         }
     }
 
+    /// Whether heap object `id` is live and not scheduled to be swept in an active post-mark phase.
+    #[inline(always)]
+    pub(crate) fn is_live_obj(&self, id: Id) -> bool {
+        let i = id as usize;
+        if i >= self.heap.len() {
+            return false;
+        }
+        match self.heap.marks.color.get(i) {
+            Some(&FREE) => false,
+            Some(&WHITE) if matches!(self.gc.phase, Phase::Idle | Phase::Mark) => true,
+            Some(&WHITE) if self.gc.phase == Phase::Sweep => {
+                i < self.gc.obj_sweep.0 || i >= self.gc.obj_sweep.1
+            }
+            Some(&WHITE) => false,
+            _ => true,
+        }
+    }
+
+    /// Bounds- and liveness-checked read of heap object `id`.
+    #[inline(always)]
+    pub(crate) fn live_obj(&self, id: Id) -> Option<&Obj> {
+        self.is_live_obj(id).then(|| &self.heap[id as usize])
+    }
+
+    /// Bounds- and liveness-checked mutable read of heap object `id`, running the SATB barrier.
+    #[inline(always)]
+    pub(crate) fn live_obj_mut(&mut self, id: Id) -> Option<&mut Obj> {
+        if !self.is_live_obj(id) {
+            return None;
+        }
+        Some(&mut self.heap[id as usize])
+    }
+
+    /// Whether the incremental collector is currently in `Phase::Mark`.
+    #[inline(always)]
+    pub(crate) fn gc_is_marking(&self) -> bool {
+        self.gc.phase == Phase::Mark
+    }
+
+    /// Write barrier for rooting a value outside the heap (e.g. `Vm::pinned`, `Vm::global_map`,
+    /// `Vm::globals`) or writing into an already-black host-mutated object while incremental GC is
+    /// in `Phase::Mark`. Because incremental marking has no atomic remark pass, a white object
+    /// newly stored into an already-scanned root or black object would otherwise be swept.
+    #[inline]
+    pub(crate) fn gc_shade(&mut self, val: Value) {
+        if self.gc.phase != Phase::Mark {
+            return;
+        }
+        self.gc_shade_slow(val);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gc_shade_slow(&mut self, val: Value) {
+        match val {
+            Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
+            Value::Obj(id) | Value::Big(id) => {
+                if self.heap.marks.color.get(id as usize) == Some(&WHITE) {
+                    self.heap.marks.color[id as usize] = GREY;
+                    self.heap.marks.grey.push(id);
+                }
+            }
+            Value::Str(s) => {
+                let idx = s as usize;
+                if let Some(c) = self.atoms.gc.color.get_mut(idx)
+                    && *c == WHITE
+                {
+                    *c = BLACK;
+                    let g = self.atoms.bufs[idx].grow as usize;
+                    if self.atoms.gc.retired.get(g) != Some(&true)
+                        && let Some(l) = self.atoms.gc.grow_live.get_mut(g)
+                    {
+                        *l = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Shades an atom key written into a live object during an active GC cycle.
+    #[inline]
+    pub(crate) fn gc_shade_atom(&mut self, a: Atom) {
+        if self.gc.phase != Phase::Idle
+            && let Some(&sid) = self.atoms.atom_str.get(a as usize)
+            && sid != crate::strings::NO_ATOM
+        {
+            self.atoms.shade_atom(a);
+        }
+    }
+
+    /// Runs a full GC cycle (finishing any in-progress cycle first, then executing one complete
+    /// `Idle -> Mark -> Sweep -> Idle` pass) and releases empty trailing heap chunks back to the OS.
+    pub(crate) fn gc_collect_full(&mut self) {
+        let busy = self.replay_meter.is_some()
+            || !self.replay.is_empty()
+            || self.convert_req.is_some()
+            || self.json_walk != 0;
+        if busy {
+            return;
+        }
+        // If a cycle was already underway, finish it first so a fresh Idle -> Mark -> Sweep -> Idle
+        // pass collects anything unpinned or dropped during the prior mark phase.
+        if self.gc.phase != Phase::Idle {
+            while self.gc.phase != Phase::Idle {
+                self.gc.debt = MAX_WORK;
+                self.gc_step();
+            }
+        }
+        loop {
+            self.gc.debt = MAX_WORK;
+            self.gc_step();
+            if self.gc.phase == Phase::Idle {
+                break;
+            }
+        }
+        self.gc.requested = false;
+        if self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
+        let old_len = self.heap.len();
+        let floor = self.snapshot_base.heap.max(self.heap.base.get().len());
+        let mut top = old_len;
+        while top > floor && self.heap.marks.color.get(top - 1) == Some(&FREE) {
+            top -= 1;
+        }
+        if top < old_len {
+            while self.heap.drop_free_tail(top) > 0 {}
+            let new_len = self.heap.len();
+            self.heap.chunks.shrink_to_fit();
+            self.heap.marks.color.shrink_to_fit();
+            self.gc.free.retain(|&id| (id as usize) < new_len);
+            self.gc.free.shrink_to_fit();
+            if let Some(m) = self.heap_meter.as_deref_mut() {
+                m.on_heap_truncate(old_len, new_len);
+            }
+        }
+        self.gc_poll();
+    }
+
     /// Whether a step is due, for the host stop.
     pub(crate) fn gc_pending(&self) -> bool {
         self.gc.requested
+    }
+
+    /// Runs one bounded incremental GC step when the VM is not inside a non-reentrant conversion.
+    pub(crate) fn gc_step_once(&mut self) {
+        let busy = self.replay_meter.is_some()
+            || !self.replay.is_empty()
+            || self.convert_req.is_some()
+            || self.json_walk != 0;
+        if busy {
+            return;
+        }
+        if self.gc.phase != Phase::Idle || self.gc.requested || self.gc_used() >= self.gc.trigger {
+            self.gc.requested = false;
+            self.gc_step();
+            if self.gc.owns_suspend && !self.gc.requested {
+                self.gc.owns_suspend = false;
+                self.suspend_wanted = false;
+            }
+        }
     }
 
     fn gc_step(&mut self) {
@@ -1233,8 +1411,26 @@ impl Vm {
             match self.heap.marks.color[at] {
                 WHITE => {
                     self.heap.marks.color[at] = FREE;
-                    if let Kind::BigInt(n) = &self.heap[at].kind {
-                        self.bigints.forget(at as Id, n);
+                    let reclaim_fn = match &self.heap[at].kind {
+                        Kind::BigInt(n) => {
+                            self.bigints.forget(at as Id, n);
+                            None
+                        }
+                        Kind::Native {
+                            f,
+                            data: Value::Num(index),
+                            ..
+                        } if std::ptr::fn_addr_eq(
+                            *f,
+                            crate::host::host_native as crate::vm::NativeFn,
+                        ) =>
+                        {
+                            Some(*index as usize)
+                        }
+                        _ => None,
+                    };
+                    if let Some(idx) = reclaim_fn {
+                        self.host.reclaim_function(idx);
                     }
                     *self.heap.slot_mut(at) = Obj::new(None, Kind::Ordinary);
                     self.gc.free.push(at as Id);
