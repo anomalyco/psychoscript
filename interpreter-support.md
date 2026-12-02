@@ -746,6 +746,7 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 - [x] Each host function is callable, run with `this` undefined, and constructible only when marked `constructible`.
       Host functions may carry own properties (`properties` on `Host.fn` and `Host.durableFn`, or own enumerable
       properties on plain host functions) so one global or returned handle can be both callable and expose members.
+      The program sees the function's own `name` and `length`, or those of `source` when given.
 - [x] `Host.namespace` is a lazy tree: `keys(path)` answers `Object.keys` and `for...in`, and `resolve(path)` gives
       the function a call reaches or a failure the call throws.
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
@@ -753,6 +754,10 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       can also be awaited or chained. An `idempotent` async call is interrupted by a suspend and called again, with
       the same key, on resume; otherwise a suspend fails while a call is running. `Host.durableFn` keeps its work
       running across a suspend through `start`, `wait`, and `cancel`.
+- [x] `Host.observe(fn, { before, after })` (Effect API) hooks a `Host.Fn`: `before` runs before each attempt and its
+      failure stops the call, and `after` runs once when the value, Promise or Effect the function gave has ended
+      (`success`, `failure`, `interrupted`), but not while a suspend detaches the call. Observing keeps the
+      function's kind and options; a durable function or namespace is not observed yet.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
       their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy

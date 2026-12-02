@@ -1506,7 +1506,7 @@ mod tests {
     /// A VM as a run of `CODE` starts, which a snapshot of it restores into.
     fn program_vm() -> (Vm, String) {
         let mut atoms = Strings::fresh();
-        let Ok(program) = crate::run::compile(CODE, &mut atoms) else {
+        let Ok(program) = crate::run::compile(CODE, &mut atoms, CODE.len()) else {
             panic!("compiles");
         };
         let mut vm = Vm::new(RunHost::bare(), Limits::default(), atoms);
@@ -1622,7 +1622,7 @@ mod tests {
         let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
         vm.setup();
         vm.snapshot_base = Base::of(&vm);
-        vm.start_heap_meter(false);
+        vm.start_heap_meter(false, false);
         let base_len = vm.heap.len();
 
         // Repeated transient spikes followed by full GC + truncation stay under the heap cap.

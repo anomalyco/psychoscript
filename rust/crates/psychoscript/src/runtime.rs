@@ -1,6 +1,7 @@
 //! The runtime a host makes, the counterpart of the reference's `Runtime.make`: the host globals every run gets, its
 //! modules, limits and translation, and the outcome of a run.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::data::Kept;
@@ -57,12 +58,15 @@ impl Outcome {
     }
 }
 
+const UNMEASURED: u64 = u64::MAX;
+
 /// The run a runtime's globals are made for, the reference's `Run`: its id, and metadata its host functions may keep
 /// across a suspend. A clone is the same run.
 #[derive(Clone)]
 pub struct Run {
     pub(crate) id: RunId,
     metadata: Arc<Mutex<Kept>>,
+    heap_bytes: Arc<AtomicU64>,
     #[cfg(feature = "gc-stats")]
     stats: Arc<Mutex<crate::HeapStats>>,
 }
@@ -72,9 +76,27 @@ impl Run {
         Self {
             id: Arc::new(id.map(std::sync::OnceLock::from).unwrap_or_default()),
             metadata: Arc::new(Mutex::new(Kept(metadata))),
+            heap_bytes: Arc::new(AtomicU64::new(UNMEASURED)),
             #[cfg(feature = "gc-stats")]
             stats: Arc::default(),
         }
+    }
+
+    /// The last measured reachable bytes of the run's heap, in the size model of
+    /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes): updated whenever the heap meter measures (under the
+    /// limit at allocation milestones, as the body returns, and when the run ends; with
+    /// [`Runtime::measure_heap`](crate::Runtime::measure_heap) at waits for the host). `None` before the first
+    /// measurement, or when the run has neither.
+    pub fn heap_bytes(&self) -> Option<u64> {
+        match self.heap_bytes.load(Ordering::Relaxed) {
+            UNMEASURED => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    pub(crate) fn set_heap_bytes(&self, bytes: u64) {
+        self.heap_bytes
+            .store(bytes.min(UNMEASURED - 1), Ordering::Relaxed);
     }
 
     /// The run's heap as of its last stop for the host (`gc-stats` builds only).
@@ -199,6 +221,7 @@ pub(crate) struct Setup {
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
+    pub measure_heap: bool,
     pub offload: bool,
 }
 
@@ -211,6 +234,7 @@ impl Default for Setup {
             translate: Translate::default(),
             program_lines: None,
             locale: None,
+            measure_heap: false,
             offload: true,
         }
     }
@@ -276,8 +300,9 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// When `timeout_ms` or `max_heap_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or more than
-    /// [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a `RangeError`.
+    /// When `timeout_ms`, `max_heap_bytes` or `max_source_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or
+    /// more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a
+    /// `RangeError`.
     pub fn limits(mut self, limits: Limits) -> Self {
         assert!(
             limits.timeout_ms != Some(0),
@@ -293,6 +318,10 @@ impl Runtime {
                 .is_none_or(|d| (1..=crate::MAX_VALUE_DEPTH_LIMIT).contains(&d)),
             "maxValueDepth must be an integer from 1 to {}.",
             crate::MAX_VALUE_DEPTH_LIMIT
+        );
+        assert!(
+            limits.max_source_bytes != Some(0),
+            "max_source_bytes must be at least 1."
         );
         Arc::make_mut(&mut self.setup).limits = limits;
         self
@@ -321,6 +350,15 @@ impl Runtime {
     /// With `false`, a stretch of compute holds the polling thread until the next host wait or [`Limits::slice_ms`].
     pub fn offload(mut self, offload: bool) -> Self {
         Arc::make_mut(&mut self.setup).offload = offload;
+        self
+    }
+
+    /// Measures each run's reachable heap at its waits for the host, once it has allocated a sixteenth of what it last
+    /// reached, so [`Run::heap_bytes`] stays current for an idle run without
+    /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes). Off by default; a limit's own measurements are the
+    /// same either way.
+    pub fn measure_heap(mut self, on: bool) -> Self {
+        Arc::make_mut(&mut self.setup).measure_heap = on;
         self
     }
 
@@ -363,7 +401,7 @@ impl Runtime {
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program(code)
+        crate::run::compile_program(code, self.setup.limits.source_limit())
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals
