@@ -111,9 +111,10 @@ impl Vm {
         }
     }
 
-    /// A frame's site for `stack`: none for a native frame, built-in code, or the host's lines.
+    /// A frame's site for `stack`: none for a native frame, built-in code, an implicit constructor, or the host's
+    /// lines.
     fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
-        if matches!(f.kind, FrameKind::Native(..)) {
+        if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
             return None;
         }
         let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
