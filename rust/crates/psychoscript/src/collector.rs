@@ -79,7 +79,7 @@ const STRESS_CHUNK: usize = 3;
 /// interleave with the program as much as possible.
 const STRESS_WORK: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Phase {
     #[default]
     Idle,
@@ -942,31 +942,6 @@ impl Vm {
             - self.atoms.gc.free.len()
     }
 
-    /// Whether a conversion replay or native JSON walk currently holds unrooted values in Rust locals.
-    fn gc_busy(&self) -> bool {
-        self.replay_meter.is_some()
-            || !self.replay.is_empty()
-            || self.convert_req.is_some()
-            || self.json_walk != 0
-    }
-
-    /// Runs steps until the collector returns to `Phase::Idle`, clearing any collector-owned suspend flag.
-    fn gc_finish_cycle(&mut self) {
-        loop {
-            self.gc.debt = MAX_WORK;
-            self.gc_step();
-            if self.gc.phase == Phase::Idle {
-                break;
-            }
-        }
-        // A step the cycle had asked for is done with it.
-        self.gc.requested = false;
-        if self.gc.owns_suspend {
-            self.gc.owns_suspend = false;
-            self.suspend_wanted = false;
-        }
-    }
-
     /// Releases empty trailing 256 KiB heap chunks back to the Rust allocator and prunes the matching ids from
     /// `gc.free` so the free list never holds ids past `heap.len()`.
     fn gc_truncate_trailing(&mut self) {
@@ -991,10 +966,25 @@ impl Vm {
         }
     }
 
+    /// Whether the objects in use and twice the room the next cycle leaves (`gc.trigger`) fit below the heap's last
+    /// chunk: the heap is that much larger than the run needs, after a spike, which a normal cycle never leaves, so
+    /// the trailing chunks can be freed rather than filled again.
+    fn gc_sparse(&self) -> bool {
+        let chunks = self.heap.chunks.len();
+        chunks > 1
+            && self.heap.len() - self.gc.free.len() + 2 * self.gc.live.max(FLOOR)
+                <= self.heap.base.get().len() + (chunks - 1) * HEAP_CHUNK
+    }
+
     /// A safe point the run reached with `suspend_wanted` set: takes a collection step if one is due. Returns whether
     /// the collector alone wanted the stop, so the run goes on.
     pub(crate) fn gc_point(&mut self) -> bool {
-        if self.gc.requested && !self.gc_busy() {
+        // A conversion's replay or a native JSON walk holds values in Rust locals.
+        let busy = self.replay_meter.is_some()
+            || !self.replay.is_empty()
+            || self.convert_req.is_some()
+            || self.json_walk != 0;
+        if self.gc.requested && !busy {
             self.gc.requested = false;
             self.gc_step();
         }
@@ -1011,7 +1001,11 @@ impl Vm {
     /// The run stopped to wait for the host: collects now, a whole cycle, if it has made enough since its last one
     /// (`IDLE_ROOM`) and is small enough for that to be quick (`IDLE_MAX`).
     pub(crate) fn gc_idle(&mut self) {
-        if self.gc_busy() || stress() {
+        let busy = self.replay_meter.is_some()
+            || !self.replay.is_empty()
+            || self.convert_req.is_some()
+            || self.json_walk != 0;
+        if busy || stress() {
             return;
         }
         let used = self.gc_used();
@@ -1021,36 +1015,19 @@ impl Vm {
         if self.gc.phase == Phase::Idle && used < self.gc.live + IDLE_ROOM.max(self.gc.live / 2) {
             return;
         }
-        self.gc_finish_cycle();
-    }
-
-    #[cfg(test)]
-    fn test_collect_full(&mut self) {
-        if self.gc_busy() {
-            return;
+        loop {
+            self.gc.debt = MAX_WORK;
+            self.gc_step();
+            if self.gc.phase == Phase::Idle {
+                break;
+            }
         }
-        if self.gc.phase != Phase::Idle {
-            self.gc_finish_cycle();
-        }
-        self.gc_finish_cycle();
-    }
-
-    #[cfg(test)]
-    fn test_step_once(&mut self) -> bool {
-        if self.gc_busy() {
-            return false;
-        }
-        if self.gc.phase == Phase::Idle && !self.gc.requested && self.gc_used() < self.gc.trigger {
-            return false;
-        }
+        // A step the cycle had asked for is done with it.
         self.gc.requested = false;
-        self.gc.debt = self.gc.debt.max(STEP);
-        self.gc_step();
-        if self.gc.owns_suspend && !self.gc.requested {
+        if self.gc.owns_suspend {
             self.gc.owns_suspend = false;
             self.suspend_wanted = false;
         }
-        true
     }
 
     /// Whether a step is due, for the host stop.
@@ -1203,13 +1180,20 @@ impl Vm {
         if work >= budget {
             return;
         }
-        if self.heap.has_trailing_free_chunk(self.snapshot_base.heap) {
-            // Charge scanning `gc.free` against this step's budget; if sweep work already ran and truncation would
-            // push past `budget`, defer finishing to the next step so pauses stay bounded.
+        if self.gc_sparse() {
+            // Charge scanning `gc.free` against this step's budget; if sweep work already ran and truncating or
+            // ordering it would push past `budget`, defer finishing to the next step so pauses stay bounded.
             if work > 0 && work + self.gc.free.len() > budget {
                 return;
             }
-            self.gc_truncate_trailing();
+            if self.heap.has_trailing_free_chunk(self.snapshot_base.heap) {
+                self.gc_truncate_trailing();
+            }
+            // Live objects still pin the trailing chunks: hand out the lowest free slots first, so they empty out for
+            // a later sweep to free.
+            if self.gc_sparse() {
+                self.gc.free.sort_unstable_by(|a, b| b.cmp(a));
+            }
         }
         self.atoms.end_cycle();
         self.gc.phase = Phase::Idle;
@@ -1229,6 +1213,40 @@ mod tests {
     use crate::host::RunHost;
     use crate::snapshot::Base;
     use crate::strings::Strings;
+
+    /// Objects enough that, once they die, the heap is larger than the next cycles need (`Vm::gc_sparse`).
+    const SPIKE: usize = HEAP_CHUNK * 40;
+
+    /// Steps until the collector is idle again.
+    fn finish_cycle(vm: &mut Vm) {
+        loop {
+            vm.gc.debt = MAX_WORK;
+            vm.gc_step();
+            if vm.gc.phase == Phase::Idle {
+                break;
+            }
+        }
+        vm.gc.requested = false;
+    }
+
+    /// Finishes the cycle in progress, if any, then runs a whole one.
+    fn collect_full(vm: &mut Vm) {
+        if vm.gc.phase != Phase::Idle {
+            finish_cycle(vm);
+        }
+        finish_cycle(vm);
+    }
+
+    /// One step, as `gc_point` takes it, if a cycle runs or is due.
+    fn step_once(vm: &mut Vm) -> bool {
+        if vm.gc.phase == Phase::Idle && !vm.gc.requested && vm.gc_used() < vm.gc.trigger {
+            return false;
+        }
+        vm.gc.requested = false;
+        vm.gc.debt = vm.gc.debt.max(STEP);
+        vm.gc_step();
+        true
+    }
 
     #[test]
     fn truncate_trailing_reclaims_empty_chunks_after_spike() {
@@ -1292,32 +1310,32 @@ mod tests {
 
         // Quiet heap below trigger: stepping does nothing when not in stress mode.
         if !stress() {
-            assert!(!vm.test_step_once());
+            assert!(!step_once(&mut vm));
         }
 
         // Transient spike spanning multiple 256 KiB chunks, with nothing rooted.
-        for _ in 0..(HEAP_CHUNK * 3 + 128) {
+        for _ in 0..(SPIKE + 128) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
-        assert!(vm.heap.chunk_count() >= 4);
+        assert!(vm.heap.chunk_count() > 40);
 
-        vm.test_collect_full();
-        assert_eq!(vm.gc.phase, Phase::Idle);
+        collect_full(&mut vm);
+        assert!(vm.gc.phase == Phase::Idle);
         assert_eq!(vm.heap.len(), base_len);
         assert_eq!(vm.heap.chunk_count(), 1);
         assert!(vm.gc.free_objects().is_empty());
 
         // Trigger a cycle via allocation past FIRST, then step incrementally until Idle.
-        for _ in 0..(FIRST + HEAP_CHUNK) {
+        for _ in 0..SPIKE {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
         assert!(vm.heap.chunk_count() > 2);
 
         let mut steps = 0usize;
-        assert!(vm.test_step_once());
+        assert!(step_once(&mut vm));
         steps += 1;
         while vm.gc.phase != Phase::Idle {
-            assert!(vm.test_step_once());
+            assert!(step_once(&mut vm));
             steps += 1;
         }
         assert!(
@@ -1338,12 +1356,12 @@ mod tests {
         let hole_id = vm.alloc(Obj::new(None, Kind::Ordinary));
         let live_id = vm.alloc(Obj::new(None, Kind::Ordinary));
         vm.push(Value::Obj(live_id));
-        for _ in 0..(HEAP_CHUNK * 4 + 256) {
+        for _ in 0..(SPIKE + 256) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
         assert!(vm.heap.chunk_count() >= 5);
 
-        vm.test_collect_full();
+        collect_full(&mut vm);
         assert_eq!(vm.heap.len(), live_id as usize + 1);
         assert_eq!(vm.heap.chunk_count(), 1);
         assert_eq!(vm.gc.free_objects(), &[hole_id]);
@@ -1371,6 +1389,47 @@ mod tests {
     }
 
     #[test]
+    fn free_list_is_ordered_only_when_trailing_chunks_can_empty() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+
+        // A normal cycle, half of a few chunks surviving, leaves the free list in sweep order.
+        let mut keep = Vec::new();
+        for i in 0..HEAP_CHUNK * 3 {
+            let id = vm.alloc(Obj::new(None, Kind::Ordinary));
+            if i % 2 == 0 {
+                keep.push(Value::Obj(id));
+            }
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
+        vm.push(Value::Obj(holder));
+        collect_full(&mut vm);
+        assert!(vm.gc.free.is_sorted());
+        vm.pop();
+
+        // A spike, then an object made after it, which pins the last chunk.
+        for _ in 0..SPIKE {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let tail = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.push(Value::Obj(tail));
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), tail as usize + 1);
+        assert!(vm.gc.free.is_sorted_by(|a, b| a > b));
+
+        // Once it dies, what the run made meanwhile is in the lowest slots, so the next cycle frees the chunks.
+        vm.pop();
+        let low = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert!((low as usize) < HEAP_CHUNK);
+        vm.push(Value::Obj(low));
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), low as usize + 1);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        vm.pop();
+    }
+
+    #[test]
     fn heap_meter_stays_accurate_across_spike_and_truncate_cycles() {
         let limits = Limits {
             max_heap_bytes: Some(512 * 1024),
@@ -1384,11 +1443,11 @@ mod tests {
 
         // Repeated transient spikes followed by full GC + truncation stay under the heap cap.
         for _ in 0..3 {
-            for _ in 0..(HEAP_CHUNK * 2 + 128) {
+            for _ in 0..(SPIKE + 128) {
                 vm.alloc(Obj::new(None, Kind::Ordinary));
             }
             assert!(vm.heap.chunk_count() >= 3);
-            vm.test_collect_full();
+            collect_full(&mut vm);
             assert_eq!(vm.heap.len(), base_len);
             assert_eq!(vm.heap.chunk_count(), 1);
             vm.heap_point(0);
