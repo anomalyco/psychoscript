@@ -316,8 +316,9 @@ impl Runtime {
 
     /// Whether a run driven as a future ([`Runtime::execute_async`], [`Program::run_async`],
     /// [`Program::run_resumable_async`]) moves stretches of compute past 1 ms to a worker thread (`true` by default;
-    /// on wasm32, yields to its executor). Set to `false` to keep the run on the thread that polls it, so its CPU time
-    /// counts on that thread and no worker thread is started.
+    /// on wasm32, which yields to its executor instead, either way). Set to `false` to keep the run on the thread that
+    /// polls it, so its CPU time counts on that thread and no worker thread is started.
+    /// With `false`, a stretch of compute holds the polling thread until the next host wait or [`Limits::slice_ms`].
     pub fn offload(mut self, offload: bool) -> Self {
         Arc::make_mut(&mut self.setup).offload = offload;
         self

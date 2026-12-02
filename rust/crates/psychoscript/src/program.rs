@@ -328,7 +328,7 @@ impl Program {
     /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does
     /// unless [`Runtime::offload`] was set to `false`.
     pub async fn run_resumable_async(mut self) -> Result<RunOutcome, Interrupted> {
-        self.offload = self.rt.setup().offload;
+        self.offload = cfg!(target_arch = "wasm32") || self.rt.setup().offload;
         std::future::poll_fn(|cx| self.advance(cx)).await
     }
 
