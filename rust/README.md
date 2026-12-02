@@ -117,7 +117,7 @@ Apart from the differences above, Rust matches `dev`'s TypeScript. The expectati
 reference, never from hand:
 
 - `conformance/cases/*.js` → `.json` (`generate.ts`), replayed by `bench/tests/conformance.rs`, also in round-trip mode,
-  which saves and restores every run at each host stop and loop slice.
+  which saves and restores every run at each host stop and loop or call slice.
 - `conformance/host.json` (`host.ts`), `boundary.json` (`boundary.ts`) and `streaming.json` (`streaming.ts`), replayed
   by `crates/psychoscript/tests/`.
 - Rust-only features have no reference: their expected results are written in Rust's own tests
@@ -179,6 +179,14 @@ Known differences:
   needn't watch the run from outside. Under `ThreadCpu` a stretch's CPU time is measured from when it has run a
   sixteenth of the slice, so it may run up to that much past it. On wasm32 the clocks are `performance.now()` and
   `Date.now()` (`web-time`), and `ThreadCpu` counts wall-clock time.
+- **Compiling:** the parser recurses once a level of syntax and has no guard of its own, so a program is parsed on a
+  thread with the stack its nesting needs, by a bound read from its bytes (`nesting.rs`). A program bounded past
+  `MAX_COMPILE_LEVELS` (65,536; the bound takes each token of the longest item at each depth for a level, so it is
+  far above the 2,000 levels the compiler takes) is refused before it is parsed: what a hostile source costs to
+  refuse doesn't grow with its depth. A regular expression literal has its flags and its syntax checked, in time by
+  its length, and is compiled where the program evaluates it, within that run's limits: a compile takes time by what
+  a pattern holds, and nothing limits a program's compile. So a literal that is valid syntax and that the regex
+  compiler refuses (more than 65,535 loops) throws its `SyntaxError` when it is evaluated.
 - Layout: `crates/psychoscript` (compiler on `oxc_parser`, VM, standard library, host functions, snapshots, and
   `thread_clock`: a thread's CPU time, read on it or from another thread, for hosts too), `crates/psychoscript-gpu`
   (GPU canvases: a program's WebGPU batches checked and replayed on a host's `wgpu` device, its `README.md`),
