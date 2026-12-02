@@ -36,7 +36,7 @@ type R<T> = Result<T, CompileError>;
 /// Deepest syntactic nesting a program may have; it bounds the recursion of analysis and compilation.
 const MAX_NESTING: u32 = 2_000;
 /// The largest program accepted when [`Limits::max_source_bytes`](crate::Limits::max_source_bytes) is `None`
-/// (256 KiB); `run::compile` refuses a larger one, which bounds the parser's own recursion.
+/// (256 KiB); `run::compile` refuses a larger one.
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 pub fn compile(source: &str, atoms: &mut Strings) -> R<Program> {
