@@ -1,8 +1,8 @@
 //! Incremental mark-sweep for long-lived runs, in the style of Lua 5.1.
 //!
 //! Objects, closure cells and strings keep their ids: a freed slot goes on a free list and a later allocation reuses
-//! it. A cycle runs Idle → Mark → SweepWeak → Sweep → Idle (skipping SweepWeak when no live weak collections were
-//! reached), a bounded step at a time, and only at safe points (`Vm::gc_point`), where every live value is in the VM's
+//! it. A cycle runs Idle → Mark → SweepWeak → Sweep → Idle (skipping SweepWeak when marking reached no `WeakMap` or
+//! `WeakSet`), a bounded step at a time, and only at safe points (`Vm::gc_point`), where every live value is in the VM's
 //! structures. Steps are paid for by allocation: a run that allocates nothing does no collector work, and a run that
 //! never reaches the first threshold never collects at all.
 //!
@@ -18,12 +18,21 @@
 //!   (`Heap`'s `IndexMut`), overwriting a cell shades its old value (`Vm::gc_cell_write`), and reading a value from a
 //!   `WeakMap` while marking shades that value (`Vm::gc_shade_value`), so no reference the snapshot held is lost.
 //!   Values only move between the roots and the heap, and the roots need no barrier: what the program can reach later
-//!   was in the snapshot or is new, hence black. Marking ends when nothing is grey and the O(N + E) ephemeron fixpoint
-//!   for live `WeakMap`s finishes, with no atomic rescan; `SweepWeak` then drops entries with unmarked keys out of
-//!   live `WeakMap` and `WeakSet` tables incrementally before `Sweep` frees any object.
-//! - Work is counted in slots traced, and an object's long part (properties, elements, entries) is traced
-//!   `CHUNK` slots at a time, so a step stays short whatever the objects' sizes. Only the barrier traces a whole object
-//!   at once.
+//!   was in the snapshot or is new, hence black.
+//! - `WeakMap` and `WeakSet` entries are ephemerons (Hayes, 1997): an entry lives while its table and its key do.
+//!   Marking scans each live `WeakMap`'s entries in parts, between its other work, by logical position, which the
+//!   program's deletes and compaction keep (`Marker::scan_weak`). An entry whose key is marked marks its value; the
+//!   value of one whose key is white waits under the key, and the key's tracing releases it, to be marked a value at a
+//!   time. Marking ends when nothing is grey or released and every live `WeakMap` is scanned: what still waits has a
+//!   key nothing reached. That end needs no further pass, of the roots or of the tables. `SweepWeak` then deletes the
+//!   entries with white keys from the live `WeakMap`s and `WeakSet`s, a part at a time, before `Sweep` frees any
+//!   object.
+//! - Work is counted in slots traced, and an object's long part (properties, elements, entries) is traced, a weak
+//!   table scanned and swept, `CHUNK` slots at a time, and a key's waiting values marked one at a time, so a step stays
+//!   short whatever the objects' and tables' sizes. Only the barrier traces a whole object at once.
+//! - The collector's state lives only in memory. A snapshot taken between steps, in any phase, saves the heap as it
+//!   is, garbage and the entries of dead keys included, and the resumed run starts with no cycle: its first cycle
+//!   collects them.
 //! - Stack slots hold a cell as its raw index, which reads as a tiny number, so the stack is scanned conservatively for
 //!   cells: a slot whose bits are a valid cell index keeps that cell. Zero keeps cell 0.
 //! - What a fresh runtime makes (objects, strings, cells and atoms below `snapshot_base`, a compiled program's atoms
@@ -39,8 +48,6 @@
 
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-
-use rustc_hash::FxHashMap;
 
 use crate::object::{Kind, Obj};
 use crate::reach::Ref;
@@ -79,6 +86,8 @@ const FREE_WORK: usize = 16;
 const TRIM_CHUNKS: usize = 2;
 /// What moving a slot to the rebuilt free list costs (`Trim`): the list is new memory, which the system has to map.
 const MOVE_WORK: usize = 4;
+/// What deleting a dead entry from a weak table costs on top of looking at its slot.
+const WEAK_DELETE: usize = 4;
 /// The short strings' buffer is retired at a cycle's start once it holds this many bytes.
 const ARENA_RETIRE: usize = 64 * 1024;
 /// Slots of one object traced at a time; a few in the stress mode, so objects are often traced in part.
@@ -174,8 +183,40 @@ struct Marks {
     resume: Option<(Id, usize)>,
     /// Strings, cells and atoms the barrier reached, which the next step marks: their colours are not the heap's.
     pending: Vec<Ref>,
-    /// Live `WeakMap` and `WeakSet` objects reached during marking, resolved at the ephemeron fixpoint.
+    /// The live `WeakMap`s and `WeakSet`s, in the order marking reached them: marking scans the maps' entries, and
+    /// `SweepWeak` sweeps them all.
     weak: Vec<Id>,
+    /// Where the scan of `weak` is, and later the weak sweep: the index of a table, and the logical position of its
+    /// next entry.
+    weak_at: (usize, u64),
+    /// Per object, the first of the `WeakMap` values waiting for it, a white key, to be marked (`parked`, from 1; 0
+    /// for none). Empty until a value waits.
+    waiting: Vec<u32>,
+    /// A value waiting for its key, and the next value waiting for the same key (from 1; 0 for none).
+    parked: Vec<(Value, u32)>,
+    /// Lists of values whose key was traced, which marking marks a value at a time.
+    released: Vec<u32>,
+}
+
+impl Marks {
+    /// Object `id` was traced: the values waiting for it are released to be marked.
+    #[inline(always)]
+    fn traced(&mut self, id: Id) {
+        if let Some(first) = self.waiting.get_mut(id as usize)
+            && *first != 0
+        {
+            self.released.push(std::mem::take(first));
+        }
+    }
+
+    /// Whether marking has nothing left: nothing grey, no released value, and every live `WeakMap` scanned.
+    fn done(&self) -> bool {
+        self.grey.is_empty()
+            && self.resume.is_none()
+            && self.pending.is_empty()
+            && self.released.is_empty()
+            && self.weak_at.0 >= self.weak.len()
+    }
 }
 
 impl Heap {
@@ -332,6 +373,7 @@ impl Heap {
             return;
         }
         m.color[i] = BLACK;
+        m.traced(i as Id);
         // Objects are greyed here; strings, cells and atoms wait for the next step.
         let o = {
             let base = self.base.get();
@@ -357,40 +399,42 @@ impl Heap {
         });
     }
 
-    /// Deduplicates the weak-table list before `Phase::SweepWeak` begins.
-    pub(crate) fn prepare_weak_sweep(&mut self) {
-        self.marks.weak.sort_unstable();
-        self.marks.weak.dedup();
-    }
-
-    /// Sweeps dead entries (white keys) out of live `WeakMap` and `WeakSet` tables starting at `*at`,
-    /// bounded by `budget`. Returns whether every weak table has been swept.
-    pub(crate) fn sweep_weak_step(&mut self, at: &mut usize, budget: usize) -> bool {
+    /// Deletes the entries of the live `WeakMap`s and `WeakSet`s whose keys marking did not reach, `CHUNK` slots
+    /// at a time from where the last step stopped, until the work reaches `budget`. Returns whether all are swept.
+    ///
+    /// Marking is over, so no table changes colour, and what the program adds meanwhile has a black key: an entry
+    /// inserted behind the sweep is kept, and deletes and compaction keep the logical position it resumes from.
+    fn sweep_weak(&mut self, budget: usize) -> bool {
+        let chunk = if stress() { STRESS_CHUNK } else { CHUNK };
         let color = std::mem::take(&mut self.marks.color);
-        let mut weak = std::mem::take(&mut self.marks.weak);
+        let (mut at, mut pos) = self.marks.weak_at;
         let mut work = 0;
-        while *at < weak.len() && work < budget {
-            let i = weak[*at] as usize;
-            *at += 1;
-            if color.get(i) != Some(&BLACK) {
-                work += 1;
-                continue;
+        while let Some(&id) = self.marks.weak.get(at)
+            && work < budget
+        {
+            let n = match &mut self.slot_mut(id as usize).kind {
+                Kind::WeakMap(m) | Kind::WeakSet(m) if color.get(id as usize) == Some(&BLACK) => {
+                    let live = m.live;
+                    let n = m.sweep_weak(&mut pos, chunk.min(budget - work), |k| {
+                        color.get(k as usize) == Some(&BLACK)
+                    });
+                    // A delete is a lookup in the table's index, far from the slot.
+                    work += (live - m.live) * WEAK_DELETE;
+                    if n == 0 {
+                        work += m.compact_within(chunk);
+                    }
+                    n
+                }
+                _ => 0,
+            };
+            work += n.max(1);
+            if n == 0 {
+                (at, pos) = (at + 1, 0);
             }
-            if let Kind::WeakMap(m) | Kind::WeakSet(m) = &mut self.slot_mut(i).kind {
-                let slots = m.slots().len();
-                let removed = m.retain_weak(|kid| color.get(kid as usize) == Some(&BLACK));
-                work += 1 + slots + removed;
-            } else {
-                work += 1;
-            }
-        }
-        let done = *at >= weak.len();
-        if done {
-            weak.clear();
         }
         self.marks.color = color;
-        self.marks.weak = weak;
-        done
+        self.marks.weak_at = (at, pos);
+        at >= self.marks.weak.len()
     }
 }
 
@@ -433,7 +477,6 @@ pub struct Gc {
     requested: bool,
     /// The collector set `suspend_wanted` to reach a safe point; nobody else wants the run to stop.
     owns_suspend: bool,
-    weak_sweep: usize,
     obj_sweep: (usize, usize),
     cell_sweep: (usize, usize),
     /// The cycle's last stage after a spike, while it runs (`Vm::gc_trim`).
@@ -502,7 +545,6 @@ impl Gc {
             debt: 0,
             requested: false,
             owns_suspend: false,
-            weak_sweep: 0,
             obj_sweep: (0, 0),
             cell_sweep: (0, 0),
             trim: None,
@@ -770,9 +812,8 @@ impl Strings {
         }
     }
 
-    /// Drops every shared buffer no live string points into, except the short strings' current one, and truncates
-    /// trailing freed string slots above `base`. Returns `Some((old_len, new_len))` if `bufs` shrank.
-    fn end_cycle(&mut self, base: usize) -> Option<(usize, usize)> {
+    /// Drops every shared buffer no live string points into, except the short strings' current one.
+    fn end_cycle(&mut self) {
         for g in 0..self.gc.grow_live.len() {
             if self.gc.grow_live[g] || g == self.arena as usize || self.grow[g].capacity() == 0 {
                 continue;
@@ -781,26 +822,7 @@ impl Strings {
             self.gc.retired[g] = false;
             self.gc.grow_free.push(g);
         }
-        let old_len = self.bufs.len();
-        let mut new_len = old_len;
-        while new_len > base && self.gc.color.get(new_len - 1) == Some(&FREE) {
-            new_len -= 1;
-        }
-        let shrunk = (new_len < old_len).then(|| {
-            self.bufs.truncate(new_len);
-            let target = new_len.max(1024);
-            if self.bufs.capacity() > target * 4 {
-                self.bufs.shrink_to(target);
-            }
-            self.gc.color.truncate(new_len);
-            if self.gc.color.capacity() > target * 4 {
-                self.gc.color.shrink_to(target);
-            }
-            self.gc.free.retain(|&id| (id as usize) < new_len);
-            (old_len, new_len)
-        });
         self.gc.phase = Phase::Idle;
-        shrunk
     }
 
     /// Gives string `i` text of its own, out of its shared buffer.
@@ -892,28 +914,33 @@ impl Marker<'_> {
         }
     }
 
-    /// Marks what the barrier reached, then traces grey objects until the work reaches `budget` or none is left;
-    /// returns whether none is left.
+    /// Marks what the barrier reached, then, until the work reaches `budget` or nothing is left: marks the values
+    /// released by their keys, traces grey objects, and scans the live `WeakMap`s' entries (`scan_weak`). Returns
+    /// whether nothing is left.
     fn propagate(&mut self, budget: usize) -> bool {
-        self.propagate_with(budget, None)
-    }
-
-    fn propagate_with(
-        &mut self,
-        budget: usize,
-        mut waiting: Option<&mut FxHashMap<Id, Vec<Value>>>,
-    ) -> bool {
         let vm = self.vm;
         for r in std::mem::take(&mut self.marks.pending) {
             self.mark(r);
         }
         while self.work < budget {
+            if let Some(n) = self.marks.released.pop() {
+                let (v, next) = self.marks.parked[n as usize - 1];
+                if next != 0 {
+                    self.marks.released.push(next);
+                }
+                self.mark_val(v);
+                continue;
+            }
             let next = self
                 .marks
                 .resume
                 .take()
                 .or_else(|| self.marks.grey.pop().map(|id| (id, 0)));
             let Some((id, from)) = next else {
+                if self.marks.weak_at.0 < self.marks.weak.len() {
+                    self.scan_weak(budget);
+                    continue;
+                }
                 return true;
             };
             // Black already when the barrier traced it.
@@ -923,13 +950,7 @@ impl Marker<'_> {
             let o = &vm.heap[id as usize];
             if from == 0 {
                 self.work += 1;
-                if let Some(w) = waiting.as_deref_mut()
-                    && let Some(vals) = w.remove(&id)
-                {
-                    for v in vals {
-                        self.mark_val(v);
-                    }
-                }
+                self.marks.traced(id);
                 if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
                     self.marks.weak.push(id);
                 }
@@ -945,50 +966,69 @@ impl Marker<'_> {
             }
             self.marks.color[id as usize] = BLACK;
         }
-        self.marks.grey.is_empty() && self.marks.resume.is_none()
+        self.marks.done()
     }
 
     fn mark_val(&mut self, v: Value) {
         match v {
-            Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
+            Value::Big(id) if !crate::builtins::bigint::on_heap(id) => self.work += 1,
             Value::Obj(id) | Value::Big(id) => self.mark(Ref::Obj(id)),
-            Value::Str(s) => self.mark_str(s),
-            _ => {}
+            Value::Str(s) => self.mark(Ref::Str(s)),
+            _ => self.work += 1,
         }
     }
 
-    /// O(N + E) ephemeron fixpoint: each live `WeakMap` is scanned once, parking values whose keys are still white in
-    /// `waiting` and releasing them as soon as their key is popped during propagation.
-    fn ephemerons(&mut self) {
-        self.marks.weak.sort_unstable();
-        self.marks.weak.dedup();
-        let mut scanned_weak = 0;
-        let mut waiting: FxHashMap<Id, Vec<Value>> = FxHashMap::default();
-        loop {
-            while scanned_weak < self.marks.weak.len() {
-                let id = self.marks.weak[scanned_weak];
-                scanned_weak += 1;
-                if let Kind::WeakMap(m) = &self.vm.heap[id as usize].kind {
-                    for &(k, v) in m.iter() {
-                        let Value::Obj(kid) = k else {
-                            self.mark_val(k);
-                            self.mark_val(v);
-                            continue;
-                        };
-                        if matches!(self.marks.color.get(kid as usize), Some(&GREY | &BLACK)) {
-                            self.mark_val(v);
-                        } else {
-                            waiting.entry(kid).or_default().push(v);
-                        }
-                    }
-                }
-            }
-            if self.marks.grey.is_empty() && self.marks.resume.is_none() {
-                break;
-            }
-            self.work = 0;
-            self.propagate_with(usize::MAX, Some(&mut waiting));
+    /// Scans up to `CHUNK` entries of the next live `WeakMap` (Hayes's ephemerons): an entry whose key is marked
+    /// marks its value, and one whose key is white parks the value under the key (`Marks::waiting`), which releases it
+    /// once it is traced. Marking an entry's value waits for its key, so a value only reachable through its own key
+    /// is not kept, and every entry is looked at once: a chain of entries, each value the next one's key, takes time in
+    /// proportion to its length in whatever order the entries are.
+    ///
+    /// The scan goes by logical position, which deletes and compaction keep, so the program may change the map
+    /// between steps. An entry it adds or overwrites behind the scan holds a key and value the program had: marked
+    /// or reachable in the snapshot, or new and black. One it deletes needs nothing: a value the program read from a
+    /// `WeakMap` was shaded then (`Vm::gc_shade_value`).
+    fn scan_weak(&mut self, budget: usize) {
+        let vm = self.vm;
+        let (at, mut pos) = self.marks.weak_at;
+        let id = self.marks.weak[at];
+        let chunk = if stress() { STRESS_CHUNK } else { CHUNK };
+        let n = match &vm.heap[id as usize].kind {
+            Kind::WeakMap(m) => m.scan(&mut pos, chunk.min(budget - self.work), |k, v| {
+                self.ephemeron(k, v)
+            }),
+            _ => 0,
+        };
+        self.work += n.max(1);
+        self.marks.weak_at = if n == 0 { (at + 1, 0) } else { (at, pos) };
+    }
+
+    fn ephemeron(&mut self, k: Value, v: Value) {
+        let parks = match v {
+            Value::Obj(_) | Value::Str(_) => true,
+            Value::Big(id) => crate::builtins::bigint::on_heap(id),
+            _ => false,
+        };
+        if !parks {
+            return;
         }
+        let Value::Obj(key) = k else {
+            self.mark_val(k);
+            return self.mark_val(v);
+        };
+        let m = &mut self.marks;
+        if m.color.get(key as usize) != Some(&WHITE) {
+            return self.mark_val(v);
+        }
+        if m.waiting.is_empty() {
+            // Zeroed, so the allocator hands out untouched pages: no step pays for the whole heap.
+            m.waiting = vec![0; m.color.len()];
+        }
+        let Some(first) = m.waiting.get_mut(key as usize) else {
+            return self.mark_val(v);
+        };
+        m.parked.push((v, *first));
+        *first = m.parked.len() as u32;
     }
 
     fn roots(&mut self) {
@@ -1072,7 +1112,7 @@ impl Vm {
         c
     }
 
-    /// Registers a `WeakMap` or `WeakSet` allocated during marking so its entries are resolved at the fixpoint.
+    /// A `WeakMap` or `WeakSet` allocated while marking, black already: marking scans it and `SweepWeak` sweeps it.
     #[cold]
     #[inline(never)]
     pub(crate) fn gc_register_weak(&mut self, id: Id) {
@@ -1321,6 +1361,7 @@ impl Vm {
         self.gc.obj_limit = 0;
         self.gc.cell_limit = 0;
         self.heap.marks.weak.clear();
+        self.heap.marks.weak_at = (0, 0);
         self.heap.marks.color.resize(self.heap.len(), WHITE);
         self.gc.cell_color.resize(self.cells.len(), WHITE);
         self.atoms.start_cycle(self.snapshot_base.bufs);
@@ -1337,24 +1378,24 @@ impl Vm {
         if !self.with_marker(|m| m.propagate(budget)) {
             return;
         }
-        if !self.heap.marks.weak.is_empty() {
-            self.with_marker(|m| m.ephemerons());
-            self.heap.marking = false;
-            self.heap.prepare_weak_sweep();
-            self.gc.weak_sweep = 0;
-            self.gc.phase = Phase::SweepWeak;
-            self.atoms.gc.phase = Phase::SweepWeak;
-            return;
-        }
         self.heap.marking = false;
-        self.start_sweep();
+        // The values still parked wait for keys marking did not reach: their entries go in `SweepWeak`. Each table
+        // holds plain values, so dropping them is a free apiece.
+        let m = &mut *self.heap.marks;
+        m.waiting = Vec::new();
+        m.parked = Vec::new();
+        if m.weak.is_empty() {
+            return self.start_sweep();
+        }
+        m.weak_at = (0, 0);
+        self.gc.phase = Phase::SweepWeak;
+        self.atoms.gc.phase = Phase::SweepWeak;
     }
 
     fn gc_sweep_weak(&mut self, budget: usize) {
-        if !self.heap.sweep_weak_step(&mut self.gc.weak_sweep, budget) {
-            return;
+        if self.heap.sweep_weak(budget) {
+            self.start_sweep();
         }
-        self.start_sweep();
     }
 
     fn start_sweep(&mut self) {
@@ -1476,11 +1517,7 @@ impl Vm {
         if self.gc.trim.is_some() && !self.gc_trim(budget - work) {
             return;
         }
-        if let Some((old_len, new_len)) = self.atoms.end_cycle(self.snapshot_base.bufs)
-            && let Some(m) = self.heap_meter.as_deref_mut()
-        {
-            m.on_strings_truncate(old_len, new_len);
-        }
+        self.atoms.end_cycle();
         self.gc.phase = Phase::Idle;
         self.gc.trigger = if stress() {
             0
@@ -1854,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn max_strings_reuses_free_slots_and_truncates_trailing_bufs() {
+    fn max_strings_reuses_free_slots() {
         let mut vm = test_vm();
         let base = vm.snapshot_base.bufs;
         let cap_target = 16_384;
@@ -1889,19 +1926,6 @@ mod tests {
         assert_eq!(vm.atoms.get(id3), "helloworld");
         assert_eq!(vm.atoms.get(n_id), "12345");
         assert_eq!(vm.atoms.bufs.len(), cap_target);
-
-        // Releasing the reused tail slots lets end_cycle truncate and shrink oversized bufs/color.
-        let cap_before = vm.atoms.bufs.capacity();
-        for id in [id1, id2, id3, n_id] {
-            vm.atoms.gc.color[id as usize] = FREE;
-            vm.atoms.gc.free.push(id);
-        }
-        let shrunk = vm.atoms.end_cycle(base);
-        assert_eq!(shrunk, Some((cap_target, free_start)));
-        assert_eq!(vm.atoms.bufs.len(), free_start);
-        assert_eq!(vm.atoms.bufs.len(), vm.atoms.gc.color.len());
-        assert!(vm.atoms.gc.free.is_empty());
-        assert!(vm.atoms.bufs.capacity() < cap_before);
     }
 
     #[test]
@@ -1920,5 +1944,254 @@ mod tests {
         }
         assert_eq!(vm.atoms.gc.color[sid as usize], BLACK);
         assert_eq!(vm.heap.marks.pending.len(), pending_before);
+    }
+
+    /// Two thirds of the keys of a `WeakMap` die, their values pointing back at them; the rest stay, with a
+    /// reverse-ordered chain kept by its first key. The run saves at `pause`; resumed, it churns entries whose keys
+    /// die and reports what it finds at `probe`. `DEAD` adds entries whose keys die with no safe point after them,
+    /// so no cycle can have deleted them by `pause`, even in the stress mode.
+    const WEAK_RESUME: &str = r#"
+        function setup() {
+          const wm = new WeakMap()
+          const ws = new WeakSet()
+          const keep = []
+          for (let i = 0; i < 300; i++) {
+            const k = { i }
+            wm.set(k, { v: i, self: k, text: "t" + i })
+            ws.add(k)
+            if (i % 3 === 0) keep.push(k)
+          }
+          const ks = []
+          for (let i = 0; i < 50; i++) ks.push({ c: i })
+          wm.set(ks[49], { end: 1 })
+          for (let i = 49; i > 0; i--) wm.set(ks[i - 1], ks[i])
+          return [wm, ws, keep, ks[0]]
+        }
+        const [wm, ws, keep, head] = setup()
+        DEAD
+        await pause()
+        function churn() {
+          for (let r = 0; r < 3000; r++) {
+            wm.set({ r }, [r])
+            ws.add({ r })
+            for (let j = 0; j < 20; j++) [j]
+          }
+        }
+        churn()
+        let bad = 0
+        for (const k of keep) {
+          const v = wm.get(k)
+          if (v.v !== k.i || v.self !== k || v.text !== "t" + k.i || !ws.has(k)) bad++
+        }
+        let n = 0
+        let k = head
+        while (wm.has(k)) {
+          k = wm.get(k)
+          n++
+        }
+        await probe(JSON.stringify([keep.length, bad, n, k.end]))
+    "#;
+
+    /// `pause` waits for good in the run that saves and returns at once in the resumed one; `probe` keeps what it
+    /// gets and waits for good.
+    fn weak_runtime(resumed: bool, seen: Arc<Mutex<Option<String>>>) -> crate::Runtime {
+        use crate::{HostFunction, HostValue};
+        crate::Runtime::make().globals(move |_| {
+            let seen = seen.clone();
+            [
+                (
+                    "pause",
+                    HostFunction::new_async(move |_, _| async move {
+                        if !resumed {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Undefined)
+                    })
+                    .idempotent(),
+                ),
+                (
+                    "probe",
+                    HostFunction::new_async(move |args, _| {
+                        if let Some(HostValue::String(s)) = args.first() {
+                            *seen.lock().unwrap() = s.as_str().map(str::to_owned);
+                        }
+                        async {
+                            std::future::pending::<()>().await;
+                            Ok(HostValue::Undefined)
+                        }
+                    })
+                    .idempotent(),
+                ),
+            ]
+        })
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    /// Where in a cycle the run is saved.
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        /// Marking, partway through a `WeakMap`'s entries, with values waiting for their keys.
+        MarkScan,
+        /// Marking, with values a key released still to mark.
+        MarkReleased,
+        /// Partway through a table in `SweepWeak`: some dead entries deleted, some not.
+        SweepWeak,
+        /// Partway through `Sweep`, the weak tables swept.
+        Sweep,
+    }
+
+    const STOPS: [Stop; 4] = [
+        Stop::MarkScan,
+        Stop::MarkReleased,
+        Stop::SweepWeak,
+        Stop::Sweep,
+    ];
+
+    fn reached(vm: &Vm, stop: Stop) -> bool {
+        let m = &vm.heap.marks;
+        match stop {
+            Stop::MarkScan => {
+                vm.gc.phase == Phase::Mark
+                    && m.weak_at.1 > 0
+                    && !m.parked.is_empty()
+                    && m.weak
+                        .get(m.weak_at.0)
+                        .is_some_and(|&id| matches!(vm.heap[id as usize].kind, Kind::WeakMap(_)))
+            }
+            Stop::MarkReleased => vm.gc.phase == Phase::Mark && !m.released.is_empty(),
+            Stop::SweepWeak => vm.gc.phase == Phase::SweepWeak && m.weak_at.1 > 0,
+            Stop::Sweep => {
+                let (at, end) = vm.gc.obj_sweep;
+                vm.gc.phase == Phase::Sweep && at > vm.snapshot_base.heap && at < end
+            }
+        }
+    }
+
+    /// One step of at most `budget` work, whatever the debt.
+    fn step(vm: &mut Vm, budget: usize) {
+        match vm.gc.phase {
+            Phase::Idle => vm.gc_start(),
+            Phase::Mark => vm.gc_mark(budget),
+            Phase::SweepWeak => vm.gc_sweep_weak(budget),
+            Phase::Sweep => vm.gc_sweep(budget),
+        }
+    }
+
+    /// Ends the cycle in progress, then runs a whole one.
+    fn full_cycle(vm: &mut Vm) {
+        for _ in 0..2 {
+            step(vm, usize::MAX / 2);
+            while vm.gc.phase != Phase::Idle {
+                step(vm, usize::MAX / 2);
+            }
+        }
+    }
+
+    /// The live entries of the run's `WeakMap` and of its `WeakSet`.
+    fn weak_sizes(vm: &Vm) -> (usize, usize) {
+        let (mut map, mut set) = (0, 0);
+        for o in vm.heap.iter() {
+            match &o.kind {
+                Kind::WeakMap(m) => map += m.live,
+                Kind::WeakSet(m) => set += m.live,
+                _ => {}
+            }
+        }
+        (map, set)
+    }
+
+    /// A run saved in the middle of each phase that touches weak tables resumes in another process: the live entries
+    /// are all there, chain and values, and the next cycle deletes the dead ones. The run that saved goes on just as
+    /// well. With `PSYCHOSCRIPT_GC_STRESS=1` the resumed runs collect at every safe point.
+    #[test]
+    fn weak_maps_resume_from_the_middle_of_a_cycle() {
+        if let Some(dir) = std::env::var_os("PSYCHOSCRIPT_TEST_WEAK_RESUME") {
+            return resume_saved(std::path::Path::new(&dir));
+        }
+        let dir = std::env::temp_dir().join(format!("psychoscript-weak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for stop in STOPS {
+            let rt = weak_runtime(false, Arc::default());
+            let dead =
+                "wm.set({ dead: 1 }, { text: 'dead' + keep.length }); ws.add({});".repeat(20);
+            let code = WEAK_RESUME.replace("DEAD", &dead);
+            let mut program = rt.program(code.as_str(), &crate::ProgramOptions::new());
+            assert!(program.poll_once(), "the run waits at pause");
+            let vm = program.vm();
+            let (map, set) = weak_sizes(vm);
+            assert!(
+                map >= 170 && set >= 120,
+                "{stop:?}: {map} and {set} entries at pause"
+            );
+            // The cycle a step or the wait began ends first.
+            while vm.gc.phase != Phase::Idle {
+                step(vm, usize::MAX / 2);
+            }
+            let mut steps = 0;
+            while !reached(vm, stop) {
+                step(
+                    vm,
+                    if matches!(stop, Stop::MarkReleased) {
+                        1
+                    } else {
+                        4
+                    },
+                );
+                steps += 1;
+                assert!(
+                    steps < 1_000_000 && (steps == 1 || vm.gc.phase != Phase::Idle),
+                    "{stop:?} not reached"
+                );
+            }
+            let bytes = crate::to_bytes(&program.capture());
+            std::fs::write(dir.join(format!("{stop:?}")), bytes).unwrap();
+            let vm = program.vm();
+            full_cycle(vm);
+            assert_eq!(weak_sizes(vm), (150, 100), "{stop:?}: the run that saved");
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "collector::tests::weak_maps_resume_from_the_middle_of_a_cycle",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env("PSYCHOSCRIPT_TEST_WEAK_RESUME", &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "resumed in another process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn resume_saved(dir: &std::path::Path) {
+        for stop in STOPS {
+            let bytes = std::fs::read(dir.join(format!("{stop:?}"))).unwrap();
+            let seen = Arc::new(Mutex::new(None));
+            let rt = weak_runtime(true, seen.clone());
+            let mut program = rt.resume_bytes(&bytes).unwrap();
+            for _ in 0..1000 {
+                if seen.lock().unwrap().is_some() {
+                    break;
+                }
+                assert!(program.poll_once(), "{stop:?}: the resumed run ended early");
+            }
+            assert_eq!(
+                seen.lock().unwrap().as_deref(),
+                Some("[100,0,50,1]"),
+                "{stop:?}: what the resumed run found"
+            );
+            let vm = program.vm();
+            full_cycle(vm);
+            assert_eq!(
+                weak_sizes(vm),
+                (150, 100),
+                "{stop:?}: after the resumed run's cycle"
+            );
+        }
     }
 }

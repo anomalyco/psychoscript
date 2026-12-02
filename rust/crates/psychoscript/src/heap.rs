@@ -66,12 +66,6 @@ impl HeapMeter {
         self.debt += old_len.saturating_sub(self.objects) as u64 * OBJECT_BYTES;
         self.objects = new_len;
     }
-
-    /// Charges outstanding string-arena growth before `Strings::end_cycle` truncates trailing freed slots.
-    pub(crate) fn on_strings_truncate(&mut self, old_len: usize, new_len: usize) {
-        self.debt += old_len.saturating_sub(self.strings) as u64 * STRING_BYTES;
-        self.strings = new_len;
-    }
 }
 
 impl Vm {
@@ -201,7 +195,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         objects: vec![false; vm.heap.len()],
         cells: vec![false; vm.cells.len()],
         strings: vec![false; vm.atoms.bufs.len()],
-        atoms: FxHashSet::default(),
+        atoms: vec![false; vm.atoms.atom_str.len()],
         texts: FxHashSet::default(),
         work: Vec::new(),
         weak: Vec::new(),
@@ -340,7 +334,7 @@ struct Walk<'v> {
     objects: Vec<bool>,
     cells: Vec<bool>,
     strings: Vec<bool>,
-    atoms: FxHashSet<Atom>,
+    atoms: Vec<bool>,
     texts: FxHashSet<(&'v str, Option<&'v [u16]>)>,
     work: Vec<Id>,
     weak: Vec<Id>,
@@ -372,8 +366,12 @@ impl Walk<'_> {
     }
 
     fn atom(&mut self, a: Atom) {
-        if (a as usize) < self.vm.snapshot_base.atoms || !self.atoms.insert(a) {
+        if (a as usize) < self.vm.snapshot_base.atoms {
             return;
+        }
+        match self.atoms.get_mut(a as usize) {
+            Some(seen) if !*seen => *seen = true,
+            _ => return,
         }
         let Some(&s) = self.vm.atoms.atom_str.get(a as usize) else {
             return;

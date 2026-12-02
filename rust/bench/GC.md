@@ -25,14 +25,24 @@ and gc-arena.
   - The roots are scanned once, at cycle start.
   - While a cycle marks, the first write to an object that isn't yet black traces it first. That is one branch in
     `Heap`'s `IndexMut`, which every heap write goes through.
-  - Overwriting a cell shades the old value, and reading a value from a `WeakMap` while marking shades it
-    idempotently. Everything allocated during a cycle is black.
-  - Marking ends when nothing is grey, followed by an atomic O(N + E) waiting-key ephemeron fixpoint for live
-    `WeakMap`s; there is no atomic root rescan. An incremental `SweepWeak` phase then sweeps live `WeakMap` and
-    `WeakSet` tables table-by-table (charging each table's slots and removed entries against the step budget) before
-    `Sweep` frees any object.
+  - Overwriting a cell shades the old value, and reading a value out of a `WeakMap` shades it. Everything allocated
+    during a cycle is black.
+  - Marking ends when nothing is grey and every live `WeakMap` is scanned; there is no atomic rescan.
   - Properties, elements and Map entries are traced 4,096 slots at a time, so one step stays short whatever an
     object's size.
+- **WeakMap and WeakSet:** their entries are ephemerons (Hayes, 1997): an entry lives while its table and its key do.
+  - Marking scans each live `WeakMap`'s entries 4,096 at a time, between its other work. An entry whose key is
+    marked marks its value. The value of an entry whose key is still white waits in a list under that key; tracing
+    the key releases the list, which marking then marks a value at a time. Each entry is looked at once, so a chain
+    of entries, each value the next one's key, takes time in proportion to its length in any order.
+  - The scan goes by the logical positions Map iterators use, so the program can delete, insert and compact between
+    steps. An entry it adds behind the scan holds what the program had, which is marked or black already. A deleted
+    one needs nothing: a value the program read out was shaded then.
+  - When nothing is grey or released and every live `WeakMap` is scanned, what still waits has a key nothing reached.
+    Nothing more runs at that point: no rescan of the roots or the tables.
+  - `SweepWeak` then deletes the entries with white keys from the live `WeakMap`s and `WeakSet`s, 4,096 slots at a
+    time, before `Sweep` frees anything. A table left mostly tombstones compacts then if it has at most 4,096 slots,
+    and otherwise at the program's next insert that would grow it, or its next delete.
 - **Atoms:** an atom lives exactly as long as its own string. Atoms of the fresh runtime and of the compiled program
   are permanent.
   - Map and Set keep a string key as its atom's string, so tracing an entry keeps the atom alive.
@@ -43,17 +53,20 @@ and gc-arena.
   `forEach` hold logical positions, which compaction keeps (`OrderedMap::next_entry`).
 - **Roots:** `reach.rs` enumerates every reference the VM holds, roots (`roots`) and objects' children (`head`,
   `bulk`). Snapshots and the collector share it.
-- **Snapshots:** the format keeps its shape.
+- **Snapshots:** the format keeps its shape, and the collector's state isn't in it.
+  - A run saves between steps, in any phase. A resumed run starts with no cycle.
   - A freed slot saves as an empty placeholder, which the resumed run frees in its first cycle.
+  - So do the entries of dead keys in a table not yet swept, and the objects they hold.
   - A freed atom saves as `null`.
   - Map and Set entries save with their logical positions.
 - **Stress mode:** `PSYCHOSCRIPT_GC_STRESS=1` collects at every safe point, in tiny steps.
 
 Still unbounded:
-- A single macOS `free()` during a sweep step can take about 1 ms; see the large live set below.
+- A single macOS `free()` during a sweep step can take about 1 ms; see the large live set below. The end of marking
+  frees the waiting lists, 4 bytes per heap slot and 24 per waiting value, a `free()` each.
 - The barrier traces one huge object in a single go: about 0.8 ms for 2M slots.
-- The end-of-mark ephemeron fixpoint (O(N + E) via the waiting-key index) and sweeping a single huge `WeakMap` or
-  `WeakSet` table run atomically.
+- A unit of work costs more in a heap that doesn't fit the cache: steps of the most work, 64k units, take up to a
+  few ms with a million live objects (below).
 
 ## Method
 
