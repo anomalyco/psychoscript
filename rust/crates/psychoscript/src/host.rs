@@ -114,16 +114,9 @@ pub struct Settled {
     pub site: Option<u32>,
 }
 
-/// A host call's outcome, which the host makes and may nest at any depth: dropped without recursing. Taken out, it
-/// leaves `undefined` behind, which holds nothing to drop.
-pub struct Held(std::mem::ManuallyDrop<HostResult>);
-
-impl Held {
-    #[inline]
-    pub fn take(&mut self) -> HostResult {
-        std::mem::replace(&mut *self.0, Ok(HostValue::Undefined))
-    }
-}
+/// A host call's outcome, which the host makes and may nest at any depth: dropped without recursing, unless the program
+/// took it (`true`), which leaves nothing deeper than `Limits::max_value_depth`.
+pub struct Held(HostResult, bool);
 
 impl std::ops::Deref for Held {
     type Target = HostResult;
@@ -136,15 +129,15 @@ impl std::ops::Deref for Held {
 impl Drop for Held {
     #[inline]
     fn drop(&mut self) {
-        let (Ok(v) | Err(v)) = &mut *self.0;
-        if !matches!(v, HostValue::Undefined) {
-            dispose(v);
+        if !self.1 {
+            dispose(&mut self.0);
         }
     }
 }
 
 #[cold]
-fn dispose(v: &mut HostValue) {
+fn dispose(r: &mut HostResult) {
+    let (Ok(v) | Err(v)) = r;
     std::mem::take(v).discard();
 }
 
@@ -156,7 +149,7 @@ impl Settlement {
         site: Option<u32>,
     ) -> Self {
         Settlement::Host(Box::new(Settled {
-            result: Held(std::mem::ManuallyDrop::new(result)),
+            result: Held(result, false),
             label,
             owner,
             site,
@@ -739,26 +732,30 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
             vm.reject(p, e);
         }
         Settlement::Host(mut settled) => {
-            let result = settled.result.take();
             let Settled {
-                label, owner, site, ..
-            } = *settled;
-            match result {
+                result,
+                label,
+                owner,
+                site,
+            } = &mut *settled;
+            match &mut result.0 {
                 Ok(v) => {
-                    let v = result_from_host(vm, v, &label, owner.as_deref());
+                    let v = result_from_host(vm, v, label, owner.as_deref());
                     match v {
-                        Ok(v) => vm.fulfill(p, v),
+                        Ok(v) => {
+                            result.1 = true;
+                            vm.fulfill(p, v)
+                        }
                         Err(e) => {
                             // The reference converts the value at the call, so its errors point there.
-                            locate_settled(vm, &e, site, Some(p));
+                            locate_settled(vm, &e, *site, Some(p));
                             vm.reject(p, e)
                         }
                     }
                 }
                 Err(HostValue::Interrupt) => interrupt(vm),
                 Err(thrown) => {
-                    let e = thrown_value(vm, &thrown, &label, site, Some(p));
-                    thrown.discard();
+                    let e = thrown_value(vm, thrown, label, *site, Some(p));
                     vm.reject(p, e);
                 }
             }
@@ -1083,10 +1080,13 @@ fn sync_result(
             interrupt(vm);
             Err(Value::Undef)
         }
-        Returned::Now(Ok(v)) => {
+        Returned::Now(Ok(mut v)) => {
             let site = vm.call_offset();
-            let v = result_from_host(vm, v, &target.label, target.owner.as_deref())
-                .inspect_err(|e| locate_at(vm, e, site))?;
+            let v = result_from_host(vm, &mut v, &target.label, target.owner.as_deref())
+                .inspect_err(|e| {
+                    locate_at(vm, e, site);
+                    std::mem::take(&mut v).discard();
+                })?;
             Ok(if f.thenable { promise_like(vm, v) } else { v })
         }
         Returned::Now(Err(thrown)) => {
@@ -2367,10 +2367,10 @@ fn response_fn(vm: &mut Vm, f: HostFunction, label: &str, place: &Place) -> Valu
 }
 
 /// A host call's result copied in. When it is saved by an owner's `snapshot` hooks and holds functions, the value is
-/// kept so a suspend can save them.
+/// kept so a suspend can save them. What is left of a value it refuses may nest at any depth: the caller discards it.
 fn result_from_host(
     vm: &mut Vm,
-    v: HostValue,
+    v: &mut HostValue,
     label: &str,
     owner: Option<&str>,
 ) -> Result<Value, Value> {
@@ -2380,7 +2380,7 @@ fn result_from_host(
         installed: false,
         within: owner.map(str::to_owned),
     };
-    let out = from_host(vm, &v, label, &place, 0);
+    let out = from_host(vm, v, label, &place, 0);
     // The buffers its typed arrays matched are done with.
     vm.lends.clear();
     let end = vm.host.functions.len();
@@ -2389,14 +2389,14 @@ fn result_from_host(
     {
         vm.host.results.push(ResultRoot {
             owner: owner.to_owned(),
-            value: v,
+            value: std::mem::take(v),
             functions: start..end,
         });
-    } else if out.is_err() || vm.host.partial {
-        // Not copied in whole, it may nest at any depth; copied in whole, it is no deeper than `max_value_depth`, and
-        // drops as Rust drops it.
+    } else if vm.host.partial {
+        // An error copied without parts it couldn't take: it may nest at any depth. Copied in whole, it is no deeper
+        // than `max_value_depth`, and drops as Rust drops it.
         vm.host.partial = false;
-        v.discard();
+        std::mem::take(v).discard();
     }
     out
 }
