@@ -16,8 +16,24 @@ export type Call = {
   readonly context: unknown
 }
 
+/**
+ * Whether a durable call's `wait` already reported its end to an observer's `after` (see `Host.observe`). The driver
+ * keeps it by call id, not in a wrapper: a round-tripped run rebuilds host functions mid-run, and a namespace builds
+ * fresh wrappers per lookup. `cancel` reports `interrupted` only when `wait` did not.
+ */
+export type Reported = {
+  /** Whether `wait` has ended and reported this call's end. */
+  readonly get: () => boolean
+  /** Records that `wait` has ended and reported this call's end. */
+  readonly set: () => void
+}
+
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
-export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
+export type DurableCall = Call & {
+  readonly args: ReadonlyArray<unknown>
+  /** Whether `wait` already reported the call's end; see `Reported`. */
+  readonly reported: Reported
+}
 
 /** A call an observed host function makes, with its arguments and where it was called from. */
 export type ObservedCall = Call & {

@@ -1,5 +1,14 @@
 import type { Json } from "../data.js"
-import { DurableFn, type Fn, HostDefect, HostWork, Interrupted, promiseControllers, type Settled } from "./contract.js"
+import {
+  DurableFn,
+  type Fn,
+  HostDefect,
+  HostWork,
+  Interrupted,
+  promiseControllers,
+  type Reported,
+  type Settled,
+} from "./contract.js"
 import type { HostCall } from "../scheduler.js"
 import { locate } from "./errors.js"
 import { HostFailure, PendingThrow } from "./model.js"
@@ -45,6 +54,9 @@ export const parking: { onPark?: () => void } = {}
  */
 export class Driver {
   private readonly pending = new Map<number, Pending>()
+  // Durable calls whose `wait` reported its end to an observer's `after`, by call id; `cancel` reports nothing
+  // then. Kept here, not in a wrapper, so a rebuilt function sees it too (see `Host.observe` and `Reported`).
+  private readonly reported = new Set<number>()
   // Calls stopped to suspend or end the run: their outcomes are not reported.
   private readonly detached = new Set<number>()
   private wake: (() => void) | undefined
@@ -238,7 +250,11 @@ export class Driver {
   }
 
   private call(call: HostCall, entry: Pending): CallContext {
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context)
+    const reported: Reported = {
+      get: () => this.reported.has(call.id),
+      set: () => void this.reported.add(call.id),
+    }
+    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context, reported)
   }
 
   // Runs `make` now, so host functions run before the VM runs another job, and settles what it gives. A success goes
@@ -311,6 +327,7 @@ class CallContext {
     readonly suspending: () => boolean,
     private readonly entry: Pending,
     readonly context: unknown,
+    readonly reported: Reported,
   ) {}
   get signal(): AbortSignal {
     return this.entry.signal
