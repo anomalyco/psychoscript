@@ -1,6 +1,6 @@
 //! A host's locale provider (`Runtime::locale`): it formats and compares instead of the default, with or without the
-//! `locale` feature, while PsychoScript still reads and validates the locales and options; and a resumed run uses the
-//! resuming runtime's.
+//! `locale` feature, while PsychoScript still reads and validates the locales and options; it checks a time zone itself
+//! and fails with a RangeError; and a resumed run uses the resuming runtime's.
 
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
@@ -23,7 +23,8 @@ enum Call {
     Compare(String, String, Vec<String>, Option<CollatorOptions>),
 }
 
-/// A provider that records its calls and answers recognizably: a string naming the call, and the reverse order.
+/// A provider that records its calls and answers recognizably: a string naming the call, and the reverse order. It
+/// knows the time zones `UTC` and `Mars/Olympus`, and refuses the locale `zxx`.
 #[derive(Clone, Default)]
 struct Recorder(Arc<Mutex<Vec<Call>>>);
 
@@ -34,13 +35,21 @@ impl Recorder {
 }
 
 impl LocaleProvider for Recorder {
-    fn format_date(&self, time: f64, locales: &[String], options: &DateOptions) -> String {
+    fn format_date(
+        &self,
+        time: f64,
+        locales: &[String],
+        options: &DateOptions,
+    ) -> Result<String, String> {
         let kind = options.kind;
         self.0
             .lock()
             .unwrap()
             .push(Call::Date(time, locales.to_vec(), options.clone()));
-        format!("date {time} {kind:?}")
+        match options.time_zone.as_deref() {
+            None | Some("UTC" | "Mars/Olympus") => Ok(format!("date {time} {kind:?}")),
+            Some(zone) => Err(format!("no such zone here: {zone}")),
+        }
     }
 
     fn format_number(
@@ -48,16 +57,19 @@ impl LocaleProvider for Recorder {
         number: &Numeric,
         locales: &[String],
         options: &NumberOptions,
-    ) -> String {
+    ) -> Result<String, String> {
         self.0.lock().unwrap().push(Call::Number(
             number.clone(),
             locales.to_vec(),
             options.clone(),
         ));
-        match number {
+        if locales.first().is_some_and(|l| l == "zxx") {
+            return Err("zxx can't format numbers".into());
+        }
+        Ok(match number {
             Numeric::Number(x) => format!("number {x}"),
             Numeric::BigInt(digits) => format!("bigint {digits}"),
-        }
+        })
     }
 
     fn compare(
@@ -66,14 +78,17 @@ impl LocaleProvider for Recorder {
         b: &HostString,
         locales: &[String],
         options: Option<&CollatorOptions>,
-    ) -> Ordering {
+    ) -> Result<Ordering, String> {
         self.0.lock().unwrap().push(Call::Compare(
             a.to_string(),
             b.to_string(),
             locales.to_vec(),
             options.cloned(),
         ));
-        b.to_string().cmp(&a.to_string())
+        if locales.first().is_some_and(|l| l == "zxx") {
+            return Err("zxx can't collate".into());
+        }
+        Ok(b.to_string().cmp(&a.to_string()))
     }
 }
 
@@ -224,10 +239,6 @@ fn psychoscript_throws_the_option_errors_whatever_the_provider() {
             ]),
         ),
         (
-            "new Date(NaN).toLocaleString('en', { timeZone: 'Nowhere/Bogus' })",
-            json!(["RangeError", "invalid time zone: Nowhere/Bogus"]),
-        ),
-        (
             "new Date(0).toLocaleTimeString('en', { dateStyle: 'short' })",
             json!([
                 "TypeError",
@@ -282,6 +293,58 @@ fn psychoscript_throws_the_option_errors_whatever_the_provider() {
         assert_eq!(thrown(&Runtime::make(), expr), error, "{expr}");
     }
     assert!(recorder.calls().is_empty());
+}
+
+#[test]
+fn a_host_provider_checks_the_time_zone_and_fails_with_a_range_error() {
+    let recorder = Recorder::default();
+    let rt = Runtime::make().locale(recorder.clone());
+    // The name reaches the provider unchecked, even one no zone data has.
+    assert_eq!(
+        run(
+            &rt,
+            "return new Date(0).toLocaleString('en', { timeZone: 'Mars/Olympus' })"
+        ),
+        json!("date 0 DateTime")
+    );
+    let [Call::Date(_, _, options)] = &recorder.calls()[..] else {
+        panic!("one date call")
+    };
+    assert_eq!(options.time_zone.as_deref(), Some("Mars/Olympus"));
+    // What only the provider knows, it refuses: a RangeError with its message.
+    assert_eq!(
+        thrown(
+            &rt,
+            "new Date(0).toLocaleString('en', { timeZone: 'Nowhere/Bogus' })"
+        ),
+        json!(["RangeError", "no such zone here: Nowhere/Bogus"])
+    );
+    assert_eq!(
+        thrown(&rt, "(1).toLocaleString('zxx')"),
+        json!(["RangeError", "zxx can't format numbers"])
+    );
+    assert_eq!(
+        thrown(&rt, "'a'.localeCompare('b', 'zxx')"),
+        json!(["RangeError", "zxx can't collate"])
+    );
+    // An invalid Date reads "Invalid Date" without a call, whatever the zone.
+    assert_eq!(
+        run(
+            &rt,
+            "return new Date(NaN).toLocaleString('en', { timeZone: 'Nowhere/Bogus' })"
+        ),
+        json!("Invalid Date")
+    );
+    recorder.calls();
+    // The default checks the zone against its data, even for an invalid Date, as before.
+    #[cfg(feature = "locale")]
+    assert_eq!(
+        thrown(
+            &Runtime::make(),
+            "new Date(NaN).toLocaleString('en', { timeZone: 'Nowhere/Bogus' })"
+        ),
+        json!(["RangeError", "invalid time zone: Nowhere/Bogus"])
+    );
 }
 
 #[test]

@@ -193,7 +193,11 @@ pub(crate) fn fallback(input: &Input) -> String {
 
 /// Formats `input` for the locale tags and options `resolve` gave.
 #[cfg(feature = "locale")]
-pub(crate) fn format(input: &Input, tags: &[String], resolved: &NumberOptions) -> String {
+pub(crate) fn format(
+    input: &Input,
+    tags: &[String],
+    resolved: &NumberOptions,
+) -> Result<String, String> {
     let locale = locale_of(tags).unwrap_or(icu_locale_core::locale!("en-US"));
     let mut prefs = DecimalFormatterPreferences::from(&locale);
     // The option wins over the locale's `-u-nu-`; one with no data falls back to the locale's own.
@@ -211,16 +215,13 @@ pub(crate) fn format(input: &Input, tags: &[String], resolved: &NumberOptions) -
         Grouping::Min2 => GroupingStrategy::Min2,
         Grouping::Never => GroupingStrategy::Never,
     };
-    let Ok(formatter) = DecimalFormatter::try_new(prefs, DecimalFormatterOptions::from(grouping))
+    let formatter = DecimalFormatter::try_new(prefs, DecimalFormatterOptions::from(grouping))
         .or_else(|_| DecimalFormatter::try_new(Default::default(), Default::default()))
-    else {
-        // The compiled data always has the root locale's.
-        return fallback(input);
-    };
+        .map_err(|_| "Internal error: no number formatting data".to_owned())?;
     let sign = sign_display(resolved.sign_display);
     let number = match input {
         Input::Number(x) if x.is_nan() => {
-            return symbol(&formatter, "NaN", nan_sign(resolved));
+            return Ok(symbol(&formatter, "NaN", nan_sign(resolved)));
         }
         Input::Number(x) if x.is_infinite() => {
             let mut one = Decimal::from(1);
@@ -228,14 +229,14 @@ pub(crate) fn format(input: &Input, tags: &[String], resolved: &NumberOptions) -
                 one.set_sign(Sign::Negative);
             }
             one.apply_sign_display(sign);
-            return symbol(&formatter, "∞", one.sign);
+            return Ok(symbol(&formatter, "∞", one.sign));
         }
         // Rust writes a finite double as its shortest round-trip decimal, without an exponent.
         Input::Number(x) => format!("{x}"),
         Input::BigInt(digits) => digits.clone(),
     };
     let Ok(mut decimal) = Decimal::try_from_str(&number) else {
-        return number;
+        return Ok(number);
     };
     round(&mut decimal, resolved);
     if resolved.strip_if_integer {
@@ -245,7 +246,7 @@ pub(crate) fn format(input: &Input, tags: &[String], resolved: &NumberOptions) -
         .absolute
         .pad_start(resolved.minimum_integer_digits as i16);
     decimal.apply_sign_display(sign);
-    formatter.format(&decimal).write_to_string().into_owned()
+    Ok(formatter.format(&decimal).write_to_string().into_owned())
 }
 
 #[cfg(feature = "locale")]
@@ -713,10 +714,15 @@ pub(crate) fn to_locale_string(
             tags,
             options,
         };
-        match locale_of(&request.tags).and_then(|_| resolve(&request)) {
-            Ok(resolved) => {
-                Ok(vm.string_val(provider.format_number(&input, &request.tags, &resolved)))
-            }
+        let formatted = locale_of(&request.tags)
+            .and_then(|_| resolve(&request))
+            .and_then(|resolved| {
+                provider
+                    .format_number(&input, &request.tags, &resolved)
+                    .map_err(DateError::Range)
+            });
+        match formatted {
+            Ok(s) => Ok(vm.string_val(s)),
             Err(DateError::Range(message)) => Err(vm.range_error(&message)),
             Err(DateError::Type(message)) => Err(vm.type_error(&message)),
         }

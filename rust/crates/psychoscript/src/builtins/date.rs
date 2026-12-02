@@ -1074,8 +1074,12 @@ fn locale_read(
         tags,
         options: resolved,
     };
-    match date_locale::resolve(t, &request) {
-        Ok(Some(options)) => Ok(vm.string_val(provider.format_date(t, &request.tags, &options))),
+    // The default providers check a time zone against their data before the call; a host's checks it itself.
+    match date_locale::resolve(t, &request, vm.locale.is_none()) {
+        Ok(Some(options)) => match provider.format_date(t, &request.tags, &options) {
+            Ok(s) => Ok(vm.string_val(s)),
+            Err(message) => Err(vm.range_error(&message)),
+        },
         Ok(None) => Ok(vm.string_val("Invalid Date".into())),
         Err(date_locale::DateError::Range(message)) => Err(vm.range_error(&message)),
         Err(date_locale::DateError::Type(message)) => Err(vm.type_error(&message)),

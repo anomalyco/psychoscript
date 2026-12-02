@@ -1180,27 +1180,46 @@ fn s_to_string(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[Hint::String], |vm, c, s, args| {
         let o = arg_str(vm, "localeCompare", args, 0)?;
-        let order = match crate::locale::provider(&vm.locale) {
-            None => nfc_order(vm.text(s), vm.text(o)),
-            Some(provider) => {
-                let (locales, options) = (arg(args, 1), arg(args, 2));
-                let (tags, options) =
-                    if matches!(locales, Value::Undef) && matches!(options, Value::Undef) {
-                        (Vec::new(), None)
-                    } else {
-                        let (tags, options) = collator_options(vm, c, locales, options)?;
-                        (tags, Some(options))
-                    };
-                let a = HostString::from_run_text(vm.text(s));
-                let b = HostString::from_run_text(vm.text(o));
-                provider.compare(&a, &b, &tags, options.as_ref())
-            }
+        // The default compares the run's own text, uncopied; a host's provider gets copies.
+        let Some(provider) = vm.locale.clone() else {
+            #[cfg(feature = "locale")]
+            let order = {
+                let (tags, options) = collator_args(vm, c, args)?;
+                collate(vm.atoms.sref(s), vm.atoms.sref(o), &tags, options.as_ref())
+            };
+            #[cfg(not(feature = "locale"))]
+            let order = nfc_order(vm.text(s), vm.text(o));
+            return Ok(order_value(order));
         };
-        Ok(Value::Num(match order {
-            std::cmp::Ordering::Less => -1.0,
-            std::cmp::Ordering::Equal => 0.0,
-            std::cmp::Ordering::Greater => 1.0,
-        }))
+        let (tags, options) = collator_args(vm, c, args)?;
+        let a = HostString::from_run_text(vm.text(s));
+        let b = HostString::from_run_text(vm.text(o));
+        match provider.compare(&a, &b, &tags, options.as_ref()) {
+            Ok(order) => Ok(order_value(order)),
+            Err(message) => Err(vm.range_error(&message)),
+        }
+    })
+}
+
+/// The locale tags and resolved collator options of a `localeCompare` call; `None` without locales and options.
+fn collator_args(
+    vm: &mut Vm,
+    c: &mut Conversions,
+    args: &[Value],
+) -> Result<(Vec<String>, Option<crate::locale::CollatorOptions>), Value> {
+    let (locales, options) = (arg(args, 1), arg(args, 2));
+    if matches!(locales, Value::Undef) && matches!(options, Value::Undef) {
+        return Ok((Vec::new(), None));
+    }
+    let (tags, options) = collator_options(vm, c, locales, options)?;
+    Ok((tags, Some(options)))
+}
+
+fn order_value(order: std::cmp::Ordering) -> Value {
+    Value::Num(match order {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
     })
 }
 
@@ -1956,8 +1975,8 @@ fn resolve_collator(
 /// nor options, else with the collator its locale tags and resolved options make.
 #[cfg(feature = "locale")]
 pub(crate) fn collate(
-    a: &crate::HostString,
-    b: &crate::HostString,
+    a: StrRef,
+    b: StrRef,
     tags: &[String],
     options: Option<&crate::locale::CollatorOptions>,
 ) -> std::cmp::Ordering {
@@ -1977,11 +1996,12 @@ pub(crate) fn collate(
                 options.strength = Some(Strength::Primary);
                 Collator::try_new(Default::default(), options).ok()
             });
-        return match (COLLATOR.as_ref(), PRIMARY.as_ref(), a.as_str(), b.as_str()) {
-            (Some(c), _, Some(a), Some(b)) => c.compare(a, b),
-            (Some(c), Some(p), _, _) => compare_lone(c, p, &a.to_utf16(), &b.to_utf16()),
-            (Some(c), None, _, _) => c.compare_utf16(&a.to_utf16(), &b.to_utf16()),
-            _ => a.to_utf16().cmp(&b.to_utf16()),
+        return match (COLLATOR.as_ref(), PRIMARY.as_ref()) {
+            (Some(c), Some(p)) if a.units.is_some() || b.units.is_some() => {
+                compare_lone(c, p, &a.utf16(), &b.utf16())
+            }
+            (Some(c), _) => c.compare(a.s, b.s),
+            _ => a.cmp16(b),
         };
     };
     // The first tag, else the host's default locale, en-US.
@@ -2042,9 +2062,8 @@ pub(crate) fn collate(
     if resolved.ignore_punctuation {
         options.alternate_handling = Some(AlternateHandling::Shifted);
     }
-    let (a, b) = (a.to_utf16(), b.to_utf16());
     let Ok(collator) = Collator::try_new(prefs, options) else {
-        return a.cmp(&b);
+        return a.cmp16(b);
     };
-    collator.compare_utf16(&a, &b)
+    collator.compare_utf16(&a.utf16(), &b.utf16())
 }

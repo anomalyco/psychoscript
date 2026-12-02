@@ -86,12 +86,18 @@ pub(crate) struct Request {
 /// `Intl.DateTimeFormat`'s order and with its errors; `None` for an invalid Date, which reads "Invalid Date".
 ///
 /// The locale, hour cycle and time zone are validated before the date's validity is consulted, as `Intl` resolves them
-/// before it formats: a bad one throws even for an invalid Date.
-pub(crate) fn resolve(t: f64, request: &Request) -> Result<Option<DateOptions>, DateError> {
+/// before it formats: a bad one throws even for an invalid Date. The time zone is checked against the zone data only
+/// for the default providers (`zone_data`); a host's provider checks it itself.
+pub(crate) fn resolve(
+    t: f64,
+    request: &Request,
+    zone_data: bool,
+) -> Result<Option<DateOptions>, DateError> {
     locale_of(&request.tags)?;
     let o = &request.options;
     let hour_cycle = hour_cycle(o)?;
-    if let Some(name) = &o.time_zone
+    if zone_data
+        && let Some(name) = &o.time_zone
         && tz::TimeZone::from_posix_tz(name).is_err()
     {
         // `timeZone` names a time zone; an unknown name is a range error, as the host throws.
@@ -326,28 +332,29 @@ fn resolve_fields(request: &Request, resolved: &mut DateOptions) -> Result<(), D
 
 // ---------- formatting (`IcuLocale`) ----------
 
-/// Formats `t` (milliseconds since the epoch, finite) for the locale tags and options `resolve` gave.
+/// Formats `t` (milliseconds since the epoch, finite) for the locale tags and options `resolve` gave; fails only for a
+/// time zone `resolve` didn't check (with a host's `IcuLocale`).
 #[cfg(feature = "locale")]
-pub(crate) fn format(t: f64, tags: &[String], options: &DateOptions) -> String {
+pub(crate) fn format(t: f64, tags: &[String], options: &DateOptions) -> Result<String, String> {
     let prefs = preferences(tags, options);
-    let zone = zone_at(options.time_zone.as_deref(), t);
+    let zone = zone_at(options.time_zone.as_deref(), t)?;
     // The instant as ICU4X sees it, projected into the requested (or host) zone. The displayed year picks the year
     // style below; the zone fields only matter when a time zone name is in the pattern.
     let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
     let base = ZonedDateTime::from_epoch_milliseconds_and_utc_offset(time_clip_ms(t), zone.offset);
     if !t.is_finite() {
-        return "Invalid Date".into();
+        return Ok("Invalid Date".into());
     }
     if let Some(year) = two_digit_year_alone(options, &prefs, time_clip_ms(t), zone.offset) {
-        return year;
+        return Ok(year);
     }
     let builder = field_set(options, base.date.year().extended_year());
     let Ok(fset) = builder.build_composite() else {
         // Every resolved request builds; Y/M/YM are promoted to a date field set below.
-        return "Invalid Date".into();
+        return Ok("Invalid Date".into());
     };
     let Some(formatter) = formatter(prefs, fset) else {
-        return "Invalid Date".into();
+        return Ok("Invalid Date".into());
     };
     let info = zone
         .time_zone
@@ -358,10 +365,10 @@ pub(crate) fn format(t: f64, tags: &[String], options: &DateOptions) -> String {
         time: base.time,
         zone: info,
     };
-    formatter
+    Ok(formatter
         .format(&input)
         .to_string()
-        .replace('\u{202f}', " ")
+        .replace('\u{202f}', " "))
 }
 
 #[cfg(feature = "locale")]
@@ -620,14 +627,19 @@ fn local_zone() -> &'static tz::TimeZone {
 }
 
 #[cfg(feature = "locale")]
-fn zone_at(name: Option<&str>, t: f64) -> Zone {
+fn zone_at(name: Option<&str>, t: f64) -> Result<Zone, String> {
     let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
-    // `resolve` validated the name.
-    match name.and_then(|name| Some((name, tz::TimeZone::from_posix_tz(name).ok()?))) {
-        Some((name, zone)) => Zone {
-            time_zone: TimeZone::from_iana_id(name),
-            offset: offset_of(&zone, secs),
-        },
+    match name {
+        Some(name) => {
+            // `timeZone` names a time zone; an unknown name is a range error, as the host throws.
+            let Some(zone) = tz::TimeZone::from_posix_tz(name).ok() else {
+                return Err(format!("invalid time zone: {name}"));
+            };
+            Ok(Zone {
+                time_zone: TimeZone::from_iana_id(name),
+                offset: offset_of(&zone, secs),
+            })
+        }
         None => {
             // The host's own zone. When it is UTC the reference reads `UTC` as the zone's name.
             let offset = offset_of(local_zone(), secs);
@@ -636,7 +648,7 @@ fn zone_at(name: Option<&str>, t: f64) -> Zone {
             } else {
                 TimeZone::UNKNOWN
             };
-            Zone { time_zone, offset }
+            Ok(Zone { time_zone, offset })
         }
     }
 }

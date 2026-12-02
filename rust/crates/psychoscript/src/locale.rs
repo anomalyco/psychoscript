@@ -15,8 +15,9 @@ use crate::HostString;
 ///
 /// PsychoScript reads the locale list and the options, validates them and throws their errors itself, in the
 /// reference's order, whatever the provider: a provider is only called with well-formed locale tags and resolved,
-/// valid options, and can't fail. It is the host's configuration, as its globals are: a run resumed from a saved
-/// state uses the resuming runtime's provider.
+/// valid options. It fails only for what it alone can know, such as an unknown time zone or an option it can't
+/// honour: an `Err` is thrown as a `RangeError` with its message. It is the host's configuration, as its globals are:
+/// a run resumed from a saved state uses the resuming runtime's provider.
 ///
 /// Without the `locale` feature and without a provider of the host's, the built-ins ignore the locales and options and
 /// don't read them (see [`FallbackLocale`]); with one, they read and validate them as with the feature.
@@ -24,7 +25,12 @@ pub trait LocaleProvider: Send + Sync {
     /// Formats a valid Date, `time` milliseconds since the epoch (an integer), for `toLocaleString`,
     /// `toLocaleDateString` or `toLocaleTimeString` (`options.kind`). `locales` are the requested tags, in order; empty
     /// for the default locale. An invalid Date reads `"Invalid Date"` without a call.
-    fn format_date(&self, time: f64, locales: &[String], options: &DateOptions) -> String;
+    fn format_date(
+        &self,
+        time: f64,
+        locales: &[String],
+        options: &DateOptions,
+    ) -> Result<String, String>;
 
     /// Formats a Number or a BigInt for `toLocaleString`, in the decimal style.
     fn format_number(
@@ -32,7 +38,7 @@ pub trait LocaleProvider: Send + Sync {
         number: &Numeric,
         locales: &[String],
         options: &NumberOptions,
-    ) -> String;
+    ) -> Result<String, String>;
 
     /// Compares two strings for `localeCompare`. `options` is `None` when the call passed neither locales nor
     /// options (then `locales` is empty).
@@ -42,7 +48,7 @@ pub trait LocaleProvider: Send + Sync {
         b: &HostString,
         locales: &[String],
         options: Option<&CollatorOptions>,
-    ) -> Ordering;
+    ) -> Result<Ordering, String>;
 }
 
 /// Which `toLocale*String` method formats a Date.
@@ -67,7 +73,8 @@ pub struct DateOptions {
     pub hour12: Option<bool>,
     /// `None` when `hour12` is given, which wins.
     pub hour_cycle: Option<HourCycle>,
-    /// A time zone's name; `None` for the host's own zone.
+    /// A time zone's name, as given; `None` for the host's own zone. The default providers check it against their zone
+    /// data before the call; a host's provider checks it itself.
     pub time_zone: Option<String>,
     pub date_style: Option<Style>,
     pub time_style: Option<Style>,
@@ -254,12 +261,22 @@ pub enum Sensitivity {
 pub struct FallbackLocale;
 
 impl LocaleProvider for FallbackLocale {
-    fn format_date(&self, time: f64, _: &[String], options: &DateOptions) -> String {
-        crate::builtins::date::locale_fallback(time, options.kind)
+    fn format_date(
+        &self,
+        time: f64,
+        _: &[String],
+        options: &DateOptions,
+    ) -> Result<String, String> {
+        Ok(crate::builtins::date::locale_fallback(time, options.kind))
     }
 
-    fn format_number(&self, number: &Numeric, _: &[String], _: &NumberOptions) -> String {
-        crate::builtins::number_locale::fallback(number)
+    fn format_number(
+        &self,
+        number: &Numeric,
+        _: &[String],
+        _: &NumberOptions,
+    ) -> Result<String, String> {
+        Ok(crate::builtins::number_locale::fallback(number))
     }
 
     fn compare(
@@ -268,8 +285,11 @@ impl LocaleProvider for FallbackLocale {
         b: &HostString,
         _: &[String],
         _: Option<&CollatorOptions>,
-    ) -> Ordering {
-        crate::builtins::string::nfc_order(&a.to_run_text(), &b.to_run_text())
+    ) -> Result<Ordering, String> {
+        Ok(crate::builtins::string::nfc_order(
+            &a.to_run_text(),
+            &b.to_run_text(),
+        ))
     }
 }
 
@@ -281,7 +301,12 @@ pub struct IcuLocale;
 
 #[cfg(feature = "locale")]
 impl LocaleProvider for IcuLocale {
-    fn format_date(&self, time: f64, locales: &[String], options: &DateOptions) -> String {
+    fn format_date(
+        &self,
+        time: f64,
+        locales: &[String],
+        options: &DateOptions,
+    ) -> Result<String, String> {
         crate::builtins::date_locale::format(time, locales, options)
     }
 
@@ -290,7 +315,7 @@ impl LocaleProvider for IcuLocale {
         number: &Numeric,
         locales: &[String],
         options: &NumberOptions,
-    ) -> String {
+    ) -> Result<String, String> {
         crate::builtins::number_locale::format(number, locales, options)
     }
 
@@ -300,8 +325,23 @@ impl LocaleProvider for IcuLocale {
         b: &HostString,
         locales: &[String],
         options: Option<&CollatorOptions>,
-    ) -> Ordering {
-        crate::builtins::string::collate(a, b, locales, options)
+    ) -> Result<Ordering, String> {
+        use crate::strings::{StrRef, has_mark, units_of};
+        let (ta, tb) = (a.to_run_text(), b.to_run_text());
+        let (ua, ub) = (units_of(&ta), units_of(&tb));
+        fn view<'a>(text: &'a str, units: &'a [u16]) -> StrRef<'a> {
+            StrRef {
+                s: text,
+                ascii: text.is_ascii(),
+                units: has_mark(text).then_some(units),
+            }
+        }
+        Ok(crate::builtins::string::collate(
+            view(&ta, &ua),
+            view(&tb, &ub),
+            locales,
+            options,
+        ))
     }
 }
 
