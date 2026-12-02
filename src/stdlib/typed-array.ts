@@ -1,8 +1,16 @@
-import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH } from "../runtime/limits.js"
-import { constructor, iteratorMethods, methods, prototypeFrom, receiver, requiresNew } from "../runtime/native.js"
+import { checkArrayLength, MAX_ARRAY_LENGTH } from "../runtime/limits.js"
+import {
+  constructor,
+  iteratorMethods,
+  methods,
+  prototypeFrom,
+  receiver,
+  requiresNew,
+} from "../runtime/native.js"
 import { IteratorSymbol, rangeError, typeError } from "../runtime/model.js"
 import {
   ArrayBufferObj,
+  coerceToInteger,
   coerceToString,
   DataViewObj,
   define,
@@ -219,6 +227,17 @@ export const dataViewGlobal = <R>(ctx: Interpreter<R>): Native => {
   return ctor
 }
 
+/** ToIntegerOrInfinity on an argument that is not an object, so needs no program code; undefined stays undefined. */
+const plain = (value: Value) => (value === undefined ? undefined : coerceToInteger(value))
+
+type WithIntegers = (
+  target: TypedArrayObj,
+  args: Array<Value>,
+  a: number | undefined,
+  b: number | undefined,
+  c: number | undefined,
+) => NativeResult
+
 const isBigInt = (kind: TypedArrayKind) => kind === "BigInt64Array" || kind === "BigUint64Array"
 
 /** The TypedArray constructor kind `ctor` makes, or the TypeError for anything else. */
@@ -348,14 +367,35 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
   ])
 
   const self = (thisValue: Value, name: string) => receiver(TypedArrayObj, thisValue, `%TypedArray%.prototype.${name}`)
-  // ToIntegerOrInfinity on each argument after ToPrimitive, in order; an undefined one stays undefined.
-  const integers = (values: Array<Value>, body: (integers: Array<number | undefined>) => NativeResult) =>
-    numbers(values, (converted) =>
-      body(converted.map((value, at) => (values[at] === undefined ? undefined : integer(value)))),
-    )
+  // ToIntegerOrInfinity on `count` arguments from `start`, an undefined one staying undefined, then `body`, for when one
+  // is an object: its ToPrimitive may call program code (see `withPrimitives`). Otherwise each method converts them
+  // with `plain` and calls its body directly, so the common call allocates nothing.
+  const integers = (target: TypedArrayObj, args: Array<Value>, start: number, count: number, body: WithIntegers) =>
+    numbers(args.slice(start, start + count), (converted) => {
+      const values = converted.map((value, at) => (args[start + at] === undefined ? undefined : integer(value)))
+      return body(target, args, values[0], values[1], values[2])
+    })
+  const at: WithIntegers = (target, _, index) => target.array.at(index ?? 0)
+  const slice: WithIntegers = (target, _, start, end) => target.derive(builtins, target.array.slice(start, end))
+  const subarray: WithIntegers = (target, _, start, end) =>
+    target.derive(builtins, target.array.subarray(start, end), target.bufferObj(builtins))
+  const set: WithIntegers = (target, args, offset = 0) => {
+    if (offset < 0) throw rangeError("offset is out of bounds")
+    return collect(ctx, target.tag, args[0], "%TypedArray%.prototype.set", target, offset)
+  }
+  const copyWithin: WithIntegers = (target, _, to = 0, start = 0, end) => {
+    target.array.copyWithin(to, start, end)
+    return target
+  }
+  const indexOf: WithIntegers = (target, args, from) => target.array.indexOf(args[0] as never, from)
+  const lastIndexOf: WithIntegers = (target, args, from) =>
+    args.length < 2 ? target.array.lastIndexOf(args[0] as never) : target.array.lastIndexOf(args[0] as never, from ?? 0)
+  const includes: WithIntegers = (target, args, from) => target.array.includes(args[0] as never, from)
   // An element value after ToPrimitive, then ToNumber or ToBigInt for `array`.
   const element = (array: HostTypedArray, value: Value, body: (element: number | bigint) => NativeResult) =>
-    withPrimitives("number", [value], ([primitive]) => body(toElement(array, primitive)))
+    value instanceof Obj
+      ? withPrimitives("number", [value], ([primitive]) => body(toElement(array, primitive)))
+      : body(toElement(array, value))
   // TypedArrayCreateSameType: the receiver's kind, never a subclass (a Buffer's are Uint8Arrays).
   const same = (target: TypedArrayObj, array: HostTypedArray) => typedArray(builtins[target.tag], array)
   defineAccessor(proto, "buffer", (thisValue) => self(thisValue, "buffer").bufferObj(builtins))
@@ -367,8 +407,9 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       "at",
       1,
       (thisValue, args) => {
-        const array = self(thisValue, "at").array
-        return integers([args[0]], ([index]) => array.at(index ?? 0))
+        const target = self(thisValue, "at")
+        if (args[0] instanceof Obj) return integers(target, args, 0, 1, at)
+        return at(target, args, plain(args[0]), undefined, undefined)
       },
     ],
     [
@@ -376,7 +417,8 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       2,
       (thisValue, args) => {
         const target = self(thisValue, "slice")
-        return integers([args[0], args[1]], ([start, end]) => target.derive(builtins, target.array.slice(start, end)))
+        if (args[0] instanceof Obj || args[1] instanceof Obj) return integers(target, args, 0, 2, slice)
+        return slice(target, args, plain(args[0]), plain(args[1]), undefined)
       },
     ],
     // A view on the same memory, as in JS: writes through one are visible through the other.
@@ -385,9 +427,8 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       2,
       (thisValue, args) => {
         const target = self(thisValue, "subarray")
-        return integers([args[0], args[1]], ([start, end]) =>
-          target.derive(builtins, target.array.subarray(start, end), target.bufferObj(builtins)),
-        )
+        if (args[0] instanceof Obj || args[1] instanceof Obj) return integers(target, args, 0, 2, subarray)
+        return subarray(target, args, plain(args[0]), plain(args[1]), undefined)
       },
     ],
     [
@@ -395,10 +436,8 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       1,
       (thisValue, args) => {
         const target = self(thisValue, "set")
-        return integers([args[1]], ([offset = 0]) => {
-          if (offset < 0) throw rangeError("offset is out of bounds")
-          return collect(ctx, target.tag, args[0], "%TypedArray%.prototype.set", target, offset)
-        })
+        if (args[1] instanceof Obj) return integers(target, args, 1, 1, set)
+        return set(target, args, plain(args[1]), undefined, undefined)
       },
     ],
     [
@@ -406,8 +445,12 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       1,
       (thisValue, args) => {
         const target = self(thisValue, "fill")
+        if (!(args[0] instanceof Obj || args[1] instanceof Obj || args[2] instanceof Obj)) {
+          target.array.fill(toElement(target.array, args[0]) as never, plain(args[1]), plain(args[2]))
+          return target
+        }
         return element(target.array, args[0], (value) =>
-          integers([args[1], args[2]], ([start, end]) => {
+          integers(target, args, 1, 2, (target, _, start, end) => {
             target.array.fill(value as never, start, end)
             return target
           }),
@@ -462,15 +505,16 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       2,
       (thisValue, args) => {
         const target = self(thisValue, "with")
-        const array = target.array
         // The value is converted before the index is checked, as in JS.
-        return integers([args[0]], ([index = 0]) =>
-          element(array, args[1], (value) => {
+        const replace: WithIntegers = (target, args, index = 0) =>
+          element(target.array, args[1], (value) => {
+            const array = target.array
             const resolved = index < 0 ? array.length + index : index
             if (resolved < 0 || resolved >= array.length) throw rangeError("Invalid typed array index")
             return same(target, array.with(resolved, value as never))
-          }),
-        )
+          })
+        if (args[0] instanceof Obj) return integers(target, args, 0, 1, replace)
+        return replace(target, args, plain(args[0]), undefined, undefined)
       },
     ],
     [
@@ -478,10 +522,9 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       2,
       (thisValue, args) => {
         const target = self(thisValue, "copyWithin")
-        return integers([args[0], args[1], args[2]], ([to = 0, start = 0, end]) => {
-          target.array.copyWithin(to, start, end)
-          return target
-        })
+        if (args[0] instanceof Obj || args[1] instanceof Obj || args[2] instanceof Obj)
+          return integers(target, args, 0, 3, copyWithin)
+        return copyWithin(target, args, plain(args[0]), plain(args[1]), plain(args[2]))
       },
     ],
     // The host compares strictly, so a value of another type never matches.
@@ -489,37 +532,35 @@ export const typedArrayIntrinsic = <R>(ctx: Interpreter<R>): Native => {
       "indexOf",
       1,
       (thisValue, args) => {
-        const array = self(thisValue, "indexOf").array
-        return integers([args[1]], ([from]) => array.indexOf(args[0] as never, from))
+        const target = self(thisValue, "indexOf")
+        if (args[1] instanceof Obj) return integers(target, args, 1, 1, indexOf)
+        return indexOf(target, args, plain(args[1]), undefined, undefined)
       },
     ],
     [
       "lastIndexOf",
       1,
       (thisValue, args) => {
-        const array = self(thisValue, "lastIndexOf").array
-        if (args.length < 2) return array.lastIndexOf(args[0] as never)
-        return integers([args[1]], ([from]) => array.lastIndexOf(args[0] as never, from ?? 0))
+        const target = self(thisValue, "lastIndexOf")
+        if (args[1] instanceof Obj) return integers(target, args, 1, 1, lastIndexOf)
+        return lastIndexOf(target, args, plain(args[1]), undefined, undefined)
       },
     ],
     [
       "includes",
       1,
       (thisValue, args) => {
-        const array = self(thisValue, "includes").array
-        return integers([args[1]], ([from]) => array.includes(args[0] as never, from))
+        const target = self(thisValue, "includes")
+        if (args[1] instanceof Obj) return integers(target, args, 1, 1, includes)
+        return includes(target, args, plain(args[1]), undefined, undefined)
       },
     ],
     [
       "join",
       1,
-      (thisValue, args) => {
-        const joined = self(thisValue, "join").array.join(args[0] === undefined ? "," : coerceToString(args[0]))
-        checkStringLength(joined.length)
-        return joined
-      },
+      (thisValue, args) => self(thisValue, "join").join(args[0] === undefined ? "," : coerceToString(args[0])),
     ],
-    ["toString", 0, (thisValue) => self(thisValue, "toString").array.join(",")],
+    ["toString", 0, (thisValue) => self(thisValue, "toString").toString()],
     ...iteratorMethods(builtins, self),
     // The callback methods are the prelude's.
   ])

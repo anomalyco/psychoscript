@@ -10,6 +10,7 @@ import {
   Bytes,
   define,
   type HostTypedArray,
+  TypedArrayObj,
   get,
   hidden,
   Obj,
@@ -222,14 +223,14 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
       3,
       (_, args) => {
         const view = args[0]
-        if (!(view instanceof Bytes)) {
+        if (!(view instanceof TypedArrayObj)) {
           throw fail(
             "TypeError",
             `The "view" argument must be an instance of TypedArray. Received ${describeValue(view)}`,
             "ERR_INVALID_ARG_TYPE",
           )
         }
-        return wrap(new Uint8Array(attempt(() => Buffer.copyBytesFrom(view.bytes, ...(args.slice(1, 3).map(argument) as [number?, number?])))))
+        return wrap(new Uint8Array(attempt(() => Buffer.copyBytesFrom(view.array, ...(args.slice(1, 3).map(argument) as [number?, number?])))))
       },
     ],
     ["from", 3, (_, args) => withReads(() => make(proto, args))],

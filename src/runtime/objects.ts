@@ -997,16 +997,17 @@ export class TypedArrayObj extends Wrapper {
   buffer: ArrayBufferObj | undefined
   constructor(proto: Obj, array: HostTypedArray, buffer?: ArrayBufferObj) {
     super(proto)
-    this.tag = array[Symbol.toStringTag]
-    const kind = hostKind(this.tag)
+    // Uint8Arrays, by far the most common, skip the host's tag getter and constructor lookup.
+    const bytes = array instanceof Uint8Array
+    this.tag = bytes ? "Uint8Array" : array[Symbol.toStringTag]
     // A host array that is a view (a pooled Buffer, a subarray) would otherwise expose memory the program can't see.
     const exclusive =
       buffer !== undefined ||
-      (array.constructor === kind &&
+      (array.constructor === (bytes ? Uint8Array : hostKind(this.tag)) &&
         array.byteOffset === 0 &&
         array.byteLength === array.buffer.byteLength &&
         array.buffer instanceof ArrayBuffer)
-    this.array = exclusive ? array : new kind(array)
+    this.array = exclusive ? array : new (hostKind(this.tag))(array)
     this.buffer = buffer
   }
   get memory(): ArrayBuffer {
@@ -1016,11 +1017,23 @@ export class TypedArrayObj extends Wrapper {
   bufferObj(builtins: Builtins): ArrayBufferObj {
     return (this.buffer ??= new ArrayBufferObj(builtins.ArrayBuffer, this.memory))
   }
+  /** The elements joined by `separator`, refused before joining when the text could not fit the string limit. */
+  join(separator: string): string {
+    const length = this.array.length
+    if (length > 0) checkStringLength(length + (length - 1) * separator.length)
+    const joined = this.array.join(separator)
+    checkStringLength(joined.length)
+    return joined
+  }
   override toString() {
-    return this.array.join(",")
+    return this.join(",")
   }
   override inspect() {
-    return `${this.tag}(${this.array.length}) [${this.array.join(",")}]`
+    const shown = Array.from(this.array.subarray(0, 50) as ArrayLike<number | bigint>, (item) =>
+      typeof item === "bigint" ? `${item}n` : String(item),
+    )
+    const more = this.array.length > 50 ? `, ... ${this.array.length - 50} more items` : ""
+    return `${this.tag}(${this.array.length}) [${shown.join(",")}${more}]`
   }
   /** Host functions get the bytes it views as a Uint8Array copy. */
   override toHost() {
@@ -1044,6 +1057,9 @@ export class Bytes extends TypedArrayObj {
   declare readonly array: Uint8Array
   get bytes(): Uint8Array {
     return this.array
+  }
+  override derive(builtins: Builtins, array: HostTypedArray, buffer?: ArrayBufferObj): TypedArrayObj {
+    return new Bytes(builtins.Uint8Array, array, buffer)
   }
 }
 

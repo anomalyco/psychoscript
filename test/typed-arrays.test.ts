@@ -116,6 +116,42 @@ describe("typed arrays", () => {
     expect(performance.now() - started).toBeLessThan(2000)
   })
 
+  test("refuse text past the string limit before building it, and print at most 50 elements", async () => {
+    const run = (code: string) => Runtime.make({ limits: { timeoutMs: 200 } }).execute(code)
+    for (const code of [
+      `new Int8Array(10_000_000).join("x".repeat(1000))`,
+      `new Int8Array(10_000_000).join("x".repeat(2))`,
+      `new Int8Array(10_000_000).fill(-100).toString()`,
+      `String(new BigInt64Array(1_250_000).fill(-(2n ** 62n)))`,
+    ]) {
+      const started = performance.now()
+      expect(await run(code)).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("Invalid string length") },
+      })
+      expect(performance.now() - started).toBeLessThan(1000)
+    }
+    expect(await run(`return new Int8Array([1, -2]).join("--") + String(new Float32Array([0.5]))`)).toMatchObject({
+      value: "1---20.5",
+    })
+    const logged = await Runtime.make().execute(
+      `console.log(new BigInt64Array([1n, -2n])); console.log(new Int8Array(10_000_000).fill(-100)); console.log(new Uint8Array(2))`,
+    )
+    expect(logged.logs).toEqual([
+      "BigInt64Array(2) [1n,-2n]",
+      `Int8Array(10000000) [${Array(50).fill(-100).join(",")}, ... 9999950 more items]`,
+      "Uint8Array(2) [0,0]",
+    ])
+  })
+
+  test("Buffer.copyBytesFrom copies the bytes of any kind", async () => {
+    const [program, host] = await both(`return [[...Buffer.copyBytesFrom(new Int16Array([0x0102, 0x0304]))],
+      [...Buffer.copyBytesFrom(new Float32Array([1, 2]), 1)], [...Buffer.copyBytesFrom(new BigInt64Array([5n, 6n]), 1, 1)],
+      Buffer.isBuffer(Buffer.copyBytesFrom(new Uint8ClampedArray([1])))]`)
+    expect(program).toEqual(host)
+    expect(program).toEqual([[2, 1, 4, 3], [0, 0, 0, 64], [6, 0, 0, 0, 0, 0, 0, 0], true])
+  })
+
   test("cross to host functions as Uint8Array copies of their bytes, and never as the result", async () => {
     const seen: Array<unknown> = []
     const take = Host.fn(([data]) => {
@@ -167,8 +203,10 @@ describe("typed array snapshots", () => {
       `const ints = new Int32Array(new ArrayBuffer(8), 4)
        const bytes = new Uint8Array(ints.buffer)
        const other = new ArrayBuffer(8)
+       const fresh = new Int16Array(2)
+       const twin = new Int16Array(2)
        await wait()
-       return [ints[0], bytes.length, other.byteLength]`,
+       return [ints[0], bytes.length, other.byteLength, fresh.buffer.byteLength, twin.length]`,
       { runId: "r" },
     )
     const running = program.run()
@@ -176,7 +214,7 @@ describe("typed array snapshots", () => {
     const suspended = await program.suspend()
     await running
     if (!("state" in suspended)) throw new Error("expected a suspended run")
-    type Saved = { records: Array<{ t: string; o?: number; f?: Array<unknown> }> }
+    type Saved = { records: Array<{ t: string; o?: number; f?: Array<unknown>; p?: unknown }> }
     const resume = async (change: (saved: Saved) => void) => {
       const saved = JSON.parse(new TextDecoder().decode(toBytes(suspended.state))) as Saved
       change(saved)
@@ -186,7 +224,22 @@ describe("typed array snapshots", () => {
         .catch((caught: unknown) => caught)
     }
     const record = (saved: Saved, type: string) => saved.records.find((item) => item.t === type)!
-    expect(await resume(() => {})).toMatchObject({ ok: true, value: [0, 8, 8] })
+    expect(await resume(() => {})).toMatchObject({ ok: true, value: [0, 8, 8, 4, 2] })
+    const refused = async (change: (saved: Saved) => void, reason: string) => {
+      const outcome = await resume(change)
+      expect(outcome).toBeInstanceOf(SnapshotError)
+      expect((outcome as Error).message).toContain(reason)
+    }
+    // An Int32Array's memory restored as an Int16Array, under Int32Array.prototype.
+    await refused((saved) => (record(saved, "Int32Array").t = "Int16Array"), "prototype is not its kind's")
+    // Without their buffer: part of one, and all of one an ArrayBuffer object holds.
+    await refused((saved) => (record(saved, "TypedArrayObj").f![1] = ["u"]), "views part of one")
+    await refused((saved) => (record(saved, "Bytes").f![1] = ["u"]), "hold the same memory")
+    // Two typed arrays holding the same memory as their own.
+    await refused((saved) => {
+      const [fresh, twin] = saved.records.filter((item) => JSON.stringify(item.p) === '["i","Int16Array.prototype"]')
+      twin!.f = [...fresh!.f!]
+    }, "hold the same memory")
     // Misaligned, and past the end of the buffer.
     expect(await resume((saved) => (record(saved, "Int32Array").o = 2))).toBeInstanceOf(SnapshotError)
     expect(await resume((saved) => (record(saved, "Int32Array").o = 8))).toBeInstanceOf(SnapshotError)

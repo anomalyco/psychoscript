@@ -6,6 +6,7 @@
 //
 // Usage: bun run script/sync-test262.ts /path/to/test262
 import path from "node:path"
+import { existsSync } from "node:fs"
 import { rm } from "node:fs/promises"
 
 type Frontmatter = { flags?: Array<string>; features?: Array<string>; includes?: Array<string> }
@@ -32,6 +33,9 @@ if (head !== manifest.revision) {
   process.exit(1)
 }
 
+// A sparse checkout (rust/test262/run.sh's) has no harness/: the tests that include those files are left out.
+const sources = manifest.sources.filter((file) => existsSync(path.join(checkout, "harness", file)))
+
 const excluded = new Map<string, number>()
 let copied = 0
 for (const dir of manifest.directories) {
@@ -47,7 +51,7 @@ for (const dir of manifest.directories) {
     const reason =
       meta.flags?.find((flag) => manifest.flags.includes(flag)) ??
       meta.features?.find((feature) => manifest.features.includes(feature)) ??
-      meta.includes?.find((include) => !manifest.harness.includes(include) && !manifest.sources.includes(include)) ??
+      meta.includes?.find((include) => !manifest.harness.includes(include) && !sources.includes(include)) ??
       boundaries.find(([, pattern]) => pattern.test(code))?.[0]
     if (reason !== undefined) {
       excluded.set(reason, (excluded.get(reason) ?? 0) + 1)
@@ -60,7 +64,7 @@ for (const dir of manifest.directories) {
 
 // Harness files run as source ahead of the tests that include them (see test/test262/run.ts).
 await rm(path.join(root, "harness"), { recursive: true, force: true })
-for (const file of manifest.sources) {
+for (const file of sources) {
   await Bun.write(path.join(root, "harness", file), Bun.file(path.join(checkout, "harness", file)))
 }
 

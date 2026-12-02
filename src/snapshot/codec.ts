@@ -381,7 +381,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: Interpreter,
     anchor: "ctx",
     fields: ["logs", "globalScope", "modules", "namespaces", "protector", "consoleState"],
-    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude", "made", "intrinsicGlobals"],
+    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude", "made", "intrinsicGlobals", "intrinsicScope"],
   },
 ]
 
@@ -1014,6 +1014,7 @@ class Decoder {
 
   finish(): void {
     for (const reset of this.resets) reset()
+    this.checkMemory()
     if (this.hostFunctions.length === 0) return
     const hosts =
       this.env.hosts ?? invalid("a function a host function returned is saved, and this runtime has no host globals.")
@@ -1028,6 +1029,28 @@ class Decoder {
         path,
         label: text(record.l, "a label"),
       })
+    }
+  }
+
+  // A typed array's prototype is its kind's (or Buffer's), and memory a typed array holds without a buffer object is
+  // all of an ArrayBuffer nothing else holds: otherwise reading its `buffer` would alias other memory.
+  private checkMemory(): void {
+    const held = new Set<ArrayBuffer>()
+    const hold = (memory: ArrayBuffer) => {
+      if (held.has(memory)) invalid("two objects hold the same memory as their own.")
+      held.add(memory)
+    }
+    for (const shell of this.shells) {
+      if (shell instanceof ArrayBufferObj) hold(shell.data)
+      if (!(shell instanceof TypedArrayObj)) continue
+      const kind = shell instanceof BufferObj ? "Buffer" : shell.tag
+      if (shell.proto !== this.env.named(`${kind}.prototype`)) invalid("a typed array's prototype is not its kind's.")
+      if (shell.buffer !== undefined) continue
+      const array = shell.array
+      if (array.byteOffset !== 0 || array.byteLength !== array.buffer.byteLength) {
+        invalid("a typed array without a buffer views part of one.")
+      }
+      hold(array.buffer as ArrayBuffer)
     }
   }
 
