@@ -69,9 +69,10 @@ impl Run {
     }
 
     /// The last measured reachable bytes of the run's heap, in the size model of
-    /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes): updated whenever the heap meter measures (at
-    /// allocation milestones, on the first wait for the host, as the body returns, and when the run ends). `None`
-    /// before the first measurement or when the run has no `max_heap_bytes`.
+    /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes): updated whenever the heap meter measures (under the
+    /// limit at allocation milestones, as the body returns, and when the run ends; with
+    /// [`Runtime::measure_heap`](crate::Runtime::measure_heap) at waits for the host). `None` before the first
+    /// measurement, or when the run has neither.
     pub fn heap_bytes(&self) -> Option<u64> {
         match self.heap_bytes.load(Ordering::Relaxed) {
             UNMEASURED => None,
@@ -206,6 +207,7 @@ pub(crate) struct Setup {
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
+    pub measure_heap: bool,
 }
 
 impl Setup {
@@ -302,6 +304,15 @@ impl Runtime {
     /// line is the program's.
     pub fn program_lines(mut self, first: u32, last: u32) -> Self {
         self.setup.program_lines = Some((first, last));
+        self
+    }
+
+    /// Measures each run's reachable heap at its waits for the host, once it has allocated a sixteenth of what it last
+    /// reached, so [`Run::heap_bytes`] stays current for an idle run without
+    /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes). Off by default; a limit's own measurements are the
+    /// same either way.
+    pub fn measure_heap(mut self, on: bool) -> Self {
+        self.setup.measure_heap = on;
         self
     }
 

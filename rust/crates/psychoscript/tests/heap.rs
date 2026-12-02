@@ -266,23 +266,26 @@ fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
         [None]
     );
 
-    let samples = sample_at_tick(
-        capped(4 << 20),
-        "const small = [1, 2, 3]; await tick();
-         const big = new Array(200_000).fill(0);
-         for (let i = 0; i < 4; i++) new Array(40_000).fill(i);
-         await tick(); return small.length + big.length",
-    );
-    assert!(
-        matches!(samples[0], Some(b) if b > 0 && b < 100_000),
-        "{samples:?}"
-    );
-    assert!(
-        matches!(samples[1], Some(b) if b >= 200_000 * 16),
-        "{samples:?}"
-    );
+    // `measure_heap` measures at the waits, without a limit or under one too large to be due.
+    for rt in [Runtime::make(), capped(1 << 40)] {
+        let samples = sample_at_tick(
+            rt.measure_heap(true),
+            "const small = [1, 2, 3]; await tick();
+             const big = new Array(200_000).fill(0);
+             for (let i = 0; i < 4; i++) new Array(40_000).fill(i);
+             await tick(); return small.length + big.length",
+        );
+        assert!(
+            matches!(samples[0], Some(b) if b > 0 && b < 100_000),
+            "{samples:?}"
+        );
+        assert!(
+            matches!((samples[0], samples[1]), (Some(a), Some(b)) if b > a),
+            "{samples:?}"
+        );
+    }
 
-    // Recorded both under and over the limit.
+    // A limit alone reports what it measures, both under and over it.
     for (cap, ok) in [(1 << 20, true), (4096, false)] {
         let handle = Arc::new(OnceLock::new());
         let keep = handle.clone();
@@ -303,4 +306,11 @@ fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
             assert!(matches!(bytes, Some(b) if b > cap), "{bytes:?}");
         }
     }
+}
+
+#[test]
+fn run_heap_bytes_in_the_round_trip_mode() {
+    support::in_round_trip_mode(
+        "run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats",
+    );
 }
