@@ -173,15 +173,16 @@ Notes:
 
 `bench/gc/weakmap.js`: a WeakMap of a million entries, half of whose keys die, and two chains of 100,000 entries
 (each value the next entry's key), one inserted in order and one in reverse; 5,000 events then add entries whose keys
-die. Linux, an 8-core x86-64 VM shared with other work, five alternating runs of each build, medians (max: the range).
+die. Linux, an AMD Ryzen 9 9950X3D pinned to 4 cores (`taskset -c 2-5`) and shared with other work, five alternating
+runs of each build, medians (max: the range).
 The build before is the first weak-collecting version, which ran the ephemeron fixpoint at the end of marking, and
 each table's sweep, in one step.
 
 | Build | GC steps | GC ms | Pause µs p99 | Pause µs max | Objects live at the end |
 |---|---:|---:|---:|---:|---:|
-| strong entries (`dev`) | 1,563 | 224 | 571 | 6,865 (4,561–10,215) | 1,400,985 |
-| whole-table steps | 1,672 | 411 | 2,795 | 35,012 (28,363–38,844) | 723,799 |
-| bounded steps | 2,400 | 382 | 741 | 4,612 (1,942–6,304) | 709,897 |
+| strong entries (`dev`) | 1,563 | 123 | 205 | 2,187 (2,158–2,877) | 1,400,985 |
+| whole-table steps | 1,672 | 221 | 1,523 | 13,486 (12,641–16,475) | 723,799 |
+| bounded steps | 2,400 | 200 | 362 | 800 (766–1,227) | 709,897 |
 
 The longest steps of the strong and bounded builds are ordinary steps of 64k units in a heap of a million objects,
 whose strings marking reaches out of cache. Instructions per process, against strong entries: the seven programs
