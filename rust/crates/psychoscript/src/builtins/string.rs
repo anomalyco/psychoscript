@@ -1212,10 +1212,24 @@ fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
 
 #[cfg(not(feature = "locale"))]
 fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    use unicode_normalization::UnicodeNormalization;
     simple(vm, callee, this, args, &[Hint::String], |vm, _, s, args| {
         let o = arg_str(vm, "localeCompare", args, 0)?;
         let (a, b) = (vm.atoms.sref(s), vm.atoms.sref(o));
-        Ok(Value::Num(match a.cmp16(b) {
+        let order = if a.ascii && b.ascii {
+            a.cmp16(b)
+        } else if a.units.is_none() && b.units.is_none() {
+            let na: String = a.s.nfc().collect();
+            let nb: String = b.s.nfc().collect();
+            na.encode_utf16().cmp(nb.encode_utf16())
+        } else {
+            // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
+            // decode them back to UTF-16 code units after normalization.
+            let na: String = a.s.nfc().collect();
+            let nb: String = b.s.nfc().collect();
+            crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
+        };
+        Ok(Value::Num(match order {
             std::cmp::Ordering::Less => -1.0,
             std::cmp::Ordering::Equal => 0.0,
             std::cmp::Ordering::Greater => 1.0,

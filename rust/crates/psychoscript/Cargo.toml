@@ -79,6 +79,7 @@ web-time = "1.1"
 
 # The crate's own tests read `Run::heap_stats` (tests/gc.rs), so they build it with `gc-stats`; normal builds don't.
 [dev-dependencies]
+# `default-features = false` keeps `--no-default-features` test runs from re-enabling `locale`.
 psychoscript = { path = ".", default-features = false, features = ["gc-stats"] }
 
 # Pinning threads to one core, for the CPU-time budget's starvation test (tests/clock.rs).

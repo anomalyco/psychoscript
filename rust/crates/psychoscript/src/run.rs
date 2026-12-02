@@ -7,7 +7,6 @@ use crate::bytecode::Program;
 use crate::compiler::{self, CompileError};
 use crate::convert;
 use crate::host::{self, RunHost};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
@@ -20,7 +19,6 @@ use crate::{Data, Diagnostic, DiagnosticKind, HostString, Outcome, Runtime};
 /// Native stack that parsing and compiling may use per unit of [`nesting::bound`], measured with
 /// `bench/examples/stack_probe.rs`, with headroom. The costliest form per unit is a chain of prefix operators: 819 B a
 /// level in release builds and 12.9 KB in debug builds.
-#[cfg(not(target_arch = "wasm32"))]
 pub const COMPILE_STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     16 << 10
 } else {
@@ -113,24 +111,29 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// Compiles on the caller's thread when the program's syntax is shallow enough to compile within the run's stack
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
 /// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
-/// unsupported, compilation runs directly on the calling stack.
+/// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
+/// the wasm stack.
 pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
+    // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
+    let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
+    let need = match fits(code.len()) {
+        true => 0,
+        false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
+    };
+    if need <= RUN_STACK_BUDGET {
+        return compiler::compile(code, atoms);
+    }
     #[cfg(target_arch = "wasm32")]
     {
-        compiler::compile(code, atoms)
+        Err(CompileError {
+            kind: DiagnosticKind::ExecutionFailure,
+            message: "The program is nested too deeply to compile: no thread with enough stack."
+                .into(),
+            offset: None,
+        })
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
-        let fits =
-            |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
-        let need = match fits(code.len()) {
-            true => 0,
-            false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
-        };
-        if need <= RUN_STACK_BUDGET {
-            return compiler::compile(code, atoms);
-        }
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(need.saturating_add(THREAD_STACK_BASE))
