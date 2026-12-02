@@ -286,27 +286,40 @@ impl Heap {
         self.chunks.len()
     }
 
-    /// Whether the highest slot past `min_floor` (and `base.len()`) is currently `FREE`.
-    pub(crate) fn has_trailing_free(&self, min_floor: usize) -> bool {
-        let floor = min_floor.max(self.base.get().len()).min(self.len);
-        self.len > floor && self.marks.color.get(self.len - 1) == Some(&FREE)
+    /// Fast O(1) pre-check for whether at least one whole trailing 256 KiB chunk past `min_floor` might be
+    /// completely `FREE` and therefore reclaimable.
+    pub(crate) fn has_trailing_free_chunk(&self, min_floor: usize) -> bool {
+        if self.chunks.len() <= 1 {
+            return false;
+        }
+        let base_len = self.base.get().len();
+        let last_chunk_start = base_len + (self.chunks.len() - 1) * HEAP_CHUNK;
+        let floor = min_floor.max(base_len).min(self.len);
+        floor <= last_chunk_start
+            && self.len > last_chunk_start
+            && self.marks.color.get(self.len - 1) == Some(&FREE)
+            && self.marks.color.get(last_chunk_start) == Some(&FREE)
     }
 
     /// Shrinks the heap by dropping trailing slots marked `FREE` down to `min_floor` (at least `base.len()`),
-    /// releasing any completely empty trailing 256 KiB chunks back to the Rust allocator and truncating the last kept
-    /// chunk and `marks.color` to match. Always keeps `chunks[0]`. Returns the new heap length.
+    /// releasing completely empty trailing 256 KiB chunks back to the Rust allocator and truncating the last kept chunk
+    /// and `marks.color` to match. Returns early unchanged if trimming would not free at least one chunk (avoiding a
+    /// `gc.free` scan when no chunk is reclaimed). Always keeps `chunks[0]`. Returns the new heap length.
     pub(crate) fn truncate_trailing(&mut self, min_floor: usize) -> usize {
+        if self.chunks.len() <= 1 {
+            return self.len;
+        }
         let base_len = self.base.get().len();
         let floor = min_floor.max(base_len).min(self.len);
         let mut new_len = self.len;
         while new_len > floor && self.marks.color.get(new_len - 1) == Some(&FREE) {
             new_len -= 1;
         }
-        if new_len == self.len {
-            return self.len;
-        }
         let new_rel = new_len - base_len;
         let keep_chunks = new_rel.div_ceil(HEAP_CHUNK).max(1);
+        if keep_chunks >= self.chunks.len() {
+            return self.len;
+        }
         self.chunks.truncate(keep_chunks);
         let last_len = new_rel - (keep_chunks - 1) * HEAP_CHUNK;
         self.chunks[keep_chunks - 1].truncate(last_len);
@@ -1190,7 +1203,7 @@ impl Vm {
         if work >= budget {
             return;
         }
-        if self.heap.has_trailing_free(self.snapshot_base.heap) {
+        if self.heap.has_trailing_free_chunk(self.snapshot_base.heap) {
             // Charge scanning `gc.free` against this step's budget; if sweep work already ran and truncation would
             // push past `budget`, defer finishing to the next step so pauses stay bounded.
             if work > 0 && work + self.gc.free.len() > budget {
@@ -1227,21 +1240,35 @@ mod tests {
         assert_eq!(heap.len(), spike);
         assert_eq!(heap.chunk_count(), 4);
 
-        // Simulate a sweep that left slots 0..100 live and slots 100..spike freed.
+        // Simulate a sweep that left slots 0..100 and one slot in the last chunk live, with only trailing slots
+        // inside the last chunk freed: no whole chunk can be dropped, so truncate_trailing is a no-op.
         heap.marks.color.resize(spike, WHITE);
         for c in &mut heap.marks.color[100..] {
             *c = FREE;
         }
-        // Respect min_len floor above the last live slot.
+        heap.marks.color[HEAP_CHUNK * 3 + 10] = WHITE;
+        assert_eq!(heap.truncate_trailing(0), spike);
+        assert_eq!(heap.chunk_count(), 4);
+
+        // Free that slot too; respecting min_floor at HEAP_CHUNK drops chunks 1..4 (3 chunks reclaimed).
+        heap.marks.color[HEAP_CHUNK * 3 + 10] = FREE;
         let after_floor = heap.truncate_trailing(HEAP_CHUNK);
         assert_eq!(after_floor, HEAP_CHUNK);
         assert_eq!(heap.len(), HEAP_CHUNK);
         assert_eq!(heap.chunk_count(), 1);
         assert_eq!(heap.marks.color.len(), HEAP_CHUNK);
 
-        // Truncate the remaining trailing FREE slots down to the last live slot.
-        let after_live = heap.truncate_trailing(0);
-        assert_eq!(after_live, 100);
+        // With only chunk 0 remaining, no further chunk can be freed so truncate_trailing returns early.
+        assert_eq!(heap.truncate_trailing(0), HEAP_CHUNK);
+        assert_eq!(heap.chunk_count(), 1);
+
+        // Grow back across chunk 1, mark slots 100.. freed, and drop chunk 1 + trim chunk 0 down to slot 100.
+        for _ in 0..200 {
+            heap.push(Obj::new(None, Kind::Ordinary));
+        }
+        assert_eq!(heap.chunk_count(), 2);
+        heap.marks.color.resize(heap.len(), FREE);
+        assert_eq!(heap.truncate_trailing(0), 100);
         assert_eq!(heap.len(), 100);
         assert_eq!(heap.chunk_count(), 1);
         assert_eq!(heap.marks.color.len(), 100);
