@@ -148,40 +148,74 @@ fn transient_spike_is_reclaimed_and_live_data_survives() {
 
     let code = r#"
         const keep = { label: "before", items: [1, 2, 3] }
-        {
+        function makeSpike(count) {
           const spike = []
-          for (let i = 0; i < 20000; i++) spike.push({ i, pair: [i, i + 1] })
+          for (let i = 0; i < count; i++) spike.push({ i, pair: [i, i + 1] })
+          return spike.length
         }
+        const n = makeSpike(25000)
+        // First stop collects the spike; its own awaited promise still sits at the tail until it settles.
         await tick()
         const after = []
         for (let i = 0; i < 200; i++) after.push({ i })
+        // Allocate enough temporary work (reusing low-index slots) to cross IDLE_ROOM so the second stop sweeps the
+        // first tick's settled promise and truncates all trailing 256 KiB chunks.
+        makeSpike(5000)
         await tick()
-        return [keep.label, keep.items[2], after.length, after[199].i]
+        return [keep.label, keep.items[2], n, after.length, after[199].i]
     "#;
-    let counts = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let counts = Arc::new(Mutex::new(Vec::<(u64, u64, u64)>::new()));
     let seen = counts.clone();
     let rt = Runtime::make().globals(move |run| {
         let (run, seen) = (run.clone(), seen.clone());
         [(
             "tick",
             HostFunction::new_async(move |_, _| {
-                seen.lock().unwrap().push(run.heap_stats().objects);
-                async { Ok(HostValue::Undefined) }
+                let (run, seen) = (run.clone(), seen.clone());
+                async move {
+                    // Yield once so the VM stops for the host and runs `gc_idle` + `publish_stats`.
+                    let mut yielded = false;
+                    std::future::poll_fn(|cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    let s = run.heap_stats();
+                    seen.lock()
+                        .unwrap()
+                        .push((s.objects, s.heap_len, s.peak_objects));
+                    Ok(HostValue::Undefined)
+                }
             }),
         )]
     });
     let outcome = rt.execute(code);
     assert_eq!(
         outcome.json().unwrap(),
-        serde_json::json!(["before", 3, 200, 199])
+        serde_json::json!(["before", 3, 25000, 200, 199])
     );
     let seen = counts.lock().unwrap();
     assert_eq!(seen.len(), 2);
+    assert!(
+        seen[0].2 >= 40_000,
+        "expected spike peak >= 40_000 objects, saw {seen:?}"
+    );
     // Under `PSYCHOSCRIPT_GC_STRESS=1`, `gc_idle` is disabled in favour of tiny allocation-paced steps.
     if std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_none_or(|v| v != "1") {
         assert!(
-            seen[0] < 5_000 && seen[1] < 5_000,
-            "expected spike objects reclaimed, saw live counts {seen:?}"
+            seen[0].0 < 5_000 && seen[1].0 < 5_000,
+            "expected spike live objects reclaimed, saw (objects, heap_len, peak) = {seen:?}"
+        );
+        // `heap_len` drops from >50_000 down to ~10_500 (the second tick's promise sits right after the 10_000
+        // temporary objects of `makeSpike(5000)`) only when `Heap::truncate_trailing` actually shrinks the arena.
+        assert!(
+            seen[1].1 < 15_000 && seen[1].1 < seen[0].1 / 3,
+            "expected heap_len truncated after spike, saw (objects, heap_len, peak) = {seen:?}"
         );
     }
 }

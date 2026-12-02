@@ -9,6 +9,8 @@ use crate::vm::Vm;
 #[derive(Clone, Debug, Default)]
 pub struct HeapStats {
     pub objects: u64,
+    /// Total object arena slots (live + free) after any trailing chunk truncation.
+    pub heap_len: u64,
     pub cells: u64,
     pub strings: u64,
     pub atoms: u64,
@@ -39,6 +41,7 @@ impl Vm {
         let (objects, cells, strings, atoms) = self.heap_counts();
         let mut s = self.host.run.stats();
         s.objects = objects;
+        s.heap_len = self.heap.len() as u64;
         s.cells = cells;
         s.strings = strings;
         s.atoms = atoms;

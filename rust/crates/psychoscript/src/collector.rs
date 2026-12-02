@@ -286,8 +286,19 @@ impl Heap {
         self.chunks.len()
     }
 
+    /// Whether the heap currently holds more than one backing chunk.
+    pub(crate) fn has_multiple_chunks(&self) -> bool {
+        self.chunks.len() > 1
+    }
+
+    /// Whether the highest slot past `min_len` (and `base.len()`) is currently `FREE`.
+    pub(crate) fn has_trailing_free(&self, min_len: usize) -> bool {
+        let floor = min_len.max(self.base.get().len()).min(self.len);
+        self.len > floor && self.marks.color.get(self.len - 1) == Some(&FREE)
+    }
+
     /// Shrinks the heap by dropping trailing slots marked `FREE` down to `min_len` (at least `base.len()`),
-    /// releasing any completely empty trailing 256 KiB chunks back to the OS allocator and truncating the last kept
+    /// releasing any completely empty trailing 256 KiB chunks back to the Rust allocator and truncating the last kept
     /// chunk and `marks.color` to match. Always keeps `chunks[0]`. Returns the new heap length.
     pub(crate) fn truncate_trailing(&mut self, min_len: usize) -> usize {
         let base_len = self.base.get().len();
@@ -307,6 +318,11 @@ impl Heap {
         self.len = new_len;
         if self.marks.color.len() > new_len {
             self.marks.color.truncate(new_len);
+        }
+        let color_cap = self.marks.color.capacity();
+        let color_len = self.marks.color.len();
+        if color_cap > HEAP_CHUNK && color_len * 4 <= color_cap {
+            self.marks.color.shrink_to(color_len.max(HEAP_CHUNK));
         }
         new_len
     }
@@ -943,7 +959,7 @@ impl Vm {
         }
     }
 
-    /// Releases empty trailing 256 KiB heap chunks back to the OS allocator and prunes the matching ids from
+    /// Releases empty trailing 256 KiB heap chunks back to the Rust allocator and prunes the matching ids from
     /// `gc.free` so the free list never holds ids past `heap.len()`.
     fn gc_truncate_trailing(&mut self) {
         let old_len = self.heap.len();
@@ -955,8 +971,14 @@ impl Vm {
             let old_free = self.gc.free.len();
             self.gc.free.retain(|&id| (id as usize) < new_len);
             debug_assert_eq!(old_free - self.gc.free.len(), old_len - new_len);
-            if self.gc.free.is_empty() && self.gc.free.capacity() > HEAP_CHUNK {
-                self.gc.free = Vec::new();
+            let free_cap = self.gc.free.capacity();
+            let free_len = self.gc.free.len();
+            if free_cap > HEAP_CHUNK && free_len * 4 <= free_cap {
+                if free_len == 0 {
+                    self.gc.free = Vec::new();
+                } else {
+                    self.gc.free.shrink_to(free_len.max(HEAP_CHUNK));
+                }
             }
         }
     }
@@ -995,8 +1017,8 @@ impl Vm {
     }
 
     /// Runs a complete mark-sweep cycle at a safe point (finishing any cycle already in progress first), releasing
-    /// empty trailing 256 KiB heap chunks back to the OS allocator. No-op while unrooted values live in Rust locals.
-    #[allow(dead_code)]
+    /// empty trailing 256 KiB heap chunks back to the Rust allocator. No-op while unrooted values live in Rust locals.
+    #[cfg(test)]
     pub(crate) fn gc_collect_full(&mut self) {
         if self.gc_busy() {
             return;
@@ -1008,8 +1030,8 @@ impl Vm {
     }
 
     /// Advances the collector by one bounded incremental step when a cycle is in progress or due, returning whether a
-    /// step ran. Safe for persistent embedders to call between host dispatches without starting redundant cycles.
-    #[allow(dead_code)]
+    /// step ran.
+    #[cfg(test)]
     pub(crate) fn gc_step_once(&mut self) -> bool {
         if self.gc_busy() {
             return false;
@@ -1177,6 +1199,23 @@ impl Vm {
         if work >= budget {
             return;
         }
+        let need_truncate = self.heap.has_trailing_free(self.snapshot_base.heap);
+        let need_order_free = self.heap.has_multiple_chunks() && self.gc.free.len() > 1;
+        if need_truncate || need_order_free {
+            // Charge scanning/reordering `gc.free` against this step's budget; if sweep work already ran and this
+            // would push past `budget`, defer finishing to the next step so pauses stay bounded.
+            if work > 0 && work + self.gc.free.len() > budget {
+                return;
+            }
+            if need_truncate {
+                self.gc_truncate_trailing();
+            }
+            // If trailing chunks remain pinned (e.g. by a live object near the tail), order `gc.free` descending so
+            // `pop()` hands out low-index slots first and trailing chunks drain naturally on the next cycle.
+            if self.heap.has_multiple_chunks() && self.gc.free.len() > 1 {
+                self.gc.free.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
         self.atoms.end_cycle();
         self.gc.phase = Phase::Idle;
         self.gc.trigger = if stress() {
@@ -1184,7 +1223,6 @@ impl Vm {
         } else {
             self.gc.live + self.gc.live.max(FLOOR)
         };
-        self.gc_truncate_trailing();
         self.gc_poll();
     }
 }
@@ -1279,5 +1317,91 @@ mod tests {
         );
         assert_eq!(vm.heap.len(), base_len);
         assert_eq!(vm.heap.chunk_count(), 1);
+    }
+
+    #[test]
+    fn gc_truncate_trailing_retains_lower_holes_and_shrinks_buffers() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+
+        // Allocate a low-index unrooted object (becomes a hole), a low-index rooted object, then a trailing spike.
+        let hole_id = vm.alloc(Obj::new(None, Kind::Ordinary));
+        let live_id = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.push(Value::Obj(live_id));
+        for _ in 0..(HEAP_CHUNK * 4 + 256) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.heap.chunk_count() >= 5);
+
+        vm.gc_collect_full();
+        assert_eq!(vm.heap.len(), live_id as usize + 1);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        assert_eq!(vm.gc.free_objects(), &[hole_id]);
+        // Peak capacities from the spike are shrunk even though one lower hole was retained.
+        assert!(
+            vm.gc.free.capacity() <= HEAP_CHUNK,
+            "gc.free capacity not shrunk: {}",
+            vm.gc.free.capacity()
+        );
+        assert!(
+            vm.heap.marks.color.capacity() <= HEAP_CHUNK,
+            "marks.color capacity not shrunk: {}",
+            vm.heap.marks.color.capacity()
+        );
+
+        // Next allocation reuses the retained lower hole, then subsequent allocations cross chunk boundaries cleanly.
+        let reused = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert_eq!(reused, hole_id);
+        for _ in 0..(HEAP_CHUNK + 16) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert_eq!(vm.heap.chunk_count(), 2);
+        let _ = &vm.heap[live_id as usize];
+        vm.pop();
+    }
+
+    #[test]
+    fn heap_meter_stays_accurate_across_spike_and_truncate_cycles() {
+        let limits = Limits {
+            max_heap_bytes: Some(512 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false);
+        let base_len = vm.heap.len();
+
+        // Repeated transient spikes followed by full GC + truncation stay under the heap cap.
+        for _ in 0..3 {
+            for _ in 0..(HEAP_CHUNK * 2 + 128) {
+                vm.alloc(Obj::new(None, Kind::Ordinary));
+            }
+            assert!(vm.heap.chunk_count() >= 3);
+            vm.gc_collect_full();
+            assert_eq!(vm.heap.len(), base_len);
+            assert_eq!(vm.heap.chunk_count(), 1);
+            vm.heap_point(0);
+            assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
+        }
+
+        // After truncation resets `HeapMeter::objects`, live allocations past the cap are charged and caught.
+        let mut items = Vec::with_capacity(10_000);
+        for _ in 0..10_000 {
+            items.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
+        vm.push(Value::Obj(holder));
+        vm.heap_point(0);
+        assert!(
+            matches!(
+                vm.fatal,
+                Some((crate::DiagnosticKind::MemoryLimitExceeded, _))
+            ),
+            "expected MemoryLimitExceeded after live growth post-truncation, got {:?}",
+            vm.fatal
+        );
+        vm.pop();
     }
 }
