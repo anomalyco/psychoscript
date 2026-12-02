@@ -531,7 +531,7 @@ const completeAfter = (
 
 // One durable phase as work: wait for `before` if there is one, run the phase, settle what it gave through its
 // pending layers, then give how it ended to `report` (`undefined` means this end is not reported) before settling
-// with it. A failing `before` ends the call as it is, with no `after` and without running the phase.
+// with it. A failing or unfinished `before` ends the call as it is, with no `after` and without running the phase.
 const phase = (
   observed: ObservedCall,
   call: Call,
@@ -544,6 +544,9 @@ const phase = (
   new HostWork((context, done) => {
     let stopped = false
     let ended = false
+    // Whether `before` finished and the phase started: a stop before then is not the phase's end, so it reports
+    // nothing. `wait` and `cancel` have no `before` and begin at once.
+    let began = false
     let waitingOnWork = false
     let stopInner: (() => void) | void
     let stopAfter: (() => void) | undefined
@@ -552,7 +555,7 @@ const phase = (
       if (ended) return
       ended = true
       const final: Settled = stopped ? { ok: false, error: new Interrupted() } : settled
-      const shown = report(final)
+      const shown = began ? report(final) : undefined
       if (shown === undefined) return done(final)
       mark?.()
       stopAfter = completeAfter(observed, call, hooks, final, done, shown)
@@ -594,6 +597,7 @@ const phase = (
     }
 
     const begin = (): void => {
+      began = true
       let value: unknown
       try {
         value = run()

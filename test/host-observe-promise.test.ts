@@ -1071,6 +1071,46 @@ describe("Host.observe for DurableFn (Promise API)", () => {
     expect(events).toEqual(["before"])
   })
 
+  test("a stop while before is pending runs no start, after or cancel", async () => {
+    const events: Array<string> = []
+    const started = Promise.withResolvers<void>()
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(
+          Host.durableFn({
+            start: () => {
+              events.push("start")
+              return "d"
+            },
+            wait: () => {
+              events.push("wait")
+              return "done"
+            },
+            cancel: () => {
+              events.push("cancel")
+            },
+          }),
+          {
+            before: () => {
+              events.push("before")
+              started.resolve()
+              return new Promise<void>(() => {})
+            },
+            after: (_, ended) => {
+              events.push(`after ${ended.status}`)
+            },
+          },
+        ),
+      }),
+    })
+    const controller = new AbortController()
+    const stopped = runtime.execute("return await job()", { signal: controller.signal })
+    await started.promise
+    controller.abort()
+    await expect(stopped).rejects.toMatchObject({ name: "AbortError" })
+    expect(events).toEqual(["before"])
+  })
+
   test("a real abort during wait reports interrupted once, and cancel does not report again", async () => {
     const events: Array<string> = []
     let started = Promise.withResolvers<void>()

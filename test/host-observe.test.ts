@@ -1069,6 +1069,47 @@ describe("Host.observe for DurableFn", () => {
     expect(events).toEqual(["before"])
   })
 
+  test("an interruption while before is pending runs no start, after or cancel", async () => {
+    const events: Array<string> = []
+    const started = Promise.withResolvers<void>()
+    const job = Host.durableFn({
+      start: () =>
+        Effect.sync(() => {
+          events.push("start")
+          return "d"
+        }),
+      wait: () =>
+        Effect.sync(() => {
+          events.push("wait")
+          return "done"
+        }),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: () =>
+            Effect.andThen(
+              Effect.sync(() => {
+                events.push("before")
+                started.resolve()
+              }),
+              Effect.never,
+            ),
+          after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status}`)),
+        }),
+      }),
+    })
+    await run(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
+        yield* Effect.promise(() => started.promise)
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+    expect(events).toEqual(["before"])
+  })
+
   test("a real abort during wait reports interrupted once, and cancel does not report again", async () => {
     const events: Array<string> = []
     const waiting = Promise.withResolvers<void>()

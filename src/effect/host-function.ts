@@ -321,6 +321,8 @@ const startRun = <R1, R2>(
   Effect.gen(function* () {
     const observed = observedCall(call, args, path)
     call.observed?.set(observed)
+    // A stop while `before` is pending unwinds this generator before `run`, so the phase never began and `after`
+    // never runs, as a failing `before` already did.
     if (hooks.before !== undefined) yield* hooks.before(observed)
     let value: unknown
     try {

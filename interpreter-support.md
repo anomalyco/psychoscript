@@ -759,7 +759,8 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       `after` runs once when the value, Promise, Effect or `HostWork` the function gave has ended (`success`,
       `failure`, `interrupted`), but not while a suspend detaches the call. A durable function's `before` runs once,
       before `start`, and never on a resume; `after` runs when `wait` ends, or when `cancel` ends a real abort that
-      `wait` did not report, and a `start` stopped by a suspend reports nothing. Within a run, a durable call's
+      `wait` did not report, and a `start` stopped by a suspend reports nothing; a phase stopped before its `before`
+      finished reports nothing either. Within a run, a durable call's
       `before` and `after` get the same call object; a run resumed in a fresh runtime has no `start`, so its
       `after` gets a new object with the same `key` and `args`. A namespace observes what `resolve(path)` gives (a
       `HostFailure` passes through), and function members of properties are observed with their key appended to

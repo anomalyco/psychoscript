@@ -9,7 +9,8 @@
   stops the call. `after` runs once, when the value the function gave (or the Promise, Effect or `HostWork` it
   returned) has ended, with `success`, `failure` or `interrupted`; a suspend fires it not at all. A durable
   function's `before` runs once, before `start`, and never on a resume; `after` runs when `wait` ends, or when
-  `cancel` ends a real abort that `wait` did not report, and a `start` stopped by a suspend reports neither. Within
+  `cancel` ends a real abort that `wait` did not report, and a `start` stopped by a suspend reports neither; a phase
+  stopped before its `before` finished reports nothing either. Within
   a run the durable call's `before` and `after` get the same `Host.ObservedCall`; a run resumed in a fresh runtime
   has no `start`, so its `after` gets a new object with the same `key` and `args`. A namespace observes whatever
   `resolve(path)` gives (a `HostFailure` passes through), and function members of properties are observed too, with
