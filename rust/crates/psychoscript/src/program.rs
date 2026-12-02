@@ -351,14 +351,19 @@ impl<'a> Program<'a> {
         };
         // The top level ran: what runs next comes from the calls.
         r.mark_resumed();
-        match ended {
+        let outcome = match ended {
             Some(Ok(RunOutcome::Done(outcome))) => outcome,
             Some(_) => unreachable!("a session's run is neither suspended nor dropped"),
             None => {
                 r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
                 run::outcome(&mut r.vm, &r.code)
             }
+        };
+        // The run now waits for its next call: where a run that waits collects.
+        if r.vm.fatal.is_none() {
+            r.vm.gc_idle();
         }
+        outcome
     }
 
     /// A session's state between its calls, which [`Program::restore_session`] continues.

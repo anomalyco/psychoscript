@@ -149,6 +149,18 @@ fn a_call_collects_its_garbage_as_a_run_does() {
 }
 
 #[test]
+fn a_session_collects_between_calls() {
+    let rt = Runtime::make();
+    let (mut s, _) = rt.session(COUNTER, &ProgramOptions::new());
+    for _ in 0..20_000 {
+        ok(&s.call("add", &args(&[json!(1)])));
+    }
+    // What its calls left behind is collected while it waits for the next, as a waiting run's is.
+    let saved = to_bytes(&s.save().unwrap()).len();
+    assert!(saved < 400_000, "{saved} bytes");
+}
+
+#[test]
 fn async_host_functions_settle_in_a_call() {
     let rt = Runtime::make().globals(|_| {
         [(
