@@ -367,9 +367,10 @@ const waitReported = <R2>(
   after: After<R2> | undefined,
   result: CallResult,
 ): Effect.Effect<void, never, R2> => {
-  if (call.suspending()) return Effect.void
+  // Only an `after` needs to know `wait` reported, so a call without one records nothing.
+  if (call.suspending() || after === undefined) return Effect.void
   call.reported.set()
-  return after === undefined ? Effect.void : after(observed, result)
+  return after(observed, result)
 }
 
 // A durable `cancel` as one Effect: it always runs on a real abort, and reports `interrupted` only for a call
@@ -398,9 +399,9 @@ const cancelReported = <R2>(
   call: DurableCall,
   after: After<R2> | undefined,
 ): Effect.Effect<void, never, R2> => {
-  if (call.reported.get()) return Effect.void
+  if (after === undefined || call.reported.get()) return Effect.void
   call.reported.set()
-  return after === undefined ? Effect.void : after(observed, { status: "interrupted" })
+  return after(observed, { status: "interrupted" })
 }
 
 // One call as one Effect: `before`, the function, and `after` when it really ends.

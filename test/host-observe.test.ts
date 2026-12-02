@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Context, Effect, Exit, Fiber } from "effect"
 import { Host, Runtime, toBytes } from "../src/effect/index.js"
 import { HostDefect, HostWork, Interrupted, type Settled } from "../src/runtime/contract.js"
+import { observerEntries } from "../src/runtime/driver.js"
 
 const run = <A, E>(effect: Effect.Effect<A, E, never>) => Effect.runPromise(effect)
 
@@ -1069,6 +1070,39 @@ describe("Host.observe for DurableFn", () => {
     expect(events).toEqual(["before"])
   })
 
+  test("a durable call without after records nothing as reported", async () => {
+    let reported = false
+    let records = 0
+    const call: Host.DurableCall = {
+      key: "test:0",
+      args: [],
+      suspending: () => false,
+      signal: new AbortController().signal,
+      context: undefined,
+      reported: {
+        get: () => reported,
+        set: () => {
+          reported = true
+          records++
+        },
+      },
+    }
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed(1),
+      cancel: () => Effect.void,
+    })
+    const observed = Host.observe(job, { before: () => Effect.void })
+    for (const work of [
+      observed.start([], call) as HostWork,
+      observed.wait("d", call) as HostWork,
+      observed.cancel("d", call) as HostWork,
+    ]) {
+      await new Promise<void>((resolve) => void work.start(undefined, () => resolve()))
+    }
+    expect(records).toBe(0)
+  })
+
   test("an interruption while before is pending runs no start, after or cancel", async () => {
     const events: Array<string> = []
     const started = Promise.withResolvers<void>()
@@ -1142,6 +1176,8 @@ describe("Host.observe for DurableFn", () => {
     )
     expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
     expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
+    // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
+    expect(observerEntries.last?.()).toBe(0)
   })
 
   test("a suspend during wait fires no after and no cancel", async () => {
@@ -1199,6 +1235,39 @@ describe("Host.observe for DurableFn", () => {
       value: "hand nope",
     })
     expect(events).toEqual(["before", "after success job 3", "before", "after failure hand nope"])
+  })
+
+  test("many finished durable calls leave no per-call driver entries", async () => {
+    const sizes: Array<number> = []
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed(1),
+      cancel: () => Effect.void,
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, { after: () => Effect.void }),
+        plain: job,
+        probe: Host.fn(() => {
+          sizes.push(observerEntries.last?.() ?? -1)
+        }),
+      }),
+    })
+    expect(
+      await run(
+        runtime.execute(
+          [
+            "let total = 0",
+            "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
+            "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
+            "return total",
+          ].join("\n"),
+        ),
+      ),
+    ).toMatchObject({ ok: true, value: 40 })
+    expect(sizes).toHaveLength(40)
+    expect(sizes.every((size) => size === 0)).toBe(true)
+    expect(observerEntries.last?.()).toBe(0)
   })
 
   test("durable hooks and phases run with the run's services", async () => {

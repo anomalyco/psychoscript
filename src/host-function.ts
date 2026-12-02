@@ -676,7 +676,8 @@ const waitRun = (
     undefined,
     () => run(data, call),
     (settled) => (call.suspending() ? undefined : outcome(settled)),
-    () => call.reported.set(),
+    // Only an `after` needs to know `wait` reported, so a call without one records nothing.
+    hooks.after === undefined ? undefined : () => call.reported.set(),
   )
 }
 
@@ -696,8 +697,8 @@ const cancelRun = (
     hooks,
     undefined,
     () => run(data, call),
-    () => (call.reported.get() ? undefined : { status: "interrupted" }),
-    () => call.reported.set(),
+    () => (hooks.after === undefined || call.reported.get() ? undefined : { status: "interrupted" }),
+    hooks.after === undefined ? undefined : () => call.reported.set(),
   )
 }
 

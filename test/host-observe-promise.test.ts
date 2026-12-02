@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import { Host, Runtime, toBytes } from "../src/index.js"
-import { type Call as RunCall, HostDefect, HostWork, Interrupted, type Settled } from "../src/runtime/contract.js"
+import {
+  type Call as RunCall,
+  type DurableCall as RunDurableCall,
+  HostDefect,
+  HostWork,
+  Interrupted,
+  type Settled,
+} from "../src/runtime/contract.js"
+import { observerEntries } from "../src/runtime/driver.js"
 
 // A hook that records its event, so the order of a call's life is visible.
 const record = (events: Array<string>, event: string) => {
@@ -1071,6 +1079,39 @@ describe("Host.observe for DurableFn (Promise API)", () => {
     expect(events).toEqual(["before"])
   })
 
+  test("a durable call without after records nothing as reported", async () => {
+    let reported = false
+    let records = 0
+    const call: RunDurableCall = {
+      key: "test:0",
+      args: [],
+      suspending: () => false,
+      signal: new AbortController().signal,
+      context: undefined,
+      reported: {
+        get: () => reported,
+        set: () => {
+          reported = true
+          records++
+        },
+      },
+    }
+    const job = Host.durableFn({
+      start: () => "d",
+      wait: () => 1,
+      cancel: () => {},
+    })
+    const observed = Host.observe(job, { before: () => {} })
+    for (const work of [
+      observed.start([], call) as HostWork,
+      observed.wait("d", call) as HostWork,
+      observed.cancel("d", call) as HostWork,
+    ]) {
+      await new Promise<void>((resolve) => void work.start(undefined, () => resolve()))
+    }
+    expect(records).toBe(0)
+  })
+
   test("a stop while before is pending runs no start, after or cancel", async () => {
     const events: Array<string> = []
     const started = Promise.withResolvers<void>()
@@ -1146,6 +1187,8 @@ describe("Host.observe for DurableFn (Promise API)", () => {
     await expect(aborted).rejects.toMatchObject({ name: "AbortError" })
     expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
     expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
+    // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
+    expect(observerEntries.last?.()).toBe(0)
   })
 
   test("a suspend during wait fires no after and no cancel", async () => {
@@ -1210,6 +1253,37 @@ describe("Host.observe for DurableFn (Promise API)", () => {
       value: "hand nope",
     })
     expect(events).toEqual(["before", "after success job 3", "before", "after failure hand nope"])
+  })
+
+  test("many finished durable calls leave no per-call driver entries", async () => {
+    const sizes: Array<number> = []
+    const job = Host.durableFn({
+      start: () => "d",
+      wait: () => 1,
+      cancel: () => {},
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, { after: () => {} }),
+        plain: job,
+        probe: Host.fn(() => {
+          sizes.push(observerEntries.last?.() ?? -1)
+        }),
+      }),
+    })
+    expect(
+      await runtime.execute(
+        [
+          "let total = 0",
+          "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
+          "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
+          "return total",
+        ].join("\n"),
+      ),
+    ).toMatchObject({ ok: true, value: 40 })
+    expect(sizes).toHaveLength(40)
+    expect(sizes.every((size) => size === 0)).toBe(true)
+    expect(observerEntries.last?.()).toBe(0)
   })
 
   test("observing a durable function does not change the snapshot's host identity", async () => {
