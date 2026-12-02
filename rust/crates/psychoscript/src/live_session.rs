@@ -409,8 +409,8 @@ impl LiveSession {
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
         let probe = 0u8;
         let vm = self.vm_mut();
-        if let Some((kind, message)) = vm.fatal.clone() {
-            return Err(crate::run::diagnostic(kind, message));
+        if let Some(f) = vm.fatal.as_deref() {
+            return Err(crate::run::fatal_diagnostic(f));
         }
 
         vm.start = Instant::now();
@@ -434,10 +434,12 @@ impl LiveSession {
                 }
                 if std::thread::panicking() {
                     self.0.fatal.get_or_insert_with(|| {
-                        (
-                            crate::DiagnosticKind::ExecutionFailure,
-                            "The host panicked during a live session call.".into(),
-                        )
+                        Box::new(crate::vm::Fatal {
+                            kind: crate::DiagnosticKind::ExecutionFailure,
+                            message: "The host panicked during a live session call.".into(),
+                            location: None,
+                            stack: None,
+                        })
                     });
                 }
             }
@@ -469,8 +471,8 @@ impl LiveSession {
         let fatal = guard.0.fatal.clone();
         drop(guard);
 
-        if let Some((kind, message)) = fatal {
-            return Err(crate::run::diagnostic(kind, message));
+        if let Some(f) = fatal {
+            return Err(crate::run::fatal_diagnostic(&f));
         }
         Ok(result)
     }

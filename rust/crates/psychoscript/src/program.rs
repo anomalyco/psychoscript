@@ -377,7 +377,7 @@ impl Program {
             Some(Ok(RunOutcome::Done(outcome))) => outcome,
             Some(_) => unreachable!("a session's run is neither suspended nor dropped"),
             None => {
-                r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
+                r.vm.set_fatal(crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into());
                 run::outcome(&mut r.vm, &r.code)
             }
         };
@@ -395,7 +395,7 @@ impl Program {
                 "The session failed to compile, so it can't be saved.".into(),
             ));
         };
-        if let Some((_, message)) = &r.vm.fatal {
+        if let Some(message) = r.vm.fatal.as_deref().map(|f| &f.message) {
             return Err(SuspendError::other(format!(
                 "The session failed, so it can't be saved: {message}"
             )));
@@ -441,7 +441,7 @@ impl Program {
         let State::Running(mut r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("only a running program waits")
         };
-        r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
+        r.vm.set_fatal(crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into());
         let outcome = RunOutcome::Done(run::finish(*r));
         self.shared.finish(&outcome);
         Ok(outcome)
@@ -578,10 +578,10 @@ impl Program {
             }
             // The run stopped: the reference's driver starts the host calls queued so far, unless the heap is over its
             // limit.
-            let over = matches!(
-                r.vm.fatal,
-                Some((crate::DiagnosticKind::MemoryLimitExceeded, _))
-            );
+            let over =
+                r.vm.fatal
+                    .as_deref()
+                    .is_some_and(|f| f.kind == crate::DiagnosticKind::MemoryLimitExceeded);
             if !r.vm.host.queued.is_empty() && !over {
                 crate::host::launch(&mut r.vm);
                 if r.vm.outcome.is_none() && r.vm.fatal.is_none() && !r.vm.suspended {
@@ -789,10 +789,10 @@ impl Program {
                         let State::Running(r) = &mut self.state else {
                             return None;
                         };
-                        r.vm.fatal = Some((
+                        r.vm.set_fatal(
                             crate::DiagnosticKind::ExecutionFailure,
                             format!("Round trip failed: {}", e.message),
-                        ));
+                        );
                         None
                     }
                 }

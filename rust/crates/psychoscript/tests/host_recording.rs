@@ -388,8 +388,19 @@ fn runtime(entry: &Json, state: &State) -> Runtime {
 }
 
 fn diagnostic(d: &Diagnostic) -> Json {
-    let mut out = json!({ "kind": d.kind.name(), "message": d.message_lossy() });
-    if let Some((line, column)) = d.location {
+    let message = d.message_lossy();
+    // Rust attaches the stop location and stack to `TimeoutExceeded`, which the TS reference recording in
+    // `host.json` does not.
+    let is_timeout = d.kind == psychoscript::DiagnosticKind::TimeoutExceeded;
+    let message = if is_timeout {
+        message.split("\n    at ").next().unwrap_or(&message)
+    } else {
+        &message
+    };
+    let mut out = json!({ "kind": d.kind.name(), "message": message });
+    if let Some((line, column)) = d.location
+        && !is_timeout
+    {
         out["location"] = json!({ "line": line, "column": column });
     }
     if !d.suggestions.is_empty() {
@@ -1245,7 +1256,8 @@ fn heap_limit() {
                         "ok": false,
                         "error": {
                             "kind": "MemoryLimitExceeded",
-                            "message": "Execution exceeded its memory limit of 1000000 bytes."
+                            "message": "Execution exceeded its memory limit of 1000000 bytes.\n    at <program>:1:35",
+                            "location": { "line": 1, "column": 35 }
                         },
                         "metadata": null
                     },
@@ -1272,7 +1284,8 @@ fn heap_limit() {
                         "ok": false,
                         "error": {
                             "kind": "MemoryLimitExceeded",
-                            "message": "Execution exceeded its memory limit of 216079 bytes."
+                            "message": "Execution exceeded its memory limit of 216079 bytes.\n    at <program>:1:64",
+                            "location": { "line": 1, "column": 64 }
                         },
                         "metadata": null
                     },
@@ -1295,7 +1308,8 @@ fn heap_limit() {
                     "ok": false,
                     "error": {
                         "kind": "MemoryLimitExceeded",
-                        "message": "Execution exceeded its memory limit of 1000000 bytes."
+                        "message": "Execution exceeded its memory limit of 1000000 bytes.\n    at <program>:1:94",
+                        "location": { "line": 1, "column": 94 }
                     },
                     "metadata": null
                 },

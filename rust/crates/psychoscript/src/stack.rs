@@ -44,7 +44,19 @@ impl Vm {
         top_source: u32,
         settled: Option<Id>,
     ) -> String {
+        self.stack_trace_located(top, top_source, settled).1
+    }
+
+    /// Like [`Self::stack_trace_at`], also returning the innermost emitted frame's source offset and the source
+    /// (`0` = the program, `1..` = a loaded module) it is in.
+    pub(crate) fn stack_trace_located(
+        &mut self,
+        top: Option<u32>,
+        top_source: u32,
+        settled: Option<Id>,
+    ) -> (Option<(u32, u32)>, String) {
         let mut trace = String::new();
+        let mut first = None;
         let mut shown = 0;
         // The coroutine whose promise the async walk follows.
         let mut root = None;
@@ -62,7 +74,10 @@ impl Vm {
                         && let Some(top) = top
                         && (source != top_source || !self.frame_encloses(i, top))
                     {
-                        return self.stack_line(top, None, top_source);
+                        return (
+                            Some((top, top_source)),
+                            self.stack_line(top, None, top_source),
+                        );
                     }
                     let at = if shown == 0 {
                         top.unwrap_or(site)
@@ -71,6 +86,7 @@ impl Vm {
                     };
                     let name = self.frame_name(i);
                     trace.push_str(&self.stack_line_as(at, name.as_deref(), false, source));
+                    first = first.or(Some((at, source)));
                     shown += 1;
                 }
                 root = match self.frames.first().map(|f| &f.kind) {
@@ -92,6 +108,7 @@ impl Vm {
                             false,
                             func.source(),
                         ));
+                        first = first.or(Some((top, func.source())));
                         shown += 1;
                     }
                     root = Some(c);
@@ -114,12 +131,16 @@ impl Vm {
             {
                 let name = self.name_of(&func, callee);
                 trace.push_str(&self.stack_line_as(site, name.as_deref(), true, func.source()));
+                first = first.or(Some((site, func.source())));
                 shown += 1;
             }
         }
         match top {
-            Some(top) if shown == 0 => self.stack_line(top, None, top_source),
-            _ => trace,
+            Some(top) if shown == 0 => (
+                Some((top, top_source)),
+                self.stack_line(top, None, top_source),
+            ),
+            _ => (first, trace),
         }
     }
 

@@ -2121,10 +2121,9 @@ mod tests {
         vm.push(Value::Obj(holder));
         vm.heap_point(0);
         assert!(
-            matches!(
-                vm.fatal,
-                Some((crate::DiagnosticKind::MemoryLimitExceeded, _))
-            ),
+            vm.fatal
+                .as_deref()
+                .is_some_and(|f| f.kind == crate::DiagnosticKind::MemoryLimitExceeded),
             "expected MemoryLimitExceeded after live growth post-truncation, got {:?}",
             vm.fatal
         );
