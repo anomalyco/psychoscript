@@ -30,6 +30,7 @@ mod host;
 mod host_function;
 mod iteration;
 mod native;
+#[cfg(not(target_arch = "wasm32"))]
 mod nesting;
 mod object;
 mod offload;
