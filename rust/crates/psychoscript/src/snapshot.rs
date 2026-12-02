@@ -158,66 +158,100 @@ fn natives() -> &'static Natives {
             index,
             shape: 0,
         };
-        natives.shape = hash(describe(&mut vm, base, &natives, &names).as_bytes());
+        natives.shape = shape(&mut vm, base, &natives, &names);
         natives
     })
 }
 
-/// What a snapshot refers to by position, as text: the natives the heap doesn't hold and the native-frame steps, by
+/// A hash of what a snapshot refers to by position: the natives the heap doesn't hold and the native-frame steps, by
 /// name in order, then every string, atom, object, cell and global of `vm` (from `image`) and the code of the bytecode
 /// built-ins. Natives in the heap are named by their objects. Nothing in it is an address or in hash order, so a build
-/// describes itself the same on every platform and profile. The `locale` feature makes the same image, and a state
-/// resumes under any locale provider, so it is not in it.
-fn describe(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> String {
+/// hashes the same on every platform and profile. The `locale` feature makes the same image, and a state resumes under
+/// any locale provider, so it is not in it.
+fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
+    use std::io::Write;
     crate::builtins::array::from_async_code(vm, false);
-    let steps: Vec<_> = (0..)
-        .map_while(crate::native::NativeOp::from_code)
-        .collect();
-    let (texts, atoms) = vm.atoms.save_from(0, 0);
-    let mut global_map: Vec<_> = vm.global_map.iter().collect();
-    global_map.sort_by_key(|(a, _)| **a);
-    let code: Vec<_> = vm
-        .protos
-        .iter()
-        .map(|p| format!("{:?}|{}", p.code, p.nlocals))
-        .collect();
+    let vm = &*vm;
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let (bufs, atoms) = vm.atoms.counts();
+    for n in [
+        FORMAT,
+        base as u64,
+        natives.list.len() as u64,
+        bufs as u64,
+        atoms as u64,
+    ] {
+        h.n(n);
+    }
+    for name in names {
+        h.text(name);
+    }
+    // Writing to it can't fail.
+    for op in (0..).map_while(crate::native::NativeOp::from_code) {
+        let _ = write!(h, "{op:?},");
+    }
+    for id in 0..bufs {
+        h.text(vm.atoms.get(id as crate::strings::StrId));
+    }
+    for a in 0..atoms {
+        h.n(vm.atoms.atom_str(a as crate::strings::Atom) as u64);
+    }
     let mut enc = Enc {
         vm,
         natives,
-        protos: vm
-            .protos
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
-            .collect(),
+        protos: FxHashMap::default(),
     };
-    let heap: Vec<_> = vm
-        .heap
-        .iter()
-        .map(|o| {
-            let mut j = enc.obj(o).unwrap_or_else(|e| J::from(e.message));
+    for o in vm.heap.iter() {
+        h.n(o.proto.map_or(u64::MAX, u64::from));
+        h.n(o.flags as u64);
+        h.n(o.props.items.len() as u64);
+        for p in o.props.items.iter() {
+            h.n(p.key as u64);
+            h.val(&p.value());
+            h.n(p.flags as u64);
+        }
+        match &o.kind {
+            Kind::Ordinary => h.n(0),
             // Its number is its address's first position, which folding changes; its object names it.
-            if let Kind::Native { .. } = o.kind {
-                j[3][1] = J::Null;
+            Kind::Native {
+                data,
+                name,
+                length,
+                ctor,
+                ..
+            } => {
+                h.n(1);
+                h.val(data);
+                h.n(*name as u64);
+                h.n(*length as u64);
+                h.n(*ctor as u64);
             }
-            j
-        })
-        .collect();
-    json!({
-        "format": FORMAT,
-        "base": base,
-        "natives": [natives.list.len(), names],
-        "steps": format!("{steps:?}"),
-        "strings": texts,
-        "atoms": atoms,
-        "heap": heap,
-        "cells": vm.cells.iter().map(slot).collect::<Vec<_>>(),
-        "globals": vals(&vm.globals),
-        "globalMap": global_map.iter().map(|(a, v)| json!([a, val(v)])).collect::<Vec<_>>(),
-        "code": code,
-        "consts": vals(&vm.consts),
-    })
-    .to_string()
+            k => {
+                h.n(2);
+                let saved = enc.kind(k).unwrap_or_else(|e| J::from(e.message));
+                let _ = serde_json::to_writer(&mut h, &saved);
+            }
+        }
+    }
+    let mut global_map: Vec<_> = vm.global_map.iter().collect();
+    global_map.sort_by_key(|(a, _)| **a);
+    for (a, v) in global_map {
+        h.n(*a as u64);
+        h.val(v);
+    }
+    for v in vm
+        .cells
+        .iter()
+        .map(|s| s.get())
+        .chain(vm.globals.iter().copied())
+        .chain(vm.consts.iter().copied())
+    {
+        h.val(&v);
+    }
+    for p in &vm.protos {
+        let _ = write!(h, "{:?}|{};", p.code, p.nlocals);
+    }
+    h.0
 }
 
 /// The build a snapshot belongs to: the package version and a hash of what its snapshots refer to by position.
@@ -241,20 +275,53 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
 /// The hash of a state's JSON text, made as it is written: the header keeps it, so a state changed since (truncated,
 /// corrupted, edited) is refused before anything of it is read. It guards against damage, not forgery.
 fn state_hash(state: &J) -> String {
-    struct Fnv(u64);
-    impl std::io::Write for Fnv {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = fnv(self.0, bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     // Writing to it can't fail, and a `J` always serializes.
     let _ = serde_json::to_writer(&mut h, state);
     hex(h.0)
+}
+
+/// FNV-1a over what is written to it.
+struct Fnv(u64);
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = fnv(self.0, bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Fnv {
+    /// A number at once, as FNV-1a takes a byte.
+    fn n(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn text(&mut self, s: &str) {
+        self.n(s.len() as u64);
+        self.0 = fnv(self.0, s.as_bytes());
+    }
+
+    /// A value as `val` saves it: a NaN as one, whatever its bits.
+    fn val(&mut self, v: &Value) {
+        let (tag, n) = match *v {
+            Value::Undef => (0, 0),
+            Value::Null => (1, 0),
+            Value::Bool(b) => (2, b as u64),
+            Value::Num(x) if x.is_nan() => (3, 0),
+            Value::Num(x) => (4, x.to_bits()),
+            Value::Str(s) => (5, s as u64),
+            Value::Obj(o) => (6, o as u64),
+            Value::Sym(s) => (7, s as u64),
+            Value::Big(b) => (8, b as u64),
+            Value::Uninit => (9, 0),
+        };
+        self.n(tag);
+        self.n(n);
+    }
 }
 
 fn hex(h: u64) -> String {
@@ -2861,24 +2928,20 @@ mod tests {
         assert_eq!(read, (depth, leaf()));
     }
 
-    /// The description `natives` hashes, of a fresh image `change` was applied to.
-    fn described(change: impl FnOnce(&mut Vm)) -> String {
-        described_with(change, natives())
+    /// The shape `natives` keeps, of a fresh image `change` was applied to.
+    fn shape_of(change: impl FnOnce(&mut Vm)) -> u64 {
+        shape_with(change, natives())
     }
 
-    fn described_with(change: impl FnOnce(&mut Vm), natives: &Natives) -> String {
+    fn shape_with(change: impl FnOnce(&mut Vm), natives: &Natives) -> u64 {
         let (mut vm, base) = image();
         change(&mut vm);
         let names: Vec<_> = named_natives().map(|(name, _)| name).collect();
-        describe(&mut vm, base, natives, &names)
+        shape(&mut vm, base, natives, &names)
     }
 
-    fn id_of(description: &str) -> String {
-        format!(
-            "{}+{:016x}",
-            env!("CARGO_PKG_VERSION"),
-            hash(description.as_bytes())
-        )
+    fn id_of(shape: u64) -> String {
+        format!("{}+{shape:016x}", env!("CARGO_PKG_VERSION"))
     }
 
     /// `Boolean.prototype.toString` and `valueOf` made the other way around: each at the other's id.
@@ -2902,8 +2965,8 @@ mod tests {
 
     #[test]
     fn a_state_from_a_build_that_made_its_built_ins_in_another_order_is_refused() {
-        assert_eq!(id_of(&described(|_| {})), build_id());
-        let swapped = id_of(&described(swap_boolean_methods));
+        assert_eq!(id_of(shape_of(|_| {})), build_id());
+        let swapped = id_of(shape_of(swap_boolean_methods));
         assert_ne!(swapped, build_id());
         let state = Snapshot(json!({ "format": FORMAT, "header": { "build": swapped } }));
         let message = header(&state).err().unwrap().message;
@@ -2918,21 +2981,16 @@ mod tests {
 
     #[test]
     fn the_build_id_holds_no_addresses() {
-        // Addresses change with the platform and the build profile: the description holds only names, indexes and
-        // text, so two images, at other addresses, describe themselves the same, and no native's address is in it.
-        let text = described(|_| {});
-        assert_eq!(text, described(|_| {}));
-        for f in &natives().list {
-            assert!(!text.contains(&(*f as usize).to_string()));
-        }
-        // An optimized build may fold two natives with the same code into one address, saved as its first position.
-        let mut folded = Natives {
+        // Addresses change with the platform and the build profile, and an optimized build may fold natives with the
+        // same code into one: two images, at other addresses, hash the same, and so does one whose natives' addresses
+        // are all unknown.
+        let shape = shape_of(|_| {});
+        assert_eq!(shape, shape_of(|_| {}));
+        let unknown = Natives {
             list: natives().list.clone(),
-            index: natives().index.clone(),
+            index: FxHashMap::default(),
             shape: 0,
         };
-        let last = *folded.list.last().unwrap() as usize;
-        folded.index.insert(last, 0);
-        assert_eq!(text, described_with(|_| {}, &folded));
+        assert_eq!(shape, shape_with(|_| {}, &unknown));
     }
 }
