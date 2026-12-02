@@ -114,54 +114,113 @@ struct Natives {
     shape: u64,
 }
 
+/// A fresh VM with every lazy group made, and how many objects it had before them.
+fn image() -> (Vm, usize) {
+    let mut vm = Vm::new(
+        host::RunHost::bare(),
+        Limits::default(),
+        crate::strings::Strings::fresh(),
+    );
+    vm.setup();
+    let base = vm.heap.len();
+    for bit in 0..16 {
+        crate::builtins::ensure(&mut vm, 1 << bit);
+    }
+    (vm, base)
+}
+
+/// The natives made outside the image, with their names.
+fn named_natives() -> impl Iterator<Item = (&'static str, NativeFn)> {
+    host::snapshot_natives()
+        .into_iter()
+        .chain(crate::builtins::array::snapshot_natives())
+        .chain(crate::promise::snapshot_natives())
+}
+
 fn natives() -> &'static Natives {
     static TABLE: OnceLock<Natives> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut vm = Vm::new(
-            host::RunHost::bare(),
-            Limits::default(),
-            crate::strings::Strings::fresh(),
-        );
-        vm.setup();
-        let base = vm.heap.len();
-        for bit in 0..16 {
-            crate::builtins::ensure(&mut vm, 1 << bit);
-        }
-        let mut list: Vec<NativeFn> = Vec::new();
-        list.extend(host::snapshot_natives());
-        list.extend(crate::builtins::array::snapshot_natives());
-        list.extend(crate::promise::snapshot_natives());
+        let (mut vm, base) = image();
+        let (names, mut list): (Vec<_>, Vec<NativeFn>) = named_natives().unzip();
         for o in vm.heap.iter() {
             if let Kind::Native { f, .. } = &o.kind {
                 list.push(*f);
             }
         }
+        // Numbered by position, not by address: an optimized build may fold natives with the same code into one
+        // address, which would renumber the ones after them. A native is saved as its address's first position.
         let mut index = FxHashMap::default();
-        let mut unique = Vec::new();
-        for f in list {
-            if let std::collections::hash_map::Entry::Vacant(e) = index.entry(f as usize) {
-                e.insert(unique.len() as u32);
-                unique.push(f);
-            }
+        for (i, f) in list.iter().enumerate() {
+            index.entry(*f as usize).or_insert(i as u32);
         }
-        let shape = hash(
-            format!(
-                "{FORMAT} {} {base} {} {:?}",
-                unique.len(),
-                vm.heap.len(),
-                vm.atoms.counts()
-            )
-            .as_bytes(),
-        );
-        Natives {
-            list: unique,
+        let mut natives = Natives {
+            list,
             index,
-            shape,
-        }
+            shape: 0,
+        };
+        natives.shape = hash(describe(&mut vm, base, &natives, &names).as_bytes());
+        natives
     })
 }
 
-/// The build a snapshot belongs to: the package version and the shape of what the VM makes.
+/// What a snapshot refers to by position, as text: the natives the heap doesn't hold and the native-frame steps, by
+/// name in order, then every string, atom, object, cell and global of `vm` (from `image`) and the code of the bytecode
+/// built-ins. Natives in the heap are named by their objects. Nothing in it is an address or in hash order, so a build
+/// describes itself the same on every platform and profile. The `locale` feature makes the same image, and a state
+/// resumes under any locale provider, so it is not in it.
+fn describe(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> String {
+    crate::builtins::array::from_async_code(vm, false);
+    let steps: Vec<_> = (0..)
+        .map_while(crate::native::NativeOp::from_code)
+        .collect();
+    let (texts, atoms) = vm.atoms.save_from(0, 0);
+    let mut global_map: Vec<_> = vm.global_map.iter().collect();
+    global_map.sort_by_key(|(a, _)| **a);
+    let code: Vec<_> = vm
+        .protos
+        .iter()
+        .map(|p| format!("{:?}|{}", p.code, p.nlocals))
+        .collect();
+    let mut enc = Enc {
+        vm,
+        natives,
+        protos: vm
+            .protos
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
+            .collect(),
+    };
+    let heap: Vec<_> = vm
+        .heap
+        .iter()
+        .map(|o| {
+            let mut j = enc.obj(o).unwrap_or_else(|e| J::from(e.message));
+            // Its number is its address's first position, which folding changes; its object names it.
+            if let Kind::Native { .. } = o.kind {
+                j[3][1] = J::Null;
+            }
+            j
+        })
+        .collect();
+    json!({
+        "format": FORMAT,
+        "base": base,
+        "natives": [natives.list.len(), names],
+        "steps": format!("{steps:?}"),
+        "strings": texts,
+        "atoms": atoms,
+        "heap": heap,
+        "cells": vm.cells.iter().map(slot).collect::<Vec<_>>(),
+        "globals": vals(&vm.globals),
+        "globalMap": global_map.iter().map(|(a, v)| json!([a, val(v)])).collect::<Vec<_>>(),
+        "code": code,
+        "consts": vals(&vm.consts),
+    })
+    .to_string()
+}
+
+/// The build a snapshot belongs to: the package version and a hash of what its snapshots refer to by position.
 pub fn build_id() -> String {
     format!("{}+{:016x}", env!("CARGO_PKG_VERSION"), natives().shape)
 }
@@ -393,7 +452,7 @@ pub struct Capture<'c> {
 
 struct Enc<'v> {
     vm: &'v Vm,
-    natives: &'static Natives,
+    natives: &'v Natives,
     protos: FxHashMap<usize, usize>,
 }
 
@@ -2800,5 +2859,80 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(read, (depth, leaf()));
+    }
+
+    /// The description `natives` hashes, of a fresh image `change` was applied to.
+    fn described(change: impl FnOnce(&mut Vm)) -> String {
+        described_with(change, natives())
+    }
+
+    fn described_with(change: impl FnOnce(&mut Vm), natives: &Natives) -> String {
+        let (mut vm, base) = image();
+        change(&mut vm);
+        let names: Vec<_> = named_natives().map(|(name, _)| name).collect();
+        describe(&mut vm, base, natives, &names)
+    }
+
+    fn id_of(description: &str) -> String {
+        format!(
+            "{}+{:016x}",
+            env!("CARGO_PKG_VERSION"),
+            hash(description.as_bytes())
+        )
+    }
+
+    /// `Boolean.prototype.toString` and `valueOf` made the other way around: each at the other's id.
+    fn swap_boolean_methods(vm: &mut Vm) {
+        let proto = vm.realm.boolean_proto as usize;
+        let keys = [vm.atoms.lookup("toString"), vm.atoms.lookup("valueOf")].map(Option::unwrap);
+        let at = keys.map(|k| vm.heap[proto].props.find(k).unwrap());
+        let ids = at.map(|i| match vm.heap[proto].props.items[i].value() {
+            Value::Obj(id) => id,
+            _ => unreachable!(),
+        });
+        vm.heap[proto].props.items[at[0]].set_value(Value::Obj(ids[1]));
+        vm.heap[proto].props.items[at[1]].set_value(Value::Obj(ids[0]));
+        let first = std::mem::replace(
+            &mut vm.heap[ids[0] as usize],
+            Obj::new(None, Kind::Ordinary),
+        );
+        let second = std::mem::replace(&mut vm.heap[ids[1] as usize], first);
+        vm.heap[ids[0] as usize] = second;
+    }
+
+    #[test]
+    fn a_state_from_a_build_that_made_its_built_ins_in_another_order_is_refused() {
+        assert_eq!(id_of(&described(|_| {})), build_id());
+        let swapped = id_of(&described(swap_boolean_methods));
+        assert_ne!(swapped, build_id());
+        let state = Snapshot(json!({ "format": FORMAT, "header": { "build": swapped } }));
+        let message = header(&state).err().unwrap().message;
+        assert_eq!(
+            message,
+            format!(
+                "This state was saved by another psychoscript build ({swapped}); this runtime is {}, so it can't resume it.",
+                build_id()
+            )
+        );
+    }
+
+    #[test]
+    fn the_build_id_holds_no_addresses() {
+        // Addresses change with the platform and the build profile: the description holds only names, indexes and
+        // text, so two images, at other addresses, describe themselves the same, and no native's address is in it.
+        let text = described(|_| {});
+        assert_eq!(text, described(|_| {}));
+        for f in &natives().list {
+            assert!(!text.contains(&(*f as usize).to_string()));
+        }
+        // An optimized build may fold two natives with the same code into one address, saved as its first position.
+        let mut folded = Natives {
+            list: natives().list.clone(),
+            index: natives().index.clone(),
+            shape: 0,
+        };
+        let last = *folded.list.last().unwrap() as usize;
+        folded.index.insert(last, 0);
+        assert_eq!(text, described_with(|_| {}, &folded));
     }
 }
