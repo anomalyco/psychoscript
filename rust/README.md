@@ -73,6 +73,8 @@ Only Rust has:
 - Direct host functions: [`HostFunction::direct`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/session.rs) gets the program's own values, with no copy, through the call's `HostCtx` (read, write and call as the program does: getters and setters run, frozen objects refuse; a typed array's bytes in place) and returns its value or what it throws. The values are the call's only: nothing collects the heap during a host call, and a `Val` can't outlive it. It is a synchronous host call (its time is the host's, a suspend is refused while it runs), and runs where the run computes, which for a run driven as a future may be its worker.
 - Sessions: [`Runtime::session`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/session.rs) runs a program whose top level returns an object of functions and keeps the run; `Session::call(name, args)` runs one as a run runs (its limits from the call, async host calls driven, its value crossing back as an `Outcome`), with the program's state kept from call to call. A failure that ends a run leaves the session failed. `Session::save` gives the state between calls as a suspended run's, and `Runtime::restore_session` continues it, also in another process of the same build.
 - Precompiled named modules: [`Runtime::compile_module`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs) compiles a synchronous named module once into an immutable, `Send + Sync` [`CompiledModule`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/run.rs) to run in any session via `Session::eval_compiled` / `Session::eval_module` or from a direct host function via `HostCtx::eval_compiled` / `HostCtx::eval_module`. Functions from named modules report per-module `file:line:col` stack traces (and `Call::location`) and `Function.prototype.toString` slices each module's own source. Loaded modules and their source metadata survive `Session::save` / `Runtime::restore_session` and suspend/resume snapshots.
+- Regular expressions the run's limits stop: a search stops at `timeout_ms` or `slice_ms`, whatever it spends its time on, and so does the parse of a pattern (see Design, and Known issues for the rest of a compile); the reference's, its host engine's, can't be interrupted.
+- A cap on a regular expression's pattern: [`Limits::max_regex_pattern_length`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/diagnostic.rs), in UTF-16 code units; a longer pattern is a `SyntaxError` where the program makes it. By default 64 KiB for a run with `timeout_ms` or `slice_ms`, and none for a run without.
 - Lazy built-in groups: [`LAZY`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/builtins/mod.rs) sets up `RegExp`, `Date`, the typed arrays and the other groups only when a program uses them.
 - Optional `locale` feature (`default = ["locale"]`): disable it with `default-features = false` to drop ICU4X's compiled CLDR tables (~5 MB) in lean embedded or `wasm32` builds. With `locale` off and no provider of the host's (below), `locales` and `options` are ignored: `Date.prototype.toLocale*String` returns UTC ISO-8601 strings (`YYYY-MM-DDTHH:mm:ss.sssZ`, date slice, or time slice, or `"Invalid Date"`), `Number`/`BigInt.prototype.toLocaleString` use decimal `toString`, and `String.prototype.localeCompare` compares NFC-normalized UTF-16 code units.
 - A pluggable locale provider: [`Runtime::locale`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/runtime.rs) sets the [`LocaleProvider`](https://github.com/anomalyco/psychoscript/blob/dev/rust/crates/psychoscript/src/locale.rs) (`Send + Sync`) that formats dates for `toLocale*String`, numbers and BigInts for `toLocaleString`, and compares strings for `localeCompare`, in place of the default: `IcuLocale` with `locale`, `FallbackLocale` (the fallbacks above) without it. PsychoScript still reads and validates the locales and options and throws their errors, as with `locale`, so the provider gets the locale tags and the resolved options as plain Rust data and only formats or compares; it checks `timeZone` itself (PsychoScript's zone data checks it only for the defaults), and an `Err` it returns, for what only it can know, is thrown as a `RangeError`. It is host configuration like the globals, not saved with a run. A `wasm32` host without `locale` can hand them to the browser's `Intl` through `wasm-bindgen` (`js_sys::Intl::DateTimeFormat`, `NumberFormat`, `Collator`, or `toLocaleString` on a `js_sys::Date`), turning each option back into its `Intl` name.
@@ -156,8 +158,11 @@ Known differences:
 
 ## Known issues
 
-- A regular expression's backtracking can't be interrupted: one match (`/(a|a)*b/` on a long run of `a`s) runs past
-  `timeout_ms` and `slice_ms`, as in the reference. `regress` has no step budget; bound untrusted patterns or inputs.
+- A regular expression's compile is checked against `timeout_ms` and `slice_ms` while the pattern is parsed, not
+  after: what was parsed is optimized and emitted for a time that goes by the pattern's length. A run with a time
+  limit holds a pattern to 64 KiB by default (`Limits::max_regex_pattern_length`), where that part takes 26 ms for
+  alternatives; raised to the 1 MiB every pattern is held to, it takes 0.7 s. The memory a compile takes and a
+  compiled pattern holds is not in `max_heap_bytes`.
 - A saved state changed since it was saved is refused (its header holds a hash of it), but resuming doesn't validate a
   forged one in full and may panic (in safe Rust): store saved states as you would code.
 - The run drops what a host gives it without recursing, at any depth, but a `HostValue` a host makes and drops itself
@@ -173,6 +178,17 @@ Known differences:
   the executor, in the same order. On wasm32, without threads, the
   run yields to its executor there instead, and a thread can't wait: a synchronous run waiting on host work that
   isn't ready, or a sync host function's `Returned::Block` work, ends in an `ExecutionFailure` saying so.
+- **Regular expressions:** when `timeout_ms` or `slice_ms` is set, a search counts its steps (`regress` counts
+  each instruction and each backtrack, and a run of characters by its length) and asks the run every 2^14 of them
+  whether its limits (including `Clock::ThreadCpu`) let it go on. That stops a search with `TimeoutExceeded` or
+  `SliceExceeded` whatever it spends its time on: backtracking without end (`/(a+)+$/` or `/(a|a)*b/` on a long run
+  of `a`s), or long work between two backtracks (a lookahead that scans ahead at every position, a long
+  backreference). A search that finishes gives the answer it gives without limits, and an ordinary one reads no
+  clock. Without a time limit, searches run unchecked. A compile is checked before it starts and while its
+  pattern is parsed: the parser reads the pattern through an iterator that ends once the limits are spent.
+  `regress` refuses a pattern whose classes hold too much (65,536 intervals and code points of strings in all),
+  which is what a compile's memory goes by. What follows the parse can't be stopped, so a run with a time limit
+  refuses a pattern longer than `Limits::max_regex_pattern_length` before it reads it.
 - **Memory:** an incremental, non-moving mark-sweep collector (`collector.rs`) frees what a run can no longer reach,
   at safe points only (`bench/GC.md`). `Limits::max_heap_bytes` caps what a run can reach, in the size model of
   `heap.rs`.
