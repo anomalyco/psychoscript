@@ -1112,6 +1112,7 @@ impl Vm {
     #[inline(never)]
     pub fn new_array(&mut self, items: Vec<Value>) -> Value {
         self.charge_heap(crate::heap::ELEMENT_BYTES * items.len() as u64);
+        self.heap.mark_contained_slice(&items);
         let proto = self.realm.array_proto;
         Value::Obj(self.alloc(Obj::new(Some(proto), Kind::Array(items))))
     }
@@ -3919,6 +3920,7 @@ impl Vm {
         let strings = self.new_array(cooked);
         if let Value::Obj(id) = strings {
             let rk = self.atoms.intern_static("raw");
+            self.heap.mark_contained(raw);
             self.heap[id as usize].props.push_new(rk, raw, FIXED);
             if let Some(slot) = self.template_objs.get_mut(i) {
                 *slot = Some(id);
@@ -4448,6 +4450,7 @@ impl Vm {
                         self.charge_elements(items.len());
                         let proto = self.realm.object_proto;
                         let len = Value::Num(items.len() as f64);
+                        self.heap.mark_contained_slice(&items);
                         let id = self.alloc(Obj::new(Some(proto), Kind::Arguments(items)));
                         let lk = self.names.length;
                         self.define_hidden(id, lk, len);
@@ -4784,6 +4787,7 @@ impl Vm {
                             && let Kind::Array(items) = &mut self.heap[id as usize].kind
                         {
                             items.push(v);
+                            self.heap.mark_contained(v);
                         }
                     }
                     Op::ArraySpread => {
@@ -4813,10 +4817,11 @@ impl Vm {
                         }
                         let items = tri!(self.iterate_to_vec(&src));
                         self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
-                        if let Value::Obj(id) = self.top()
-                            && let Kind::Array(arr) = &mut self.heap[id as usize].kind
-                        {
-                            arr.extend(items);
+                        if let Value::Obj(id) = self.top() {
+                            self.heap.mark_contained_slice(&items);
+                            if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
+                                arr.extend(items);
+                            }
                         }
                         safe_point!();
                     }
@@ -5466,6 +5471,7 @@ impl Vm {
                                     throw!(self.range_error("Invalid array length."));
                                 }
                                 items.push(v);
+                                self.heap.mark_contained(v);
                             }
                             if pushes {
                                 self.stack.push(Slot::UNDEF);
