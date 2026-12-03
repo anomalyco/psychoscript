@@ -132,9 +132,12 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
             return;
         }
     };
+    // The arguments cross in as a host call's result does, bounded together.
+    let mut budget = crate::convert::CrossBudget::new(&vm.limits);
     let mut vals = Vec::with_capacity(args.len());
-    for a in args {
-        match crate::convert::from_data_bounded(vm, a) {
+    for (i, a) in args.iter().enumerate() {
+        let scope = crate::convert::CrossScope::Arg(name, i);
+        match crate::convert::from_data_bounded(vm, a, &mut budget, scope) {
             Ok(v) => vals.push(v),
             Err(e) => {
                 vm.outcome.get_or_insert(Err(e));

@@ -28,6 +28,20 @@ pub struct Limits {
     /// a source nested past `MAX_COMPILE_LEVELS` is refused before it is parsed, which for 1 MiB of `[` takes 16 ms
     /// and 48 MiB in a release build.
     pub max_source_bytes: Option<usize>,
+    /// The most values (primitives, containers, and each element, property value or collection entry) that may cross
+    /// between the program and the host in one host call's arguments, one host call's result, the program's result, or
+    /// one session call's arguments (a session call's value is a program's result). A direct host function's
+    /// arguments and value don't cross: its `HostCtx` reads and makes them in place. Over it, the call fails with a
+    /// `RangeError` before copying past the bound. `None` (the default) is no limit.
+    pub max_value_nodes: Option<usize>,
+    /// The most bytes of strings (UTF-8 for well-formed strings, UTF-16 bytes for lone surrogates; keys and values
+    /// alike) and of `Uint8Array` and `Buffer` contents, counted together, that may cross between the program and the
+    /// host in one host call's arguments, one host call's result, the program's result, or one session call's
+    /// arguments, as `max_value_nodes` counts them. Over it, the call fails
+    /// with a `RangeError` before copying the string or the bytes. A byte array counts at each place the value holds
+    /// it, as it is copied; the other typed arrays are lent to the host, not copied, and count nothing. `None` (the
+    /// default) is no limit.
+    pub max_value_string_bytes: Option<usize>,
     /// What `timeout_ms` and `slice_ms` count; [`Clock::Wall`] by default.
     pub clock: Clock,
     /// The longest a run may compute without awaiting the host: from its start, or from when a host call it awaited
