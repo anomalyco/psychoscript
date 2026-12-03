@@ -302,6 +302,17 @@ impl Program {
         program
     }
 
+    /// A single-thread live session's run of `code`, with `Vm::live` initialized before top-level
+    /// execution so direct host functions called during startup can root values and register local
+    /// closures immediately.
+    pub(crate) fn live_session(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+        let mut program = Self::session(rt, code, options);
+        if let State::Running(r) = &mut program.state {
+            r.vm.live = Some(Box::new(crate::live_session::LiveRoots::new()));
+        }
+        program
+    }
+
     /// A session's run continuing from its saved state, checked against this runtime.
     pub(crate) fn restore_session(
         rt: &Runtime,
@@ -322,6 +333,14 @@ impl Program {
     pub(crate) fn session_vm(&mut self) -> Option<&mut Vm> {
         match &mut self.state {
             State::Running(r) => Some(&mut r.vm),
+            _ => None,
+        }
+    }
+
+    /// Shared reference to a session's VM, unless it failed to compile.
+    pub(crate) fn session_vm_ref(&self) -> Option<&Vm> {
+        match &self.state {
+            State::Running(r) => Some(&r.vm),
             _ => None,
         }
     }
