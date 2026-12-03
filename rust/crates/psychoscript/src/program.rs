@@ -336,8 +336,10 @@ impl Program {
                 r.started = false;
                 r.timer_armed = false;
                 r.active_before = Duration::ZERO;
+                r.carried = Default::default();
                 r.vm.start = Instant::now();
                 r.vm.start_cpu_meter();
+                r.vm.slice = None;
                 r.vm.stack_base = &probe as *const u8 as usize;
                 r.vm.stack_budget = run::RUN_STACK_BUDGET;
                 if r.vm.fatal.is_none() {

@@ -3258,9 +3258,9 @@ impl Vm {
         if self.resumable_run {
             return self.run();
         }
-        self.run_depth += 1;
+        self.run_depth += 2;
         let r = self.run_frames(false);
-        self.run_depth -= 1;
+        self.run_depth -= 2;
         r
     }
 

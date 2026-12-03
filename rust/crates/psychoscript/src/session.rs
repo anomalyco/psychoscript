@@ -69,49 +69,66 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
     let key = vm
         .atoms
         .intern(&crate::strings::external_text(name.to_owned()));
-    let f = match exports {
-        Value::Obj(_) => match vm.op_read(&exports, key) {
-            Ok(Read::Value(f)) => Ok(f),
-            Ok(Read::Getter(g)) => vm.call(&g, exports, &[]),
-            Err(e) => Err(e),
-        },
-        _ => Ok(Value::Undef),
+    let read = match exports {
+        Value::Obj(_) => vm.op_read(&exports, key),
+        _ => Ok(Read::Value(Value::Undef)),
     };
-    let f = match f {
-        Ok(f) if vm.is_callable(&f) => Ok(f),
-        Ok(_) => {
+    let target = match read {
+        Ok(Read::Value(f)) if vm.is_callable(&f) => Ok(f),
+        Ok(Read::Value(_)) => {
             let message = format!("The session has no function {name}.");
-            Err(vm.type_error(&message))
+            let e = vm.type_error(&message);
+            vm.outcome.get_or_insert(Err(e));
+            return;
         }
-        e => e,
-    };
-    let f = match f {
-        Ok(f) => f,
+        Ok(Read::Getter(g)) => Err(g),
         Err(e) => {
             vm.outcome.get_or_insert(Err(e));
             return;
         }
     };
-    let args: Vec<Value> = args
-        .iter()
-        .map(|a| crate::convert::from_data(vm, a))
-        .collect();
+    let mut vals = Vec::with_capacity(args.len());
+    for a in args {
+        match crate::convert::from_data_bounded(vm, a) {
+            Ok(v) => vals.push(v),
+            Err(e) => {
+                vm.outcome.get_or_insert(Err(e));
+                return;
+            }
+        }
+    }
     let p = vm.new_promise();
     if crate::cross::program_result(vm, Value::Obj(p)).is_err() {
         return;
     }
     let (u, z) = (Value::Undef, Value::Num(0.0));
-    let entered = crate::promise::enter_settle(
-        vm,
-        u,
-        crate::promise::TRY,
-        Value::Obj(p),
-        u,
-        z,
-        f,
-        exports,
-        &args,
-    );
+    let entered = match target {
+        Ok(f) => crate::promise::enter_settle(
+            vm,
+            u,
+            crate::promise::TRY,
+            Value::Obj(p),
+            u,
+            z,
+            f,
+            exports,
+            &vals,
+        ),
+        Err(g) => {
+            let name_val = vm.atom_val(key);
+            crate::promise::enter_settle(
+                vm,
+                u,
+                crate::promise::SESSION_GET,
+                Value::Obj(p),
+                name_val,
+                z,
+                g,
+                exports,
+                &vals,
+            )
+        }
+    };
     match entered {
         Ok(_) => vm.take_entered(),
         Err(e) => vm.reject(p, e),

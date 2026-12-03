@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use psychoscript::{
-    Data, DiagnosticKind, HostFunction, HostValue, Json, Limits, Namespace, Outcome,
-    ProgramOptions, Resolved, Runtime, Val, from_bytes, to_bytes,
+    Clock, Data, DiagnosticKind, HostFunction, HostValue, Json, Limits, Namespace, Outcome,
+    ProgramOptions, Resolved, Runtime, Session, Val, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -516,4 +516,230 @@ fn a_session_continues_in_another_process() {
     let answer = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(answer, "15");
+}
+
+#[test]
+fn a_session_is_owned_and_static() {
+    fn assert_owned<T: Send + 'static>() {}
+    assert_owned::<Session>();
+
+    let mut s = {
+        let rt = Runtime::make();
+        let (s, started) = rt.session(COUNTER, &ProgramOptions::new());
+        ok(&started);
+        s
+    };
+    assert_eq!(ok(&s.call("add", &args(&[json!(2)]))), json!(2));
+    let bytes = to_bytes(&s.save().unwrap());
+    let mut restored = {
+        let rt = Runtime::make();
+        rt.restore_session(&from_bytes(&bytes).unwrap()).unwrap()
+    };
+    assert_eq!(ok(&restored.call("add", &args(&[json!(3)]))), json!(5));
+}
+
+#[test]
+fn export_getter_respects_thread_cpu_timeout_and_slice() {
+    let rt = Runtime::make().limits(Limits {
+        clock: Clock::ThreadCpu,
+        timeout_ms: Some(100),
+        ..Default::default()
+    });
+    let (mut s, started) = rt.session(
+        "return { get f() { while (true) {} } }",
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+    assert_eq!(
+        failed(&s.call("f", &[])).kind,
+        DiagnosticKind::TimeoutExceeded
+    );
+
+    let rt = Runtime::make().limits(Limits {
+        clock: Clock::ThreadCpu,
+        slice_ms: Some(100),
+        ..Default::default()
+    });
+    let (mut s, started) = rt.session(
+        "return { get f() { while (true) {} } }",
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+    assert_eq!(
+        failed(&s.call("f", &[])).kind,
+        DiagnosticKind::SliceExceeded
+    );
+}
+
+#[test]
+fn export_getter_after_host_sleep_gets_fresh_wall_slice() {
+    let rt = Runtime::make().limits(Limits {
+        clock: Clock::Wall,
+        slice_ms: Some(50),
+        ..Default::default()
+    });
+    let (mut s, started) = rt.session(
+        "return { a() { return 1; }, get b() { return () => 2; } }",
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+    assert_eq!(ok(&s.call("a", &[])), json!(1));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(ok(&s.call("b", &[])), json!(2));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(ok(&s.call("a", &[])), json!(1));
+}
+
+#[test]
+fn export_getter_with_inner_calls_and_errors_works() {
+    let rt = Runtime::make();
+    let (mut s, started) = rt.session(
+        r#"
+        function id(x) { return x; }
+        let base = 10;
+        return {
+            base,
+            get f() {
+                let sum = 0;
+                for (let i = 0; i < 10000; i++) sum += id(i);
+                return (x) => sum + this.base + x;
+            },
+            get bad() { throw new TypeError("getter boom"); },
+            get notFn() { return 123; },
+            ok() { return 7; },
+        };
+        "#,
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+    assert_eq!(ok(&s.call("f", &args(&[json!(5)]))), json!(49995015));
+    assert_eq!(ok(&s.call("ok", &[])), json!(7));
+
+    let e = failed(&s.call("bad", &[])).clone();
+    assert!(
+        e.message
+            .to_string_lossy()
+            .starts_with("TypeError: getter boom"),
+        "{e:?}"
+    );
+    let e = failed(&s.call("notFn", &[])).clone();
+    assert!(
+        e.message.to_string_lossy().contains("no function notFn"),
+        "{e:?}"
+    );
+    assert_eq!(ok(&s.call("ok", &[])), json!(7));
+}
+
+#[test]
+fn top_level_promise_and_async_iife_exports_are_awaited() {
+    let rt = Runtime::make();
+
+    let (mut s, started) = rt.session(
+        "return Promise.resolve({ f() { return 42; } })",
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok(&started), Json::Null);
+    assert_eq!(ok(&s.call("f", &[])), json!(42));
+
+    let (mut s, started) = rt.session(
+        "return (async () => { await null; return { f(x) { return x + 40; } }; })()",
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok(&started), Json::Null);
+    assert_eq!(ok(&s.call("f", &args(&[json!(2)]))), json!(42));
+
+    let (mut s, started) = rt.session(
+        "return Promise.reject(new Error('top reject'))",
+        &ProgramOptions::new(),
+    );
+    let msg = failed(&started).message.to_string_lossy().into_owned();
+    assert!(msg.starts_with("Error: top reject"), "{msg}");
+    assert_eq!(failed(&s.call("f", &[])).message.to_string_lossy(), msg);
+}
+
+#[test]
+fn session_call_enforces_max_value_depth_on_args() {
+    fn deep_data(n: usize) -> Data {
+        let mut d = Data::Number(1.into());
+        for _ in 0..n {
+            d = Data::Array(vec![d]);
+        }
+        d
+    }
+    fn discard_deep(mut d: Data) {
+        while let Data::Array(mut items) = d {
+            match items.pop() {
+                Some(inner) => d = inner,
+                None => break,
+            }
+        }
+    }
+
+    let rt = Runtime::make().limits(Limits {
+        max_value_depth: Some(32),
+        ..Default::default()
+    });
+    let (mut s, started) = rt.session(
+        "return { echo(x) { return x; }, ping() { return 1; } }",
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+
+    // At the exact limit: succeeds.
+    let at_limit = deep_data(32);
+    let res = s.call("echo", &[at_limit]);
+    assert!(res.result.is_ok(), "{:?}", res.result);
+
+    // Depth 100 past limit 32: fails cleanly with TypeError and does not poison the session.
+    let d100 = deep_data(100);
+    let err = failed(&s.call("echo", &[d100])).clone();
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        err.message.to_string_lossy().starts_with("TypeError:"),
+        "{err:?}"
+    );
+    assert_eq!(ok(&s.call("ping", &[])), json!(1));
+
+    // Depth 50,000: fails cleanly without stack overflow and does not poison the session.
+    let d50k = deep_data(50_000);
+    let err = failed(&s.call("echo", std::slice::from_ref(&d50k))).clone();
+    discard_deep(d50k);
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        err.message.to_string_lossy().starts_with("TypeError:"),
+        "{err:?}"
+    );
+    assert_eq!(ok(&s.call("ping", &[])), json!(1));
+}
+
+#[test]
+fn each_call_starts_with_a_fresh_carried_budget() {
+    let rt = Runtime::make()
+        .limits(Limits {
+            clock: Clock::ThreadCpu,
+            timeout_ms: Some(50),
+            ..Default::default()
+        })
+        .globals(|_| {
+            [(
+                "spinHost",
+                HostFunction::new(|_, _| {
+                    let clock = psychoscript::thread_clock::ThreadClock::current();
+                    let until = clock.now() + Duration::from_millis(150);
+                    while clock.now() < until {
+                        std::hint::spin_loop();
+                    }
+                    HostValue::Undefined
+                }),
+            )]
+        });
+    let (mut s, started) = rt.session(
+        "return { f() { spinHost(); let n = 0; for (let i = 0; i < 100; i++) n += i; return n; } }",
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+    // 4 * 150 ms = 600 ms > 10 * 50 ms backstop: each call must reset carried CPU/slice backstops.
+    for _ in 0..4 {
+        assert_eq!(ok(&s.call("f", &[])), json!(4950));
+    }
 }
