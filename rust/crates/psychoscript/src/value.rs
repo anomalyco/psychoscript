@@ -421,10 +421,17 @@ pub fn parse_float_prefix(s: &str) -> f64 {
     t[..end].parse::<f64>().unwrap_or(f64::NAN)
 }
 
+#[inline]
 pub fn to_int32(x: f64) -> i32 {
-    if x.is_finite() && x.abs() < 2147483648.0 {
+    if (-2147483648.0..2147483648.0).contains(&x) {
         return x as i32;
     }
+    to_int32_slow(x)
+}
+
+#[cold]
+#[inline(never)]
+fn to_int32_slow(x: f64) -> i32 {
     if !x.is_finite() {
         return 0;
     }
@@ -539,6 +546,11 @@ impl Slot {
     #[inline(always)]
     pub fn is_str(self) -> bool {
         self.0 >> 48 == T_STR
+    }
+
+    #[inline(always)]
+    pub fn is_big(self) -> bool {
+        self.0 >> 48 == T_BIG
     }
 
     /// The object this holds.
@@ -661,6 +673,10 @@ mod slot_tests {
             Value::Bool(true)
         ));
         assert!(matches!(Slot::UNINIT.get(), Value::Uninit));
+        assert!(Slot::pack(Value::Big(3)).is_big());
+        assert!(!Slot::pack(Value::Num(3.0)).is_big());
+        assert!(!Slot::pack(Value::Obj(3)).is_big());
+        assert!(!Slot::UNDEF.is_big());
     }
 
     impl Slot {
