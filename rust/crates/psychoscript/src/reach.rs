@@ -39,7 +39,12 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     if let Some(live) = &vm.live {
         t.vals(live.values());
     }
+    t.vals(vm.host_globals.iter());
     for (k, v) in &vm.global_map {
+        t.atom(*k);
+        t.val(v);
+    }
+    for (k, v) in &vm.internal_global_map {
         t.atom(*k);
         t.val(v);
     }

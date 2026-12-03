@@ -27,7 +27,8 @@ enum State {
 
 pub(crate) struct Running {
     pub vm: Vm,
-    pub code: Arc<str>,
+    /// The program's source as compiled (one source, or linked sources), which a snapshot saves.
+    pub source: run::CompiledSource,
     started: bool,
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
@@ -378,7 +379,7 @@ impl Program {
             Some(_) => unreachable!("a session's run is neither suspended nor dropped"),
             None => {
                 r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
-                run::outcome(&mut r.vm, &r.code)
+                run::outcome(&mut r.vm)
             }
         };
         // The run now waits for its next call: where a run that waits collects.
@@ -401,7 +402,7 @@ impl Program {
             )));
         }
         let capture = snapshot::Capture {
-            code: &r.code,
+            source: &r.source,
             active: Duration::ZERO,
             carried: Default::default(),
         };
@@ -686,7 +687,7 @@ impl Program {
             let State::Running(r) = &mut self.state else {
                 unreachable!()
             };
-            return Poll::Ready(Ok(RunOutcome::Done(run::outcome(&mut r.vm, &r.code))));
+            return Poll::Ready(Ok(RunOutcome::Done(run::outcome(&mut r.vm))));
         }
         let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!()
@@ -722,7 +723,7 @@ impl Program {
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
-                code: &r.code,
+                source: &r.source,
                 active,
                 carried,
             },
@@ -879,7 +880,7 @@ impl Program {
             panic!("not running");
         };
         let c = snapshot::Capture {
-            code: &r.code,
+            source: &r.source,
             active: Duration::ZERO,
             carried: Default::default(),
         };
@@ -901,10 +902,10 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
 }
 
 impl Running {
-    pub fn new(vm: Vm, code: Arc<str>) -> Self {
+    pub fn new(vm: Vm, source: run::CompiledSource) -> Self {
         Self {
             vm,
-            code,
+            source,
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,

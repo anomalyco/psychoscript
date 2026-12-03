@@ -1985,7 +1985,7 @@ mod tests {
         let mut vm = Vm::new(RunHost::bare(), Limits::default(), atoms);
         vm.setup();
         crate::builtins::ensure_program(&mut vm, &program);
-        crate::host::install(&mut vm, &program.globals);
+        crate::host::install(&mut vm, &program.globals, false);
         vm.snapshot_base = Base::of(&vm);
         (vm, crate::snapshot::bytecode_hash(&program))
     }
@@ -2064,7 +2064,7 @@ mod tests {
         let saved = crate::snapshot::capture(
             &vm,
             &crate::snapshot::Capture {
-                code: CODE,
+                source: &crate::run::CompiledSource::Single(CODE.into()),
                 active: std::time::Duration::ZERO,
                 carried: Default::default(),
             },

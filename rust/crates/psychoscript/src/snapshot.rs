@@ -328,9 +328,12 @@ fn hex(h: u64) -> String {
     format!("{h:016x}")
 }
 
-/// The shape of a run's host globals: their names, the functions among them by label (with whether they have
-/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
-pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
+/// The shape of a run's host globals (public and internal): their names, the functions among them by label (with
+/// whether they have `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
+pub(crate) fn hosts_id(
+    globals: &[(String, HostValue)],
+    internal_globals: &[(String, HostValue)],
+) -> String {
     fn shape(v: &HostValue, label: &str, text: &mut String) {
         match v {
             HostValue::Function(f) => {
@@ -361,6 +364,13 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
     }
     let mut text = String::new();
     for (name, value) in globals {
+        text.push_str(name);
+        text.push(',');
+        shape(value, name, &mut text);
+        text.push('\n');
+    }
+    for (name, value) in internal_globals {
+        text.push_str("internal:");
         text.push_str(name);
         text.push(',');
         shape(value, name, &mut text);
@@ -527,8 +537,8 @@ fn cross(c: &crate::cross::Cross) -> J {
 // ---------- capture ----------
 
 /// What a capture needs to know beyond the VM.
-pub struct Capture<'c> {
-    pub code: &'c str,
+pub(crate) struct Capture<'c> {
+    pub source: &'c crate::run::CompiledSource,
     pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
@@ -578,10 +588,12 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    // The run accepted its source when it started: it compiles again whatever its size.
-    let fresh = &mut crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
+    let program = compile_for_snapshot(
+        c.source,
+        &vm.host.modules,
+        &mut crate::strings::Strings::fresh(),
+    )
+    .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
     let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
@@ -589,17 +601,30 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         let json = if deep { J::Null } else { m.to_json() };
         (json, (deep || !well_formed(m)).then(|| data_value(m)))
     });
+    let source_header = match c.source {
+        crate::run::CompiledSource::Single(code) => json!({
+            "code": code.as_ref(),
+            "hash": hex(hash(code.as_bytes())),
+            "bytecode": bytecode_hash(&program),
+        }),
+        crate::run::CompiledSource::Linked { entry, sources } => json!({
+            "entry": entry,
+            "sources": sources.iter().map(|s| json!({
+                "name": s.name,
+                "code": s.code,
+                "host": s.host,
+                "hash": hex(hash(s.code.as_bytes())),
+            })).collect::<Vec<_>>(),
+            "bytecode": bytecode_hash(&program),
+        }),
+    };
     let mut header = json!({
         "build": build_id(),
-        "hosts": hosts_id(&vm.host.globals),
+        "hosts": hosts_id(&vm.host.globals, &vm.host.internal_globals),
         "runId": vm.host.run.id.get().cloned(),
         "metadata": metadata,
         "metadataData": metadata_data,
-        "source": {
-            "code": c.code,
-            "hash": hex(hash(c.code.as_bytes())),
-            "bytecode": bytecode_hash(&program),
-        },
+        "source": source_header,
         "limits": {
             "timeoutMs": limits.timeout_ms,
             "maxOutputBytes": limits.max_output_bytes,
@@ -646,7 +671,7 @@ impl Enc<'_> {
         let vm = self.vm;
         let base = vm.snapshot_base;
         let (texts, atoms) = vm.atoms.save_from(base.bufs, base.atoms);
-        let baseline = baseline(vm, c.code)?;
+        let baseline = baseline(vm, c.source)?;
         let mut changed = Vec::new();
         for (id, o) in vm.heap.iter().enumerate().take(base.heap) {
             let now = self.obj(o)?;
@@ -706,13 +731,15 @@ impl Enc<'_> {
         if let Some(s) = &vm.session {
             state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
         }
-        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged.
+        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged. A linked
+        // program's own modules come first in the table; the header has them, so only the loaded ones follow here,
+        // while `loads` indexes the whole table.
+        let linked = vm.module_count as usize;
         if let Some(loaded) = vm.loaded_code.as_deref()
-            && !loaded.sources.is_empty()
+            && loaded.sources.len() > linked
         {
             state["modules"] = json!({
-                "sources": loaded
-                    .sources
+                "sources": loaded.sources[linked..]
                     .iter()
                     .map(|s| json!([&*s.name, &*s.code]))
                     .collect::<Vec<_>>(),
@@ -1209,14 +1236,36 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
         .collect()
 }
 
+fn compile_for_snapshot(
+    source: &crate::run::CompiledSource,
+    modules: &[(String, crate::Module)],
+    atoms: &mut crate::strings::Strings,
+) -> R<crate::bytecode::Program> {
+    match source {
+        // The run accepted its source when it started: it compiles again whatever its size.
+        crate::run::CompiledSource::Single(code) => {
+            crate::run::compile(code, atoms, code.len()).map_err(|e| SnapshotError::new(e.message))
+        }
+        crate::run::CompiledSource::Linked { entry, sources } => {
+            let input = crate::Sources {
+                entry: entry.clone(),
+                sources: sources.clone(),
+            };
+            crate::link::compile_linked(&input, modules, atoms, usize::MAX)
+                .map(|(p, _)| p)
+                .map_err(|e| SnapshotError::new(e.message_lossy()))
+        }
+    }
+}
+
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
-fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
+fn baseline(vm: &Vm, source: &crate::run::CompiledSource) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program = crate::run::compile(code, &mut atoms, code.len())
-        .map_err(|e| SnapshotError::new(e.message))?;
+    let program = compile_for_snapshot(source, &vm.host.modules, &mut atoms)?;
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
+        h.internal_globals.clone(),
         h.modules.clone(),
         h.translate,
         h.run.clone(),
@@ -1224,7 +1273,11 @@ fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let mut fresh = Vm::new(host, *vm.limits, atoms);
     fresh.setup();
     crate::builtins::ensure_program(&mut fresh, &program);
-    host::install(&mut fresh, &program.globals);
+    host::install(
+        &mut fresh,
+        &program.globals,
+        program.sources.iter().any(|s| s.host),
+    );
     let mut enc = Enc {
         vm: &fresh,
         natives: natives(),
@@ -2616,9 +2669,18 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
         .collect()
 }
 
+/// The saved program source(s) read from a snapshot header.
+pub enum RestoredSource {
+    Single(String),
+    Linked {
+        entry: String,
+        sources: Vec<crate::Source>,
+    },
+}
+
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
-    pub code: String,
+    pub source: RestoredSource,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2643,11 +2705,35 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             "This state was saved by another psychoscript build ({build}); this runtime is {expected}, so it can't resume it."
         )));
     }
-    let source = field(header, "source")?;
-    let code = string(field(source, "code")?)?;
-    if field(source, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
-        return Err(SnapshotError::new("Source main does not match its hash."));
-    }
+    let source_obj = field(header, "source")?;
+    let restored_source = if let Some(entry_val) = source_obj.get("entry") {
+        let entry = string(entry_val)?;
+        let list = field_list(source_obj, "sources")?;
+        let mut sources = Vec::with_capacity(list.len());
+        for item in list {
+            let name = string(field(item, "name")?)?;
+            let code = string(field(item, "code")?)?;
+            let host = item.get("host").and_then(J::as_bool).unwrap_or(false);
+            if field(item, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
+                return Err(SnapshotError::new(format!(
+                    "Source {name} does not match its hash."
+                )));
+            }
+            sources.push(crate::Source {
+                name,
+                code,
+                host,
+                internal: false,
+            });
+        }
+        RestoredSource::Linked { entry, sources }
+    } else {
+        let code = string(field(source_obj, "code")?)?;
+        if field(source_obj, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
+            return Err(SnapshotError::new("Source main does not match its hash."));
+        }
+        RestoredSource::Single(code)
+    };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -2659,7 +2745,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         std::time::Duration::from_micros(budget.get(name).and_then(J::as_u64).unwrap_or(0))
     };
     Ok(Restored {
-        code,
+        source: restored_source,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -2765,13 +2851,17 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .map(usize_)
         .transpose()?
         .unwrap_or(vm.protos.len());
-    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> = Vec::new();
+    // A linked program's own modules, which compiling its header loaded, start the table.
+    let linked = vm.module_count as usize;
+    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> =
+        vm.module_sources().to_vec();
     let mut pending_bigints: Vec<(usize, num_bigint::BigInt)> = Vec::new();
     if let Some(mods) = st.get("modules") {
         for pair in field_list(mods, "sources")? {
             restored_sources.push(Arc::new(crate::bytecode::ModuleSource {
                 name: Arc::from(string(at(pair, 0)?)?),
                 code: Arc::from(string(at(pair, 1)?)?),
+                host: false,
             }));
         }
         let loads: Vec<Option<u32>> = field_list(mods, "loads")?
@@ -2781,7 +2871,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     Ok(None)
                 } else {
                     let idx = u32_(entry)?;
-                    if idx as usize >= restored_sources.len() {
+                    if (idx as usize) < linked || idx as usize >= restored_sources.len() {
                         return Err(invalid("a loaded module index is out of range."));
                     }
                     Ok(Some(idx))

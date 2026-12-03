@@ -746,8 +746,8 @@ pub struct Call {
     run_id: RunId,
     call: u64,
     suspending: Arc<AtomicBool>,
-    /// The call's site, and the source it is in.
-    site: Option<(u32, Arc<str>)>,
+    /// The call's site: offset, source text, and optional module name.
+    site: Option<(u32, Arc<str>, Option<Arc<str>>)>,
     raw: Option<Vec<HostString>>,
 }
 
@@ -756,7 +756,7 @@ impl Call {
         run_id: RunId,
         call: u64,
         suspending: Arc<AtomicBool>,
-        site: Option<(u32, Arc<str>)>,
+        site: Option<(u32, Arc<str>, Option<Arc<str>>)>,
     ) -> Self {
         Self {
             run_id,
@@ -779,10 +779,17 @@ impl Call {
     }
 
     /// The 1-based line and column of the call in the program, or with
-    /// [`Runtime::program_lines`](crate::Runtime::program_lines) of the nearest frame of the program when it was made.
+    /// [`Runtime::program_lines`](crate::Runtime::program_lines) or host sources, of the nearest frame of the program when it was made.
     pub fn location(&self) -> Option<(u32, u32)> {
-        let (offset, code) = self.site.as_ref()?;
+        let (offset, code, _) = self.site.as_ref()?;
         Some(crate::run::line_col(code, *offset))
+    }
+
+    /// The name of the module the call's location is in (a linked module or a loaded `CompiledModule`), or `None`
+    /// in the program.
+    pub fn module(&self) -> Option<&str> {
+        let (_, _, module) = self.site.as_ref()?;
+        module.as_deref()
     }
 
     /// The call's key, `<runId>:<callId>`: the same across a suspended run's resumes.

@@ -1,4 +1,4 @@
-import { type AstNode, type Diagnostic, HostFailure, PendingThrow, Throw, sourceLocation } from "./model.js"
+import { type AstNode, type Diagnostic, HostFailure, type Location, PendingThrow, Throw, sourceLocation } from "./model.js"
 import { containsRuntimeReference } from "./references.js"
 import { createErrorValue, type ErrorType, isErrorType } from "./intrinsics.js"
 import { constructor, methods, prototypeFrom, receiver } from "./native.js"
@@ -22,7 +22,7 @@ import type { Interpreter } from "./interpreter.js"
 import { Invoke } from "./signals.js"
 import { withPrimitives, withReads } from "./callback.js"
 import { formatValue } from "../stdlib/console.js"
-import { inPrelude } from "./source.js"
+import { inHostSource, inPrelude, sourceOf } from "./source.js"
 
 /**
  * A host error's message as text. A host can store anything there; an object must not cross as itself, and turning it
@@ -48,6 +48,40 @@ export const errorType = (error: Error): ErrorType => {
  * stack where it was thrown, or for a value that is not an Error, `Uncaught <value>` and the stack of the throw.
  * `location` is the stack's innermost frame.
  */
+/**
+ * Parses the first `    at ...` stack frame line of `text`, returning `undefined` if no frame line exists,
+ * or `{ location }` (with `location: undefined` if its line/column numbers are invalid).
+ */
+const firstFrame = (text: string): { readonly location?: Location } | undefined => {
+  for (const raw of text.split(/[\n\r\u2028\u2029]/)) {
+    if (!raw.startsWith("    at ")) continue
+    let rest = raw.slice(7)
+    if (rest.startsWith("async ")) rest = rest.slice(6)
+    let target: string
+    if (rest.endsWith(")")) {
+      const open = rest.lastIndexOf(" (")
+      if (open < 0) continue
+      target = rest.slice(open + 2, -1)
+    } else {
+      target = rest
+    }
+    const colSep = target.lastIndexOf(":")
+    if (colSep <= 0) continue
+    const lineSep = target.lastIndexOf(":", colSep - 1)
+    if (lineSep <= 0) continue
+    const label = target.slice(0, lineSep)
+    const lineStr = target.slice(lineSep + 1, colSep)
+    const colStr = target.slice(colSep + 1)
+    if (!/^\d+$/.test(lineStr) || !/^\d+$/.test(colStr)) continue
+    const line = Number(lineStr)
+    const column = Number(colStr)
+    const located = Number.isSafeInteger(line) && line >= 1 && Number.isSafeInteger(column) && column >= 1
+    if (!located) return {}
+    return { location: label === "<program>" ? { line, column } : { module: label, line, column } }
+  }
+  return undefined
+}
+
 export const normalizeError = (error: unknown): Diagnostic => {
   if (error instanceof PendingThrow) {
     return traced(error.kind, `${error.type}: ${error.message}`, error, error.suggestions)
@@ -66,13 +100,9 @@ export const normalizeError = (error: unknown): Diagnostic => {
       const stack = peek(value, "stack")
       const text = typeof stack === "string" && stack !== "" ? stack : errorToString(value)
       // A `stack` the program replaced with text naming no frame still says where the error was thrown.
-      const frame = /^ {4}at (?:.* \()?<program>:(\d+):(\d+)\)?$/m.exec(text)
-      if (frame === null) return traced("ExecutionFailure", text, error)
-      const line = Number(frame[1])
-      const column = Number(frame[2])
-      // Text the program wrote may name a line no source has.
-      const located = Number.isSafeInteger(line) && line >= 1 && Number.isSafeInteger(column) && column >= 1
-      return { kind: "ExecutionFailure", message: text, ...(located ? { location: { line, column } } : {}) }
+      const frame = firstFrame(text)
+      if (frame === undefined) return traced("ExecutionFailure", text, error)
+      return { kind: "ExecutionFailure", message: text, ...(frame.location ? { location: frame.location } : {}) }
     }
     let message: string
     if (containsRuntimeReference(value)) {
@@ -117,7 +147,7 @@ const traced = (
   return {
     kind,
     message: header + (failure.trace ?? (node ? stackFrame(node) : "")),
-    ...(node ? { location: sourceLocation(node) } : {}),
+    ...(node ? { location: sourceLocation(node, sourceOf(node)?.moduleName) } : {}),
     ...(suggestions && suggestions.length > 0 ? { suggestions } : {}),
   }
 }
@@ -145,7 +175,14 @@ export const traceFailure = (error: unknown, trace: (node: AstNode) => string): 
  */
 export const locate = (error: unknown, node?: AstNode): unknown => {
   if (error instanceof PendingThrow) {
-    if ((error.node === undefined || inPrelude(error.node)) && node) error.node = node
+    if (
+      (error.node === undefined ||
+        inPrelude(error.node) ||
+        (inHostSource(error.node) && node !== undefined && !inHostSource(node))) &&
+      node
+    ) {
+      error.node = node
+    }
     return error
   }
   if (error instanceof Throw) {
@@ -198,13 +235,13 @@ export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstN
 }
 
 /**
- * One V8-style `stack` line for a program site: `at name (<program>:line:col)`, or `at <program>:line:col` at top
- * level, with `async` after `at` for a frame awaiting the one above it. The location is in the submitted source and
- * never names a host file.
+ * One V8-style `stack` line for a program site: `at name (module:line:col)`, or `at module:line:col` at top
+ * level (with `<program>` for a single-source program), and `async` after `at` for a frame awaiting the one above
+ * it. The location is in the submitted source and never names a host file.
  */
 export const stackFrame = (node: AstNode, name?: string, async = false): string => {
-  const location = sourceLocation(node)
-  const at = `<program>:${location.line}:${location.column}`
+  const location = sourceLocation(node, sourceOf(node)?.moduleName)
+  const at = `${location.module ?? "<program>"}:${location.line}:${location.column}`
   // A function's name is the program's to set: one line, short, so it cannot make lines of its own.
   const label = name?.slice(0, 200).replace(/[\r\n\u2028\u2029]/g, " ")
   return `\n    at ${async ? "async " : ""}${label === undefined ? at : `${label} (${at})`}`

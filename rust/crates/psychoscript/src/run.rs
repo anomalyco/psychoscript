@@ -7,10 +7,11 @@ use crate::bytecode::{ModuleSource, Program};
 use crate::compiler::{self, CompileError};
 use crate::convert;
 use crate::host::{self, RunHost};
+use crate::link::{Source, Sources};
 use crate::nesting;
-use crate::object::{Closure, Kind, Obj};
+use crate::object::{Closure, Kind, Obj, SYM_TO_STRING_TAG};
 use crate::program::Running;
-use crate::runtime::{ProgramOptions, Run};
+use crate::runtime::{Module, ProgramOptions, Run};
 use crate::strings::Strings;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -38,17 +39,38 @@ pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
 /// a copy of, so a run of it is the same as a run of its source. Cheap to clone, and shared across threads.
+/// Owned source form of a running or compiled program, kept for snapshots.
+#[derive(Clone)]
+pub(crate) enum CompiledSource {
+    Single(Arc<str>),
+    Linked { entry: String, sources: Vec<Source> },
+}
+
+impl CompiledSource {
+    pub(crate) fn entry_code(&self) -> Arc<str> {
+        match self {
+            CompiledSource::Single(c) => c.clone(),
+            CompiledSource::Linked { entry, sources } => sources
+                .iter()
+                .find(|s| s.name == *entry)
+                .map(|s| Arc::from(s.code.as_str()))
+                .unwrap_or_else(|| Arc::from("")),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Compiled(Arc<CompiledProgram>);
 
 struct CompiledProgram {
     code: Arc<str>,
+    source: CompiledSource,
     program: Program,
     atoms: Strings,
 }
 
 impl Compiled {
-    /// The program's source.
+    /// The program's entry source.
     pub fn code(&self) -> &str {
         &self.0.code
     }
@@ -62,10 +84,36 @@ impl std::fmt::Debug for Compiled {
     }
 }
 
-/// A program to run: its source, or the program [`Runtime::compile`] made of it.
+/// Input to [`Runtime::compile`]: a single source string, or named [`Sources`](crate::Sources) linked at compile time.
+#[derive(Clone, Copy, Debug)]
+pub enum ProgramSource<'a> {
+    Single(&'a str),
+    Linked(&'a Sources),
+}
+
+impl<'a> From<&'a str> for ProgramSource<'a> {
+    fn from(code: &'a str) -> Self {
+        ProgramSource::Single(code)
+    }
+}
+
+impl<'a> From<&'a String> for ProgramSource<'a> {
+    fn from(code: &'a String) -> Self {
+        ProgramSource::Single(code)
+    }
+}
+
+impl<'a> From<&'a Sources> for ProgramSource<'a> {
+    fn from(sources: &'a Sources) -> Self {
+        ProgramSource::Linked(sources)
+    }
+}
+
+/// A program to run: its source, linked sources, or the program [`Runtime::compile`] made of it.
 #[derive(Clone, Copy, Debug)]
 pub enum Code<'a> {
     Source(&'a str),
+    Sources(&'a Sources),
     Compiled(&'a Compiled),
 }
 
@@ -78,6 +126,12 @@ impl<'a> From<&'a str> for Code<'a> {
 impl<'a> From<&'a String> for Code<'a> {
     fn from(code: &'a String) -> Self {
         Code::Source(code)
+    }
+}
+
+impl<'a> From<&'a Sources> for Code<'a> {
+    fn from(sources: &'a Sources) -> Self {
+        Code::Sources(sources)
     }
 }
 
@@ -128,16 +182,42 @@ impl std::fmt::Debug for CompiledModule {
     }
 }
 
-/// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
+/// Parses and compiles a program (single source or linked sources), or the diagnostic a run of it would fail with
+/// before running anything.
+pub fn compile_input(
+    input: ProgramSource<'_>,
+    modules: &[(String, Module)],
+    max_source_bytes: usize,
+) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms, max_source_bytes)
-        .map_err(|e| compile_diagnostic(code, None, e))?;
-    Ok(Compiled(Arc::new(CompiledProgram {
-        code: Arc::from(code),
-        program,
-        atoms,
-    })))
+    match input {
+        ProgramSource::Single(code) => {
+            let program = compile(code, &mut atoms, max_source_bytes)
+                .map_err(|e| compile_diagnostic(code, None, e))?;
+            let code_arc: Arc<str> = Arc::from(code);
+            Ok(Compiled(Arc::new(CompiledProgram {
+                code: code_arc.clone(),
+                source: CompiledSource::Single(code_arc),
+                program,
+                atoms,
+            })))
+        }
+        ProgramSource::Linked(sources) => {
+            let (program, used) =
+                crate::link::compile_linked(sources, modules, &mut atoms, max_source_bytes)?;
+            let compiled_source = CompiledSource::Linked {
+                entry: sources.entry.clone(),
+                sources: used,
+            };
+            let code_arc = compiled_source.entry_code();
+            Ok(Compiled(Arc::new(CompiledProgram {
+                code: code_arc,
+                source: compiled_source,
+                program,
+                atoms,
+            })))
+        }
+    }
 }
 
 /// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
@@ -164,6 +244,7 @@ pub(crate) fn compile_module_with_budget(
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
+        host: false,
     });
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
         source,
@@ -190,6 +271,7 @@ fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagno
     Diagnostic {
         kind: e.kind,
         message: message.into(),
+        module: None,
         location,
         suggestions: Vec::new(),
     }
@@ -288,6 +370,45 @@ fn compile_with_budget(
     }
 }
 
+/// Runs a compile of sources nested no deeper than `levels` (at most `MAX_COMPILE_LEVELS`): on the caller's thread
+/// when that fits in the run's stack budget, else on a thread with the stack it needs.
+pub(crate) fn on_compile_stack<T: Send>(
+    levels: usize,
+    compile: impl FnOnce() -> T + Send,
+) -> Result<T, CompileError> {
+    let need = levels.saturating_mul(COMPILE_STACK_PER_LEVEL);
+    if need <= RUN_STACK_BUDGET {
+        return Ok(compile());
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = compile;
+        Err(CompileError {
+            kind: DiagnosticKind::ExecutionFailure,
+            message: "The program is nested too deeply to compile: no thread with enough stack."
+                .into(),
+            offset: None,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| {
+            let thread = std::thread::Builder::new()
+                .stack_size(need.saturating_add(THREAD_STACK_BASE))
+                .spawn_scoped(s, compile)
+                .map_err(|_| CompileError {
+                    kind: DiagnosticKind::ExecutionFailure,
+                    message:
+                        "The program is nested too deeply to compile: no thread with enough stack."
+                            .into(),
+                    offset: None,
+                })?;
+            Ok(thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        })
+    }
+}
 /// The outcome of a run, or for an interrupted one, an `ExecutionFailure` that says so.
 fn settled(run: Result<Outcome, crate::Interrupted>) -> Outcome {
     run.unwrap_or_else(|i| failed(diagnostic(DiagnosticKind::ExecutionFailure, i.to_string())))
@@ -298,6 +419,7 @@ fn internal_error() -> Outcome {
     failed(Diagnostic {
         kind: DiagnosticKind::ExecutionFailure,
         message: "Internal interpreter error.".into(),
+        module: None,
         location: None,
         suggestions: Vec::new(),
     })
@@ -319,25 +441,62 @@ pub fn start(
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let (code, mut program, atoms) = match code {
-        Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
+    let setup = rt.setup();
+    let (code, compiled_source, mut program, atoms) = match code {
+        Code::Compiled(c) => (
+            c.0.code.clone(),
+            c.0.source.clone(),
+            c.0.program.clone(),
+            c.0.atoms.clone(),
+        ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
             match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
-                Ok(p) => (Arc::from(code), p, atoms),
+                Ok(p) => {
+                    let arc: Arc<str> = Arc::from(code);
+                    (arc.clone(), CompiledSource::Single(arc), p, atoms)
+                }
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
             }
         }
+        Code::Sources(sources) => {
+            let mut atoms = Strings::fresh();
+            match crate::link::compile_linked(
+                sources,
+                &setup.modules,
+                &mut atoms,
+                setup.limits.source_limit(),
+            ) {
+                Ok((p, used)) => {
+                    let cs = CompiledSource::Linked {
+                        entry: sources.entry.clone(),
+                        sources: used,
+                    };
+                    (cs.entry_code(), cs, p, atoms)
+                }
+                Err(e) => return Err(Box::new(failed(e))),
+            }
+        }
     };
-    let setup = rt.setup();
     let run = Run::new(options.run_id.clone(), Data::Null);
     let globals = setup.globals_for(&run);
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    let internal_globals = setup.internal_globals_for(&run);
+    let host = RunHost::new(
+        globals,
+        internal_globals,
+        setup.modules.clone(),
+        setup.translate,
+        run,
+    );
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
-    host::install(&mut vm, &program.globals);
+    host::install(
+        &mut vm,
+        &program.globals,
+        program.sources.iter().any(|s| s.host),
+    );
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(false, setup.measure_heap);
@@ -354,7 +513,7 @@ pub fn start(
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
     vm.load(program);
-    Ok(Box::new(Running::new(vm, code)))
+    Ok(Box::new(Running::new(vm, compiled_source)))
 }
 
 /// A fresh run for a saved program: compiled and set up with the saved limits and no bindings, ready to be filled in.
@@ -367,39 +526,73 @@ pub fn start_for_resume(
     rt: &Runtime,
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
-    let code = restored.code;
-    let mut atoms = Strings::fresh();
-    // The run that saved the state accepted its source: it compiles again whatever its size.
-    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
-        crate::snapshot::SnapshotError::new(
-            "Source main does not compile in this build, so it can't resume.",
-        )
-    })?;
-    let bytecode = crate::snapshot::bytecode_hash(&program);
     let setup = rt.setup();
+    let mut atoms = Strings::fresh();
+    let (code, compiled_source, mut program) = match restored.source {
+        // The run that saved the state accepted its sources: they compile again whatever their size.
+        crate::snapshot::RestoredSource::Single(code) => {
+            let program = compile(&code, &mut atoms, code.len()).map_err(|_| {
+                crate::snapshot::SnapshotError::new(
+                    "Source main does not compile in this build, so it can't resume.",
+                )
+            })?;
+            let arc: Arc<str> = Arc::from(code);
+            (arc.clone(), CompiledSource::Single(arc), program)
+        }
+        crate::snapshot::RestoredSource::Linked { entry, sources } => {
+            let input = Sources {
+                entry: entry.clone(),
+                sources,
+            };
+            let (program, used) =
+                crate::link::compile_linked(&input, &setup.modules, &mut atoms, usize::MAX)
+                    .map_err(|e| {
+                        crate::snapshot::SnapshotError::new(format!(
+                            "A saved module no longer compiles in this build: {}",
+                            e.message_lossy()
+                        ))
+                    })?;
+            let cs = CompiledSource::Linked {
+                entry,
+                sources: used,
+            };
+            (cs.entry_code(), cs, program)
+        }
+    };
+    let bytecode = crate::snapshot::bytecode_hash(&program);
     let run = Run::new(restored.run_id, restored.metadata);
     let globals = setup.globals_for(&run);
-    if crate::snapshot::hosts_id(&globals) != restored.hosts {
+    let internal_globals = setup.internal_globals_for(&run);
+    if crate::snapshot::hosts_id(&globals, &internal_globals) != restored.hosts {
         return Err(crate::snapshot::SnapshotError::new(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
     }
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    let host = RunHost::new(
+        globals,
+        internal_globals,
+        setup.modules.clone(),
+        setup.translate,
+        run,
+    );
     let mut vm = Vm::new(host, restored.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
-    host::install(&mut vm, &program.globals);
+    host::install(
+        &mut vm,
+        &program.globals,
+        program.sources.iter().any(|s| s.host),
+    );
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);
-    let code: Arc<str> = Arc::from(code);
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
-        running: Box::new(Running::new(vm, code)),
+        running: Box::new(Running::new(vm, compiled_source)),
         bytecode,
     })
 }
@@ -434,9 +627,26 @@ pub fn call_main(vm: &mut Vm) {
             fields: Value::Undef,
         })),
     )));
+    let args: Vec<Value> = if vm.module_count > 0 {
+        let count = vm.module_count as usize;
+        let tag = vm.static_str("Module");
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ns = vm.alloc(Obj::new(None, Kind::Ordinary));
+            vm.heap[ns as usize]
+                .props
+                .push_new(SYM_TO_STRING_TAG, tag, 0);
+            items.push(Value::Obj(ns));
+        }
+        let ap = vm.realm.array_proto;
+        let arr = vm.alloc(Obj::new(Some(ap), Kind::Array(items)));
+        vec![Value::Obj(arr)]
+    } else {
+        Vec::new()
+    };
     vm.resumable_run = true;
     vm.start_handover_fuel();
-    let r = vm.call(&main, Value::Undef, &[]);
+    let r = vm.call(&main, Value::Undef, &args);
     vm.resumable_run = false;
     if let Err(e) = r
         && vm.outcome.is_none()
@@ -447,13 +657,13 @@ pub fn call_main(vm: &mut Vm) {
 
 /// The outcome of a run that ended: host work it left running is interrupted, then the result is copied out.
 pub fn finish(r: Running) -> Outcome {
-    let Running { mut vm, code, .. } = r;
+    let Running { mut vm, .. } = r;
     vm.host.tasks.clear();
-    outcome(&mut vm, &code)
+    outcome(&mut vm)
 }
 
 /// The outcome of the run's program, or of a session's call, copied out of the VM: its result, warnings and logs.
-pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
+pub fn outcome(vm: &mut Vm) -> Outcome {
     if vm.outcome.is_some() {
         vm.heap_final();
     }
@@ -463,10 +673,10 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             Some(j) => Ok(Data::from_run_json(j)),
             None => match convert::to_json(vm, &v) {
                 Ok(j) => Ok(Data::from_run_json(j)),
-                Err(e) => Err(diagnose(vm, &e, code)),
+                Err(e) => Err(diagnose(vm, &e)),
             },
         },
-        (None, Some(Err(e))) => Err(diagnose(vm, &e, code)),
+        (None, Some(Err(e))) => Err(diagnose(vm, &e)),
         (None, None) => Err(diagnostic(
             DiagnosticKind::ExecutionFailure,
             "The program did not finish.".into(),
@@ -477,7 +687,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         (_, r) => r,
     };
     let warnings = if result.is_ok() {
-        warnings(vm, code)
+        warnings(vm)
     } else {
         Vec::new()
     };
@@ -499,7 +709,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
 }
 
 /// Rejections nothing handled, in promise creation order, once completed host calls have settled their promises.
-fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
+fn warnings(vm: &mut Vm) -> Vec<Diagnostic> {
     while let Some((p, s)) = vm.inbox.pop_front() {
         if !matches!(s, host::Settlement::Interrupted) {
             host::settle(vm, p, s);
@@ -518,7 +728,6 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
             diagnose_with(
                 vm,
                 &reason,
-                code,
                 "Unhandled rejection from an un-awaited promise: ",
             )
         })
@@ -532,10 +741,11 @@ fn diagnostic_json(d: &Diagnostic) -> String {
         (HostString::from("message"), Data::String(d.message.clone())),
     ];
     if let Some((line, column)) = d.location {
-        fields.push((
-            "location".into(),
-            Data::from(serde_json::json!({ "line": line, "column": column })),
-        ));
+        let loc = match &d.module {
+            Some(m) => serde_json::json!({ "module": m, "line": line, "column": column }),
+            None => serde_json::json!({ "line": line, "column": column }),
+        };
+        fields.push(("location".into(), Data::from(loc)));
     }
     if !d.suggestions.is_empty() {
         fields.push((
@@ -551,34 +761,42 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
     Diagnostic {
         kind,
         message: HostString::from_run_text(&message),
+        module: None,
         location: None,
         suggestions: Vec::new(),
     }
 }
 
 /// The diagnostic for an uncaught value.
-fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
-    diagnose_with(vm, e, code, "")
+fn diagnose(vm: &mut Vm, e: &Value) -> Diagnostic {
+    diagnose_with(vm, e, "")
 }
 
 /// The diagnostic for an uncaught value, its message after `prefix`.
-fn diagnose_with(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic {
-    let (kind, message, location, suggestions) = diagnose_text(vm, e, code);
+fn diagnose_with(vm: &mut Vm, e: &Value, prefix: &str) -> Diagnostic {
+    let (kind, message, module, location, suggestions) = diagnose_text(vm, e);
     Diagnostic {
         kind,
         message: HostString::from_run_text(&format!("{prefix}{message}")),
+        module,
         location,
         suggestions,
     }
 }
 
-/// An uncaught value's kind, message as a run's text, location and suggestions.
-type Diagnosed = (DiagnosticKind, String, Option<(u32, u32)>, Vec<HostString>);
+/// An uncaught value's kind, message as a run's text, module, location and suggestions.
+type Diagnosed = (
+    DiagnosticKind,
+    String,
+    Option<String>,
+    Option<(u32, u32)>,
+    Vec<HostString>,
+);
 
 /// The reference's `normalizeError`: the message is what Node prints for an uncaught error, `name: message` and the
 /// program's stack where it was thrown, or for a value that is not an Error, `Uncaught <value>` and the stack of the
 /// throw. The location is the stack's innermost frame.
-fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
+fn diagnose_text(vm: &mut Vm, e: &Value) -> Diagnosed {
     // Where the run first saw it thrown, when it is the value the run last threw.
     let thrown = match vm.thrown.as_deref() {
         Some((v, t)) if crate::stack::same_value(v, e) => t.clone(),
@@ -589,16 +807,16 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
     {
         let id = *id;
         if let Some(f) = failure.clone() {
-            let (file, src_code) = if f.source == 0 {
-                ("<program>", code)
-            } else {
-                vm.source_info(f.source)
+            let (module, location) = match f.offset {
+                Some(o) => (
+                    vm.source_name(f.source).map(str::to_owned),
+                    Some(line_col(vm.source_code(f.source), o)),
+                ),
+                None => (None, None),
             };
-            let location = f.offset.map(|o| line_col(src_code, o));
-            let trace = f
-                .trace
-                .clone()
-                .unwrap_or_else(|| frame_line_for(file, location));
+            let trace = f.trace.clone().unwrap_or_else(|| {
+                frame_line_for(module.as_deref().unwrap_or("<program>"), location)
+            });
             let message = match f.kind {
                 // A host's failure reads as an Error of its message, whatever its kind.
                 _ if f.host && f.message.is_empty() => format!("Error{trace}"),
@@ -612,7 +830,7 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
                 _ => f.message.clone(),
             };
             let suggestions = vm.host.suggestions.get(&id).cloned().unwrap_or_default();
-            return (f.kind, message, location, suggestions);
+            return (f.kind, message, module, location, suggestions);
         }
         let sk = vm.names.stack;
         // Read as display reads it: its header formatted if not yet, a program getter not run.
@@ -630,18 +848,29 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         };
         // A `stack` the program replaced with text naming no frame still says where the error was thrown.
         return match first_frame(&text, vm.module_sources()) {
-            Some(location) => (DiagnosticKind::ExecutionFailure, text, location, Vec::new()),
+            Some((module, location)) => (
+                DiagnosticKind::ExecutionFailure,
+                text,
+                module,
+                location,
+                Vec::new(),
+            ),
             None => {
-                let (file, src_code) = if thrown.source == 0 {
-                    ("<program>", code)
-                } else {
-                    vm.source_info(thrown.source)
+                let (module, location) = match thrown.offset {
+                    Some(o) => (
+                        vm.source_name(thrown.source).map(str::to_owned),
+                        Some(line_col(vm.source_code(thrown.source), o)),
+                    ),
+                    None => (None, None),
                 };
-                let location = thrown.offset.map(|o| line_col(src_code, o));
-                let message = format!("{text}{}", frame_line_for(file, location));
+                let message = format!(
+                    "{text}{}",
+                    frame_line_for(module.as_deref().unwrap_or("<program>"), location)
+                );
                 (
                     DiagnosticKind::ExecutionFailure,
                     message,
+                    module,
                     location,
                     Vec::new(),
                 )
@@ -659,23 +888,26 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
                 DiagnosticKind::ExecutionFailure,
                 "RangeError: Invalid string length".to_owned(),
                 None,
+                None,
                 Vec::new(),
             );
         }
         text
     };
-    let (file, src_code) = if thrown.source == 0 {
-        ("<program>", code)
-    } else {
-        vm.source_info(thrown.source)
+    let (module, location) = match thrown.offset {
+        Some(o) => (
+            vm.source_name(thrown.source).map(str::to_owned),
+            Some(line_col(vm.source_code(thrown.source), o)),
+        ),
+        None => (None, None),
     };
-    let location = thrown.offset.map(|o| line_col(src_code, o));
     let trace = thrown
         .trace
-        .unwrap_or_else(|| frame_line_for(file, location));
+        .unwrap_or_else(|| frame_line_for(module.as_deref().unwrap_or("<program>"), location));
     (
         DiagnosticKind::ExecutionFailure,
         format!("Uncaught {text}{trace}"),
+        module,
         location,
         Vec::new(),
     )
@@ -689,10 +921,14 @@ fn frame_line_for(file: &str, location: Option<(u32, u32)>) -> String {
     }
 }
 
+/// The module a stack line names (`None` for the program) and its line and column.
+type FrameLocation = (Option<String>, Option<(u32, u32)>);
+
 /// The first `stack` line of `text` naming a program or loaded module place,
 /// `    at [name (]<file>:line:col[)]`: `Some` with its line and column when it names a real one,
-/// `Some(None)` when its numbers name none, `None` when there is no such line.
-fn first_frame(text: &str, modules: &[Arc<ModuleSource>]) -> Option<Option<(u32, u32)>> {
+/// `Some(None)` when its numbers name none, `None` when there is no such line; with the module's name when it
+/// names a module's.
+fn first_frame(text: &str, modules: &[Arc<ModuleSource>]) -> Option<FrameLocation> {
     fn match_file<'a>(rest: &'a str, file: &str) -> Option<(&'a str, &'a str)> {
         let after = if let Some(after) = rest.strip_prefix(file) {
             after
@@ -709,15 +945,20 @@ fn first_frame(text: &str, modules: &[Arc<ModuleSource>]) -> Option<Option<(u32,
         .find_map(|line| {
             let rest = line.strip_prefix("    at ")?;
             let rest = rest.strip_suffix(')').unwrap_or(rest);
-            let (l, c) = match_file(rest, "<program>")
-                .or_else(|| modules.iter().find_map(|m| match_file(rest, &m.name)))?;
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            let (module, (l, c)) = match match_file(rest, "<program>") {
+                Some(at) => (None, at),
+                None => modules
+                    .iter()
+                    .find_map(|m| Some((Some(m.name.to_string()), match_file(rest, &m.name)?)))?,
+            };
             let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
             if !digits(l) || !digits(c) {
                 return None;
             }
             Some(match (l.parse::<u32>(), c.parse::<u32>()) {
-                (Ok(l), Ok(c)) if l >= 1 && c >= 1 => Some((l, c)),
-                _ => None,
+                (Ok(l), Ok(c)) if l >= 1 && c >= 1 => (module, Some((l, c))),
+                _ => (None, None),
             })
         })
 }

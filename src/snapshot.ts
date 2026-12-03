@@ -38,6 +38,11 @@ export type CaptureOptions = {
 export type RestoreOptions = {
   /** Parses a saved program source (cached by text). */
   readonly parse: (code: string) => Source
+  /** Links and compiles saved linked-module sources. */
+  readonly compileLinked?: (
+    entry: string,
+    sources: ReadonlyArray<{ readonly name: string; readonly code: string; readonly host?: boolean }>,
+  ) => ReadonlyArray<{ readonly source: Source; readonly codes: ReadonlyArray<Code> }>
   readonly interruption: () => Interruption
 }
 
@@ -51,7 +56,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "entryModule"],
       reset: restoreStack,
     },
     {
@@ -191,11 +196,13 @@ export const captureVm = (
       build: buildId(),
       hosts: hostsId(ctx),
       runId: vm.hosts.runId,
+      ...(vm.entryModule !== undefined ? { entry: vm.entryModule } : {}),
       sources: programs.map((source) => ({
         id: source.id,
         code: source.code,
         hash: hash(source.code),
         bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+        ...(source.host ? { host: true } : {}),
       })),
       limits: options.limits ?? { timeoutMs: null, maxOutputBytes: null },
       budget: { activeMs: options.activeMs ?? 0 },
@@ -224,23 +231,52 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   if (header.hosts !== hostsId(ctx)) {
     throw new SnapshotError("This state was saved by a runtime with other host globals; resume it with the same ones.")
   }
-  for (const source of header.sources) {
-    if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
-    const parsed = options.parse(source.code)
-    if (parsed.id !== source.id || vm.sourceCodes.has(source.id)) {
-      throw new SnapshotError(`Source ${source.id} is not a program source.`)
+  if (header.entry !== undefined) {
+    for (const source of header.sources) {
+      if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
+      if (vm.sourceCodes.has(source.id)) throw new SnapshotError(`Source ${source.id} is not a program source.`)
     }
-    const codes = compileSource(parsed)
-    if (codes[0]!.source.hash !== source.bytecode) {
-      throw new SnapshotError(`Source ${source.id} compiles to other bytecode in this build, so it can't resume.`)
+    if (options.compileLinked === undefined) {
+      throw new SnapshotError("This runtime cannot restore linked-module snapshots.")
     }
-    ctx.sources.set(source.id, parsed)
-    vm.sourceCodes.set(source.id, codes)
+    const compiled = options.compileLinked(
+      header.entry,
+      header.sources.map((s) => ({ name: s.id, code: s.code, host: s.host })),
+    )
+    if (compiled.length !== header.sources.length) {
+      throw new SnapshotError("Saved linked modules no longer match this runtime.")
+    }
+    const byId = new Map(compiled.map((m) => [m.source.id, m]))
+    for (const source of header.sources) {
+      const mod = byId.get(source.id)
+      if (mod === undefined || mod.codes[0]!.source.hash !== source.bytecode) {
+        throw new SnapshotError(`Source ${source.id} compiles to other bytecode in this build, so it can't resume.`)
+      }
+      ctx.sources.set(source.id, mod.source)
+      vm.sourceCodes.set(source.id, mod.codes)
+    }
+    vm.entryModule = header.entry
+  } else {
+    for (const source of header.sources) {
+      if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
+      const parsed = options.parse(source.code)
+      if (parsed.id !== source.id || vm.sourceCodes.has(source.id)) {
+        throw new SnapshotError(`Source ${source.id} is not a program source.`)
+      }
+      const codes = compileSource(parsed)
+      if (codes[0]!.source.hash !== source.bytecode) {
+        throw new SnapshotError(`Source ${source.id} compiles to other bytecode in this build, so it can't resume.`)
+      }
+      ctx.sources.set(source.id, parsed)
+      vm.sourceCodes.set(source.id, codes)
+    }
   }
   const sources = sourcesOf(vm)
   const anchors = new Map(anchorsOf(vm).map(([object, name]) => [name, object]))
+  const frameLabels = new Set([...vm.ctx.sources.values()].map((s) => s.moduleName ?? "<program>"))
   decode(snapshot, {
     named: (name) => ctx.intrinsics.valueOf(name),
+    frameLabels,
     anchor: (name) => anchors.get(name),
     node: (source, index) => sources.get(source)?.nodes[index],
     interruption: options.interruption,
@@ -326,7 +362,11 @@ function restoreFrame(frame: Frame): void {
   }
   if (!(Object.values(Mode) as Array<number>).includes(frame.mode))
     invalid(`a frame's mode ${String(frame.mode)} is unknown.`)
-  if (frame.mode === Mode.PROGRAM && (code.flags & CodeFlags.PROGRAM) === 0)
+  if (
+    frame.mode === Mode.PROGRAM &&
+    (code.flags & CodeFlags.PROGRAM) === 0 &&
+    !(code.source.id === "@vm-internal" && code.name === "$vmRunModules")
+  )
     invalid("a frame's mode does not fit its code.")
   const settles =
     frame.mode !== Mode.CALLER &&

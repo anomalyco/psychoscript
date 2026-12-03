@@ -160,6 +160,7 @@ pub fn proto() -> FuncProto {
         is_arrow: false,
         is_program: false,
         is_module_entry: false,
+        is_internal: true,
         class: 0,
         home: false,
         needs_extra: false,

@@ -5,11 +5,82 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::data::Kept;
+use std::borrow::Cow;
+
 use crate::host::RunId;
 use crate::{
     Code, Compiled, CompiledModule, Data, Diagnostic, HostString, HostValue, Interrupted, Json,
-    Limits, Program, Snapshot, SnapshotError, from_bytes,
+    Limits, Program, ProgramSource, Snapshot, SnapshotError, from_bytes,
 };
+
+/// A module registered with [`Runtime::modules`]: a global alias (such as `("bun", "Bun")`) or a source module linked
+/// into multi-module programs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Module {
+    /// Loads a host or built-in global by name.
+    Global { name: String, internal: bool },
+    /// A JavaScript module linked at compile time into multi-module programs that import it.
+    Source {
+        code: String,
+        host: bool,
+        internal: bool,
+    },
+}
+
+impl Module {
+    /// A module that loads the global `name`.
+    pub fn global(name: impl Into<String>) -> Self {
+        Module::Global {
+            name: name.into(),
+            internal: false,
+        }
+    }
+
+    /// A non-host JavaScript source module.
+    pub fn source(code: impl Into<String>) -> Self {
+        Module::Source {
+            code: code.into(),
+            host: false,
+            internal: false,
+        }
+    }
+
+    /// A host-marked JavaScript source module: errors inside it locate at the nearest non-host frame and it can see
+    /// internal host globals and internal modules.
+    pub fn host_source(code: impl Into<String>) -> Self {
+        Module::Source {
+            code: code.into(),
+            host: true,
+            internal: false,
+        }
+    }
+
+    /// Restricts this module so only host-marked sources may import it.
+    pub fn internal(mut self) -> Self {
+        match &mut self {
+            Module::Global { internal, .. } | Module::Source { internal, .. } => *internal = true,
+        }
+        self
+    }
+}
+
+impl From<&str> for Module {
+    fn from(name: &str) -> Self {
+        Module::global(name)
+    }
+}
+
+impl From<String> for Module {
+    fn from(name: String) -> Self {
+        Module::global(name)
+    }
+}
+
+impl From<Cow<'_, str>> for Module {
+    fn from(name: Cow<'_, str>) -> Self {
+        Module::global(name.into_owned())
+    }
+}
 
 /// How a run ended: its value or failure, with what it logged and its metadata.
 #[derive(Debug)]
@@ -216,7 +287,8 @@ type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 #[derive(Clone)]
 pub(crate) struct Setup {
     pub globals: Option<Arc<GlobalsFn>>,
-    pub modules: Arc<[(String, String)]>,
+    pub internal_globals: Option<Arc<GlobalsFn>>,
+    pub modules: Arc<[(String, Module)]>,
     pub limits: Limits,
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
@@ -229,6 +301,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             globals: None,
+            internal_globals: None,
             modules: Arc::from([]),
             limits: Limits::default(),
             translate: Translate::default(),
@@ -244,6 +317,14 @@ impl Setup {
     /// The host globals for a run, made when it starts or resumes.
     pub(crate) fn globals_for(&self, run: &Run) -> crate::host::Globals {
         match &self.globals {
+            Some(globals) => globals(run).into(),
+            None => std::sync::Arc::from([]),
+        }
+    }
+
+    /// The host-internal globals for a run, visible only to host-marked sources.
+    pub(crate) fn internal_globals_for(&self, run: &Run) -> crate::host::Globals {
+        match &self.internal_globals {
             Some(globals) => globals(run).into(),
             None => std::sync::Arc::from([]),
         }
@@ -283,8 +364,27 @@ impl Runtime {
         self
     }
 
-    /// Module names that load a global, beyond its own name: `("bun", "Bun")` makes `import "bun"` load `Bun`.
-    pub fn modules<K: Into<String>, V: Into<String>>(
+    /// Host globals visible only to host-marked sources (`Source::host`, `Module::host_source`), made for each run
+    /// when it starts and again when it resumes. Non-host sources cannot see or import them.
+    pub fn internal_globals<F, I, K, V>(mut self, globals: F) -> Self
+    where
+        F: Fn(&Run) -> I + Send + Sync + 'static,
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<HostValue>,
+    {
+        Arc::make_mut(&mut self.setup).internal_globals = Some(Arc::new(move |run| {
+            globals(run)
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect()
+        }));
+        self
+    }
+
+    /// Modules provided by the runtime: global aliases (`("bun", "Bun")`, `("opencode:host", Module::global("__host").internal())`)
+    /// or source modules (`("opencode:plugin", Module::host_source(code))`).
+    pub fn modules<K: Into<String>, V: Into<Module>>(
         mut self,
         modules: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
@@ -426,11 +526,16 @@ impl Runtime {
         crate::Session::restore(self, state)
     }
 
-    /// Parses and compiles a program once, for [`Runtime::program`] and the `execute` methods to run many times
-    /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
-    /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
-    pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program(code, self.setup.limits.source_limit())
+    /// Parses and compiles a program once (a single source string, or named [`Sources`](crate::Sources) linked at
+    /// compile time), for [`Runtime::program`] and the `execute` methods to run many times without doing it again; or
+    /// the diagnostic a run of it would fail with first (an empty program, a syntax error, an unknown specifier, or a
+    /// cycle). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
+    pub fn compile<'c>(&self, code: impl Into<ProgramSource<'c>>) -> Result<Compiled, Diagnostic> {
+        crate::run::compile_input(
+            code.into(),
+            &self.setup.modules,
+            self.setup.limits.source_limit(),
+        )
     }
 
     /// Parses and compiles a synchronous named module once into an immutable, `Send + Sync`

@@ -82,6 +82,8 @@ const unsupported = (name: string) => (): never => {
 
 const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === undefined
 
+const INTERNAL_PATH_PREFIX = "\0internal"
+
 export const hostGlobals = <R>(
   ctx: Interpreter<R>,
   globals: Readonly<Record<string, unknown>>,
@@ -89,7 +91,21 @@ export const hostGlobals = <R>(
   adapt?: (value: unknown, call: Call) => unknown,
   // The runtime's `limits.maxValueDepth`.
   maxDepth = DEFAULT_VALUE_DEPTH,
-): ReadonlyArray<readonly [string, Value]> => {
+): ReadonlyArray<readonly [string, Value]> =>
+  buildHostGlobals(ctx, globals, {}, translate, adapt, maxDepth).globals
+
+export const buildHostGlobals = <R>(
+  ctx: Interpreter<R>,
+  globals: Readonly<Record<string, unknown>>,
+  internalGlobals: Readonly<Record<string, unknown>> = {},
+  translate: Required<Translate> = { functions: "error", promises: "error" },
+  adapt?: (value: unknown, call: Call) => unknown,
+  // The runtime's `limits.maxValueDepth`.
+  maxDepth = DEFAULT_VALUE_DEPTH,
+): {
+  readonly globals: ReadonlyArray<readonly [string, Value]>
+  readonly internal: ReadonlyArray<readonly [string, Value]>
+} => {
   // A plain host function is called like a `sync` host function that takes functions.
   const plain = (value: Function) =>
     new Fn(
@@ -590,8 +606,9 @@ export const hostGlobals = <R>(
       return { kind: "value", value: result }
     },
     resolve: (path) => {
-      let at: unknown = globals
-      for (let index = 0; index < path.length; index++) {
+      const isInternal = path[0] === INTERNAL_PATH_PREFIX
+      let at: unknown = isInternal ? internalGlobals : globals
+      for (let index = isInternal ? 1 : 0; index < path.length; index++) {
         if (at instanceof Namespace) {
           const found = at.resolve(path.slice(index))
           return found instanceof HostFailure ? undefined : found
@@ -659,9 +676,17 @@ export const hostGlobals = <R>(
     },
   }
 
-  return Object.entries(globals).map(
+  const publicEntries = Object.entries(globals).map(
     ([name, value]) => [name, fromHost(value, name, 0, new Set(), { global: [name], installed: true })] as const,
   )
+  const internalEntries = Object.entries(internalGlobals).map(([name, value]) => {
+    shape.push(`internal:${name}`)
+    return [
+      name,
+      fromHost(value, name, 0, new Set(), { global: [INTERNAL_PATH_PREFIX, name], installed: true }),
+    ] as const
+  })
+  return { globals: publicEntries, internal: internalEntries }
 }
 
 // Runs a host function's `snapshot` hook; what goes wrong is the state's problem, said as such.

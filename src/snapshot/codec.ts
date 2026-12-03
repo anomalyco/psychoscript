@@ -175,6 +175,8 @@ export type DecodeEnv = {
   readonly specs?: ReadonlyArray<ClassSpec> | undefined
   /** What `EncodeEnv.external` named. */
   readonly external?: ((data: Json) => unknown) | undefined
+  /** Allowed source labels in restored failure stack lines (defaults to `["<program>"]`). */
+  readonly frameLabels?: ReadonlySet<string> | undefined
 }
 
 // --- Registries ---
@@ -204,7 +206,7 @@ export type ClassSpec = {
   /** The restored runtime already has this object; it is filled in place. */
   readonly anchor?: string
   /** Sets fields that are not saved, once the saved ones are in. */
-  readonly reset?: (value: never) => void
+  readonly reset?: (value: never, env: DecodeEnv) => void
   /** The saved fields' values, when they are not the own fields as they are (a frame saves its live registers only). */
   readonly view?: (value: never) => ReadonlyArray<unknown>
 }
@@ -376,7 +378,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: Interpreter,
     anchor: "ctx",
     fields: ["logs", "globalScope", "modules", "namespaces", "protector", "consoleState"],
-    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude", "made", "intrinsicGlobals"],
+    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude", "made", "intrinsicGlobals", "internalGlobalScope"],
   },
 ]
 
@@ -729,18 +731,45 @@ const count = (value: unknown, what: string): number =>
 
 const forbidden = new Set(["__proto__", "constructor", "prototype"])
 
-// What `Vm.stackTrace` writes: at most 10 `    at` lines naming program locations, each name at most 200 characters.
-const TRACE =
-  /^(?:\n {4}at (?:async )?(?:[^\r\n\u2028\u2029]{1,200} \(<program>:[1-9]\d{0,8}:[1-9]\d{0,8}\)|<program>:[1-9]\d{0,8}:[1-9]\d{0,8})){1,10}$/
+const DEFAULT_FRAME_LABELS: ReadonlySet<string> = new Set(["<program>"])
+const POS_NUM = /^[1-9]\d{0,8}$/
 
-const isTrace = (value: unknown): value is string =>
-  typeof value === "string" && value.length <= 4_000 && TRACE.test(value)
+// What `Vm.stackTrace` writes: at most 10 `    at` lines naming known program/module locations, each name at most 200 characters.
+const isTrace = (value: unknown, labels: ReadonlySet<string> = DEFAULT_FRAME_LABELS): value is string => {
+  if (typeof value !== "string" || value.length === 0 || value.length > 4_000) return false
+  if (/[\r\u2028\u2029]/.test(value)) return false
+  const lines = value.split("\n")
+  if (lines[0] !== "" || lines.length < 2 || lines.length > 11) return false
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]!
+    if (!line.startsWith("    at ")) return false
+    let rest = line.slice(7)
+    if (rest.startsWith("async ")) rest = rest.slice(6)
+    let target: string
+    if (rest.endsWith(")")) {
+      const open = rest.lastIndexOf(" (")
+      if (open < 1 || open > 200) return false
+      target = rest.slice(open + 2, -1)
+    } else {
+      if (rest.includes(" (") || rest.includes(")")) return false
+      target = rest
+    }
+    const colSep = target.lastIndexOf(":")
+    if (colSep <= 0) return false
+    const lineSep = target.lastIndexOf(":", colSep - 1)
+    if (lineSep <= 0) return false
+    const label = target.slice(0, lineSep)
+    if (!labels.has(label)) return false
+    if (!POS_NUM.test(target.slice(lineSep + 1, colSep)) || !POS_NUM.test(target.slice(colSep + 1))) return false
+  }
+  return true
+}
 
 // A failure's location and stack reach its diagnostic's message, so they must be what the run would have made.
-function checkLocated(failure: { readonly node?: unknown; readonly trace?: unknown }): void {
+function checkLocated(failure: { readonly node?: unknown; readonly trace?: unknown }, env: DecodeEnv): void {
   if (failure.node !== undefined && nodeId(failure.node as AstNode) === undefined)
     invalid("a failure is located at something that is not a program node.")
-  if (failure.trace !== undefined && failure.trace !== "" && !isTrace(failure.trace))
+  if (failure.trace !== undefined && failure.trace !== "" && !isTrace(failure.trace, env.frameLabels))
     invalid("a failure's stack is not stack lines.")
 }
 
@@ -913,7 +942,7 @@ class Decoder {
             configurable: true,
           })
         }
-        if (target instanceof HostFailure) this.resets.push(() => checkLocated(target))
+        if (target instanceof HostFailure) this.resets.push(() => checkLocated(target, this.env))
         return
       }
       case "Map": {
@@ -993,7 +1022,7 @@ class Decoder {
       target[field] = this.value(value)
     })
     const reset = spec.reset
-    if (reset !== undefined) this.resets.push(() => reset(target as never))
+    if (reset !== undefined) this.resets.push(() => reset(target as never, this.env))
   }
 
   finish(): void {
@@ -1066,7 +1095,7 @@ class Decoder {
       }
       if ((flags & 16) !== 0) {
         const trace = entries[at + 1]
-        if (!(target instanceof ErrorObj) || (trace !== "" && !isTrace(trace)))
+        if (!(target instanceof ErrorObj) || (trace !== "" && !isTrace(trace, this.env.frameLabels)))
           return invalid(`the stack ${String(key)} is not an error's.`)
         const slot = new StackSlot(target, trace)
         slot.writable = (flags & 1) !== 0

@@ -314,6 +314,8 @@ export const CodeFlags = {
   FIELD_INIT: 1 << 12,
   /** The compiler-made constructor of a class with no explicit constructor. */
   DEFAULT_CONSTRUCTOR: 1 << 13,
+  /** Code belonging to a host-marked source: errors locate at the nearest non-host frame and internal globals are visible. */
+  HOST: 1 << 14,
 } as const
 
 /** Constant pool descriptors. */
