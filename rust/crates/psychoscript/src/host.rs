@@ -662,7 +662,10 @@ fn define_host_global(vm: &mut Vm, name: &str) -> bool {
                 installed: true,
                 within: None,
             };
-            from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef)
+            let v = from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef);
+            // The runtime keeps its globals, whole or not.
+            vm.host.partial = false;
+            v
         }
     };
     global(vm, name, v);
@@ -786,7 +789,7 @@ fn thrown_value(
     site: Option<crate::bytecode::CallSite>,
     settled: Option<Id>,
 ) -> Value {
-    match thrown {
+    let e = match thrown {
         HostValue::Located(he) => {
             let proto = error_proto(vm, he.name.as_str().unwrap_or_default());
             let e = vm.failure(
@@ -814,7 +817,10 @@ fn thrown_value(
             e
         }
         thrown => from_host(vm, thrown, label, &Place::default(), 0).unwrap_or_else(|e| e),
-    }
+    };
+    // The caller discards what was thrown, whole or not.
+    vm.host.partial = false;
+    e
 }
 
 /// Points an error the VM made, not yet located, at a host call's source site.
@@ -2418,6 +2424,7 @@ fn result_from_host(
     let end = vm.host.functions.len();
     if let Some(owner) = owner
         && end > start
+        && out.is_ok()
     {
         vm.host.results.push(ResultRoot {
             owner: owner.to_owned(),
@@ -2469,11 +2476,24 @@ fn own_properties(
     };
     for (k, item) in properties {
         let path = format!("{label}.{}", k.to_string_lossy());
-        let val = from_host(vm, item, &path, &place.child(Some(k)), depth + 1)?;
+        let val = from_host(vm, item, &path, &place.child(Some(k)), depth + 1)
+            .inspect_err(|_| shed_properties(vm, id))?;
         let key = vm.atoms.intern(&k.to_run_text());
         vm.define(id, key, val);
     }
     Ok(made)
+}
+
+/// A function whose own properties the program refused keeps none: they may nest at any depth, and the value they came
+/// in, which the caller discards, is left their only holder.
+#[cold]
+fn shed_properties(vm: &mut Vm, id: Id) {
+    if let Value::Num(index) = vm.native_data(id) {
+        match &mut vm.host.functions[index as usize].f {
+            Callee::Fn(f) => f.properties = Arc::new([]),
+            Callee::Durable(f) => f.properties = Arc::new([]),
+        }
+    }
 }
 
 /// A host function as a program function, at `label`. A host function made with no name is named by where it is.
@@ -2787,6 +2807,8 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
     listed.map_err(|thrown| {
         let label = vm.ns_label(&ns);
         let site = vm.call_location();
-        thrown_value(vm, &thrown, &label, site, None)
+        let e = thrown_value(vm, &thrown, &label, site, None);
+        thrown.discard();
+        e
     })
 }

@@ -361,6 +361,8 @@ impl HostValue {
                     .into_iter()
                     .for_each(|(_, v)| v.drop_within(levels - 1, deeper));
             }
+            HostValue::Function(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            HostValue::Durable(mut f) => drop_properties(&mut f.properties, levels, deeper),
             _ => {}
         }
     }
@@ -376,7 +378,19 @@ impl HostValue {
                 | HostValue::Set(_)
                 | HostValue::Error(_)
                 | HostValue::Located(_)
+                | HostValue::Function(_)
+                | HostValue::Durable(_)
         )
+    }
+}
+
+/// Drops `levels` levels of a function's own properties, leaving what is deeper in `deeper`, when it is their only
+/// holder; others drop them when they're done.
+fn drop_properties(properties: &mut Properties, levels: usize, deeper: &mut Vec<HostValue>) {
+    if let Some(items) = Arc::get_mut(properties) {
+        items
+            .iter_mut()
+            .for_each(|(_, v)| std::mem::take(v).drop_within(levels - 1, deeper));
     }
 }
 

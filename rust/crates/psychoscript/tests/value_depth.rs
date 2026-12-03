@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use psychoscript::{
     Data, DurableFunction, HostError, HostFunction, HostResult, HostValue, Limits,
-    MAX_VALUE_DEPTH_LIMIT, ProgramOptions, RunOutcome, Runtime, Snapshot, from_bytes, to_bytes,
+    MAX_VALUE_DEPTH_LIMIT, Namespace, ProgramOptions, RunOutcome, Runtime, Snapshot, from_bytes,
+    to_bytes,
 };
 use serde_json::json;
 
@@ -484,4 +485,134 @@ fn restored_durable_data_of_any_depth_drops() {
     let state = from_bytes(&to_bytes(&suspend(program, started))).unwrap();
     let (waiting, _) = mpsc::channel();
     drop(holding(0, 0, false, waiting).resume(&state).unwrap());
+}
+
+/// Whether `call`, caught in a program run by `rt`, throws the refusal of a value past `MAX_VALUE_DEPTH_LIMIT`.
+fn refuses(rt: &Runtime, call: &str) {
+    let outcome = rt.execute(format!("try {{ {call} }} catch (e) {{ return String(e) }}").as_str());
+    let result = outcome.result.unwrap();
+    let message = result.as_string().unwrap().to_string_lossy();
+    let refusal = format!(" exceeds the maximum value depth of {MAX_VALUE_DEPTH_LIMIT}.");
+    assert!(message.ends_with(&refusal), "{call}: {message}");
+}
+
+/// What listing a namespace throws is the host's: the run drops it without recursing.
+#[test]
+fn a_namespace_listing_throws_a_value_of_any_depth() {
+    let rt = Runtime::make()
+        .limits(limited(MAX_VALUE_DEPTH_LIMIT))
+        .globals(|_| {
+            [(
+                "api",
+                HostValue::from(Namespace::new(
+                    |_| Err(host(DEEPEST)),
+                    |_| HostFunction::new(|_, _| HostValue::Undefined),
+                )),
+            )]
+        });
+    refuses(&rt, "Object.keys(api)");
+}
+
+/// A function with own properties `depth` deep.
+fn with_properties(depth: usize) -> HostFunction {
+    HostFunction::new(|_, _| HostValue::Undefined).properties([("p", host(depth))])
+}
+
+/// A function a call returns brings its own properties, which the program refuses past the limit: the run drops them
+/// without recursing, from a sync, an async and a durable call, and with a durable function.
+#[test]
+fn a_returned_function_with_properties_of_any_depth_is_refused() {
+    let rt = Runtime::make()
+        .limits(limited(MAX_VALUE_DEPTH_LIMIT))
+        .globals(|_| {
+            [
+                (
+                    "give",
+                    HostValue::from(HostFunction::new(|_, _| {
+                        HostValue::from(with_properties(DEEPEST))
+                    })),
+                ),
+                (
+                    "later",
+                    HostFunction::new_async(|_, _| async { Ok(with_properties(DEEPEST).into()) })
+                        .into(),
+                ),
+                (
+                    "job",
+                    DurableFunction::new(
+                        |_, _| async { Ok(Data::Null) },
+                        |_, _| async { Ok(with_properties(DEEPEST).into()) },
+                        |_, _| async {},
+                    )
+                    .into(),
+                ),
+                (
+                    "durable",
+                    HostFunction::new(|_, _| {
+                        let f = DurableFunction::new(
+                            |_, _| async { Ok(Data::Null) },
+                            |_, _| async { Ok(HostValue::Undefined) },
+                            |_, _| async {},
+                        );
+                        HostValue::from(f.properties([("p", host(DEEPEST))]))
+                    })
+                    .into(),
+                ),
+            ]
+        });
+    for call in ["give()", "await later()", "await job()", "durable()"] {
+        refuses(&rt, call);
+    }
+}
+
+/// A runtime whose `kept` returns a function beside a value past the limit, saved by its `snapshot` hooks, and whose
+/// `wait` is an idempotent call that says on `started` it started and then waits, or returns at once without it.
+fn keeping(started: Option<mpsc::Sender<()>>) -> Runtime {
+    Runtime::make()
+        .limits(limited(MAX_VALUE_DEPTH_LIMIT))
+        .globals(move |_| {
+            let started = started.clone();
+            [
+                (
+                    "kept",
+                    HostValue::from(
+                        HostFunction::new(|_, _| {
+                            let f = HostFunction::new(|_, _| HostValue::Undefined);
+                            HostValue::array([f.into(), host(MAX_VALUE_DEPTH_LIMIT + 1)])
+                        })
+                        .snapshot(|v| Ok(v.clone()), |v| v),
+                    ),
+                ),
+                (
+                    "wait",
+                    HostFunction::new_async(move |_, _| {
+                        let started = started.clone();
+                        async move {
+                            if let Some(started) = started {
+                                let _ = started.send(());
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(HostValue::Undefined)
+                        }
+                    })
+                    .idempotent()
+                    .into(),
+                ),
+            ]
+        })
+}
+
+/// A result its owner's `snapshot` hooks would save, refused after one of its functions was made: the run keeps
+/// nothing of it, so a later suspend saves the run, which resumes.
+#[test]
+fn a_refused_result_with_functions_leaves_a_suspend_working() {
+    let (started, ready) = mpsc::channel();
+    let code = "let e; try { kept() } catch (x) { e = String(x) } await wait(); return e";
+    let program = keeping(Some(started)).program(code, &ProgramOptions::new());
+    let state = from_bytes(&to_bytes(&suspend(program, ready))).unwrap();
+    let outcome = keeping(None).resume(&state).unwrap().run().unwrap();
+    let result = outcome.result.unwrap();
+    let message = result.as_string().unwrap().to_string_lossy();
+    let refusal = format!(" exceeds the maximum value depth of {MAX_VALUE_DEPTH_LIMIT}.");
+    assert!(message.ends_with(&refusal), "{message}");
 }
