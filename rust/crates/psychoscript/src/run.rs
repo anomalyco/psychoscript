@@ -4,7 +4,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use crate::bytecode::{ModuleSource, Program};
-use crate::compiler::{self, CompileError, CompileOptions};
+use crate::compiler::{self, CompileError};
 use crate::convert;
 use crate::host::{self, RunHost};
 use crate::nesting;
@@ -45,7 +45,6 @@ struct CompiledProgram {
     code: Arc<str>,
     program: Program,
     atoms: Strings,
-    typescript: bool,
 }
 
 impl Compiled {
@@ -88,9 +87,9 @@ impl<'a> From<&'a Compiled> for Code<'a> {
     }
 }
 
-/// A synchronous named module compiled once off-thread to be merged and executed in any
-/// [`Session`](crate::Session) without re-parsing or re-compiling. Cheap to clone, immutable, and
-/// `Send + Sync`.
+/// A synchronous named module compiled once to be merged and executed in any
+/// [`Session`](crate::Session) or [`HostCtx`](crate::HostCtx) without re-parsing or re-compiling.
+/// Cheap to clone, immutable, and `Send + Sync`.
 #[derive(Clone)]
 pub struct CompiledModule(Arc<CompiledModuleInner>);
 
@@ -111,6 +110,10 @@ impl CompiledModule {
         &self.0.source.code
     }
 
+    pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
+        self.0.source.clone()
+    }
+
     pub(crate) fn parts(&self) -> (&Program, &Strings) {
         (&self.0.program, &self.0.atoms)
     }
@@ -125,68 +128,43 @@ impl std::fmt::Debug for CompiledModule {
     }
 }
 
-/// Parses and compiles a program with [`CompileOptions`], or returns the compile diagnostic.
-pub fn compile_program_with(code: &str, options: &CompileOptions) -> Result<Compiled, Diagnostic> {
+/// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
+pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let code_arc: Arc<str> = Arc::from(code);
-    let module_source = options.module_name.as_deref().map(|name| {
-        Arc::new(ModuleSource {
-            name: Arc::from(name),
-            code: code_arc.clone(),
-        })
-    });
-    let program = compile_with(code, &mut atoms, options, false, module_source)
-        .map_err(|e| compile_diagnostic(code, e))?;
+    let program = compile(code, &mut atoms, max_source_bytes)
+        .map_err(|e| compile_diagnostic(code, None, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
-        code: code_arc,
+        code: Arc::from(code),
         program,
         atoms,
-        typescript: options.typescript.unwrap_or(false),
     })))
 }
 
-/// Parses and compiles a synchronous named module once, tagging every function prototype with
-/// `ModuleSource { name, code }` and compiling the entry as a synchronous function so `return`
-/// produces the module value directly.
-pub fn compile_module_with(
+/// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
+/// `file:line:col` stack traces and `Function.prototype.toString`.
+pub fn compile_module(
     code: &str,
     name: &str,
-    options: &CompileOptions,
+    max_source_bytes: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_inner(code, name, options, false)
+    compile_module_with_budget(code, name, max_source_bytes, RUN_STACK_BUDGET)
+        .map_err(|e| compile_diagnostic(code, Some(name), e))
 }
 
-/// Compiles a synchronous named module while already nested inside a running VM (`native_depth > 0`).
-/// On non-wasm targets this compiles on a scoped thread with a fresh stack so deeply nested `require()`
-/// chains cannot overflow a small caller stack (e.g. 1 MiB on Windows).
-pub(crate) fn compile_module_in_call(
+/// Compiles a synchronous named module using `budget` bytes of native stack before moving to a
+/// helper thread.
+pub(crate) fn compile_module_with_budget(
     code: &str,
     name: &str,
-    options: &CompileOptions,
-) -> Result<CompiledModule, Diagnostic> {
-    compile_module_inner(code, name, options, true)
-}
-
-fn compile_module_inner(
-    code: &str,
-    name: &str,
-    options: &CompileOptions,
-    force_off_thread: bool,
-) -> Result<CompiledModule, Diagnostic> {
+    max_source_bytes: usize,
+    budget: usize,
+) -> Result<CompiledModule, CompileError> {
     let mut atoms = Strings::fresh();
+    let program = compile_with_budget(code, &mut atoms, max_source_bytes, budget, true)?;
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
     });
-    let program = compile_with_stack(
-        code,
-        &mut atoms,
-        options,
-        true,
-        Some(source.clone()),
-        force_off_thread,
-    )
-    .map_err(|e| compile_diagnostic(code, e))?;
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
         source,
         program,
@@ -194,9 +172,21 @@ fn compile_module_inner(
     })))
 }
 
-fn compile_diagnostic(code: &str, e: CompileError) -> Diagnostic {
+pub(crate) fn compile_module_program(
+    code: &str,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+) -> Result<Program, CompileError> {
+    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, true)
+}
+
+fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagnostic {
     let location = e.offset.map(|o| line_col(code, o));
-    let message = format!("{}{}", e.message, frame_line(location));
+    let message = format!(
+        "{}{}",
+        e.message,
+        frame_line_for(name.unwrap_or("<program>"), location)
+    );
     Diagnostic {
         kind: e.kind,
         message: message.into(),
@@ -215,37 +205,24 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
 /// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
 /// the wasm stack.
-#[cfg(test)]
+/// Minimum free native stack required to compile inline when nested inside a running VM.
+const COMPILE_NESTED_BASE: usize = 64 << 10;
+
 pub fn compile(
     code: &str,
     atoms: &mut Strings,
     max_source_bytes: usize,
 ) -> Result<Program, CompileError> {
-    let opts = CompileOptions::new().max_source_bytes(max_source_bytes);
-    compile_with(code, atoms, &opts, false, None)
+    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, false)
 }
 
-pub(crate) fn compile_with(
+fn compile_with_budget(
     code: &str,
     atoms: &mut Strings,
-    options: &CompileOptions,
+    max_source_bytes: usize,
+    budget: usize,
     sync_module: bool,
-    module_source: Option<Arc<ModuleSource>>,
 ) -> Result<Program, CompileError> {
-    compile_with_stack(code, atoms, options, sync_module, module_source, false)
-}
-
-fn compile_with_stack(
-    code: &str,
-    atoms: &mut Strings,
-    options: &CompileOptions,
-    sync_module: bool,
-    module_source: Option<Arc<ModuleSource>>,
-    force_off_thread: bool,
-) -> Result<Program, CompileError> {
-    let max_source_bytes = options
-        .max_source_bytes
-        .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES);
     if code.len() > max_source_bytes {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
@@ -253,21 +230,27 @@ fn compile_with_stack(
             offset: None,
         });
     }
+    let run_compile = |code: &str, atoms: &mut Strings| {
+        if sync_module {
+            compiler::compile_module(code, atoms)
+        } else {
+            compiler::compile(code, atoms)
+        }
+    };
+    let headroom = if budget < RUN_STACK_BUDGET {
+        COMPILE_NESTED_BASE
+    } else {
+        0
+    };
+    let inline_budget = budget.saturating_sub(headroom);
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
-    let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
+    let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= inline_budget;
     let need = match fits(code.len()) {
         true => 0,
         false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
     };
-    #[cfg(target_arch = "wasm32")]
-    let off_thread = {
-        let _ = force_off_thread;
-        need > RUN_STACK_BUDGET
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let off_thread = force_off_thread || need > RUN_STACK_BUDGET;
-    if !off_thread {
-        return compiler::compile_with(code, atoms, options, sync_module, module_source);
+    if budget >= headroom && need <= inline_budget {
+        return run_compile(code, atoms);
     }
     if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
         return Err(CompileError {
@@ -291,9 +274,7 @@ fn compile_with_stack(
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(stack_size)
-                .spawn_scoped(s, || {
-                    compiler::compile_with(code, atoms, options, sync_module, module_source)
-                })
+                .spawn_scoped(s, || run_compile(code, atoms))
                 .map_err(|_| CompileError {
                     kind: DiagnosticKind::ExecutionFailure,
                     message:
@@ -338,30 +319,21 @@ pub fn start(
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let setup = rt.setup();
-    let (code, mut program, atoms, typescript) = match code {
-        Code::Compiled(c) => (
-            c.0.code.clone(),
-            c.0.program.clone(),
-            c.0.atoms.clone(),
-            c.0.typescript || setup.typescript,
-        ),
+    let (code, mut program, atoms) = match code {
+        Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            let opts = CompileOptions::new()
-                .typescript(setup.typescript)
-                .max_source_bytes(setup.limits.source_limit());
-            match compile_with(code, &mut atoms, &opts, false, None) {
-                Ok(p) => (Arc::from(code), p, atoms, setup.typescript),
-                Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
+            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
+                Ok(p) => (Arc::from(code), p, atoms),
+                Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
             }
         }
     };
+    let setup = rt.setup();
     let run = Run::new(options.run_id.clone(), Data::Null);
     let globals = setup.globals_for(&run);
     let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     let mut vm = Vm::new(host, setup.limits, atoms);
-    vm.typescript = typescript;
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
@@ -396,13 +368,9 @@ pub fn start_for_resume(
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
-    let typescript = restored.typescript;
     let mut atoms = Strings::fresh();
     // The run that saved the state accepted its source: it compiles again whatever its size.
-    let opts = CompileOptions::new()
-        .typescript(typescript)
-        .max_source_bytes(code.len());
-    let mut program = compile_with(&code, &mut atoms, &opts, false, None).map_err(|_| {
+    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
         )
@@ -418,7 +386,6 @@ pub fn start_for_resume(
     }
     let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     let mut vm = Vm::new(host, restored.limits, atoms);
-    vm.typescript = typescript;
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
@@ -622,18 +589,16 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
     {
         let id = *id;
         if let Some(f) = failure.clone() {
-            let src_code: &str = match &f.source {
-                Some(src) => &src.code,
-                None => code,
+            let (file, src_code) = if f.source == 0 {
+                ("<program>", code)
+            } else {
+                vm.source_info(f.source)
             };
             let location = f.offset.map(|o| line_col(src_code, o));
             let trace = f
                 .trace
                 .clone()
-                .unwrap_or_else(|| match (&f.source, location) {
-                    (Some(src), Some((line, col))) => format!("\n    at {}:{line}:{col}", src.name),
-                    _ => frame_line(location),
-                });
+                .unwrap_or_else(|| frame_line_for(file, location));
             let message = match f.kind {
                 // A host's failure reads as an Error of its message, whatever its kind.
                 _ if f.host && f.message.is_empty() => format!("Error{trace}"),
@@ -664,11 +629,16 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
             _ => convert::error_to_string(vm, id),
         };
         // A `stack` the program replaced with text naming no frame still says where the error was thrown.
-        return match first_frame(&text) {
+        return match first_frame(&text, vm.module_sources()) {
             Some(location) => (DiagnosticKind::ExecutionFailure, text, location, Vec::new()),
             None => {
-                let location = thrown.offset.map(|o| line_col(code, o));
-                let message = format!("{text}{}", frame_line(location));
+                let (file, src_code) = if thrown.source == 0 {
+                    ("<program>", code)
+                } else {
+                    vm.source_info(thrown.source)
+                };
+                let location = thrown.offset.map(|o| line_col(src_code, o));
+                let message = format!("{text}{}", frame_line_for(file, location));
                 (
                     DiagnosticKind::ExecutionFailure,
                     message,
@@ -694,8 +664,15 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         }
         text
     };
-    let location = thrown.offset.map(|o| line_col(code, o));
-    let trace = thrown.trace.unwrap_or_else(|| frame_line(location));
+    let (file, src_code) = if thrown.source == 0 {
+        ("<program>", code)
+    } else {
+        vm.source_info(thrown.source)
+    };
+    let location = thrown.offset.map(|o| line_col(src_code, o));
+    let trace = thrown
+        .trace
+        .unwrap_or_else(|| frame_line_for(file, location));
     (
         DiagnosticKind::ExecutionFailure,
         format!("Uncaught {text}{trace}"),
@@ -704,27 +681,36 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
     )
 }
 
-/// The `    at <program>:line:col` line a location stands for; none without one.
-fn frame_line(location: Option<(u32, u32)>) -> String {
+/// The `    at <file>:line:col` line a location stands for; none without one.
+fn frame_line_for(file: &str, location: Option<(u32, u32)>) -> String {
     match location {
-        Some((line, col)) => format!("\n    at <program>:{line}:{col}"),
+        Some((line, col)) => format!("\n    at {file}:{line}:{col}"),
         None => String::new(),
     }
 }
 
-/// The first `stack` line of `text` naming a program place, `    at [name (]<program>:line:col[)]`: `Some` with its
-/// line and column when it names a real one, `Some(None)` when its numbers name none, `None` when there is no such
-/// line.
-fn first_frame(text: &str) -> Option<Option<(u32, u32)>> {
+/// The first `stack` line of `text` naming a program or loaded module place,
+/// `    at [name (]<file>:line:col[)]`: `Some` with its line and column when it names a real one,
+/// `Some(None)` when its numbers name none, `None` when there is no such line.
+fn first_frame(text: &str, modules: &[Arc<ModuleSource>]) -> Option<Option<(u32, u32)>> {
+    fn match_file<'a>(rest: &'a str, file: &str) -> Option<(&'a str, &'a str)> {
+        let after = if let Some(after) = rest.strip_prefix(file) {
+            after
+        } else {
+            let at = rest.rfind(file)?;
+            if at == 0 || !rest[..at].ends_with(" (") {
+                return None;
+            }
+            &rest[at + file.len()..]
+        };
+        after.strip_prefix(':')?.split_once(':')
+    }
     text.split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .find_map(|line| {
             let rest = line.strip_prefix("    at ")?;
             let rest = rest.strip_suffix(')').unwrap_or(rest);
-            let at = rest.rfind("<program>:")?;
-            if at != 0 && !rest[..at].ends_with(" (") {
-                return None;
-            }
-            let (l, c) = rest[at + "<program>:".len()..].split_once(':')?;
+            let (l, c) = match_file(rest, "<program>")
+                .or_else(|| modules.iter().find_map(|m| match_file(rest, &m.name)))?;
             let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
             if !digits(l) || !digits(c) {
                 return None;

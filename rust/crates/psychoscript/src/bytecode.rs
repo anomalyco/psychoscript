@@ -298,11 +298,46 @@ pub struct ModuleSource {
     pub code: Arc<str>,
 }
 
-/// A bytecode source site: byte offset plus optional named module source (`None` = `Vm::code`).
-#[derive(Clone, Debug)]
+/// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`
+/// and stays 8 bytes with `offset` uninitialized on `None` (matching `Option<u32>` exactly).
+pub(crate) const PROGRAM_SOURCE_TAG: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
+
+/// A bytecode source site: `tag = source + 1` (`1` = `Vm::code`, `2..` = loaded named module) and
+/// byte `offset`. `Option<CallSite>` is 8 bytes, identical to `Option<u32>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CallSite {
-    pub offset: u32,
-    pub source: Option<Arc<ModuleSource>>,
+    pub(crate) tag: std::num::NonZeroU32,
+    pub(crate) offset: u32,
+}
+
+impl CallSite {
+    #[inline(always)]
+    pub(crate) fn new(offset: u32, source: u32) -> Self {
+        Self {
+            tag: std::num::NonZeroU32::new(source.saturating_add(1)).unwrap_or(PROGRAM_SOURCE_TAG),
+            offset,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_tag(tag: std::num::NonZeroU32, offset: u32) -> Self {
+        Self { tag, offset }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_program(self) -> bool {
+        self.tag == PROGRAM_SOURCE_TAG
+    }
+
+    #[inline(always)]
+    pub(crate) fn offset(self) -> u32 {
+        self.offset
+    }
+
+    #[inline(always)]
+    pub(crate) fn source(self) -> u32 {
+        self.tag.get() - 1
+    }
 }
 
 /// Rebases table indices and remaps interned atoms in a single instruction when merging a
@@ -532,12 +567,16 @@ pub struct FuncProto {
     /// Where the function's source text starts and ends in the program, as `Function.prototype.toString` returns
     /// it; `None` for built-in or compiler-made code.
     pub text: Option<[u32; 2]>,
-    /// Source metadata for functions compiled as a named module; `None` for single-file runs so
-    /// existing single-file programs incur zero overhead.
-    pub(crate) source: Option<Arc<ModuleSource>>,
+    /// Loaded module source tag (`1` = `Vm::code`, `source + 1` for a loaded module).
+    pub(crate) source_tag: std::num::NonZeroU32,
 }
 
 impl FuncProto {
+    /// Loaded module source index (`0` = `Vm::code`, `1..` = 1-based index into `Vm::loaded_code`).
+    #[inline(always)]
+    pub(crate) fn source(&self) -> u32 {
+        self.source_tag.get() - 1
+    }
     /// The atoms the function's code names: its own name, and the keys and binding names of its instructions.
     pub fn atoms(&self) -> impl Iterator<Item = Atom> + '_ {
         std::iter::once(self.name).chain(self.code.iter().filter_map(|op| match *op {

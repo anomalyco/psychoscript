@@ -695,7 +695,7 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
         }
         Settlement::Lost(message, site) => {
             let e = vm.type_error(&message);
-            locate_settled(vm, &e, site.as_ref(), Some(p));
+            locate_settled(vm, &e, site, Some(p));
             vm.reject(p, e);
         }
         Settlement::Host(settled) => {
@@ -712,14 +712,14 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
                         Ok(v) => vm.fulfill(p, v),
                         Err(e) => {
                             // The reference converts the value at the call, so its errors point there.
-                            locate_settled(vm, &e, site.as_ref(), Some(p));
+                            locate_settled(vm, &e, site, Some(p));
                             vm.reject(p, e)
                         }
                     }
                 }
                 Err(HostValue::Interrupt) => interrupt(vm),
                 Err(thrown) => {
-                    let e = thrown_value(vm, &thrown, &label, site.as_ref(), Some(p));
+                    let e = thrown_value(vm, &thrown, &label, site, Some(p));
                     vm.reject(p, e);
                 }
             }
@@ -733,7 +733,7 @@ fn thrown_value(
     vm: &mut Vm,
     thrown: &HostValue,
     label: &str,
-    site: Option<&crate::bytecode::CallSite>,
+    site: Option<crate::bytecode::CallSite>,
     settled: Option<Id>,
 ) -> Value {
     match thrown {
@@ -759,7 +759,7 @@ fn thrown_value(
             );
             // Made at the call: its `stack` is the program's there.
             if let (Value::Obj(id), Some(s)) = (e, site) {
-                vm.host_failure_stack(id, s.offset, s.source.as_ref(), settled);
+                vm.host_failure_stack(id, s.offset(), s.source(), settled);
             }
             e
         }
@@ -768,7 +768,7 @@ fn thrown_value(
 }
 
 /// Points an error the VM made, not yet located, at a host call's source site.
-pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<&crate::bytecode::CallSite>) {
+pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<crate::bytecode::CallSite>) {
     locate_settled(vm, e, site, None);
 }
 
@@ -776,7 +776,7 @@ pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<&crate::bytecode::C
 fn locate_settled(
     vm: &mut Vm,
     e: &Value,
-    site: Option<&crate::bytecode::CallSite>,
+    site: Option<crate::bytecode::CallSite>,
     settled: Option<Id>,
 ) {
     if let Value::Obj(id) = e
@@ -784,10 +784,10 @@ fn locate_settled(
         && f.offset.is_none()
         && let Some(s) = site
     {
-        f.offset = Some(s.offset);
-        f.source = s.source.clone();
+        f.offset = Some(s.offset());
+        f.source = s.source();
         let id = *id;
-        vm.locate_stack_settled(id, s.offset, s.source.as_deref(), settled);
+        vm.locate_stack_settled(id, s.offset(), s.source(), settled);
     }
 }
 
@@ -838,7 +838,7 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
         Resolved::Missing(f) => {
             let e = failure_value(vm, DiagnosticKind::named(&f.kind), f.message, f.suggestions);
             if let (Value::Obj(id), Some(s)) = (e, vm.call_location()) {
-                vm.host_failure_stack(id, s.offset, s.source.as_ref(), None);
+                vm.host_failure_stack(id, s.offset(), s.source(), None);
             }
             return Err(e);
         }
@@ -955,7 +955,7 @@ fn call_host(
     let crossed = match crossed {
         Err(e) => {
             let site = vm.call_location();
-            locate_at(vm, &e, site.as_ref());
+            locate_at(vm, &e, site);
             Err(e)
         }
         ok => ok,
@@ -1020,13 +1020,7 @@ fn call_host(
     let call_site = vm.call_location();
     let call = vm
         .host
-        .call(
-            call_id,
-            call_site.map(|s| {
-                let code = s.source.map_or_else(|| vm.code.clone(), |m| m.code.clone());
-                (s.offset, code)
-            }),
-        )
+        .call(call_id, vm.call_site_code(call_site))
         .with_raw(raw);
     // Host work, which neither the CPU time nor the stretch under `Limits::slice_ms` counts.
     let span = vm.host_span();
@@ -1071,26 +1065,19 @@ fn sync_result(
         Returned::Now(Ok(v)) => {
             let site = vm.call_location();
             let v = result_from_host(vm, v, &target.label, target.owner.as_deref())
-                .inspect_err(|e| locate_at(vm, e, site.as_ref()))?;
+                .inspect_err(|e| locate_at(vm, e, site))?;
             Ok(if f.thenable { promise_like(vm, v) } else { v })
         }
         Returned::Now(Err(thrown)) => {
             let site = vm.call_location();
-            Err(thrown_value(
-                vm,
-                &thrown,
-                &target.label,
-                site.as_ref(),
-                None,
-            ))
+            Err(thrown_value(vm, &thrown, &target.label, site, None))
         }
         Returned::Pending(work) => {
             let site = vm.call_location();
             let p = vm.new_promise();
             let (label, owner) = (target.label.clone(), target.owner.clone());
-            let future_site = site.clone();
             let future: BoxFuture<'_, Settlement> =
-                Box::pin(async move { Settlement::host(work.await, label, owner, future_site) });
+                Box::pin(async move { Settlement::host(work.await, label, owner, site) });
             let in_flight = InFlight {
                 promise: p,
                 call: call_id,
@@ -1255,20 +1242,11 @@ fn track(
 fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: bool) {
     let call = vm
         .host
-        .call(
-            r.call,
-            r.site.as_ref().map(|s| {
-                let code = s
-                    .source
-                    .as_ref()
-                    .map_or_else(|| vm.code.clone(), |m| m.code.clone());
-                (s.offset, code)
-            }),
-        )
+        .call(r.call, vm.call_site_code(r.site))
         .with_raw(r.raw.clone());
     let home = home_of(vm);
     let detached = Arc::new(AtomicBool::new(false));
-    let (label, owner, site) = (r.label.clone(), r.owner.clone(), r.site.clone());
+    let (label, owner, site) = (r.label.clone(), r.owner.clone(), r.site);
     let (kind, future): (CallKind, BoxFuture<'static, Settlement>) = match f {
         Callee::Fn(f) => {
             let Body::Async(body) = &f.body else {
@@ -2716,7 +2694,7 @@ fn import_native(vm: &mut Vm, _this: Value, args: &[Value], _callee: Id) -> Res 
                 // The rejection reports the `import()`, as the reference locates it.
                 Err(e) => {
                     let site = vm.call_location();
-                    locate_at(vm, &e, site.as_ref());
+                    locate_at(vm, &e, site);
                     vm.reject(p, e)
                 }
             }
@@ -2747,6 +2725,6 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
     listed.map_err(|thrown| {
         let label = vm.ns_label(&ns);
         let site = vm.call_location();
-        thrown_value(vm, &thrown, &label, site.as_ref(), None)
+        thrown_value(vm, &thrown, &label, site, None)
     })
 }

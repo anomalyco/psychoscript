@@ -565,7 +565,7 @@ fn locate_call(vm: &mut Vm, e: &Value) {
         && let Some(offset) = caller.func.pos.get(caller.pc.saturating_sub(1)).copied()
     {
         f.offset = Some(offset);
-        f.source = caller.func.source.clone();
+        f.source = caller.func.source();
     }
 }
 

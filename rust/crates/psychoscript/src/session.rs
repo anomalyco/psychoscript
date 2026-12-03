@@ -12,8 +12,8 @@ use crate::program::Program;
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::{
-    Code, CompileOptions, CompiledModule, Data, Outcome, ProgramOptions, Runtime, Snapshot,
-    SnapshotError, SuspendError,
+    Code, CompiledModule, Data, Outcome, ProgramOptions, Runtime, Snapshot, SnapshotError,
+    SuspendError,
 };
 
 /// What a session's run keeps: the value its top level returned, once it has.
@@ -54,7 +54,8 @@ impl Session {
     }
 
     /// Merges a precompiled [`CompiledModule`] into this session and executes it through the session
-    /// driver without re-compiling.
+    /// driver without re-compiling. Loaded modules survive [`Session::save`] and
+    /// [`Runtime::restore_session`].
     ///
     /// Each call appends and executes the module's bytecode, so embedder module loaders should
     /// cache module exports per specifier rather than repeatedly re-evaluating the same module.
@@ -63,33 +64,26 @@ impl Session {
             .drive_session(|vm| eval_compiled_in_session(vm, module))
     }
 
-    /// Compiles `source` as a synchronous named module and executes it in this session.
+    /// Compiles `source` as a synchronous named module (respecting
+    /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes)) and executes it in this
+    /// session.
     pub fn eval_module(&mut self, source: &str, name: &str) -> Outcome {
-        if let Some(vm) = self.program.session_vm()
-            && vm.fatal.is_some()
-        {
+        let Some(vm) = self.program.session_vm() else {
+            return self.program.drive_session(|_| {});
+        };
+        if vm.fatal.is_some() {
             return self.program.drive_session(|_| {});
         }
-        let (typescript, max_source_bytes) = self
-            .program
-            .session_vm()
-            .map(|vm| (vm.typescript, vm.limits.source_limit()))
-            .unwrap_or((false, crate::DEFAULT_MAX_SOURCE_BYTES));
-        let opts = CompileOptions::new()
-            .typescript(typescript)
-            .max_source_bytes(max_source_bytes);
-        match crate::run::compile_module_with(source, name, &opts) {
+        let limit = vm.limits.source_limit();
+        let metadata = vm.host.run.metadata();
+        match crate::run::compile_module(source, name, limit) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),
                 warnings: Vec::new(),
                 logs: Vec::new(),
                 truncated: false,
-                metadata: self
-                    .program
-                    .session_vm()
-                    .map(|vm| vm.host.run.metadata())
-                    .unwrap_or(Data::Null),
+                metadata,
             },
         }
     }
@@ -504,7 +498,7 @@ impl<'a> HostCtx<'a> {
 
     /// Merges a precompiled [`CompiledModule`] into this live VM and executes it synchronously
     /// without re-compiling (ideal for host-implemented `require()` loaders). The time the module
-    /// executes is counted as program time.
+    /// executes is counted as program time. Loaded modules survive snapshots and session save/restore.
     ///
     /// Each call appends and executes the module's bytecode, so embedder module loaders should
     /// cache module exports per specifier rather than repeatedly re-evaluating the same module.
@@ -517,21 +511,31 @@ impl<'a> HostCtx<'a> {
         self.call(Val::of(entry), Val::undefined(), &[])
     }
 
-    /// Compiles `source` as a synchronous named module and executes it in this live VM.
+    /// Compiles `source` as a synchronous named module (respecting
+    /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes)) and executes it in this live
+    /// VM.
     pub fn eval_module(&mut self, source: &str, name: &str) -> Result<Val<'a>, Val<'a>> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
-        let opts = CompileOptions::new()
-            .typescript(self.vm.typescript)
-            .max_source_bytes(self.vm.limits.source_limit());
-        let compiled = crate::run::compile_module_in_call(source, name, &opts);
+        let limit = self.vm.limits.source_limit();
+        let budget = self.vm.stack_remaining();
+        let compiled = crate::run::compile_module_with_budget(source, name, limit, budget);
         let compiled = match compiled {
             Ok(c) => c,
-            Err(d) => {
-                let raw = d.message_lossy();
-                let msg = raw.strip_prefix("SyntaxError: ").unwrap_or(&raw);
-                return Err(Val::of(self.vm.syntax_error(msg)));
+            Err(e) => {
+                let msg = e
+                    .message
+                    .strip_prefix("SyntaxError: ")
+                    .unwrap_or(&e.message);
+                let err = match e.kind {
+                    crate::DiagnosticKind::ParseError => self.vm.syntax_error(msg),
+                    _ => {
+                        let proto = self.vm.realm.error_proto;
+                        self.vm.make_error(proto, msg)
+                    }
+                };
+                return Err(Val::of(err));
             }
         };
         self.eval_compiled(&compiled)

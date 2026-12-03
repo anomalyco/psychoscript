@@ -45,12 +45,12 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     }
     if !measuring {
         // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
-        // (`p.source.is_some()`) intern atoms after the permanent base, so they live by their
-        // code without double-billing the run's heap limit.
+        // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
+        // code, without billing the run's heap limit.
         for p in vm
             .protos
             .iter()
-            .filter(|p| p.pos.is_empty() || p.source.is_some())
+            .filter(|p| p.pos.is_empty() || p.source() != 0)
         {
             for a in p.atoms() {
                 t.atom(a);

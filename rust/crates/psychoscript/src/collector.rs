@@ -1157,15 +1157,6 @@ impl Vm {
         }
     }
 
-    /// Write barrier for values stored into VM root tables (e.g. `Vm::consts`, `Vm::templates`,
-    /// `Vm::globals`, `Vm::global_map`) while incremental marking is in progress.
-    #[inline]
-    pub(crate) fn gc_shade(&mut self, val: Value) {
-        if self.gc.phase == Phase::Mark {
-            self.gc_shade_value(val);
-        }
-    }
-
     /// Shades an atom stored into VM root tables during an active GC cycle.
     #[inline]
     pub(crate) fn gc_shade_atom(&mut self, a: Atom) {

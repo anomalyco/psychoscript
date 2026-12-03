@@ -3,7 +3,6 @@
 //! access, so a subclass constructor that sets `this.name` is in the header). Until then the property holds the lines
 //! alone and has `PENDING_STACK` among its flags; any read formats it (`Vm::fix_stack`), a write replaces it.
 
-use crate::bytecode::ModuleSource;
 use crate::object::*;
 use crate::value::{Id, Value};
 use crate::vm::{FrameKind, Vm};
@@ -26,21 +25,13 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn same_source(a: Option<&ModuleSource>, b: Option<&ModuleSource>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => std::ptr::eq(x, y),
-        _ => false,
-    }
-}
-
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
     /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out, and with
     /// `Runtime::program_lines` those in the host's lines. Then, as V8's async stack traces, `at async` lines for the
     /// async functions (and the program) awaiting the one the stack started in, each at its `await`.
     pub(crate) fn stack_trace(&mut self) -> String {
-        self.stack_trace_at(None, None, None)
+        self.stack_trace_at(None, 0, None)
     }
 
     /// `stack_trace` for a failure at `top`, the reference's `Vm.stackTrace(top, settled)`: `top` stands for the
@@ -50,7 +41,7 @@ impl Vm {
     pub(crate) fn stack_trace_at(
         &mut self,
         top: Option<u32>,
-        top_source: Option<&ModuleSource>,
+        top_source: u32,
         settled: Option<Id>,
     ) -> String {
         let mut trace = String::new();
@@ -66,11 +57,10 @@ impl Vm {
                     let f = &self.frames[i];
                     let site = self.frame_site(f);
                     let Some(site) = site else { continue };
-                    let source = f.func.source.clone();
+                    let source = f.func.source();
                     if shown == 0
                         && let Some(top) = top
-                        && (!same_source(source.as_deref(), top_source)
-                            || !self.frame_encloses(i, top))
+                        && (source != top_source || !self.frame_encloses(i, top))
                     {
                         return self.stack_line(top, None, top_source);
                     }
@@ -80,12 +70,7 @@ impl Vm {
                         site
                     };
                     let name = self.frame_name(i);
-                    trace.push_str(&self.stack_line_as(
-                        at,
-                        name.as_deref(),
-                        false,
-                        source.as_deref(),
-                    ));
+                    trace.push_str(&self.stack_line_as(at, name.as_deref(), false, source));
                     shown += 1;
                 }
                 root = match self.frames.first().map(|f| &f.kind) {
@@ -96,16 +81,16 @@ impl Vm {
             Some(p) => {
                 if let (Some(top), Some(c)) = (top, self.awaiter(p))
                     && let Some((func, pc, callee)) = self.parked_frame(c)
-                    && same_source(func.source.as_deref(), top_source)
+                    && func.source() == top_source
                     && func.pos.get(pc.wrapping_sub(2)) == Some(&top)
                 {
-                    if func.source.is_some() || self.in_program(top) {
+                    if func.source() != 0 || self.in_program(top) {
                         let name = self.name_of(&func, callee);
                         trace.push_str(&self.stack_line_as(
                             top,
                             name.as_deref(),
                             false,
-                            func.source.as_deref(),
+                            func.source(),
                         ));
                         shown += 1;
                     }
@@ -125,15 +110,10 @@ impl Vm {
                 break;
             };
             if let Some(&site) = func.pos.get(pc.wrapping_sub(1))
-                && (func.source.is_some() || self.in_program(site))
+                && (func.source() != 0 || self.in_program(site))
             {
                 let name = self.name_of(&func, callee);
-                trace.push_str(&self.stack_line_as(
-                    site,
-                    name.as_deref(),
-                    true,
-                    func.source.as_deref(),
-                ));
+                trace.push_str(&self.stack_line_as(site, name.as_deref(), true, func.source()));
                 shown += 1;
             }
         }
@@ -150,7 +130,7 @@ impl Vm {
             return None;
         }
         let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
-        (f.func.source.is_some() || self.in_program(site)).then_some(site)
+        (f.func.source() != 0 || self.in_program(site)).then_some(site)
     }
 
     /// Whether a failure at `top` happened in frame `i`: at the instruction it is at, or a part of it, or the call an
@@ -229,12 +209,7 @@ impl Vm {
     }
 
     /// One `stack` line for a site of a program or named module: `at name (file:line:col)`, or `at file:line:col`.
-    pub(crate) fn stack_line(
-        &self,
-        offset: u32,
-        name: Option<&str>,
-        source: Option<&ModuleSource>,
-    ) -> String {
+    pub(crate) fn stack_line(&self, offset: u32, name: Option<&str>, source: u32) -> String {
         self.stack_line_as(offset, name, false, source)
     }
 
@@ -245,12 +220,9 @@ impl Vm {
         offset: u32,
         name: Option<&str>,
         awaiting: bool,
-        source: Option<&ModuleSource>,
+        source: u32,
     ) -> String {
-        let (file, code): (&str, &str) = match source {
-            Some(src) => (&src.name, &src.code),
-            None => ("<program>", &self.code),
-        };
+        let (file, code) = self.source_info(source);
         let (line, column) = crate::run::line_col(code, offset);
         let at = if awaiting { "async " } else { "" };
         match name {
@@ -284,13 +256,13 @@ impl Vm {
         &mut self,
         id: Id,
         offset: u32,
-        source: Option<&std::sync::Arc<ModuleSource>>,
+        source: u32,
         settled: Option<Id>,
     ) {
-        let line = self.stack_trace_at(Some(offset), source.map(|s| s.as_ref()), settled);
+        let line = self.stack_trace_at(Some(offset), source, settled);
         if let Kind::Error(Some(f)) = &mut self.heap[id as usize].kind {
             f.offset = Some(offset);
-            f.source = source.cloned();
+            f.source = source;
             f.trace = Some(line.clone());
         }
         let sk = self.names.stack;
@@ -304,13 +276,13 @@ impl Vm {
     /// A value that is not an Error gets the program's stack there; an Error made with no `stack` lines (a host's)
     /// gets them as its `stack`.
     pub(crate) fn see_thrown(&mut self, e: Value) {
-        let site = self.call_location();
         if !matches!(self.thrown.as_deref(), Some((v, _)) if same_value(v, &e)) {
-            let offset = site.as_ref().map(|s| s.offset);
+            let site = self.call_location();
             self.thrown = Some(Box::new((
                 e,
                 crate::object::Thrown {
-                    offset,
+                    offset: site.map(crate::bytecode::CallSite::offset),
+                    source: site.map_or(0, crate::bytecode::CallSite::source),
                     trace: None,
                 },
             )));
@@ -319,18 +291,15 @@ impl Vm {
             return;
         };
         let Some(offset) = t.offset else { return };
-        let source = site
-            .as_ref()
-            .filter(|s| s.offset == offset)
-            .and_then(|s| s.source.clone());
+        let source = t.source;
         match e {
             Value::Obj(id) if matches!(self.heap[id as usize].kind, Kind::Error(_)) => {
                 if matches!(self.heap[id as usize].kind, Kind::Error(None)) {
-                    self.locate_stack(id, offset, source.as_deref());
+                    self.locate_stack(id, offset, source);
                 }
             }
             _ if t.trace.is_none() => {
-                let trace = self.stack_trace_at(Some(offset), source.as_deref(), None);
+                let trace = self.stack_trace_at(Some(offset), source, None);
                 if let Some((_, t)) = self.thrown.as_deref_mut() {
                     t.trace = Some(trace);
                 }
@@ -356,23 +325,25 @@ impl Vm {
         &mut self,
         p: Id,
         e: &Value,
-        site: Option<u32>,
+        site: Option<crate::bytecode::CallSite>,
     ) -> crate::object::Thrown {
-        if let (Value::Obj(id), Some(o)) = (*e, site)
+        if let (Value::Obj(id), Some(s)) = (*e, site)
             && let Kind::Error(Some(f)) = &self.heap[id as usize].kind
             && f.offset.is_none()
         {
             if f.host {
-                self.host_failure_stack(id, o, None, Some(p));
+                self.host_failure_stack(id, s.offset(), s.source(), Some(p));
             } else {
                 if let Kind::Error(Some(f)) = &mut self.heap[id as usize].kind {
-                    f.offset = Some(o);
+                    f.offset = Some(s.offset());
+                    f.source = s.source();
                 }
-                self.locate_stack_settled(id, o, None, Some(p));
+                self.locate_stack_settled(id, s.offset(), s.source(), Some(p));
             }
         }
         self.take_thrown(e).unwrap_or(crate::object::Thrown {
-            offset: site,
+            offset: site.map(crate::bytecode::CallSite::offset),
+            source: site.map_or(0, crate::bytecode::CallSite::source),
             trace: None,
         })
     }
@@ -402,20 +373,20 @@ impl Vm {
             return;
         }
         let f = &self.frames[fi];
-        let source = f.func.source.clone();
+        let source = f.func.source();
         let offset = match f.kind {
             FrameKind::Native(..) => None,
             _ => f.func.pos.get(f.pc.saturating_sub(1)).copied(),
         };
         let line = offset
-            .map(|o| self.stack_line(o, None, source.as_deref()))
+            .map(|o| self.stack_line(o, None, source))
             .unwrap_or_default();
         let text = self.string_val(line);
         self.heap[id as usize].props.items[i].set_value(text);
     }
 
     /// Points the lines of a failure's `stack` not read yet at the site `offset` it failed at, once it has one.
-    pub(crate) fn locate_stack(&mut self, id: Id, offset: u32, source: Option<&ModuleSource>) {
+    pub(crate) fn locate_stack(&mut self, id: Id, offset: u32, source: u32) {
         self.locate_stack_settled(id, offset, source, None);
     }
 
@@ -424,7 +395,7 @@ impl Vm {
         &mut self,
         id: Id,
         offset: u32,
-        source: Option<&ModuleSource>,
+        source: u32,
         settled: Option<Id>,
     ) {
         let sk = self.names.stack;

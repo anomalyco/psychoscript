@@ -167,7 +167,7 @@ pub fn proto() -> FuncProto {
         callees: Vec::new(),
         sites: Vec::new(),
         text: None,
-        source: None,
+        source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
     }
 }
 
