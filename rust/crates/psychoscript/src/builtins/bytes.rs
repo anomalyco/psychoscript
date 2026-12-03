@@ -1128,11 +1128,17 @@ pub(super) fn collect(
                         )));
                     }
                     let size = dst.elem.size();
-                    let byte_len = b.len * size;
-                    if byte_len > 0 {
-                        let dst_start = dst.start + offset as usize * size;
-                        storage_mut(vm, dst.store)
-                            .copy_within(b.start..b.start + byte_len, dst_start);
+                    if let Some(byte_len) = b.len.checked_mul(size)
+                        && byte_len > 0
+                        && let Some(src_end) = b.start.checked_add(byte_len)
+                        && let Some(off_bytes) = (offset as usize).checked_mul(size)
+                        && let Some(dst_start) = dst.start.checked_add(off_bytes)
+                        && let Some(dst_end) = dst_start.checked_add(byte_len)
+                    {
+                        let buf = storage_mut(vm, dst.store);
+                        if src_end <= buf.len() && dst_end <= buf.len() {
+                            buf.copy_within(b.start..src_end, dst_start);
+                        }
                     }
                     return Ok(Value::Undef);
                 }
@@ -1302,8 +1308,14 @@ fn collected_bytes(vm: &mut Vm, bytes: Vec<u8>, count: usize, into: Sink) -> Res
             "{name}.set: the source does not fit at that offset."
         )));
     }
-    let start = b.start + offset as usize * b.elem.size();
-    storage_mut(vm, b.store)[start..start + bytes.len()].copy_from_slice(&bytes);
+    let size = b.elem.size();
+    if let Some(off_bytes) = (offset as usize).checked_mul(size)
+        && let Some(start) = b.start.checked_add(off_bytes)
+        && let Some(end) = start.checked_add(bytes.len())
+        && let Some(dst) = storage_mut(vm, b.store).get_mut(start..end)
+    {
+        dst.copy_from_slice(&bytes);
+    }
     Ok(Value::Undef)
 }
 
@@ -2791,6 +2803,8 @@ mod tests {
             f64::NAN,
             f64::INFINITY,
             f64::NEG_INFINITY,
+            f64::from_bits(1),
+            -f64::from_bits(1),
             f64::MIN_POSITIVE,
             -f64::MIN_POSITIVE,
             f64::MAX,

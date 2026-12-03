@@ -1078,4 +1078,76 @@ fn typed_array_fill_all_element_sizes_subranges_and_offset_views() {
             [10, 20, 30, 40, 30, 40]
         ])
     );
+
+    // Same-buffer set edge cases: invalid offsets (negative, ±Infinity, OOB, empty+Infinity),
+    // truncating offsets (NaN, -0.5 -> 0), and BigInt64Array <-> BigUint64Array overlapping set.
+    let edges = value(
+        &rt,
+        r#"
+        const capture = (fn) => {
+            try {
+                fn();
+                return "ok";
+            } catch (e) {
+                return e.name + ": " + e.message;
+            }
+        };
+        const buf = new ArrayBuffer(24);
+        const w = new Uint32Array(buf);
+        w.set([1, 2, 3, 4, 5, 6]);
+        const errs = [
+            capture(() => w.set(w.subarray(0, 2), -1)),
+            capture(() => w.set(w.subarray(0, 2), Infinity)),
+            capture(() => w.set(w.subarray(0, 2), -Infinity)),
+            capture(() => w.set(w.subarray(0, 4), 3)),
+            capture(() => w.set(w.subarray(0, 0), Infinity)),
+        ];
+        // NaN and -0.5 truncate to 0
+        w.set(w.subarray(4, 6), NaN);
+        const afterNan = Array.from(w);
+        w.set(w.subarray(2, 4), -0.5);
+        const afterNegHalf = Array.from(w);
+
+        // BigInt64Array <-> BigUint64Array overlapping same-buffer set (two's complement bits)
+        const bbuf = new ArrayBuffer(32);
+        const bi = new BigInt64Array(bbuf);
+        const bu = new BigUint64Array(bbuf);
+        bi.set([-1n, -2n, 3n, 4n]);
+        // Forward overlap across signed/unsigned views: copy bi[0..3] into bu[1..4]
+        bu.set(bi.subarray(0, 3), 1);
+        const afterBigFwd = [Array.from(bi).map(String), Array.from(bu).map(String)];
+        // Backward overlap across unsigned/signed views: copy bu[1..4] into bi[0..3]
+        bi.set(bu.subarray(1, 4), 0);
+        const afterBigBwd = [Array.from(bi).map(String), Array.from(bu).map(String)];
+
+        return [errs, afterNan, afterNegHalf, afterBigFwd, afterBigBwd];
+        "#,
+    );
+    assert_eq!(
+        edges,
+        json!([
+            [
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset."
+            ],
+            [5, 6, 3, 4, 5, 6],
+            [3, 4, 3, 4, 5, 6],
+            [
+                ["-1", "-1", "-2", "3"],
+                [
+                    "18446744073709551615",
+                    "18446744073709551615",
+                    "18446744073709551614",
+                    "3"
+                ]
+            ],
+            [
+                ["-1", "-2", "3", "3"],
+                ["18446744073709551615", "18446744073709551614", "3", "3"]
+            ]
+        ])
+    );
 }
