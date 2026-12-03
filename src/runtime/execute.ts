@@ -14,7 +14,7 @@ import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
 import { Interruption } from "./signals.js"
 import { Source } from "./source.js"
-import { compileModule } from "../compiler/compile.js"
+import { CompileError, compileModule } from "../compiler/compile.js"
 import { linkProgram } from "../compiler/link.js"
 import { compileCodes, type Vm } from "../vm.js"
 import type { Code } from "../code.js"
@@ -195,11 +195,13 @@ export class Script {
   }
 }
 
-const compileModuleSafe = (mod: Parameters<typeof compileModule>[0]): ReadonlyArray<Code> | RangeError => {
+const compileModuleSafe = (
+  mod: Parameters<typeof compileModule>[0],
+): ReadonlyArray<Code> | RangeError | CompileError => {
   try {
     return compileModule(mod)
   } catch (error) {
-    if (error instanceof RangeError) return error
+    if (error instanceof RangeError || error instanceof CompileError) return error
     if (isHostStackOverflow(error)) return new RangeError(error.message)
     throw error
   }
@@ -207,8 +209,8 @@ const compileModuleSafe = (mod: Parameters<typeof compileModule>[0]): ReadonlyAr
 
 /**
  * Parses and compiles a program (a single source string, or linked named sources), or gives the diagnostic its run
- * would fail with before running anything: an empty program, a syntax error, an unknown specifier, or a cycle.
- * Unsupported syntax still fails where it runs, as from source.
+ * would fail with before running anything: an empty program, a syntax error, unsupported syntax, an unknown specifier,
+ * or a cycle.
  */
 export const compileProgram = (
   code: ProgramCode,
@@ -224,7 +226,9 @@ export const compileProgram = (
     }
     const parsed = parseProgram(code)
     if (!parsed.ok) return parsed
-    const script = new Script(code, parsed.source, compileCodes(parsed.source))
+    const codes = compileCodes(parsed.source)
+    if (codes instanceof CompileError) return { ok: false, error: codes.diagnostic }
+    const script = new Script(code, parsed.source, codes)
     // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
     if (code.length <= MAX_COMPILED_TEXT && !(script.codes instanceof RangeError)) {
       if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
@@ -234,10 +238,12 @@ export const compileProgram = (
   }
   const linked = linkProgram(code, modules)
   if (!linked.ok) return linked
-  const compiledModules: Array<CompiledModule> = linked.graph.modules.map((mod) => ({
-    source: mod.source,
-    codes: compileModuleSafe(mod),
-  }))
+  const compiledModules: Array<CompiledModule> = []
+  for (const mod of linked.graph.modules) {
+    const codes = compileModuleSafe(mod)
+    if (codes instanceof CompileError) return { ok: false, error: codes.diagnostic }
+    compiledModules.push({ source: mod.source, codes })
+  }
   const entryMod = compiledModules[compiledModules.length - 1]!
   return {
     ok: true,
