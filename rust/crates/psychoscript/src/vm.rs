@@ -2354,6 +2354,45 @@ impl Vm {
         res
     }
 
+    /// Inline pure-numeric 1-arg and 2-arg `Math.*` evaluation directly on stack `Slot`s.
+    #[inline(always)]
+    fn eval_fast_math(&self, fast: FastMath, fpos: usize, argc: usize) -> Option<f64> {
+        use crate::builtins::string::{imul, math_max2, math_min2, math_round};
+        if argc == 1 {
+            let a = self.stack[fpos + 2];
+            if !a.is_num() {
+                return None;
+            }
+            let x = a.f();
+            Some(match fast {
+                FastMath::Floor => x.floor(),
+                FastMath::Ceil => x.ceil(),
+                FastMath::Trunc => x.trunc(),
+                FastMath::Round => math_round(x),
+                FastMath::Abs => x.abs(),
+                FastMath::Sqrt => x.sqrt(),
+                FastMath::Sin => x.sin(),
+                FastMath::Cos => x.cos(),
+                FastMath::Log => x.ln(),
+                FastMath::Fround => x as f32 as f64,
+                _ => return None,
+            })
+        } else {
+            let a = self.stack[fpos + 2];
+            let b = self.stack[fpos + 3];
+            if !a.is_num() || !b.is_num() {
+                return None;
+            }
+            let (x, y) = (a.f(), b.f());
+            Some(match fast {
+                FastMath::Min => math_min2(x, y),
+                FastMath::Max => math_max2(x, y),
+                FastMath::Imul => imul(x, y),
+                _ => return None,
+            })
+        }
+    }
+
     /// The `Call` instruction: returns whether a frame was pushed.
     #[inline(never)]
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
@@ -3991,12 +4030,12 @@ impl Vm {
                 }};
             }
             macro_rules! num_op {
-                ($code:expr, $f:expr) => {{
-                    let f: fn(f64, f64) -> f64 = $f;
+                ($code:expr, $x:ident, $y:ident => $body:expr) => {{
                     let n = self.stack.len();
                     let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                     if a.is_num() && b.is_num() {
-                        self.stack[n - 2] = Slot::num(f(a.f(), b.f()));
+                        let ($x, $y) = (a.f(), b.f());
+                        self.stack[n - 2] = Slot::num($body);
                         self.stack.pop();
                     } else {
                         let b = self.pop();
@@ -4076,13 +4115,16 @@ impl Vm {
                         self.stack.push(v);
                     }
                     Op::GetLocal2(a, b) => {
-                        for i in [a, b] {
-                            let v = self.stack[base + i as usize];
-                            if v.is_str() {
-                                self.atoms.bufs[v.payload() as usize].builder = false;
-                            }
-                            self.stack.push(v);
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        if va.is_str() {
+                            self.atoms.bufs[va.payload() as usize].builder = false;
                         }
+                        if vb.is_str() {
+                            self.atoms.bufs[vb.payload() as usize].builder = false;
+                        }
+                        self.stack.push(va);
+                        self.stack.push(vb);
                     }
                     Op::ArithI(op, k) => {
                         let n = self.stack.len();
@@ -4772,11 +4814,11 @@ impl Vm {
                         };
                         self.push(r);
                     }
-                    Op::Sub => num_op!(code::SUB, |x, y| x - y),
-                    Op::Mul => num_op!(code::MUL, |x, y| x * y),
-                    Op::Div => num_op!(code::DIV, |x, y| x / y),
-                    Op::Mod => num_op!(code::MOD, js_rem),
-                    Op::Pow => num_op!(code::POW, js_pow),
+                    Op::Sub => num_op!(code::SUB, x, y => x - y),
+                    Op::Mul => num_op!(code::MUL, x, y => x * y),
+                    Op::Div => num_op!(code::DIV, x, y => x / y),
+                    Op::Mod => num_op!(code::MOD, x, y => js_rem(x, y)),
+                    Op::Pow => num_op!(code::POW, x, y => js_pow(x, y)),
                     Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                         let n = self.stack.len();
                         let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
@@ -5142,8 +5184,21 @@ impl Vm {
                         self.push(c);
                     }
                     Op::Call(argc) => {
+                        let argc = argc as usize;
+                        let fpos = self.stack.len() - argc - 2;
+                        if (argc == 1 || argc == 2)
+                            && let Some(id) = self.stack[fpos].obj()
+                            && let Kind::Native { fast, .. } = self.heap[id as usize].kind
+                            && fast != FastMath::None
+                            && let Some(res) = self.eval_fast_math(fast, fpos, argc)
+                        {
+                            self.stack[fpos] = Slot::num(res);
+                            self.stack.truncate(fpos + 1);
+                            self.spend(NATIVE_FUEL);
+                            continue;
+                        }
                         self.frames[fi].pc = pc;
-                        if tri!(self.call_op(argc as usize)) {
+                        if tri!(self.call_op(argc)) {
                             if self.park
                                 && let Some(result) = self.parked()
                             {

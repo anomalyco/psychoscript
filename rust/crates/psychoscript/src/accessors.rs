@@ -1066,6 +1066,7 @@ impl Vm {
                     name: n,
                     length,
                     ctor: false,
+                    fast: FastMath::None,
                 },
             )))
         };

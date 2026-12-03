@@ -337,6 +337,7 @@ impl Vm {
                 name,
                 length,
                 ctor: false,
+                fast: string::fast_math_of(f),
             },
         )))
     }
@@ -376,6 +377,7 @@ impl Vm {
                 name: name_atom,
                 length,
                 ctor: true,
+                fast: FastMath::None,
             },
         ));
         let (pk, ck) = (self.names.prototype, self.names.constructor);
@@ -430,6 +432,7 @@ impl Vm {
                 name,
                 length: 0,
                 ctor: false,
+                fast: FastMath::None,
             },
         ));
         self.realm.function_proto = function_proto;
