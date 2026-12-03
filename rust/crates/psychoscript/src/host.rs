@@ -3255,6 +3255,7 @@ pub fn lost_function(name: &str) -> HostFunction {
 }
 
 /// Gives the program function `made` a host function's own properties, crossed as a result's values are.
+#[allow(clippy::too_many_arguments)]
 fn own_properties(
     vm: &mut Vm,
     made: Value,
