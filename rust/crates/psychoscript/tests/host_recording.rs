@@ -1239,7 +1239,8 @@ fn heap_limit() {
                         "ok": false,
                         "error": {
                             "kind": "MemoryLimitExceeded",
-                            "message": "Execution exceeded its memory limit of 1000000 bytes."
+                            "message": "Execution exceeded its memory limit of 1000000 bytes.\n    at <program>:1:20",
+                            "location": { "line": 1, "column": 20 }
                         },
                         "metadata": null
                     },
