@@ -36,8 +36,15 @@ impl Session {
         let mut program = Program::session(rt, code, options);
         let outcome = program.drive_session(|_| {});
         if let (Err(failed), Some(vm)) = (&outcome.result, program.session_vm()) {
-            vm.fatal
-                .get_or_insert_with(|| (failed.kind.clone(), failed.message.to_run_text()));
+            vm.fatal.get_or_insert_with(|| {
+                Box::new(crate::vm::Fatal {
+                    kind: failed.kind.clone(),
+                    message: failed.message.to_run_text(),
+                    module: failed.module.clone(),
+                    location: failed.location,
+                    stack: None,
+                })
+            });
         }
         (Self { program }, outcome)
     }

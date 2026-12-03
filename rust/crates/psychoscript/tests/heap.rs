@@ -70,11 +70,14 @@ fn a_growing_heap_stops_the_run_and_no_handler_sees_it() {
     );
     let error = o.result.unwrap_err();
     assert_eq!(error.kind, DiagnosticKind::MemoryLimitExceeded);
-    assert_eq!(
-        error.message_lossy(),
-        "Execution exceeded its memory limit of 1000000 bytes."
+    assert!(
+        error.message_lossy().starts_with(
+            "Execution exceeded its memory limit of 1000000 bytes.\n    at <program>:1:"
+        ),
+        "{}",
+        error.message_lossy()
     );
-    assert_eq!(error.location, None);
+    assert_eq!(error.location.map(|(line, _)| line), Some(1));
     assert_eq!(o.logs.len(), 1);
     for code in [
         "const m = new Map(); for (let i = 0; ; i++) m.set('k' + i, i)",

@@ -45,23 +45,35 @@ impl Vm {
         top_source: u32,
         settled: Option<Id>,
     ) -> String {
+        self.stack_trace_located(top, top_source, settled).1
+    }
+
+    /// Like [`Self::stack_trace_at`], also returning the innermost emitted frame's source offset and the source
+    /// (`0` = the program, `1..` = a loaded module) it is in.
+    pub(crate) fn stack_trace_located(
+        &mut self,
+        top: Option<u32>,
+        top_source: u32,
+        settled: Option<Id>,
+    ) -> (Option<(u32, u32)>, String) {
         let program = self.format_stack_at(top, top_source, settled, true);
-        if !program.is_empty() {
+        if !program.1.is_empty() {
             return program;
         }
         self.format_stack_at(top, top_source, settled, false)
     }
 
-    /// `stack_trace_at`, leaving out host-marked module frames with `skip_host`.
+    /// `stack_trace_located`, leaving out host-marked module frames with `skip_host`.
     fn format_stack_at(
         &mut self,
         top: Option<u32>,
         top_source: u32,
         settled: Option<Id>,
         skip_host: bool,
-    ) -> String {
+    ) -> (Option<(u32, u32)>, String) {
         let hidden = |vm: &Self, source: u32| skip_host && vm.is_host_source(source);
         let mut trace = String::new();
+        let mut first = None;
         let mut shown = 0;
         // The coroutine whose promise the async walk follows.
         let mut root = None;
@@ -80,8 +92,11 @@ impl Vm {
                         && (source != top_source || !self.frame_encloses(i, top))
                     {
                         return match hidden(self, top_source) {
-                            true => String::new(),
-                            false => self.stack_line(top, None, top_source),
+                            true => (None, String::new()),
+                            false => (
+                                Some((top, top_source)),
+                                self.stack_line(top, None, top_source),
+                            ),
                         };
                     }
                     let at = if shown == 0 {
@@ -91,6 +106,7 @@ impl Vm {
                     };
                     let name = self.frame_name(i);
                     trace.push_str(&self.stack_line_as(at, name.as_deref(), false, source));
+                    first = first.or(Some((at, source)));
                     shown += 1;
                 }
                 root = match self.frames.first().map(|f| &f.kind) {
@@ -112,6 +128,7 @@ impl Vm {
                             false,
                             func.source(),
                         ));
+                        first = first.or(Some((top, func.source())));
                         shown += 1;
                     }
                     root = Some(c);
@@ -136,14 +153,16 @@ impl Vm {
             {
                 let name = self.name_of(&func, callee);
                 trace.push_str(&self.stack_line_as(site, name.as_deref(), true, func.source()));
+                first = first.or(Some((site, func.source())));
                 shown += 1;
             }
         }
         match top {
-            Some(top) if shown == 0 && !hidden(self, top_source) => {
-                self.stack_line(top, None, top_source)
-            }
-            _ => trace,
+            Some(top) if shown == 0 && !hidden(self, top_source) => (
+                Some((top, top_source)),
+                self.stack_line(top, None, top_source),
+            ),
+            _ => (first, trace),
         }
     }
 

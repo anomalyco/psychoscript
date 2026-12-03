@@ -673,7 +673,7 @@ pub fn outcome(vm: &mut Vm) -> Outcome {
         vm.heap_final();
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
-        (Some((kind, message)), _) => Err(diagnostic(kind, message)),
+        (Some(f), _) => Err(fatal_diagnostic(&f)),
         (None, Some(Ok(v))) => match vm.result_json.take() {
             Some(j) => Ok(Data::from_run_json(j)),
             None => match convert::to_json(vm, &v) {
@@ -688,7 +688,7 @@ pub fn outcome(vm: &mut Vm) -> Outcome {
         )),
     };
     let result = match (vm.fatal.clone(), result) {
-        (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
+        (Some(f), Ok(_)) => Err(fatal_diagnostic(&f)),
         (_, r) => r,
     };
     let warnings = if result.is_ok() {
@@ -768,6 +768,19 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
         message: HostString::from_run_text(&message),
         module: None,
         location: None,
+        suggestions: Vec::new(),
+    }
+}
+
+/// A diagnostic for an uncatchable stop (timeout, slice, heap cap, or interruption): its message followed by the
+/// program's stack where it stopped, and its location at the innermost frame, matching `diagnose_text`.
+pub(crate) fn fatal_diagnostic(f: &crate::vm::Fatal) -> Diagnostic {
+    let trace = f.stack.as_deref().unwrap_or("");
+    Diagnostic {
+        kind: f.kind.clone(),
+        message: HostString::from_run_text(&format!("{}{trace}", f.message)),
+        module: f.module.clone(),
+        location: f.location,
         suggestions: Vec::new(),
     }
 }
