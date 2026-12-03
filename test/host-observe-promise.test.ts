@@ -1180,15 +1180,23 @@ describe("Host.observe for DurableFn (Promise API)", () => {
         ),
       }),
     })
-    const controller = new AbortController()
-    const aborted = runtime.execute("return await job()", { signal: controller.signal })
-    await started.promise
-    controller.abort()
-    await expect(aborted).rejects.toMatchObject({ name: "AbortError" })
-    expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
-    expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
-    // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
-    expect(observerEntries.last?.()).toBe(0)
+    let entries: (() => number) | undefined
+    observerEntries.onDriver = (count) => {
+      entries = count
+    }
+    try {
+      const controller = new AbortController()
+      const aborted = runtime.execute("return await job()", { signal: controller.signal })
+      await started.promise
+      controller.abort()
+      await expect(aborted).rejects.toMatchObject({ name: "AbortError" })
+      expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
+      expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
+      // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
+      expect(entries?.()).toBe(0)
+    } finally {
+      observerEntries.onDriver = undefined
+    }
   })
 
   test("a suspend during wait fires no after and no cancel", async () => {
@@ -1257,33 +1265,58 @@ describe("Host.observe for DurableFn (Promise API)", () => {
 
   test("many finished durable calls leave no per-call driver entries", async () => {
     const sizes: Array<number> = []
-    const job = Host.durableFn({
-      start: () => "d",
-      wait: () => 1,
-      cancel: () => {},
-    })
-    const runtime = Runtime.make({
-      globals: () => ({
-        job: Host.observe(job, { after: () => {} }),
-        plain: job,
-        probe: Host.fn(() => {
-          sizes.push(observerEntries.last?.() ?? -1)
+    let entries: (() => number) | undefined
+    observerEntries.onDriver = (count) => {
+      entries = count
+    }
+    try {
+      const job = Host.durableFn({
+        start: () => "d",
+        wait: () => 1,
+        cancel: () => {},
+      })
+      const runtime = Runtime.make({
+        globals: () => ({
+          job: Host.observe(job, { after: () => {} }),
+          plain: job,
+          probe: Host.fn(() => {
+            sizes.push(entries?.() ?? -1)
+          }),
         }),
-      }),
-    })
-    expect(
-      await runtime.execute(
-        [
-          "let total = 0",
-          "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
-          "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
-          "return total",
-        ].join("\n"),
-      ),
-    ).toMatchObject({ ok: true, value: 40 })
-    expect(sizes).toHaveLength(40)
-    expect(sizes.every((size) => size === 0)).toBe(true)
-    expect(observerEntries.last?.()).toBe(0)
+      })
+      expect(
+        await runtime.execute(
+          [
+            "let total = 0",
+            "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
+            "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
+            "return total",
+          ].join("\n"),
+        ),
+      ).toMatchObject({ ok: true, value: 40 })
+      expect(sizes).toHaveLength(40)
+      expect(sizes.every((size) => size === 0)).toBe(true)
+      expect(entries?.()).toBe(0)
+    } finally {
+      observerEntries.onDriver = undefined
+    }
+  })
+
+  test("finished run is not retained by observerEntries", async () => {
+    let ref: WeakRef<object> | undefined
+    await (async () => {
+      const marker = { buf: new Uint8Array(1024 * 1024) }
+      ref = new WeakRef(marker)
+      const runtime = Runtime.make({
+        globals: () => ({ ping: Host.fn(() => marker.buf.byteLength) }),
+      })
+      expect(await runtime.execute("return ping()")).toMatchObject({ ok: true, value: 1024 * 1024 })
+    })()
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(0)
+      Bun.gc(true)
+    }
+    expect(ref?.deref()).toBeUndefined()
   })
 
   test("observing a durable function does not change the snapshot's host identity", async () => {

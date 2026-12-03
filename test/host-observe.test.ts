@@ -1167,17 +1167,25 @@ describe("Host.observe for DurableFn", () => {
         }),
       }),
     })
-    await run(
-      Effect.gen(function* () {
-        const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
-        yield* Effect.promise(() => waiting.promise)
-        yield* Fiber.interrupt(fiber)
-      }),
-    )
-    expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
-    expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
-    // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
-    expect(observerEntries.last?.()).toBe(0)
+    let entries: (() => number) | undefined
+    observerEntries.onDriver = (count) => {
+      entries = count
+    }
+    try {
+      await run(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
+          yield* Effect.promise(() => waiting.promise)
+          yield* Fiber.interrupt(fiber)
+        }),
+      )
+      expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
+      expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
+      // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
+      expect(entries?.()).toBe(0)
+    } finally {
+      observerEntries.onDriver = undefined
+    }
   })
 
   test("a suspend during wait fires no after and no cancel", async () => {
@@ -1239,35 +1247,43 @@ describe("Host.observe for DurableFn", () => {
 
   test("many finished durable calls leave no per-call driver entries", async () => {
     const sizes: Array<number> = []
-    const job = Host.durableFn({
-      start: () => Effect.succeed("d"),
-      wait: () => Effect.succeed(1),
-      cancel: () => Effect.void,
-    })
-    const runtime = Runtime.make({
-      globals: () => ({
-        job: Host.observe(job, { after: () => Effect.void }),
-        plain: job,
-        probe: Host.fn(() => {
-          sizes.push(observerEntries.last?.() ?? -1)
+    let entries: (() => number) | undefined
+    observerEntries.onDriver = (count) => {
+      entries = count
+    }
+    try {
+      const job = Host.durableFn({
+        start: () => Effect.succeed("d"),
+        wait: () => Effect.succeed(1),
+        cancel: () => Effect.void,
+      })
+      const runtime = Runtime.make({
+        globals: () => ({
+          job: Host.observe(job, { after: () => Effect.void }),
+          plain: job,
+          probe: Host.fn(() => {
+            sizes.push(entries?.() ?? -1)
+          }),
         }),
-      }),
-    })
-    expect(
-      await run(
-        runtime.execute(
-          [
-            "let total = 0",
-            "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
-            "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
-            "return total",
-          ].join("\n"),
+      })
+      expect(
+        await run(
+          runtime.execute(
+            [
+              "let total = 0",
+              "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
+              "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
+              "return total",
+            ].join("\n"),
+          ),
         ),
-      ),
-    ).toMatchObject({ ok: true, value: 40 })
-    expect(sizes).toHaveLength(40)
-    expect(sizes.every((size) => size === 0)).toBe(true)
-    expect(observerEntries.last?.()).toBe(0)
+      ).toMatchObject({ ok: true, value: 40 })
+      expect(sizes).toHaveLength(40)
+      expect(sizes.every((size) => size === 0)).toBe(true)
+      expect(entries?.()).toBe(0)
+    } finally {
+      observerEntries.onDriver = undefined
+    }
   })
 
   test("durable hooks and phases run with the run's services", async () => {

@@ -43,8 +43,8 @@ const yieldToHost = (): Promise<void> =>
 /** For tests: `onPark` is called each time a run has nothing to do but wait on host calls in flight. */
 export const parking: { onPark?: () => void } = {}
 
-/** For tests: how many per-call observer entries the latest driver keeps (see `reported` and `observed`). */
-export const observerEntries: { last?: () => number } = {}
+/** For tests: `onDriver` is called with a reader for each driver's per-call observer entries (see `reported` and `observed`). */
+export const observerEntries: { onDriver?: (count: () => number) => void } = {}
 
 /**
  * Runs the VM (see `Vm`): the only place program execution meets the host. It calls `vm.run` until the program ends,
@@ -82,7 +82,7 @@ export class Driver {
     /** The run's opaque context, given to every host call. */
     private readonly context: unknown,
   ) {
-    observerEntries.last = () => this.reported.size + this.observed.size
+    observerEntries.onDriver?.(() => this.reported.size + this.observed.size)
   }
 
   /**
