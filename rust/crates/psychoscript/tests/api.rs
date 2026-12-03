@@ -482,3 +482,41 @@ fn bigint_literal_past_the_range_fails_to_parse() {
     let fs = "f".repeat(((1 << 20) - 64) / 4);
     assert!(run(&rt, &format!("void 0x{fs}n")).result.is_ok());
 }
+
+// A `HostString` keeps a short string inline and a longer one on the heap: the same text is one string, with one
+// hash, however it was made and on either side of that length.
+#[test]
+fn host_strings_compare_and_hash_by_their_text() {
+    let texts = [
+        "",
+        "a",
+        "0123456789012345678901",
+        "01234567890123456789012",
+        "01234567890123456789\u{e9}",
+        "012345678901234567890\u{e9}",
+        "\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}",
+    ];
+    for text in texts {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let forms = [
+            HostString::from(text),
+            HostString::from(text.to_owned()),
+            HostString::from(&text.to_owned()),
+            HostString::from_utf16(&units),
+        ];
+        for form in &forms {
+            assert_eq!(form.as_str(), Some(text));
+            assert_eq!(form, &forms[0]);
+            assert_eq!(*form, text);
+            assert_eq!(form.to_utf16().as_ref(), &units[..]);
+            assert_eq!(form.clone().into_string().as_deref(), Ok(text));
+        }
+        let distinct: std::collections::HashSet<HostString> = forms.into_iter().collect();
+        assert_eq!(distinct.len(), 1, "{text:?}");
+    }
+    let lone = HostString::from_utf16(&[0xd800]);
+    assert_eq!(lone.as_str(), None);
+    assert_ne!(lone, HostString::from(""));
+    assert_eq!(lone.to_string_lossy(), "\u{fffd}");
+    assert!(lone.into_string().is_err());
+}

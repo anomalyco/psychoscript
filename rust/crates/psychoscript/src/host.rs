@@ -695,9 +695,10 @@ fn define_internal_global(vm: &mut Vm, name: &str) -> bool {
     let v = from_host(
         vm,
         value,
-        name,
+        &Label::Root(name),
         &place,
         0,
+        vm.value_depth(),
         &mut CrossBudget::new(&crate::Limits::default()),
     )
     .unwrap_or(Value::Undef);
@@ -731,9 +732,10 @@ fn define_host_global(vm: &mut Vm, name: &str) -> bool {
             let v = from_host(
                 vm,
                 value,
-                name,
+                &Label::Root(name),
                 &place,
                 0,
+                vm.value_depth(),
                 &mut CrossBudget::new(&crate::Limits::default()),
             )
             .unwrap_or(Value::Undef);
@@ -870,9 +872,11 @@ fn thrown_value(
                 DiagnosticKind::ExecutionFailure,
             );
             let mut budget = CrossBudget::new(&vm.limits);
+            let max = vm.value_depth();
             let e = match e {
                 Value::Obj(id) => {
-                    error_fields(vm, id, he, label, 0, &mut budget).map_or_else(|err| err, |()| e)
+                    error_fields(vm, id, he, &Label::Root(label), 0, max, &mut budget)
+                        .map_or_else(|err| err, |()| e)
                 }
                 _ => e,
             };
@@ -894,7 +898,17 @@ fn thrown_value(
         }
         thrown => {
             let mut budget = CrossBudget::new(&vm.limits);
-            from_host(vm, thrown, label, &Place::default(), 0, &mut budget).unwrap_or_else(|e| {
+            let max = vm.value_depth();
+            from_host(
+                vm,
+                thrown,
+                &Label::Root(label),
+                &Place::default(),
+                0,
+                max,
+                &mut budget,
+            )
+            .unwrap_or_else(|e| {
                 locate_settled(vm, &e, site, settled);
                 e
             })
@@ -1639,15 +1653,17 @@ fn host_args(
     let mut waiting = Vec::new();
     let mut out = Vec::with_capacity(args.len());
     let mut budget = CrossBudget::new(&vm.limits);
+    let mut seen = Vec::new();
+    let max = vm.value_depth();
     for (i, a) in args.iter().enumerate() {
-        let mut seen = Vec::new();
+        seen.clear();
         let mut cx = ToHost {
             callee: label,
             arg: i,
             seen: &mut seen,
             waiting: &mut waiting,
             back: back.as_deref_mut(),
-            max: vm.value_depth(),
+            max,
             budget: &mut budget,
         };
         let v = to_host(vm, a, 0, &mut cx)?;
@@ -1812,12 +1828,13 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         Value::Bool(b) => return Ok(Visit::Done(Some(HostValue::Bool(*b)))),
         Value::Num(n) => return Ok(Visit::Done(Some(HostValue::Number(*n)))),
         Value::Str(s) => {
-            let bytes = run_text_bytes(vm.text(*s));
+            let bytes = vm_str_bytes(vm, *s);
             if !cx.budget.str_bytes(vm, bytes, scope) {
                 return Err(cx.budget.take_error());
             }
-            let s = HostString::from_run_text(vm.text(*s));
-            return Ok(Visit::Done(Some(HostValue::String(s))));
+            return Ok(Visit::Done(Some(HostValue::String(
+                HostString::from_vm_str(vm, *s),
+            ))));
         }
         Value::Sym(_) => {
             return Err(cannot_cross(
@@ -1835,6 +1852,36 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         }
         Value::Obj(id) => *id,
     };
+    let o = &vm.heap[id as usize];
+    let copy: Copy = match &o.kind {
+        Kind::Ordinary | Kind::Arguments(_) => {
+            if cx.seen.contains(&id) {
+                return Err(cannot_cross(
+                    vm,
+                    cx,
+                    format_args!("contains a circular value."),
+                ));
+            }
+            fields_to_host
+        }
+        Kind::Array(_) => {
+            if cx.seen.contains(&id) {
+                return Err(cannot_cross(
+                    vm,
+                    cx,
+                    format_args!("contains a circular value."),
+                ));
+            }
+            array_to_host
+        }
+        _ => return visit_other(vm, v, id, cx),
+    };
+    Ok(Visit::Open(id, copy))
+}
+
+#[cold]
+#[inline(never)]
+fn visit_other(vm: &mut Vm, v: &Value, id: Id, cx: &mut ToHost) -> Result<Visit, Value> {
     if let Some(back) = cx.back.as_deref_mut()
         && let Some(f) = hosted(vm, id)
     {
@@ -1863,7 +1910,8 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         };
         return Ok(Visit::Await(id, result));
     }
-    if vm.heap[id as usize].is_callable() || crate::cross::opaque(&vm.heap[id as usize].kind) {
+    let o = &vm.heap[id as usize];
+    if o.is_callable() || crate::cross::opaque(&o.kind) {
         let what = describe(vm, v);
         return Err(cannot_cross(
             vm,
@@ -1871,8 +1919,7 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
             format_args!("contains {what}, which cannot be passed to the host."),
         ));
     }
-    let copy: Copy = match &vm.heap[id as usize].kind {
-        Kind::Array(_) => array_to_host,
+    let copy: Copy = match &o.kind {
         Kind::Map(_) | Kind::Set(_) => collection_to_host,
         Kind::Error(_) => error_to_host,
         Kind::Date(_)
@@ -1909,8 +1956,130 @@ fn awaited_to_host(
     Ok(out)
 }
 
+/// The bytes a VM string counts for `Limits::max_value_string_bytes` (`run_text_bytes`), without a scan when the VM
+/// already knows it is ASCII.
+#[inline]
+fn vm_str_bytes(vm: &Vm, id: crate::strings::StrId) -> usize {
+    let text = vm.atoms.get(id);
+    if vm.atoms.bufs[id as usize].ascii {
+        return text.len();
+    }
+    run_text_bytes(text)
+}
+
+/// What a primitive's fast path did: copied it, left a value that isn't one to the walk, or stopped at a crossing
+/// bound, whose error the budget holds.
+enum PrimStep {
+    Done,
+    NotPrim,
+    Err,
+}
+
+/// A primitive as the host sees it, counted as `visit` counts it (its node, and a string's bytes before they are
+/// copied): `Ok(None)` for a value that isn't one, `Err` at a crossing bound.
+/// Pushes a primitive array item into `out`, keeping `HostValue` temporaries off debug recursive frames.
 #[cfg_attr(debug_assertions, inline(never))]
-fn array_to_host_items(vm: &mut Vm, id: Id, cx: &mut ToHost) -> Result<Vec<Value>, Value> {
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_array_prim_to_host(
+    vm: &mut Vm,
+    v: Value,
+    cx: &mut ToHost,
+    out: &mut Vec<Option<HostValue>>,
+) -> PrimStep {
+    let hv = match v {
+        Value::Undef | Value::Uninit => HostValue::Undefined,
+        Value::Null => HostValue::Null,
+        Value::Bool(b) => HostValue::Bool(b),
+        Value::Num(n) => HostValue::Number(n),
+        Value::Str(s) => {
+            let scope = CrossScope::Arg(cx.callee, cx.arg);
+            if !cx.budget.node(vm, scope) {
+                return PrimStep::Err;
+            }
+            let bytes = vm_str_bytes(vm, s);
+            if !cx.budget.str_bytes(vm, bytes, scope) {
+                return PrimStep::Err;
+            }
+            out.push(Some(HostValue::String(HostString::from_vm_str(vm, s))));
+            return PrimStep::Done;
+        }
+        _ => return PrimStep::NotPrim,
+    };
+    if !cx.budget.node(vm, CrossScope::Arg(cx.callee, cx.arg)) {
+        return PrimStep::Err;
+    }
+    out.push(Some(hv));
+    PrimStep::Done
+}
+
+/// Pushes a primitive object field into `out`, keeping `HostValue` temporaries off debug recursive frames.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_field_prim_to_host(
+    vm: &mut Vm,
+    k: Atom,
+    v: Value,
+    cx: &mut ToHost,
+    out: &mut Vec<(HostString, HostValue)>,
+) -> PrimStep {
+    let hv = match v {
+        Value::Undef | Value::Uninit => HostValue::Undefined,
+        Value::Null => HostValue::Null,
+        Value::Bool(b) => HostValue::Bool(b),
+        Value::Num(n) => HostValue::Number(n),
+        Value::Str(s) => {
+            let scope = CrossScope::Arg(cx.callee, cx.arg);
+            if !cx.budget.node(vm, scope) {
+                return PrimStep::Err;
+            }
+            let bytes = vm_str_bytes(vm, s);
+            if !cx.budget.str_bytes(vm, bytes, scope) {
+                return PrimStep::Err;
+            }
+            out.push((
+                HostString::from_vm_str(vm, vm.atoms.atom_str(k)),
+                HostValue::String(HostString::from_vm_str(vm, s)),
+            ));
+            return PrimStep::Done;
+        }
+        _ => return PrimStep::NotPrim,
+    };
+    if !cx.budget.node(vm, CrossScope::Arg(cx.callee, cx.arg)) {
+        return PrimStep::Err;
+    }
+    out.push((HostString::from_vm_str(vm, vm.atoms.atom_str(k)), hv));
+    PrimStep::Done
+}
+
+/// Counts the bytes of a property's key before it is copied.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn charge_key_to_host(vm: &mut Vm, k: Atom, cx: &mut ToHost) -> bool {
+    let bytes = vm_str_bytes(vm, vm.atoms.atom_str(k));
+    cx.budget
+        .str_bytes(vm, bytes, CrossScope::Arg(cx.callee, cx.arg))
+}
+
+/// Returns the property count if `id` is a plain ordinary object with no accessors or integer-index keys.
+#[cfg_attr(debug_assertions, inline(never))]
+fn simple_object_len(vm: &Vm, id: Id) -> Option<usize> {
+    let o = &vm.heap[id as usize];
+    if matches!(o.kind, Kind::Ordinary)
+        && o.flags & ACCESSORS == 0
+        && o.props
+            .items
+            .iter()
+            .all(|p| vm.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0)
+    {
+        Some(o.props.items.len())
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn array_to_host_len(vm: &mut Vm, id: Id, cx: &mut ToHost) -> Result<usize, Value> {
+    // Before a sparse array is made dense: its length alone may be past the bound.
     let len = vm.array_len(id);
     if !cx
         .budget
@@ -1922,20 +2091,46 @@ fn array_to_host_items(vm: &mut Vm, id: Id, cx: &mut ToHost) -> Result<Vec<Value
         vm.densify(id)?;
     }
     Ok(match &vm.heap[id as usize].kind {
-        Kind::Array(items) => items.clone(),
-        _ => Vec::new(),
+        Kind::Array(items) => items.len(),
+        _ => 0,
     })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn array_item_at(vm: &Vm, id: Id, i: usize) -> Value {
+    match &vm.heap[id as usize].kind {
+        Kind::Array(items) => items[i],
+        _ => Value::Uninit,
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn simple_prop_at(vm: &Vm, id: Id, i: usize) -> Option<(Atom, Value)> {
+    let p = &vm.heap[id as usize].props.items[i];
+    if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST || vm.atoms.text(p.key) == "__proto__" {
+        return None;
+    }
+    Some((p.key, p.value()))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_host_field(vm: &Vm, k: Atom, item: HostValue, out: &mut Vec<(HostString, HostValue)>) {
+    out.push((HostString::from_vm_str(vm, vm.atoms.atom_str(k)), item));
 }
 
 // Without `?`, whose temporaries each take a slot of a debug build's frame, at every level of a value.
 #[allow(clippy::question_mark)]
 fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
-    let items = match array_to_host_items(vm, id, cx) {
-        Ok(items) => items,
+    let len = match array_to_host_len(vm, id, cx) {
+        Ok(n) => n,
         Err(e) => return Err(e),
     };
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let item = array_item_at(vm, id, i);
         if matches!(item, Value::Uninit) {
             if !cx.budget.node(vm, CrossScope::Arg(cx.callee, cx.arg)) {
                 return Err(cx.budget.take_error());
@@ -1943,7 +2138,14 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
             out.push(None);
             continue;
         }
-        match to_host(vm, item, depth + 1, cx) {
+        if depth < cx.max {
+            match push_array_prim_to_host(vm, item, cx, &mut out) {
+                PrimStep::Done => continue,
+                PrimStep::Err => return Err(cx.budget.take_error()),
+                PrimStep::NotPrim => {}
+            }
+        }
+        match to_host(vm, &item, depth + 1, cx) {
             Ok(item) => out.push(Some(item.unwrap_or(HostValue::Null))),
             Err(e) => return Err(e),
         }
@@ -1951,32 +2153,55 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
     Ok(HostValue::Array(out))
 }
 
-#[cfg_attr(debug_assertions, inline(never))]
-fn field_key_to_host(vm: &mut Vm, id: Id, k: Atom, cx: &mut ToHost) -> Option<HostString> {
-    let text = vm.atoms.text(k);
-    if text == "__proto__" || vm.setter_only(id, k) {
-        return None;
-    }
-    let key_bytes = run_text_bytes(text);
-    if !cx
-        .budget
-        .str_bytes(vm, key_bytes, CrossScope::Arg(cx.callee, cx.arg))
-    {
-        return None;
-    }
-    Some(HostString::from_run_text(vm.atoms.text(k)))
-}
-
+#[allow(clippy::question_mark)]
 fn fields_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
-    let mut out = Vec::new();
-    for (k, val) in vm.own_entries(id) {
-        let Some(key) = field_key_to_host(vm, id, k, cx) else {
-            if cx.budget.exceeded {
-                return Err(cx.budget.take_error());
-            }
+    let Some(len) = simple_object_len(vm, id) else {
+        return fields_to_host_slow(vm, id, depth + 1, cx);
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let Some((k, val)) = simple_prop_at(vm, id, i) else {
             continue;
         };
+        if !charge_key_to_host(vm, k, cx) {
+            return Err(cx.budget.take_error());
+        }
+        if depth < cx.max {
+            match push_field_prim_to_host(vm, k, val, cx, &mut out) {
+                PrimStep::Done => continue,
+                PrimStep::Err => return Err(cx.budget.take_error()),
+                PrimStep::NotPrim => {}
+            }
+        }
         match to_host(vm, &val, depth + 1, cx) {
+            Ok(Some(item)) => push_host_field(vm, k, item, &mut out),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(HostValue::Object(out))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::question_mark)]
+fn fields_to_host_slow(
+    vm: &mut Vm,
+    id: Id,
+    next_depth: usize,
+    cx: &mut ToHost,
+) -> Result<HostValue, Value> {
+    let entries = vm.own_entries(id);
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, val) in entries {
+        if vm.atoms.text(k) == "__proto__" || vm.setter_only(id, k) {
+            continue;
+        }
+        if !charge_key_to_host(vm, k, cx) {
+            return Err(cx.budget.take_error());
+        }
+        let key = HostString::from_vm_str(vm, vm.atoms.atom_str(k));
+        match to_host(vm, &val, next_depth, cx) {
             Ok(Some(item)) => out.push((key, item)),
             Ok(None) => {}
             Err(e) => return Err(e),
@@ -2127,38 +2352,176 @@ fn leaf_to_host(vm: &mut Vm, id: Id, _: usize, cx: &mut ToHost) -> Result<HostVa
     })
 }
 
+/// Path from the root host value, formatted only on cold error paths or when naming a wrapped host function.
+enum Label<'a> {
+    Root(&'a str),
+    Index(&'a Label<'a>, usize),
+    Field(&'a Label<'a>, &'a HostString),
+    Key(&'a Label<'a>, &'a str),
+}
+
+impl Label<'_> {
+    #[cold]
+    #[inline(never)]
+    fn format(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        match self {
+            Label::Root(s) => out.push_str(s),
+            Label::Index(parent, i) => {
+                parent.write(out);
+                let _ = write!(out, "[{i}]");
+            }
+            Label::Field(parent, k) => {
+                parent.write(out);
+                out.push('.');
+                out.push_str(&k.to_string_lossy());
+            }
+            Label::Key(parent, k) => {
+                parent.write(out);
+                out.push('.');
+                out.push_str(k);
+            }
+        }
+    }
+}
+
+/// As a crossing bound's scope (`CrossScope::Path`): written only when the bound fails.
+impl std::fmt::Display for Label<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format())
+    }
+}
+
+/// Interns a `HostString` property key without allocating a temporary `String` when it holds plain UTF-8.
+#[inline]
+fn intern_host_key(atoms: &mut crate::strings::Strings, k: &HostString) -> Atom {
+    match k.as_str() {
+        Some(s) if !crate::strings::has_mark(s) => atoms.intern(s),
+        _ => atoms.intern(&k.to_run_text()),
+    }
+}
+
+/// A primitive copied in from `label`, counted as `from_host` counts it (its node, and a string's bytes before they
+/// are copied): `Ok(None)` for a value that isn't one, `Err` at a crossing bound, whose error the budget holds.
+#[inline(always)]
+fn prim_from_host(
+    vm: &mut Vm,
+    v: &HostValue,
+    label: &Label<'_>,
+    budget: &mut CrossBudget,
+) -> Result<Option<Value>, ()> {
+    if !matches!(
+        v,
+        HostValue::Undefined
+            | HostValue::Interrupt
+            | HostValue::Null
+            | HostValue::Bool(_)
+            | HostValue::Number(_)
+            | HostValue::String(_)
+    ) {
+        return Ok(None);
+    }
+    let scope = CrossScope::Path(label);
+    if !budget.node(vm, scope) {
+        return Err(());
+    }
+    Ok(Some(match v {
+        HostValue::Null => Value::Null,
+        HostValue::Bool(b) => Value::Bool(*b),
+        HostValue::Number(n) => Value::Num(*n),
+        HostValue::String(s) => {
+            if !budget.str_bytes(vm, s.byte_len(), scope) {
+                return Err(());
+            }
+            vm.host_str_val(s)
+        }
+        _ => Value::Undef,
+    }))
+}
+
+/// Pushes a primitive `HostValue` directly into `out`, keeping debug frames small.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_prim_from_host(
+    vm: &mut Vm,
+    v: &HostValue,
+    label: &Label<'_>,
+    budget: &mut CrossBudget,
+    out: &mut Vec<Value>,
+) -> PrimStep {
+    match prim_from_host(vm, v, label, budget) {
+        Ok(Some(val)) => {
+            out.push(val);
+            PrimStep::Done
+        }
+        Ok(None) => PrimStep::NotPrim,
+        Err(()) => PrimStep::Err,
+    }
+}
+
+/// Inserts a primitive `HostValue` field directly onto fresh object `id`.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn insert_prim_from_host(
+    vm: &mut Vm,
+    id: Id,
+    k: &HostString,
+    v: &HostValue,
+    label: &Label<'_>,
+    budget: &mut CrossBudget,
+) -> PrimStep {
+    match prim_from_host(vm, v, label, budget) {
+        Ok(Some(val)) => {
+            let key = intern_host_key(&mut vm.atoms, k);
+            vm.heap[id as usize].props.insert(key, val, DEFAULT_FLAGS);
+            PrimStep::Done
+        }
+        Ok(None) => PrimStep::NotPrim,
+        Err(()) => PrimStep::Err,
+    }
+}
+
 /// A host value copied in, from where it is (`place`).
 fn from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
-    if depth > vm.value_depth() {
+    if depth > max {
         return Err(cannot_hold(vm, label, "exceeds the maximum value depth of"));
     }
-    if !budget.node(vm, CrossScope::Label(label)) {
+    if !budget.node(vm, CrossScope::Path(label)) {
         return Err(budget.take_error());
     }
     // Apart, so that the frame each level of a value takes stays small (see `tests/value_depth.rs`).
     match v {
-        HostValue::Array(items) => array_from_host(vm, items, label, place, depth, budget),
-        HostValue::Object(fields) => object_from_host(vm, fields, label, place, depth, budget),
+        HostValue::Array(items) => array_from_host(vm, items, label, place, depth, max, budget),
+        HostValue::Object(fields) => object_from_host(vm, fields, label, place, depth, max, budget),
         HostValue::Map(_) | HostValue::Set(_) => {
-            collection_from_host(vm, v, label, place, depth, budget)
+            collection_from_host(vm, v, label, place, depth, max, budget)
         }
-        HostValue::Error(e) | HostValue::Located(e) => error_from_host(vm, e, label, depth, budget),
-        _ => leaf_from_host(vm, v, label, place, depth, budget),
+        HostValue::Error(e) | HostValue::Located(e) => {
+            error_from_host(vm, e, label, depth, max, budget)
+        }
+        _ => leaf_from_host(vm, v, label, place, depth, max, budget),
     }
 }
 
 /// `label exceeds the maximum value depth of N.`
 #[cold]
 #[inline(never)]
-fn cannot_hold(vm: &mut Vm, label: &str, what: &str) -> Value {
-    let msg = format!("{label} {what} {}.", vm.value_depth());
+fn cannot_hold(vm: &mut Vm, label: &Label<'_>, what: &str) -> Value {
+    let msg = format!("{} {what} {}.", label.format(), vm.value_depth());
     vm.type_error(&msg)
 }
 
@@ -2167,21 +2530,26 @@ fn cannot_hold(vm: &mut Vm, label: &str, what: &str) -> Value {
 fn array_from_host(
     vm: &mut Vm,
     items: &[Option<HostValue>],
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
-    let scope = CrossScope::Label(label);
+    let scope = CrossScope::Path(label);
     if !budget.reserve(vm, items.len(), scope) {
         return Err(budget.take_error());
     }
     if items.len() > 10_000_000 {
         let msg = format!(
-            "{label} produced an array of {} items; at most 10000000 can cross.",
+            "{} produced an array of {} items; at most 10000000 can cross.",
+            label.format(),
             items.len()
         );
         return Err(vm.range_error(&msg));
+    }
+    if place.global.is_some() {
+        return array_from_host_global(vm, items, label, place, depth, max, budget);
     }
     let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
@@ -2192,17 +2560,52 @@ fn array_from_host(
             out.push(Value::Uninit);
             continue;
         };
-        match from_host(
-            vm,
-            item,
-            &format!("{label}[{i}]"),
-            &place.child(None),
-            depth + 1,
-            budget,
-        ) {
+        let at = Label::Index(label, i);
+        if depth < max {
+            match push_prim_from_host(vm, item, &at, budget, &mut out) {
+                PrimStep::Done => continue,
+                PrimStep::Err => return Err(budget.take_error()),
+                PrimStep::NotPrim => {}
+            }
+        }
+        match from_host(vm, item, &at, place, depth + 1, max, budget) {
             Ok(v) => out.push(v),
             Err(e) => return Err(e),
         }
+    }
+    Ok(vm.new_array(out))
+}
+
+#[cold]
+#[inline(never)]
+fn array_from_host_global(
+    vm: &mut Vm,
+    items: &[Option<HostValue>],
+    label: &Label<'_>,
+    place: &Place,
+    depth: usize,
+    max: usize,
+    budget: &mut CrossBudget,
+) -> Result<Value, Value> {
+    let child_place = place.child(None);
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(item) = item else {
+            if !budget.node(vm, CrossScope::Path(label)) {
+                return Err(budget.take_error());
+            }
+            out.push(Value::Uninit);
+            continue;
+        };
+        out.push(from_host(
+            vm,
+            item,
+            &Label::Index(label, i),
+            &child_place,
+            depth + 1,
+            max,
+            budget,
+        )?);
     }
     Ok(vm.new_array(out))
 }
@@ -2212,24 +2615,38 @@ fn array_from_host(
 fn object_from_host(
     vm: &mut Vm,
     fields: &[(HostString, HostValue)],
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
-    let scope = CrossScope::Label(label);
+    let scope = CrossScope::Path(label);
     if !budget.reserve(vm, fields.len(), scope) {
         return Err(budget.take_error());
     }
+    if place.global.is_some() {
+        return object_from_host_global(vm, fields, label, place, depth, max, budget);
+    }
     let id = vm.new_object();
+    if !fields.is_empty() {
+        vm.heap[id as usize].props.reserve_exact(fields.len());
+    }
     for (k, item) in fields {
         if !budget.str_bytes(vm, k.byte_len(), scope) {
             return Err(budget.take_error());
         }
-        let path = format!("{label}.{}", k.to_string_lossy());
-        match from_host(vm, item, &path, &place.child(Some(k)), depth + 1, budget) {
+        let at = Label::Field(label, k);
+        if depth < max {
+            match insert_prim_from_host(vm, id, k, item, &at, budget) {
+                PrimStep::Done => continue,
+                PrimStep::Err => return Err(budget.take_error()),
+                PrimStep::NotPrim => {}
+            }
+        }
+        match from_host(vm, item, &at, place, depth + 1, max, budget) {
             Ok(val) => {
-                let key = vm.atoms.intern(&k.to_run_text());
+                let key = intern_host_key(&mut vm.atoms, k);
                 vm.define(id, key, val);
             }
             Err(e) => return Err(e),
@@ -2238,29 +2655,62 @@ fn object_from_host(
     Ok(Value::Obj(id))
 }
 
+#[cold]
+#[inline(never)]
+fn object_from_host_global(
+    vm: &mut Vm,
+    fields: &[(HostString, HostValue)],
+    label: &Label<'_>,
+    place: &Place,
+    depth: usize,
+    max: usize,
+    budget: &mut CrossBudget,
+) -> Result<Value, Value> {
+    let id = vm.new_object();
+    if !fields.is_empty() {
+        vm.heap[id as usize].props.reserve_exact(fields.len());
+    }
+    for (k, item) in fields {
+        if !budget.str_bytes(vm, k.byte_len(), CrossScope::Path(label)) {
+            return Err(budget.take_error());
+        }
+        let val = from_host(
+            vm,
+            item,
+            &Label::Field(label, k),
+            &place.child(Some(k)),
+            depth + 1,
+            max,
+            budget,
+        )?;
+        let key = intern_host_key(&mut vm.atoms, k);
+        vm.define(id, key, val);
+    }
+    Ok(Value::Obj(id))
+}
+
 #[inline(never)]
 fn collection_from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
+    let owned_place = place.global.is_some().then(|| place.child(None));
+    let child_place = owned_place.as_ref().unwrap_or(place);
     Ok(match v {
         HostValue::Map(entries) => {
-            if !budget.reserve(
-                vm,
-                entries.len().saturating_mul(2),
-                CrossScope::Label(label),
-            ) {
+            if !budget.reserve(vm, entries.len().saturating_mul(2), CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             let proto = vm.realm.map_proto;
             let id = vm.alloc(Obj::new(Some(proto), Kind::Map(Box::default())));
             for (k, item) in entries {
-                let k = from_host(vm, k, label, &place.child(None), depth + 1, budget)?;
-                let item = from_host(vm, item, label, &place.child(None), depth + 1, budget)?;
+                let k = from_host(vm, k, label, child_place, depth + 1, max, budget)?;
+                let item = from_host(vm, item, label, child_place, depth + 1, max, budget)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
                 if let Kind::Map(m) = &mut vm.heap[id as usize].kind {
@@ -2270,13 +2720,13 @@ fn collection_from_host(
             Value::Obj(id)
         }
         HostValue::Set(items) => {
-            if !budget.reserve(vm, items.len(), CrossScope::Label(label)) {
+            if !budget.reserve(vm, items.len(), CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             let proto = vm.realm.set_proto;
             let id = vm.alloc(Obj::new(Some(proto), Kind::Set(Box::default())));
             for item in items {
-                let k = from_host(vm, item, label, &place.child(None), depth + 1, budget)?;
+                let k = from_host(vm, item, label, child_place, depth + 1, max, budget)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
                 if let Kind::Set(m) = &mut vm.heap[id as usize].kind {
@@ -2313,19 +2763,20 @@ fn error_proto(vm: &mut Vm, name: &str) -> Id {
     }
 }
 
+#[inline(never)]
 fn error_from_host(
     vm: &mut Vm,
     e: &HostError,
-    label: &str,
+    label: &Label<'_>,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
     vm.host.partial = true;
-    let next = |key: &str| format!("{label}.{key}");
     if !budget.str_bytes(
         vm,
         e.name.byte_len().saturating_add(e.message.byte_len()),
-        CrossScope::Label(label),
+        CrossScope::Path(label),
     ) {
         return Err(budget.take_error());
     }
@@ -2336,9 +2787,10 @@ fn error_from_host(
             match from_host(
                 vm,
                 cause,
-                &next("cause"),
+                &Label::Key(label, "cause"),
                 &Place::default(),
                 depth + 1,
+                max,
                 budget,
             ) {
                 Ok(c) => {
@@ -2349,7 +2801,7 @@ fn error_from_host(
                 Err(_) => {}
             }
         }
-        error_fields(vm, id, e, label, depth, budget)?;
+        error_fields(vm, id, e, label, depth, max, budget)?;
     }
     Ok(err)
 }
@@ -2359,11 +2811,11 @@ fn error_fields(
     vm: &mut Vm,
     id: crate::value::Id,
     e: &HostError,
-    label: &str,
+    label: &Label<'_>,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<(), Value> {
-    let next = |key: &str| format!("{label}.{key}");
     for (k, item) in &e.fields {
         if matches!(
             k.as_str(),
@@ -2377,20 +2829,20 @@ fn error_fields(
         ) {
             continue;
         }
-        if !budget.str_bytes(vm, k.byte_len(), CrossScope::Label(label)) {
+        if !budget.str_bytes(vm, k.byte_len(), CrossScope::Path(label)) {
             return Err(budget.take_error());
         }
-        let shown = k.to_string_lossy();
         match from_host(
             vm,
             item,
-            &next(&shown),
+            &Label::Field(label, k),
             &Place::default(),
             depth + 1,
+            max,
             budget,
         ) {
             Ok(val) => {
-                let key = vm.atoms.intern(&k.to_run_text());
+                let key = intern_host_key(&mut vm.atoms, k);
                 vm.define(id, key, val);
             }
             Err(err) if vm.fatal.is_some() || budget.exceeded => return Err(err),
@@ -2405,9 +2857,10 @@ fn error_fields(
 fn leaf_from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
     Ok(match v {
@@ -2416,32 +2869,38 @@ fn leaf_from_host(
         HostValue::Bool(b) => Value::Bool(*b),
         HostValue::Number(n) => Value::Num(*n),
         HostValue::String(s) => {
-            if !budget.str_bytes(vm, s.byte_len(), CrossScope::Label(label)) {
+            if !budget.str_bytes(vm, s.byte_len(), CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
-            vm.string_val(s.to_run_text())
+            vm.host_str_val(s)
         }
         HostValue::Function(f) => {
+            let name = label.format();
             // A global host function with `snapshot` hooks saves what it returns; a function inside such a value
             // saves with the same hooks.
             let owner = match (&place.global, &f.snapshot) {
-                (Some(_), Some(_)) => Some(label.to_owned()),
+                (Some(_), Some(_)) => Some(name.clone()),
                 _ => place.within.clone(),
             };
-            let made = wrap(vm, Callee::Fn(f.clone()), label, place, owner);
-            own_properties(vm, made, &f.properties, label, place, depth, budget)?
+            let made = wrap(vm, Callee::Fn(f.clone()), &name, place, owner);
+            own_properties(vm, made, &f.properties, label, place, depth, max, budget)?
         }
         HostValue::Durable(f) => {
-            let made = wrap(vm, Callee::Durable(f.clone()), label, place, None);
-            own_properties(vm, made, &f.properties, label, place, depth, budget)?
+            let name = label.format();
+            let made = wrap(vm, Callee::Durable(f.clone()), &name, place, None);
+            own_properties(vm, made, &f.properties, label, place, depth, max, budget)?
         }
         HostValue::FunctionMarker => {
-            let msg = format!("{label} produced a function marker, which the program cannot hold.");
+            let msg = format!(
+                "{} produced a function marker, which the program cannot hold.",
+                label.format()
+            );
             return Err(vm.type_error(&msg));
         }
         HostValue::Namespace(ns) => match &place.global {
             Some(global) => {
-                let name = vm.atoms.intern(label);
+                let label = label.format();
+                let name = vm.atoms.intern(&label);
                 vm.host
                     .host_namespaces
                     .insert(name, (ns.clone(), global.clone()));
@@ -2451,7 +2910,10 @@ fn leaf_from_host(
                 })
             }
             None => {
-                let msg = format!("{label} produced a namespace, which the program cannot hold.");
+                let msg = format!(
+                    "{} produced a namespace, which the program cannot hold.",
+                    label.format()
+                );
                 return Err(vm.type_error(&msg));
             }
         },
@@ -2466,19 +2928,19 @@ fn leaf_from_host(
         }
         HostValue::RegExp { source, flags } => {
             let bytes = source.byte_len().saturating_add(flags.len());
-            if !budget.str_bytes(vm, bytes, CrossScope::Label(label)) {
+            if !budget.str_bytes(vm, bytes, CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             crate::builtins::regexp::new_regexp(vm, &source.to_run_text(), flags)?
         }
         HostValue::Url(href) => {
-            if !budget.str_bytes(vm, href.len(), CrossScope::Label(label)) {
+            if !budget.str_bytes(vm, href.len(), CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             match url::Url::parse(href) {
                 Ok(u) => crate::builtins::web::new_url(vm, u),
                 Err(_) => {
-                    let msg = format!("{label} produced an invalid URL '{href}'.");
+                    let msg = format!("{} produced an invalid URL '{href}'.", label.format());
                     return Err(vm.type_error(&msg));
                 }
             }
@@ -2487,7 +2949,7 @@ fn leaf_from_host(
             let bytes = list.iter().fold(0usize, |acc, (k, v)| {
                 acc.saturating_add(k.len()).saturating_add(v.len())
             });
-            if !budget.str_bytes(vm, bytes, CrossScope::Label(label)) {
+            if !budget.str_bytes(vm, bytes, CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             crate::builtins::web::new_params(vm, list.clone())
@@ -2496,7 +2958,7 @@ fn leaf_from_host(
             let bytes = list.iter().fold(0usize, |acc, (k, v)| {
                 acc.saturating_add(k.len()).saturating_add(v.len())
             });
-            if !budget.str_bytes(vm, bytes, CrossScope::Label(label)) {
+            if !budget.str_bytes(vm, bytes, CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             // As `new Headers(...)` leaves them: lowercase names and values without surrounding HTTP whitespace.
@@ -2510,15 +2972,15 @@ fn leaf_from_host(
             crate::builtins::web::new_headers(vm, list)
         }
         HostValue::Bytes(data) | HostValue::Buffer(data) => {
-            if !budget.array_bytes(vm, data.len(), CrossScope::Label(label)) {
+            if !budget.array_bytes(vm, data.len(), CrossScope::Path(label)) {
                 return Err(budget.take_error());
             }
             let buffer = matches!(v, HostValue::Buffer(_));
             crate::builtins::bytes::new_bytes(vm, data.clone(), buffer)
         }
-        HostValue::TypedArray(t) => crate::builtins::typed::from_host(vm, t, label)?,
+        HostValue::TypedArray(t) => crate::builtins::typed::from_host(vm, t, &label.format())?,
         HostValue::Response(response) => {
-            response_from_host(vm, response, label, place, depth, budget)?
+            response_from_host(vm, response, &label.format(), place, depth, max, budget)?
         }
         HostValue::Array(_)
         | HostValue::Object(_)
@@ -2537,6 +2999,7 @@ fn response_from_host(
     label: &str,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
     let surface = crate::streaming::surface(response, &vm.host.epoch);
@@ -2595,13 +3058,17 @@ fn response_from_host(
         ("ok", HostValue::Bool(response.ok())),
         ("headers", HostValue::Headers(response.headers.clone())),
     ];
+    let root_label = Label::Root(label);
+    let owned_place = place.global.is_some().then(|| place.child(None));
+    let child_place = owned_place.as_ref().unwrap_or(place);
     for (key, v) in fields {
         let v = from_host(
             vm,
             &v,
-            &format!("{label}.{key}"),
-            &place.child(None),
+            &Label::Key(&root_label, key),
+            child_place,
             depth + 1,
+            max,
             budget,
         )?;
         let key = vm.atoms.intern(key);
@@ -2653,7 +3120,16 @@ fn get_reader(
             return Err(vm.type_error("ReadableStream is locked."));
         };
         let mut budget = CrossBudget::new(&vm.limits);
-        let made = from_host(vm, &reader, &label, &place, 0, &mut budget)?;
+        let max = vm.value_depth();
+        let made = from_host(
+            vm,
+            &reader,
+            &Label::Root(&label),
+            &place,
+            0,
+            max,
+            &mut budget,
+        )?;
         if let Value::Obj(id) = made {
             let watch = wrap(
                 vm,
@@ -2733,7 +3209,8 @@ fn result_from_host(
         within: owner.map(str::to_owned),
     };
     let mut budget = CrossBudget::new(&vm.limits);
-    let out = from_host(vm, v, label, &place, 0, &mut budget);
+    let max = vm.value_depth();
+    let out = from_host(vm, v, &Label::Root(label), &place, 0, max, &mut budget);
     // The buffers its typed arrays matched are done with.
     vm.lends.clear();
     let end = vm.host.functions.len();
@@ -2782,9 +3259,10 @@ fn own_properties(
     vm: &mut Vm,
     made: Value,
     properties: &[(HostString, HostValue)],
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
     budget: &mut CrossBudget,
 ) -> Result<Value, Value> {
     let Value::Obj(id) = made else {
@@ -2793,7 +3271,7 @@ fn own_properties(
     if properties.is_empty() {
         return Ok(made);
     }
-    let scope = CrossScope::Label(label);
+    let scope = CrossScope::Path(label);
     if !budget.reserve(vm, properties.len(), scope) {
         return Err(budget.take_error());
     }
@@ -2801,10 +3279,17 @@ fn own_properties(
         if !budget.str_bytes(vm, k.byte_len(), scope) {
             return Err(budget.take_error());
         }
-        let path = format!("{label}.{}", k.to_string_lossy());
-        let val = from_host(vm, item, &path, &place.child(Some(k)), depth + 1, budget)
-            .inspect_err(|_| shed_properties(vm, id))?;
-        let key = vm.atoms.intern(&k.to_run_text());
+        let val = from_host(
+            vm,
+            item,
+            &Label::Field(label, k),
+            &place.child(Some(k)),
+            depth + 1,
+            max,
+            budget,
+        )
+        .inspect_err(|_| shed_properties(vm, id))?;
+        let key = intern_host_key(&mut vm.atoms, k);
         vm.define(id, key, val);
     }
     Ok(made)
