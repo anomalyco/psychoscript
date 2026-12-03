@@ -24,16 +24,12 @@ pub(crate) struct SessionState {
 /// a run's result does; what the program keeps (its variables, its objects) stays from call to call. A failure that
 /// ends a run (a limit, an interruption) leaves the session failed: every later call fails with it. Between calls it
 /// saves as a suspended run does ([`Session::save`]), to continue in another process built from the same version.
-pub struct Session<'a> {
-    program: Program<'a>,
+pub struct Session {
+    program: Program,
 }
 
-impl<'a> Session<'a> {
-    pub(crate) fn start(
-        rt: &'a Runtime,
-        code: Code<'_>,
-        options: &ProgramOptions,
-    ) -> (Self, Outcome) {
+impl Session {
+    pub(crate) fn start(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> (Self, Outcome) {
         let mut program = Program::session(rt, code, options);
         let outcome = program.drive_session(|_| {});
         if let (Err(failed), Some(vm)) = (&outcome.result, program.session_vm()) {
@@ -43,7 +39,7 @@ impl<'a> Session<'a> {
         (Self { program }, outcome)
     }
 
-    pub(crate) fn restore(rt: &'a Runtime, state: &Snapshot) -> Result<Self, SnapshotError> {
+    pub(crate) fn restore(rt: &Runtime, state: &Snapshot) -> Result<Self, SnapshotError> {
         Program::restore_session(rt, state).map(|program| Self { program })
     }
 
@@ -410,3 +406,8 @@ impl<'a> HostCtx<'a> {
         Val::of(self.vm.type_error(&message))
     }
 }
+
+const _: () = {
+    const fn owned<T: Send + 'static>() {}
+    owned::<Session>();
+};

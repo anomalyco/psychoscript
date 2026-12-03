@@ -32,6 +32,8 @@ pub(crate) struct Running {
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
     pub active_before: Duration,
+    /// What they spent besides, before a resume (see `cpu::Carried`).
+    pub carried: crate::cpu::Carried,
     /// Back-edges until the next round trip, in the round-trip test mode.
     round_trip_every: u32,
     /// Round trips still to skip after one that saved a large state.
@@ -236,12 +238,14 @@ impl Suspender {
     }
 }
 
-/// A program ready to run once. Dropping it interrupts the run and cancels every host call in flight.
-pub struct Program<'a> {
-    rt: &'a Runtime,
+/// A program ready to run once. Holds a clone of its [`Runtime`], so it is `'static`. Dropping it interrupts the run
+/// and cancels every host call in flight.
+pub struct Program {
+    rt: Runtime,
     state: State,
     shared: Arc<Shared>,
-    /// Driven as a future, so a long stretch of compute moves to a worker thread instead of holding the executor's.
+    /// Driven as a future with offloading enabled, so a long stretch of compute moves to a worker thread instead of
+    /// holding the executor's.
     offload: bool,
     worker: Option<offload::Worker>,
     /// The stretch of compute in progress continues on the worker.
@@ -250,18 +254,18 @@ pub struct Program<'a> {
     session: bool,
 }
 
-impl<'a> Program<'a> {
+impl Program {
     /// Compiles the program and sets up its globals; nothing runs yet.
-    pub(crate) fn new(rt: &'a Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+    pub(crate) fn new(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
         let started = run::start(rt, code, options);
         let state = match started {
             Ok(r) => State::Running(r),
             Err(outcome) => State::Failed(outcome),
         };
-        Self::with(rt, state)
+        Self::with(rt.clone(), state)
     }
 
-    fn with(rt: &'a Runtime, mut state: State) -> Self {
+    fn with(rt: Runtime, mut state: State) -> Self {
         let shared = Arc::<Shared>::default();
         if let State::Running(r) = &mut state {
             r.vm.host.shared = shared.clone();
@@ -278,21 +282,18 @@ impl<'a> Program<'a> {
     }
 
     /// A program continuing a suspended run's state, checked against this runtime.
-    pub(crate) fn resume(
-        rt: &'a Runtime,
-        state: &Snapshot,
-    ) -> Result<Self, snapshot::SnapshotError> {
+    pub(crate) fn resume(rt: &Runtime, state: &Snapshot) -> Result<Self, snapshot::SnapshotError> {
         let running = restore(rt, state)?;
         if running.vm.session.is_some() {
             return Err(snapshot::SnapshotError::new(
                 "This state is a session's: restore it with Runtime::restore_session.",
             ));
         }
-        Ok(Self::with(rt, State::Running(running)))
+        Ok(Self::with(rt.clone(), State::Running(running)))
     }
 
     /// A session's run of `code`, whose top level runs on the first [`Program::drive_session`].
-    pub(crate) fn session(rt: &'a Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+    pub(crate) fn session(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
         let mut program = Self::new(rt, code, options);
         program.session = true;
         if let State::Running(r) = &mut program.state {
@@ -303,7 +304,7 @@ impl<'a> Program<'a> {
 
     /// A session's run continuing from its saved state, checked against this runtime.
     pub(crate) fn restore_session(
-        rt: &'a Runtime,
+        rt: &Runtime,
         state: &Snapshot,
     ) -> Result<Self, snapshot::SnapshotError> {
         let running = restore(rt, state)?;
@@ -312,7 +313,7 @@ impl<'a> Program<'a> {
                 "This state is a run's, not a session's: resume it with Runtime::resume.",
             ));
         }
-        let mut program = Self::with(rt, State::Running(running));
+        let mut program = Self::with(rt.clone(), State::Running(running));
         program.session = true;
         Ok(program)
     }
@@ -381,6 +382,7 @@ impl<'a> Program<'a> {
         let capture = snapshot::Capture {
             code: &r.code,
             active_ms: 0,
+            carried: Default::default(),
         };
         snapshot::capture(&r.vm, &capture).map_err(|refusal| refused(&r.vm, refusal))
     }
@@ -400,8 +402,9 @@ impl<'a> Program<'a> {
 
     /// Runs the program as a future on any executor. Asynchronous host calls run on that executor; a timeout wakes
     /// the run from a shared timer thread. Dropping the future interrupts the run and every host call in flight. A
-    /// stretch of compute longer than a millisecond continues on a worker thread, so the executor's thread is free
-    /// meanwhile; every host function, namespace and accessor still runs on the executor.
+    /// stretch of compute longer than a millisecond continues on a worker thread, unless [`Runtime::offload`] is
+    /// `false`, so the executor's thread is free meanwhile; every host function, namespace and accessor still runs on
+    /// the executor.
     pub async fn run_async(self) -> Result<Outcome, Interrupted> {
         self.run_resumable_async().await.map(done_or_suspended)
     }
@@ -423,9 +426,10 @@ impl<'a> Program<'a> {
         Ok(outcome)
     }
 
-    /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does.
+    /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does
+    /// unless [`Runtime::offload`] was set to `false`.
     pub async fn run_resumable_async(mut self) -> Result<RunOutcome, Interrupted> {
-        self.offload = true;
+        self.offload = cfg!(target_arch = "wasm32") || self.rt.setup().offload;
         std::future::poll_fn(|cx| self.advance(cx)).await
     }
 
@@ -491,9 +495,11 @@ impl<'a> Program<'a> {
                         .checked_sub(r.active_before)
                         .unwrap_or_else(Instant::now);
                     if let Some(c) = &mut r.vm.cpu {
-                        c.start(r.active_before);
+                        c.start(r.active_before, &r.carried);
+                        // A run a round trip swapped in mid-poll starts its stretch here.
+                        c.enter();
                     }
-                    r.vm.slice_restart();
+                    r.vm.slice_start(&r.carried);
                     if round_trips(&self.shared) {
                         r.vm.start_roundtrip(r.round_trip_every);
                     }
@@ -536,6 +542,9 @@ impl<'a> Program<'a> {
                 }
                 if r.vm.heap_meter.is_some() && r.vm.fatal.is_none() && r.vm.outcome.is_none() {
                     r.vm.heap_point(0);
+                    if !r.vm.suspended {
+                        r.vm.heap_wait();
+                    }
                 }
                 #[cfg(feature = "gc-stats")]
                 r.vm.publish_stats();
@@ -686,11 +695,13 @@ impl<'a> Program<'a> {
         }
         let used = r.vm.time_used();
         let active_ms = used.max(r.active_before).as_millis() as u64;
+        let carried = r.vm.carried();
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
                 active_ms,
+                carried,
             },
         );
         match request {
@@ -737,7 +748,7 @@ impl<'a> Program<'a> {
                 let saved = r.vm.heap.len().saturating_sub(r.vm.snapshot_base.heap);
                 let skip = (saved / 800 + bytes.len() / 400_000) as u32;
                 let state = snapshot::from_bytes(&bytes).ok()?;
-                match restore(self.rt, &state) {
+                match restore(&self.rt, &state) {
                     Ok(mut fresh) => {
                         fresh.vm.host.shared = self.shared.clone();
                         // A round trip is not a pause: the run's clock keeps its start, which the header would
@@ -781,7 +792,7 @@ impl<'a> Program<'a> {
     }
 }
 
-impl Drop for Program<'_> {
+impl Drop for Program {
     /// A run away on its worker is asked to stop at its next safe point and comes back, so it ends here, where its
     /// host calls are cancelled.
     fn drop(&mut self) {
@@ -824,13 +835,43 @@ fn done_or_suspended(o: RunOutcome) -> Outcome {
 }
 
 /// Rebuilds a suspended run in a fresh VM of this runtime.
+#[cfg(test)]
+impl Program {
+    /// Polls the run once on this thread; whether it is waiting rather than finished.
+    pub(crate) fn poll_once(&mut self) -> bool {
+        self.advance(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    }
+
+    pub(crate) fn vm(&mut self) -> &mut Vm {
+        match &mut self.state {
+            State::Running(r) => &mut r.vm,
+            _ => panic!("not running"),
+        }
+    }
+
+    /// The run's state as a suspend would save it now.
+    pub(crate) fn capture(&self) -> Snapshot {
+        let State::Running(r) = &self.state else {
+            panic!("not running");
+        };
+        let c = snapshot::Capture {
+            code: &r.code,
+            active_ms: 0,
+            carried: Default::default(),
+        };
+        snapshot::capture(&r.vm, &c).unwrap_or_else(|_| panic!("the state can't be saved"))
+    }
+}
+
 fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::SnapshotError> {
     let restored = snapshot::header(state)?;
-    let active_ms = restored.active_ms;
+    let (active_ms, carried) = (restored.active_ms, restored.carried);
     let mut started = run::start_for_resume(rt, restored)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
     let mut r = started.running;
     r.active_before = Duration::from_millis(active_ms);
+    r.carried = carried;
     // The program's body already started: what runs next comes from the saved frames and jobs.
     r.mark_resumed();
     Ok(r)
@@ -844,6 +885,7 @@ impl Running {
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,
+            carried: Default::default(),
             round_trip_every: ROUNDTRIP_TICKS,
             skip: 0,
         }
@@ -874,8 +916,10 @@ fn roundtrip() -> bool {
 const ROUNDTRIP_TICKS: u32 = 64;
 const ROUNDTRIP_MAX: u32 = 1 << 16;
 
-// A run's state may move to another thread between steps.
+// A run and its state are owned and may move to another thread between steps.
 const _: () = {
     const fn send<T: Send>() {}
-    send::<Running>()
+    const fn owned<T: Send + 'static>() {}
+    send::<Running>();
+    owned::<Program>();
 };
