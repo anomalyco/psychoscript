@@ -359,9 +359,11 @@ pub(crate) fn call_direct(
     let call = vm.host.next_call();
     vm.host.enter_sync(call, label.to_owned());
     let span = vm.host_span();
+    let hosting = std::mem::replace(&mut vm.host.hosting, true);
     let mut ctx = HostCtx { vm, span };
     let r = f(&mut ctx, Args { this, args });
     let HostCtx { vm, span } = ctx;
+    vm.host.hosting = hosting;
     vm.end_host_span(span);
     vm.host.leave_sync();
     r.map(|v| v.v).map_err(|e| e.v)
@@ -535,7 +537,9 @@ impl<'a> HostCtx<'a> {
         }
         let args: Vec<Value> = args.iter().map(|v| v.v).collect();
         self.vm.end_host_span(self.span.take());
+        let hosting = std::mem::replace(&mut self.vm.host.hosting, false);
         let r = self.vm.call(&f.v, this.v, &args);
+        self.vm.host.hosting = hosting;
         self.span = self.vm.host_span();
         r.map(Val::of).map_err(Val::of)
     }

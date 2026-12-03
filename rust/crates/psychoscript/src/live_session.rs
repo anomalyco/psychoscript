@@ -164,9 +164,11 @@ pub(crate) fn call_local(
         vm.host.enter_sync(call, label);
     }
     let span = vm.host_span();
+    let hosting = std::mem::replace(&mut vm.host.hosting, true);
     let mut ctx = HostCtx::new(vm, span);
     let r = (func)(&mut ctx, Args::new(this, args));
     let (vm, span) = ctx.into_parts();
+    vm.host.hosting = hosting;
     vm.end_host_span(span);
     if watched {
         vm.host.leave_sync();
@@ -449,9 +451,11 @@ impl LiveSession {
 
         let span = guard.0.host_span();
         let result = {
+            guard.0.host.hosting = true;
             let mut ctx = HostCtx::new(guard.0, span);
             let r = f(&mut ctx);
             let (vm, span) = ctx.into_parts();
+            vm.host.hosting = false;
             vm.end_host_span(span);
             r
         };

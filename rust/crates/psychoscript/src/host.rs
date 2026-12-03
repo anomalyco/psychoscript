@@ -374,6 +374,9 @@ pub struct RunHost {
     pub(crate) promise_like: Option<Id>,
     /// Whether a call interrupted the run.
     pub interrupted: bool,
+    /// Whether the host is at work in a direct call or a live session's entry (`HostCtx`): what it asks of the run
+    /// there is its time, so the native work it does reads no clock (`Vm::ok_work`) and is never cut short.
+    pub(crate) hosting: bool,
     /// Set when a host value copied in had an error, whose cause and fields the copy may leave out: the value may then
     /// nest past `Limits::max_value_depth`.
     pub(crate) partial: bool,
@@ -445,6 +448,8 @@ pub(crate) struct Meter {
     /// Whether the native called last stands for a call of the reference's bytecode, which spends fifty on it: see
     /// `fuel::Conversions`.
     pub counted: bool,
+    /// Units of O(N) native work charged since the last time check (used only when a time limit is active).
+    pub native_work: u32,
 }
 
 impl RunHost {
@@ -480,6 +485,7 @@ impl RunHost {
             suggestions: FxHashMap::default(),
             promise_like: None,
             interrupted: false,
+            hosting: false,
             partial: false,
             unhandled: Vec::new(),
             offload: None,
@@ -493,6 +499,7 @@ impl RunHost {
                 fuel: crate::vm::FUEL,
                 bytecode: false,
                 counted: false,
+                native_work: 0,
             },
         }
     }
@@ -1104,6 +1111,12 @@ fn call_host(
             }
             crate::accessors::WithReads::Prefetch(missing) => return Err(vm.prefetch(missing)),
         };
+    // A time limit that ran out while the arguments were read may have cut their keys short (`Vm::own_keys`): the
+    // host is not called with them.
+    if vm.fatal.is_some() {
+        vm.lends.clear();
+        return Err(Value::Undef);
+    }
     // What the arguments can't cross fails at the call, as the reference locates it.
     let crossed = match crossed {
         Err(e) => {
