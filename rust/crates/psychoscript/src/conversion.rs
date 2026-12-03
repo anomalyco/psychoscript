@@ -125,6 +125,8 @@ pub(crate) mod code {
     pub const GET_ELEM_OFF: u8 = 36;
     /// `SetElemLocalOff` slow path: `a[b + extra] = c` in statement position.
     pub const SET_ELEM_OFF: u8 = 37;
+    /// `PrepElemLocalOff` slow path: evaluates `b + extra` (when `extra > 0`) and `write_key(a, k)`.
+    pub const PREP_ELEM_OFF: u8 = 38;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -550,15 +552,10 @@ impl Vm {
                 } else {
                     self.add(b, Value::Num(extra as f64))?
                 };
-                if a.is_nullish() {
-                    self.get_elem(&a, &k)?
-                } else {
-                    let key = self.key_of(&k)?;
-                    self.op_access = true;
-                    let v = self.get(&a, key);
-                    self.op_access = false;
-                    v?
-                }
+                self.op_access = true;
+                let v = self.get_elem(&a, &k);
+                self.op_access = false;
+                v?
             }
             SET_ELEM_OFF => {
                 let k = if extra == 0 {
@@ -567,6 +564,10 @@ impl Vm {
                     self.add(b, Value::Num(extra as f64))?
                 };
                 let k = self.write_key(&a, &k)?;
+                // `write_key` checks primitive writability via `set` with `op_access = false`, which
+                // records `reads.fault` when a primitive prototype setter exists; clear it before
+                // running the actual setter below so `native_op` does not reject the write.
+                self.reads.fault = None;
                 let key = self.key_of(&k)?;
                 self.check_assignment_at(&a, key, &c)?;
                 self.op_access = true;
@@ -574,6 +575,16 @@ impl Vm {
                 self.op_access = false;
                 r?;
                 c
+            }
+            PREP_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))?
+                };
+                let key = self.write_key(&a, &k)?;
+                self.reads.fault = None;
+                key
             }
             DEL_ELEM => {
                 let k = self.key_of(&b)?;

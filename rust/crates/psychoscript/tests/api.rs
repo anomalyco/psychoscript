@@ -766,4 +766,63 @@ fn loop_and_elem_superinstructions_preserve_spec_semantics() {
         out.result.unwrap(),
         json!([true, false, false, false, true, ["a", "b", "b", "a"]])
     );
+
+    // Strict ECMA-262 evaluation order: coercing/throwing RHS MUST run AFTER target/key prep.
+    let out = run(
+        &rt,
+        r#"
+        const log = [];
+        const a = [0, 0, 0];
+        const idx = { valueOf() { log.push("idx"); return 0; } };
+        const rhs = { valueOf() { log.push("rhs"); return 77; } };
+        a[idx + 1] = rhs + 0;
+
+        let rhsCalled = false;
+        const rhs2 = { valueOf() { rhsCalled = true; return 1; } };
+        let n = null;
+        let k = 0;
+        let nullErr = "";
+        try {
+            n[k] = rhs2 + 0;
+        } catch (e) {
+            nullErr = e.name;
+        }
+
+        let divZeroErr = "";
+        try {
+            n[k] = 1n / 0n;
+        } catch (e) {
+            divZeroErr = e.name;
+        }
+
+        // Primitive prototype setter with custom valueOf key: both pure literal (SetElemLocalOff)
+        // and coercing expression (PrepElemLocalOff + SetElemDrop) must invoke the setter cleanly.
+        const seen = [];
+        Object.defineProperty(Number.prototype, "2", {
+            set(v) { seen.push(v); },
+            configurable: true,
+        });
+        try {
+            let x = 42;
+            const pk = { valueOf() { return 1; } };
+            x[pk + 1] = 55;
+            x[pk + 1] = 50 + 6;
+        } finally {
+            delete Number.prototype["2"];
+        }
+
+        return [a[1], log, rhsCalled, nullErr, divZeroErr, seen];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            77,
+            ["idx", "rhs"],
+            false,
+            "TypeError",
+            "TypeError",
+            [55, 56]
+        ])
+    );
 }

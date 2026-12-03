@@ -2171,8 +2171,9 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    /// Whether `e` is a pure expression (no calls, assignments, updates, member accesses, or TDZ/global reads)
-    /// that cannot reassign any local or observe mutation before `SetElemLocalOff` runs.
+    /// Whether `e` is mathematically guaranteed never to invoke user code (`valueOf`/`toString`/getters)
+    /// and never to throw, so evaluating `e` before reading `arr`/`idx` in `SetElemLocalOff` is
+    /// completely unobservable.
     fn is_pure_set_elem_rhs(&self, e: &Expression) -> bool {
         match e.without_parentheses() {
             Expression::NumericLiteral(_)
@@ -2187,17 +2188,14 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::UnaryExpression(u) => {
                 matches!(
                     u.operator,
-                    UnaryOperator::UnaryPlus
-                        | UnaryOperator::UnaryNegation
-                        | UnaryOperator::LogicalNot
-                        | UnaryOperator::BitwiseNot
-                        | UnaryOperator::Typeof
-                        | UnaryOperator::Void
+                    UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
                 ) && self.is_pure_set_elem_rhs(&u.argument)
             }
             Expression::BinaryExpression(b) => {
-                !matches!(b.operator, BinaryOperator::In | BinaryOperator::Instanceof)
-                    && self.is_pure_set_elem_rhs(&b.left)
+                matches!(
+                    b.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                ) && self.is_pure_set_elem_rhs(&b.left)
                     && self.is_pure_set_elem_rhs(&b.right)
             }
             Expression::LogicalExpression(l) => {
@@ -2665,15 +2663,26 @@ impl<'a, 's> Compiler<'a, 's> {
             && !m.optional
             && !matches!(m.object, Expression::Super(_))
             && let Some((arr_l, idx_l, off)) = self.local_elem_target(&m.object, &m.expression)
-            && self.is_pure_set_elem_rhs(&a.right)
         {
-            self.expr(&a.right)?;
-            self.pos = a.span.start;
-            self.emit_member(
-                Op::SetElemLocalOff(arr_l, idx_l, off),
-                &m.object,
-                Some(&m.expression),
-            );
+            if self.is_pure_set_elem_rhs(&a.right) {
+                self.expr(&a.right)?;
+                self.pos = a.span.start;
+                self.emit_member(
+                    Op::SetElemLocalOff(arr_l, idx_l, off),
+                    &m.object,
+                    Some(&m.expression),
+                );
+            } else {
+                self.pos = a.span.start;
+                self.emit_member(
+                    Op::PrepElemLocalOff(arr_l, idx_l, off),
+                    &m.object,
+                    Some(&m.expression),
+                );
+                self.expr(&a.right)?;
+                self.pos = a.span.start;
+                self.emit_member(Op::SetElemDrop, &m.object, Some(&m.expression));
+            }
             return Ok(());
         }
         if let Expression::AssignmentExpression(a) = e

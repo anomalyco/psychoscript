@@ -64,6 +64,11 @@ pub enum Op {
     /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`).
     GetElemLocalOff(u8, u8, u8),
     SetElem,
+    /// Statement-position `SetElem` that discards the assigned value.
+    SetElemDrop,
+    /// Pre-RHS target preparation for statement-position `local_arr[local_idx + off] = rhs`:
+    /// pushes `[arr, key]` after `write_key` so `rhs` runs after base/key evaluation and validation.
+    PrepElemLocalOff(u8, u8, u8),
     /// Statement-position `local_arr[local_idx + off] = pop()` when RHS is proven pure.
     SetElemLocalOff(u8, u8, u8),
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
@@ -451,6 +456,8 @@ pub(crate) fn rebase_op(
         | Op::GetElem
         | Op::GetElemLocalOff(_, _, _)
         | Op::SetElem
+        | Op::SetElemDrop
+        | Op::PrepElemLocalOff(_, _, _)
         | Op::SetElemLocalOff(_, _, _)
         | Op::DestructElem
         | Op::WriteKey
