@@ -61,7 +61,11 @@ pub enum Op {
     GetProp(Atom),
     SetProp(Atom),
     GetElem,
+    /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`).
+    GetElemLocalOff(u8, u8, u8),
     SetElem,
+    /// Statement-position `local_arr[local_idx + off] = pop()` when RHS is proven pure.
+    SetElemLocalOff(u8, u8, u8),
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
     DestructProp(Atom),
     /// `obj key` -> `value`: [`Op::DestructProp`] with a key that `ToKey` made.
@@ -169,8 +173,14 @@ pub enum Op {
     Template(u32),
     /// `local += pop()` in statement position, appending in place to a string only this local holds.
     AddLocal(u32),
+    /// `local += k` on a plain local in statement position for a small integer immediate.
+    AddLocalI(u16, i16),
+    /// `local -= k` on a plain local in statement position for a small integer immediate.
+    SubLocalI(u16, i16),
     /// `local++` on a plain local in statement position.
     IncLocal(u32),
+    /// `local--` on a plain local in statement position.
+    DecLocal(u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -179,6 +189,10 @@ pub enum Op {
     JumpUnless(Arith, u32),
     /// `JumpUnless` with an integer immediate as the right operand: `a` -> ``.
     JumpUnlessI(Arith, i32, u32),
+    /// Fused `GetLocal2(a, b) + Lt + JumpIfFalse(t)`.
+    JumpIfFalseLtLocal(u16, u16, u32),
+    /// Fused `GetLocal2(a, b) + Le + JumpIfFalse(t)`.
+    JumpIfFalseLeLocal(u16, u16, u32),
     JumpIfFalseKeep(u32),
     JumpIfTrueKeep(u32),
     JumpIfNotNullishKeep(u32),
@@ -232,6 +246,9 @@ pub enum Op {
     IterCloseQuiet(u32),
     ForIn(u32),
 }
+
+// Keep bytecode dense: new superinstructions must fit within the existing 12-byte Op layout.
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
@@ -432,7 +449,9 @@ pub(crate) fn rebase_op(
         | Op::Arguments
         | Op::Rest(_)
         | Op::GetElem
+        | Op::GetElemLocalOff(_, _, _)
         | Op::SetElem
+        | Op::SetElemLocalOff(_, _, _)
         | Op::DestructElem
         | Op::WriteKey
         | Op::DelElem
@@ -491,12 +510,17 @@ pub(crate) fn rebase_op(
         | Op::ToStr
         | Op::Concat(_)
         | Op::AddLocal(_)
+        | Op::AddLocalI(_, _)
+        | Op::SubLocalI(_, _)
         | Op::IncLocal(_)
+        | Op::DecLocal(_)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
         | Op::JumpIfTrue(_)
         | Op::JumpUnless(_, _)
         | Op::JumpUnlessI(_, _, _)
+        | Op::JumpIfFalseLtLocal(_, _, _)
+        | Op::JumpIfFalseLeLocal(_, _, _)
         | Op::JumpIfFalseKeep(_)
         | Op::JumpIfTrueKeep(_)
         | Op::JumpIfNotNullishKeep(_)
