@@ -3658,7 +3658,10 @@ impl Vm {
         let (holder, i) = match o.props.find(key) {
             Some(i) => (o, i),
             None => {
-                let proto = &self.heap[o.proto? as usize];
+                let Some(pid) = o.proto else {
+                    return Some(Slot::UNDEF);
+                };
+                let proto = &self.heap[pid as usize];
                 if !self.ic_plain(proto, key) {
                     return None;
                 }
@@ -3667,7 +3670,11 @@ impl Vm {
                 {
                     return Self::ic_data(p);
                 }
-                (proto, proto.props.find(key)?)
+                match proto.props.find(key) {
+                    Some(i) => (proto, i),
+                    None if proto.proto.is_none() => return Some(Slot::UNDEF),
+                    None => return None,
+                }
             }
         };
         let s = Self::ic_data(&holder.props.items[i])?;

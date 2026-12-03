@@ -494,18 +494,24 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
         &rt,
         r#"
         const readX = (o) => o.x;
+        const readNope = (o) => o.nope;
         const callM = (o) => o.m();
-        const proto = { x: 10, m() { return this.x + 1; } };
+        // Keep `x` at slot 1 on `proto` so `c.x = 40` (slot 0 on `c`) tests mismatched-index shadowing.
+        const proto = { a: 0, x: 10, m() { return this.x + 1; } };
         const a = { a: 1, x: 2 };
         const b = { x: 3, a: 4 };
         const c = Object.create(proto);
+        const nullProto = Object.create(null);
         const out = [readX(a), readX(b), readX(c), callM(c)];
+        // Missed reads: 1-level (Object.prototype), null-proto, and 2-level chain.
+        out.push(readNope(a) === undefined, readNope(nullProto) === undefined, readNope(c) === undefined);
         // Shift slot order via delete + re-insert, then replace own data prop with getter.
         delete a.a;
         out.push(readX(a));
         Object.defineProperty(a, "x", { get() { return 99; }, configurable: true });
         out.push(readX(a));
-        // Own shadows prototype, then deleting own reveals prototype again.
+        // Warm IC on proto slot 1, then shadow with own slot 0, then delete own to reveal proto again.
+        out.push(readX(c));
         c.x = 40;
         out.push(readX(c), callM(c));
         delete c.x;
@@ -513,6 +519,11 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
         // Replace prototype data property with an accessor after warming the IC.
         Object.defineProperty(proto, "x", { get() { return 77; }, configurable: true });
         out.push(readX(c));
+        // Un-awaited Promise receiver must still reject missing properties instead of returning undefined.
+        const p = Promise.resolve(1);
+        let promiseThrew = false;
+        try { void readNope(p); } catch (e) { promiseThrew = e instanceof Error && e.message.includes("un-awaited Promise"); }
+        out.push(promiseThrew, typeof p.then);
         // Pending error stack, virtual function/array/collection properties, restricted caller/arguments.
         const readStack = (o) => o.stack;
         const plain = { stack: "plain" };
@@ -537,8 +548,8 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
     assert_eq!(
         outcome.result.unwrap(),
         json!([
-            2, 3, 10, 11, 2, 99, 40, 41, 10, 77, "plain", true, true, 2, 2, "named", 2, 1, 2, 2, 3,
-            3
+            2, 3, 10, 11, true, true, true, 2, 99, 10, 40, 41, 10, 77, true, "function", "plain",
+            true, true, 2, 2, "named", 2, 1, 2, 2, 3, 3
         ])
     );
 
