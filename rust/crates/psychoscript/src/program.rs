@@ -32,6 +32,8 @@ pub(crate) struct Running {
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
     pub active_before: Duration,
+    /// What they spent besides, before a resume (see `cpu::Carried`).
+    pub carried: crate::cpu::Carried,
     /// Back-edges until the next round trip, in the round-trip test mode.
     round_trip_every: u32,
     /// Round trips still to skip after one that saved a large state.
@@ -236,30 +238,34 @@ impl Suspender {
     }
 }
 
-/// A program ready to run once. Dropping it interrupts the run and cancels every host call in flight.
-pub struct Program<'a> {
-    rt: &'a Runtime,
+/// A program ready to run once. Holds a clone of its [`Runtime`], so it is `'static`. Dropping it interrupts the run
+/// and cancels every host call in flight.
+pub struct Program {
+    rt: Runtime,
     state: State,
     shared: Arc<Shared>,
-    /// Driven as a future, so a long stretch of compute moves to a worker thread instead of holding the executor's.
+    /// Driven as a future with offloading enabled, so a long stretch of compute moves to a worker thread instead of
+    /// holding the executor's.
     offload: bool,
     worker: Option<offload::Worker>,
     /// The stretch of compute in progress continues on the worker.
     move_away: bool,
+    /// A session's run, which stays when it stops, for the session's next call (`session.rs`).
+    session: bool,
 }
 
-impl<'a> Program<'a> {
+impl Program {
     /// Compiles the program and sets up its globals; nothing runs yet.
-    pub(crate) fn new(rt: &'a Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+    pub(crate) fn new(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
         let started = run::start(rt, code, options);
         let state = match started {
             Ok(r) => State::Running(r),
             Err(outcome) => State::Failed(outcome),
         };
-        Self::with(rt, state)
+        Self::with(rt.clone(), state)
     }
 
-    fn with(rt: &'a Runtime, mut state: State) -> Self {
+    fn with(rt: Runtime, mut state: State) -> Self {
         let shared = Arc::<Shared>::default();
         if let State::Running(r) = &mut state {
             r.vm.host.shared = shared.clone();
@@ -271,16 +277,116 @@ impl<'a> Program<'a> {
             offload: false,
             worker: None,
             move_away: false,
+            session: false,
         }
     }
 
     /// A program continuing a suspended run's state, checked against this runtime.
-    pub(crate) fn resume(
-        rt: &'a Runtime,
+    pub(crate) fn resume(rt: &Runtime, state: &Snapshot) -> Result<Self, snapshot::SnapshotError> {
+        let running = restore(rt, state)?;
+        if running.vm.session.is_some() {
+            return Err(snapshot::SnapshotError::new(
+                "This state is a session's: restore it with Runtime::restore_session.",
+            ));
+        }
+        Ok(Self::with(rt.clone(), State::Running(running)))
+    }
+
+    /// A session's run of `code`, whose top level runs on the first [`Program::drive_session`].
+    pub(crate) fn session(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+        let mut program = Self::new(rt, code, options);
+        program.session = true;
+        if let State::Running(r) = &mut program.state {
+            r.vm.session = Some(Box::default());
+        }
+        program
+    }
+
+    /// A session's run continuing from its saved state, checked against this runtime.
+    pub(crate) fn restore_session(
+        rt: &Runtime,
         state: &Snapshot,
     ) -> Result<Self, snapshot::SnapshotError> {
         let running = restore(rt, state)?;
-        Ok(Self::with(rt, State::Running(running)))
+        if running.vm.session.is_none() {
+            return Err(snapshot::SnapshotError::new(
+                "This state is a run's, not a session's: resume it with Runtime::resume.",
+            ));
+        }
+        let mut program = Self::with(rt.clone(), State::Running(running));
+        program.session = true;
+        Ok(program)
+    }
+
+    /// A session's run, unless it failed to compile.
+    pub(crate) fn session_vm(&mut self) -> Option<&mut Vm> {
+        match &mut self.state {
+            State::Running(r) => Some(&mut r.vm),
+            _ => None,
+        }
+    }
+
+    /// Drives a session's run, as [`Program::run`] does, through its top level or a call `start` sets up, with the
+    /// run's limits counting from now; it stays for the next call. Returns how the top level or the call ended.
+    pub(crate) fn drive_session(&mut self, start: impl FnOnce(&mut Vm)) -> Outcome {
+        let probe = 0u8;
+        match &mut self.state {
+            State::Failed(outcome) => return (**outcome).clone(),
+            State::Running(r) => {
+                r.started = false;
+                r.timer_armed = false;
+                r.active_before = Duration::ZERO;
+                r.carried = Default::default();
+                r.vm.start = Instant::now();
+                r.vm.start_cpu_meter();
+                r.vm.slice = None;
+                r.vm.stack_base = &probe as *const u8 as usize;
+                r.vm.stack_budget = run::RUN_STACK_BUDGET;
+                if r.vm.fatal.is_none() {
+                    start(&mut r.vm);
+                }
+            }
+            State::Away | State::Done => unreachable!("a session's run stays"),
+        }
+        let ended = exec::block_on(std::future::poll_fn(|cx| self.advance(cx)));
+        let State::Running(r) = &mut self.state else {
+            unreachable!("a session's run stays")
+        };
+        // The top level ran: what runs next comes from the calls.
+        r.mark_resumed();
+        let outcome = match ended {
+            Some(Ok(RunOutcome::Done(outcome))) => outcome,
+            Some(_) => unreachable!("a session's run is neither suspended nor dropped"),
+            None => {
+                r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
+                run::outcome(&mut r.vm, &r.code)
+            }
+        };
+        // The run now waits for its next call: where a run that waits collects.
+        if r.vm.fatal.is_none() {
+            r.vm.gc_idle();
+        }
+        outcome
+    }
+
+    /// A session's state between its calls, which [`Program::restore_session`] continues.
+    pub(crate) fn save_session(&self) -> Result<Snapshot, SuspendError> {
+        let State::Running(r) = &self.state else {
+            return Err(SuspendError::other(
+                "The session failed to compile, so it can't be saved.".into(),
+            ));
+        };
+        if let Some((_, message)) = &r.vm.fatal {
+            return Err(SuspendError::other(format!(
+                "The session failed, so it can't be saved: {message}"
+            )));
+        }
+        let capture = snapshot::Capture {
+            code: &r.code,
+            active: Duration::ZERO,
+            carried: Default::default(),
+        };
+        snapshot::capture(&r.vm, &capture).map_err(|refusal| refused(&r.vm, refusal))
     }
 
     /// What suspends this run from another thread.
@@ -298,8 +404,9 @@ impl<'a> Program<'a> {
 
     /// Runs the program as a future on any executor. Asynchronous host calls run on that executor; a timeout wakes
     /// the run from a shared timer thread. Dropping the future interrupts the run and every host call in flight. A
-    /// stretch of compute longer than a millisecond continues on a worker thread, so the executor's thread is free
-    /// meanwhile; every host function, namespace and accessor still runs on the executor.
+    /// stretch of compute longer than a millisecond continues on a worker thread, unless [`Runtime::offload`] is
+    /// `false`, so the executor's thread is free meanwhile; every host function, namespace and accessor still runs on
+    /// the executor.
     pub async fn run_async(self) -> Result<Outcome, Interrupted> {
         self.run_resumable_async().await.map(done_or_suspended)
     }
@@ -315,20 +422,16 @@ impl<'a> Program<'a> {
         let State::Running(mut r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("only a running program waits")
         };
-        r.vm.fatal = Some((
-            crate::DiagnosticKind::ExecutionFailure,
-            "The run waits for asynchronous host work, which a synchronous run can't wait for on wasm32: drive it as a \
-             future, with `execute_async` or `run_async`."
-                .into(),
-        ));
+        r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
         let outcome = RunOutcome::Done(run::finish(*r));
         self.shared.finish(&outcome);
         Ok(outcome)
     }
 
-    /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does.
+    /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does
+    /// unless [`Runtime::offload`] was set to `false`.
     pub async fn run_resumable_async(mut self) -> Result<RunOutcome, Interrupted> {
-        self.offload = true;
+        self.offload = cfg!(target_arch = "wasm32") || self.rt.setup().offload;
         std::future::poll_fn(|cx| self.advance(cx)).await
     }
 
@@ -394,9 +497,11 @@ impl<'a> Program<'a> {
                         .checked_sub(r.active_before)
                         .unwrap_or_else(Instant::now);
                     if let Some(c) = &mut r.vm.cpu {
-                        c.start(r.active_before);
+                        c.start(r.active_before, &r.carried);
+                        // A run a round trip swapped in mid-poll starts its stretch here.
+                        c.enter();
                     }
-                    r.vm.slice_restart();
+                    r.vm.slice_start(&r.carried);
                     if round_trips(&self.shared) {
                         r.vm.start_roundtrip(r.round_trip_every);
                     }
@@ -405,7 +510,10 @@ impl<'a> Program<'a> {
                         run::call_main(&mut r.vm);
                     }
                 }
-                for (p, s) in r.vm.host.tasks.poll_ready() {
+                let span = r.vm.host_span();
+                let ready = r.vm.host.tasks.poll_ready();
+                r.vm.end_host_span(span);
+                for (p, s) in ready {
                     r.vm.host.settled(p);
                     if let crate::host::Settlement::Interrupted = s {
                         crate::host::interrupt(&mut r.vm);
@@ -439,6 +547,9 @@ impl<'a> Program<'a> {
                 }
                 if r.vm.heap_meter.is_some() && r.vm.fatal.is_none() && r.vm.outcome.is_none() {
                     r.vm.heap_point(0);
+                    if !r.vm.suspended {
+                        r.vm.heap_wait();
+                    }
                 }
                 #[cfg(feature = "gc-stats")]
                 r.vm.publish_stats();
@@ -551,6 +662,13 @@ impl<'a> Program<'a> {
             }
             return Poll::Pending;
         }
+        // A session's run stays for its next call; an interruption leaves it failed.
+        if self.session {
+            let State::Running(r) = &mut self.state else {
+                unreachable!()
+            };
+            return Poll::Ready(Ok(RunOutcome::Done(run::outcome(&mut r.vm, &r.code))));
+        }
         let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!()
         };
@@ -580,32 +698,20 @@ impl<'a> Program<'a> {
             r.skip -= 1;
             return None;
         }
-        let used = r.vm.time_used();
-        let active_ms = used.max(r.active_before).as_millis() as u64;
+        let (used, carried) = r.vm.budget_used();
+        let active = used.max(r.active_before);
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
-                active_ms,
+                active,
+                carried,
             },
         );
         match request {
             Some(max_bytes) => {
                 let result = captured
-                    .map_err(|refusal| match refusal {
-                        Refusal::Running(calls) => SuspendError::running(
-                            calls
-                                .into_iter()
-                                .map(|(call, path)| RunningCall {
-                                    key: r.vm.host.key(call),
-                                    path,
-                                })
-                                .collect(),
-                        ),
-                        Refusal::Other(message) => SuspendError::other(format!(
-                            "The run's state couldn't be saved: {message}"
-                        )),
-                    })
+                    .map_err(|refusal| refused(&r.vm, refusal))
                     .and_then(|state| {
                         let size = snapshot::to_bytes(&state).len();
                         match max_bytes {
@@ -646,7 +752,7 @@ impl<'a> Program<'a> {
                 let saved = r.vm.heap.len().saturating_sub(r.vm.snapshot_base.heap);
                 let skip = (saved / 800 + bytes.len() / 400_000) as u32;
                 let state = snapshot::from_bytes(&bytes).ok()?;
-                match restore(self.rt, &state) {
+                match restore(&self.rt, &state) {
                     Ok(mut fresh) => {
                         fresh.vm.host.shared = self.shared.clone();
                         // A round trip is not a pause: the run's clock keeps its start, which the header would
@@ -690,7 +796,7 @@ impl<'a> Program<'a> {
     }
 }
 
-impl Drop for Program<'_> {
+impl Drop for Program {
     /// A run away on its worker is asked to stop at its next safe point and comes back, so it ends here, where its
     /// host calls are cancelled.
     fn drop(&mut self) {
@@ -704,6 +810,27 @@ impl Drop for Program<'_> {
     }
 }
 
+const CANNOT_WAIT: &str = "The run waits for asynchronous host work, which a synchronous run can't wait for on \
+                           wasm32: drive it as a future, with `execute_async` or `run_async`.";
+
+/// Why the run's state couldn't be saved.
+fn refused(vm: &Vm, refusal: Refusal) -> SuspendError {
+    match refusal {
+        Refusal::Running(calls) => SuspendError::running(
+            calls
+                .into_iter()
+                .map(|(call, path)| RunningCall {
+                    key: vm.host.key(call),
+                    path,
+                })
+                .collect(),
+        ),
+        Refusal::Other(message) => {
+            SuspendError::other(format!("The run's state couldn't be saved: {message}"))
+        }
+    }
+}
+
 fn done_or_suspended(o: RunOutcome) -> Outcome {
     match o {
         RunOutcome::Done(o) => o,
@@ -712,13 +839,43 @@ fn done_or_suspended(o: RunOutcome) -> Outcome {
 }
 
 /// Rebuilds a suspended run in a fresh VM of this runtime.
+#[cfg(test)]
+impl Program {
+    /// Polls the run once on this thread; whether it is waiting rather than finished.
+    pub(crate) fn poll_once(&mut self) -> bool {
+        self.advance(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    }
+
+    pub(crate) fn vm(&mut self) -> &mut Vm {
+        match &mut self.state {
+            State::Running(r) => &mut r.vm,
+            _ => panic!("not running"),
+        }
+    }
+
+    /// The run's state as a suspend would save it now.
+    pub(crate) fn capture(&self) -> Snapshot {
+        let State::Running(r) = &self.state else {
+            panic!("not running");
+        };
+        let c = snapshot::Capture {
+            code: &r.code,
+            active: Duration::ZERO,
+            carried: Default::default(),
+        };
+        snapshot::capture(&r.vm, &c).unwrap_or_else(|_| panic!("the state can't be saved"))
+    }
+}
+
 fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::SnapshotError> {
     let restored = snapshot::header(state)?;
-    let active_ms = restored.active_ms;
+    let (active, carried) = (restored.active, restored.carried);
     let mut started = run::start_for_resume(rt, restored)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
     let mut r = started.running;
-    r.active_before = Duration::from_millis(active_ms);
+    r.active_before = active;
+    r.carried = carried;
     // The program's body already started: what runs next comes from the saved frames and jobs.
     r.mark_resumed();
     Ok(r)
@@ -732,6 +889,7 @@ impl Running {
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,
+            carried: Default::default(),
             round_trip_every: ROUNDTRIP_TICKS,
             skip: 0,
         }
@@ -762,8 +920,10 @@ fn roundtrip() -> bool {
 const ROUNDTRIP_TICKS: u32 = 64;
 const ROUNDTRIP_MAX: u32 = 1 << 16;
 
-// A run's state may move to another thread between steps.
+// A run and its state are owned and may move to another thread between steps.
 const _: () = {
     const fn send<T: Send>() {}
-    send::<Running>()
+    const fn owned<T: Send + 'static>() {}
+    send::<Running>();
+    owned::<Program>();
 };
