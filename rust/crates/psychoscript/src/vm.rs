@@ -4264,33 +4264,8 @@ impl Vm {
                             let x = ks.f();
                             let i = x as usize;
                             if i as f64 == x {
-                                let o = &mut self.heap[id as usize];
-                                match &mut o.kind {
-                                    Kind::Array(items)
-                                        if vs.obj().is_none()
-                                            && o.flags == 0
-                                            && i <= items.len() =>
-                                    {
-                                        if i < items.len() && !matches!(items[i], Value::Uninit) {
-                                            items[i] = vs.get();
-                                            self.stack[n - 3] = vs;
-                                            self.stack.truncate(n - 2);
-                                            continue;
-                                        }
-                                        if i == items.len()
-                                            && i < crate::ops::MAX_ARRAY_LEN
-                                            && !self.accessors_on_chain(id)
-                                        {
-                                            if let Kind::Array(items) =
-                                                &mut self.heap[id as usize].kind
-                                            {
-                                                items.push(vs.get());
-                                            }
-                                            self.stack[n - 3] = vs;
-                                            self.stack.truncate(n - 2);
-                                            continue;
-                                        }
-                                    }
+                                let o = &self.heap[id as usize];
+                                match &o.kind {
                                     Kind::Bytes(b)
                                         if vs.is_num()
                                             && b.elem.has_elements()
@@ -4301,6 +4276,30 @@ impl Vm {
                                         self.stack[n - 3] = vs;
                                         self.stack.truncate(n - 2);
                                         continue;
+                                    }
+                                    Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
+                                        let can_write = if i < items.len() {
+                                            !matches!(items[i], Value::Uninit)
+                                        } else {
+                                            i == items.len()
+                                                && i < crate::ops::MAX_ARRAY_LEN
+                                                && !self.accessors_on_chain(id)
+                                        };
+                                        if can_write {
+                                            let v = vs.get();
+                                            if let Kind::Array(items) =
+                                                &mut self.heap[id as usize].kind
+                                            {
+                                                if i < items.len() {
+                                                    items[i] = v;
+                                                } else {
+                                                    items.push(v);
+                                                }
+                                            }
+                                            self.stack[n - 3] = vs;
+                                            self.stack.truncate(n - 2);
+                                            continue;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -5810,7 +5809,10 @@ mod layout {
     fn kind_is_small() {
         assert_eq!(std::mem::size_of::<crate::object::Kind>(), 32);
     }
+}
 
+#[cfg(test)]
+mod js_rem_tests {
     #[test]
     fn js_rem_fast_matches_slow() {
         let vals = [
@@ -5840,6 +5842,8 @@ mod layout {
             -0.5,
             3.5,
             -3.5,
+            4.5,
+            -4.5,
             1e-300,
             -1e-300,
             9_007_199_254_740_991.0,
