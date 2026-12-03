@@ -549,9 +549,12 @@ fn a_resumed_run_keeps_its_heap_limit() {
     );
     let error = o.result.unwrap_err();
     assert_eq!(error.kind, DiagnosticKind::MemoryLimitExceeded);
-    assert_eq!(
-        error.message_lossy(),
-        "Execution exceeded its memory limit of 1000000 bytes."
+    assert!(
+        error.message_lossy().starts_with(
+            "Execution exceeded its memory limit of 1000000 bytes.\n    at <program>:1:"
+        ),
+        "{}",
+        error.message_lossy()
     );
 }
 

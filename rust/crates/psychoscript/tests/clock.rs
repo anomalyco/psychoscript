@@ -65,7 +65,7 @@ fn the_default_clock_is_the_wall_clock() {
         .execute("while (true) {}");
     assert_eq!(
         o.result.unwrap_err().message_lossy(),
-        "Execution timed out after 100ms."
+        "Execution timed out after 100ms.\n    at <program>:1:14"
     );
 }
 
@@ -78,7 +78,7 @@ fn a_busy_loop_is_stopped_at_its_cpu_budget() {
     let used = psychoscript::thread_clock::ThreadClock::current().now() - before;
     assert_eq!(
         o.result.unwrap_err().message_lossy(),
-        "Execution timed out after 300ms."
+        "Execution timed out after 300ms.\n    at <program>:1:14"
     );
     // In the round-trip test mode the thread also saves and restores the run every few milliseconds, which isn't
     // the run's time, as a resume isn't.
@@ -237,7 +237,7 @@ fn a_loop_that_never_awaits_stops_at_the_slice() {
         assert!(sliced_out(&o), "{clock:?}: {:?}", o.result);
         assert_eq!(
             o.result.unwrap_err().message_lossy(),
-            "The program ran longer than 50ms without awaiting."
+            "The program ran longer than 50ms without awaiting.\n    at <program>:1:28"
         );
         assert!(
             took >= Duration::from_millis(50) && took < Duration::from_secs(2),
