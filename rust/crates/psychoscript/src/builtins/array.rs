@@ -604,7 +604,9 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 return Err(vm.range_error("Invalid array length."));
             }
             items.push(args[0]);
-            return Ok(Value::Num(items.len() as f64));
+            let len = items.len();
+            vm.heap.mark_contained(args[0]);
+            return Ok(Value::Num(len as f64));
         }
     }
     let id = arr_id(vm, &this, callee)?;
