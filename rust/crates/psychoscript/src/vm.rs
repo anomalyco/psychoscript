@@ -3616,6 +3616,65 @@ impl Vm {
 
     // ---------- the run loop ----------
 
+    /// Whether a found own property of `o` named `key` is what [[Get]] reads, and a missing one means its prototype's.
+    #[inline(always)]
+    fn ic_plain(&self, o: &Obj, key: Atom) -> bool {
+        match &o.kind {
+            Kind::Ordinary => true,
+            Kind::Array(_) => {
+                key != self.names.length && o.flags & SPARSE == 0 && self.atoms.index(key).is_none()
+            }
+            Kind::Closure(_) | Kind::Native { .. } => {
+                key != self.names.name && key != self.names.length
+            }
+            Kind::Map(_) | Kind::Set(_) => key != self.names.size,
+            _ => false,
+        }
+    }
+
+    /// A data property's value, unless it is an accessor, a pending stack or a built-in accessor's slot.
+    #[inline(always)]
+    fn ic_data(p: &crate::object::Prop) -> Option<Slot> {
+        let s = p.slot();
+        (p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
+            && s != Slot::UNINIT)
+            .then_some(s)
+    }
+
+    /// An instruction's read of a data property of `id` or of its prototype, through the site's hint.
+    #[inline(always)]
+    fn ic_read(&self, ic: &std::sync::atomic::AtomicU32, id: Id, key: Atom) -> Option<Slot> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let hint = ic.load(Relaxed) as usize;
+        let o = &self.heap[id as usize];
+        if !self.ic_plain(o, key) {
+            return None;
+        }
+        if let Some(p) = o.props.items.get(hint)
+            && p.key == key
+        {
+            return Self::ic_data(p);
+        }
+        let (holder, i) = match o.props.find(key) {
+            Some(i) => (o, i),
+            None => {
+                let proto = &self.heap[o.proto? as usize];
+                if !self.ic_plain(proto, key) {
+                    return None;
+                }
+                if let Some(p) = proto.props.items.get(hint)
+                    && p.key == key
+                {
+                    return Self::ic_data(p);
+                }
+                (proto, proto.props.find(key)?)
+            }
+        };
+        let s = Self::ic_data(&holder.props.items[i])?;
+        ic.store(i as u32, Relaxed);
+        Some(s)
+    }
+
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or_default().get()
@@ -4105,6 +4164,13 @@ impl Vm {
                     }
 
                     Op::GetProp(a) => {
+                        let n = self.stack.len();
+                        if let Some(id) = self.stack[n - 1].obj()
+                            && let Some(v) = self.ic_read(&func.ic.0[pc - 1], id, a)
+                        {
+                            self.stack[n - 1] = v;
+                            continue;
+                        }
                         let o = self.pop();
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(v) => self.push(v),
@@ -4252,6 +4318,15 @@ impl Vm {
                         self.push(v);
                     }
                     Op::GetMethod(a) => {
+                        let n = self.stack.len();
+                        if let Some(id) = self.stack[n - 1].obj()
+                            && let Some(f) = self.ic_read(&func.ic.0[pc - 1], id, a)
+                        {
+                            let o = self.stack[n - 1];
+                            self.stack[n - 1] = f;
+                            self.stack.push(o);
+                            continue;
+                        }
                         let o = self.pop();
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(f) => {
