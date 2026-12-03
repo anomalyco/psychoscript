@@ -375,6 +375,9 @@ pub struct Vm {
     pub(crate) live: Option<Box<crate::live_session::LiveRoots>>,
     /// ABA-safe monotonic object identities (`HostCtx::object_id`), allocated lazily on first use.
     pub(crate) object_ids: std::cell::RefCell<Option<Box<crate::live_session::ObjIds>>>,
+    /// Globals explicitly resolved or written via `HostCtx::get_global` / `set_global`, so a
+    /// later `load_module` does not clobber them with a runtime host global.
+    pub(crate) resolved_globals: Option<Box<rustc_hash::FxHashSet<Atom>>>,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -535,6 +538,7 @@ impl Vm {
             loaded_code: None,
             live: None,
             object_ids: std::cell::RefCell::new(None),
+            resolved_globals: None,
         }
     }
 
@@ -681,7 +685,13 @@ impl Vm {
             let existing = self.atoms.lookup(name);
             let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
             let first_host_override = crate::host::has_host_global(self, name)
-                && existing.is_none_or(|k| !referenced_globals.contains(&k));
+                && existing.is_none_or(|k| {
+                    !referenced_globals.contains(&k)
+                        && !self
+                            .resolved_globals
+                            .as_deref()
+                            .is_some_and(|s| s.contains(&k))
+                });
             if unmapped || first_host_override {
                 crate::host::define_host_global_by_name(self, name);
             }
@@ -5420,6 +5430,33 @@ impl Vm {
             return self.this_before_super();
         }
         self.reference_error(&format!("Cannot access '{n}' before initialization."))
+    }
+
+    /// Runs `f` (typically lazy built-in initialization) while preserving every pre-existing
+    /// `global_map` entry with GC barriers, so sibling built-ins never overwrite custom globals.
+    pub(crate) fn preserving_global_map(&mut self, f: impl FnOnce(&mut Vm)) {
+        let saved: Vec<(Atom, Value)> = self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
+        f(self);
+        for (k, v) in saved {
+            self.gc_shade_atom(k);
+            if self.heap.marking {
+                self.gc_shade_value(v);
+            }
+            self.global_map.insert(k, v);
+        }
+    }
+
+    pub(crate) fn is_global_resolved(&self, key: Atom) -> bool {
+        self.global_names.contains(&key)
+            || self
+                .resolved_globals
+                .as_deref()
+                .is_some_and(|s| s.contains(&key))
+    }
+
+    pub(crate) fn mark_global_resolved(&mut self, key: Atom) {
+        self.gc_shade_atom(key);
+        self.resolved_globals.get_or_insert_default().insert(key);
     }
 
     /// Returns a unique, ABA-safe numeric identity for live object `id`, or `None` if `id` is

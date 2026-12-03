@@ -46,6 +46,11 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for a in &vm.global_names {
         t.atom(*a);
     }
+    if let Some(resolved) = &vm.resolved_globals {
+        for a in resolved.iter() {
+            t.atom(*a);
+        }
+    }
     if !measuring {
         // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
         // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their

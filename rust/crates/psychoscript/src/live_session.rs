@@ -150,7 +150,7 @@ pub(crate) fn call_local(
     generation: u32,
     this: Value,
     args: &[Value],
-    label: &str,
+    label: Option<String>,
 ) -> crate::vm::Res {
     if !vm.live.as_deref().is_some_and(|l| l.live_id == live_id) {
         return Err(vm.type_error("Local host function does not belong to this LiveSession."));
@@ -158,14 +158,19 @@ pub(crate) fn call_local(
     let Some(func) = lookup_local_fn(live_id, slot, generation) else {
         return Err(vm.type_error("Local host function has been reclaimed."));
     };
-    let call = vm.host.next_call();
-    vm.host.enter_sync(call, label.to_owned());
+    let watched = label.is_some();
+    if let Some(label) = label {
+        let call = vm.host.next_call();
+        vm.host.enter_sync(call, label);
+    }
     let span = vm.host_span();
     let mut ctx = HostCtx::new(vm, span);
     let r = (func)(&mut ctx, Args::new(this, args));
     let (vm, span) = ctx.into_parts();
     vm.end_host_span(span);
-    vm.host.leave_sync();
+    if watched {
+        vm.host.leave_sync();
+    }
     r.map(|v| v.v).map_err(|e| e.v)
 }
 
@@ -353,10 +358,18 @@ impl LiveSession {
         let mut program = Program::live_session(rt, code, options);
         let outcome = program.drive_session(|_| {});
         match outcome.result {
-            Ok(_) => Ok(Self {
-                program,
-                _not_send: PhantomData,
-            }),
+            Ok(_) => {
+                // LiveSession does not expose durable Session::call exports; drop SessionState
+                // after startup so top-level return values are never pinned and later eval_compiled
+                // / eval_module calls cross their return values normally.
+                if let Some(vm) = program.session_vm() {
+                    vm.session = None;
+                }
+                Ok(Self {
+                    program,
+                    _not_send: PhantomData,
+                })
+            }
             Err(diag) => Err(diag),
         }
     }
@@ -387,6 +400,12 @@ impl LiveSession {
     /// runs `f(&mut ctx)`, drains ready microtasks/jobs, runs pending/idle GC and heap-limit
     /// accounting when not fatal, and returns `Ok(r)` or `Err(diag)` if a fatal limit/error
     /// occurred (which also sticks for all subsequent entries).
+    ///
+    /// Garbage collection does not run while `f(&mut ctx)` executes (so unrooted [`Val`] locals
+    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry); collection runs
+    /// immediately after `f` returns. In long-lived render loops, call [`LiveSession::take_logs`]
+    /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
+    /// promises do not accumulate.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
         let probe = 0u8;
         let vm = self.vm_mut();
@@ -405,12 +424,21 @@ impl LiveSession {
         vm.stack_budget = crate::run::RUN_STACK_BUDGET;
         vm.start_handover_fuel();
 
-        // Ensures `CpuMeter::leave` runs even if `f` panics.
+        // Ensures `CpuMeter::leave` runs even if `f` panics, and poisons the VM on unwind so a
+        // caught panic cannot leave a half-unwound VM usable.
         struct CpuLeave<'v>(&'v mut Vm);
         impl Drop for CpuLeave<'_> {
             fn drop(&mut self) {
                 if let Some(c) = &mut self.0.cpu {
                     c.leave(false);
+                }
+                if std::thread::panicking() {
+                    self.0.fatal.get_or_insert_with(|| {
+                        (
+                            crate::DiagnosticKind::ExecutionFailure,
+                            "The host panicked during a live session call.".into(),
+                        )
+                    });
                 }
             }
         }
@@ -433,9 +461,7 @@ impl LiveSession {
                 guard.0.gc_point();
             }
             guard.0.gc_idle();
-            if guard.0.heap_meter.is_some() {
-                guard.0.heap_point(0);
-            }
+            guard.0.heap_enter_end();
         }
         #[cfg(feature = "gc-stats")]
         guard.0.publish_stats();
@@ -447,6 +473,30 @@ impl LiveSession {
             return Err(crate::run::diagnostic(kind, message));
         }
         Ok(result)
+    }
+
+    /// Drains and returns all lines logged via `console.*` since the last call.
+    ///
+    /// Call periodically in long-lived render loops to avoid unbounded log buffering.
+    pub fn take_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.vm_mut().logs)
+            .into_iter()
+            .map(|l| crate::strings::host_text(&l).into_owned())
+            .collect()
+    }
+
+    /// Drains all unhandled promise rejections recorded so far and returns their formatted reasons
+    /// without invoking JavaScript.
+    ///
+    /// Because queued unhandled rejections are GC roots until drained, call periodically in
+    /// long-lived render loops so rejected promises and their reasons can be collected.
+    pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        let vm = self.vm_mut();
+        let unhandled = std::mem::take(&mut vm.host.unhandled);
+        unhandled
+            .into_iter()
+            .map(|(_, reason)| crate::session::format_val_readonly(vm, reason))
+            .collect()
     }
 
     /// Unpins a slice of [`Root`] handles in O(1) per root without entering JS.
@@ -476,8 +526,8 @@ impl LiveSession {
 
     /// Measures and returns the live reachable heap bytes of this session in the size model of
     /// [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes).
-    pub fn heap_bytes(&mut self) -> usize {
-        let vm = self.vm_mut();
+    pub fn heap_bytes(&self) -> usize {
+        let vm = self.vm();
         let bytes = crate::heap::measure(vm);
         vm.host.run.set_heap_bytes(bytes);
         bytes as usize
@@ -647,3 +697,111 @@ const _: () = {
     is_send::<crate::Session>();
     is_send::<Program>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{FROZEN, Kind, Obj};
+
+    #[test]
+    fn doomed_values_rejected_in_sweep_weak_and_sweep() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session(
+                "const wm = new WeakMap(); wm.set({}, 1); return undefined;",
+                &ProgramOptions::new(),
+            )
+            .unwrap();
+
+        // Pin a live object and also create an unreferenced (doomed) object directly on the heap.
+        let (live_id, doomed_id, live_root) = {
+            let vm = session.vm_mut();
+            let live_obj = vm.alloc(Obj::new(None, Kind::Ordinary));
+            vm.heap[live_obj as usize].flags |= FROZEN;
+            let doomed_obj = vm.alloc(Obj::new(None, Kind::Ordinary));
+            vm.heap[doomed_obj as usize].flags |= FROZEN;
+            let live_root = vm
+                .live
+                .as_deref_mut()
+                .unwrap()
+                .insert(Value::Obj(live_obj))
+                .unwrap();
+            (live_obj, doomed_obj, live_root)
+        };
+
+        // Run GC up to SweepWeak (or Sweep if WeakMap wasn't reached): allocate a WeakMap root so
+        // marking reaches a weak table and enters SweepWeak (`Phase::Mark && !heap.marking`).
+        let wm_root = session
+            .enter(|ctx| {
+                let wm = ctx
+                    .eval_module(
+                        "const m = new WeakMap(); for (let i = 0; i < 64; i++) m.set({}, i); return m;",
+                        "wm.js",
+                    )
+                    .unwrap();
+                ctx.root(wm).unwrap()
+            })
+            .unwrap();
+
+        // Advance incremental GC step by step to observe SweepWeak and Sweep phases.
+        let vm = session.vm_mut();
+        // Force a fresh cycle, then allocate enough transient objects after `live_id` so the
+        // next `Sweep` spans multiple steps (pausing with `live_id < obj_sweep.0 < doomed_2`).
+        vm.gc_collect_full();
+        for _ in 0..4000 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let doomed_2 = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.heap[doomed_2 as usize].flags |= FROZEN;
+
+        // Start a cycle manually via gc_step_bounded by requesting collection, then step until
+        // `doomed_2` becomes doomed (in SweepWeak or ahead of obj_sweep cursor in Sweep).
+        let mut saw_doomed = false;
+        let mut saw_live_behind_sweep = false;
+        // Trigger a cycle via allocation or directly starting GC.
+        vm.gc_start_for_test();
+        for _ in 0..10_000 {
+            if vm.gc_is_doomed(Value::Obj(doomed_2)) {
+                saw_doomed = true;
+                // Verify HostCtx rejects doomed_2 for root, get_root, is_frozen, object_id, and set_global.
+                let mut ctx = HostCtx::new(vm, None);
+                let doomed_val = Val::of(Value::Obj(doomed_2));
+                assert!(ctx.root(doomed_val).is_none());
+                assert!(!ctx.is_frozen(doomed_val));
+                assert!(ctx.object_id(doomed_val).is_none());
+                // Live root must STILL resolve cleanly!
+                let kept = ctx.get_root(live_root).expect("live root must stay valid");
+                assert!(ctx.is_frozen(kept));
+                assert!(ctx.object_id(kept).is_some());
+                // Also verify a synthetic root pointing to doomed_2 is rejected by get_root!
+                let synthetic = ctx
+                    .vm_mut()
+                    .live
+                    .as_deref_mut()
+                    .unwrap()
+                    .insert(Value::Obj(doomed_2))
+                    .unwrap();
+                assert!(ctx.get_root(synthetic).is_none());
+                ctx.unroot(synthetic);
+            }
+            if !vm.gc_is_doomed(Value::Obj(live_id)) && vm.gc_in_sweep_past(live_id) {
+                saw_live_behind_sweep = true;
+                let ctx = HostCtx::new(vm, None);
+                assert!(ctx.get_root(live_root).is_some());
+            }
+            if vm.gc_step_one_for_test() {
+                break;
+            }
+        }
+        assert!(
+            saw_doomed,
+            "expected to observe doomed object during SweepWeak/Sweep"
+        );
+        assert!(
+            saw_live_behind_sweep,
+            "expected to observe live object behind sweep cursor"
+        );
+        let _ = doomed_id;
+        session.unroot(&[live_root, wm_root]);
+    }
+}

@@ -460,7 +460,16 @@ impl<'a> HostCtx<'a> {
         self.vm
             .check_assignment_at(&o.v, key, &v.v)
             .map_err(Val::of)?;
+        let before = match o.v {
+            Value::Obj(id) if self.vm.heap_meter.is_some() => {
+                Some((id, self.vm.heap[id as usize].props.len()))
+            }
+            _ => None,
+        };
         let setter = self.vm.op_write(&o.v, key, v.v).map_err(Val::of)?;
+        if let Some((id, before_len)) = before {
+            self.vm.charge_props(id, before_len);
+        }
         self.write(o, setter, v)
     }
 
@@ -566,16 +575,24 @@ impl<'a> HostCtx<'a> {
         self.eval_compiled(&compiled)
     }
 
-    /// Whether `v` is a frozen object (`Object.freeze`). O(1) flag check; `false` for primitives.
+    /// Whether `v` is an object frozen via `Object.freeze`. O(1) `FROZEN` flag check; returns
+    /// `false` for primitives, doomed/freed slots, and objects made non-extensible without
+    /// `Object.freeze`.
     pub fn is_frozen(&self, v: Val<'a>) -> bool {
         matches!(
             v.v,
-            Value::Obj(id) if self.vm.heap[id as usize].flags & crate::object::FROZEN != 0
+            Value::Obj(id)
+                if (id as usize) < self.vm.heap.len()
+                    && !self.vm.gc_is_doomed(v.v)
+                    && self.vm.heap[id as usize].flags & crate::object::FROZEN != 0
         )
     }
 
-    /// A unique, ABA-safe numeric identity for a live heap object within this VM (valid across
-    /// GC slot reuse), or `None` for primitives.
+    /// A unique, ABA-safe numeric identity for a live heap object within this VM instance (valid
+    /// across GC slot reuse), or `None` for primitives or doomed slots.
+    ///
+    /// Identities are scoped to the current VM instance and reset across
+    /// [`Session::save`] / [`Runtime::restore_session`].
     pub fn object_id(&self, v: Val<'a>) -> Option<u64> {
         match v.v {
             Value::Obj(id) => self.vm.object_id(id),
@@ -585,6 +602,11 @@ impl<'a> HostCtx<'a> {
 
     /// Allocates a new `Uint8Array` populated directly from `bytes` without entering JS.
     pub fn new_bytes(&mut self, bytes: &[u8]) -> Val<'a> {
+        if self.vm.realm.std.loaded & crate::builtins::LAZY_BYTES == 0 {
+            self.vm.preserving_global_map(|vm| {
+                crate::builtins::ensure(vm, crate::builtins::LAZY_BYTES);
+            });
+        }
         Val::of(crate::builtins::bytes::new_bytes(
             self.vm,
             bytes.to_vec(),
@@ -593,17 +615,27 @@ impl<'a> HostCtx<'a> {
     }
 
     /// Reads global `name` directly from the VM's global table (lazily initializing built-in or
-    /// host globals if needed). Returns `Ok(Val::undefined())` if no such global exists.
+    /// host globals if needed without clobbering pre-existing custom globals). Returns
+    /// `Ok(Val::undefined())` if no such global exists.
     pub fn get_global(&mut self, name: &str) -> Result<Val<'a>, Val<'a>> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
         let key = self.key(name);
-        if !self.vm.global_map.contains_key(&key)
-            && (crate::host::has_host_global(self.vm, name)
-                || !crate::builtins::ensure_global(self.vm, name))
-        {
-            crate::host::define_host_global_by_name(self.vm, name);
+        if !crate::strings::has_mark(name) {
+            if crate::builtins::has_unloaded_global(self.vm, name) {
+                self.vm.preserving_global_map(|vm| {
+                    crate::builtins::ensure_global(vm, name);
+                });
+            }
+            let unmapped = !self.vm.global_map.contains_key(&key);
+            let first_host_override =
+                crate::host::has_host_global(self.vm, name) && !self.vm.is_global_resolved(key);
+            if (unmapped || first_host_override)
+                && crate::host::define_host_global_by_name(self.vm, name)
+            {
+                self.vm.mark_global_resolved(key);
+            }
         }
         let val = self
             .vm
@@ -620,12 +652,21 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
+        if self.vm.gc_is_doomed(v.v) {
+            return Ok(());
+        }
+        if !crate::strings::has_mark(name) && crate::builtins::has_unloaded_global(self.vm, name) {
+            self.vm.preserving_global_map(|vm| {
+                crate::builtins::ensure_global(vm, name);
+            });
+        }
         let key = self.key(name);
         self.vm.gc_shade_atom(key);
         if self.vm.heap.marking {
             self.vm.gc_shade_value(v.v);
         }
         self.vm.global_map.insert(key, v.v);
+        self.vm.mark_global_resolved(key);
         for (i, &gname) in self.vm.global_names.iter().enumerate() {
             if gname == key {
                 self.vm.globals[i] = v.v;
@@ -667,8 +708,12 @@ impl<'a> HostCtx<'a> {
             }
             return Ok(());
         }
+        let is_ns = self.vm.is_namespace(id);
         let keys = self.vm.own_keys(id);
         for key in keys {
+            if !is_ns && !self.vm.own_slot(id, key).is_some_and(|s| s.enumerable) {
+                continue;
+            }
             let val = {
                 let read = self.vm.op_read(&o.v, key).map_err(Val::of)?;
                 self.read(o, read)?
@@ -705,20 +750,33 @@ impl<'a> HostCtx<'a> {
     }
 }
 
-/// Safe, non-JS-invoking human-readable formatting for [`HostCtx::format_val`].
-fn format_val_readonly(vm: &Vm, v: Value) -> String {
+/// Safe, non-JS-invoking human-readable formatting for [`HostCtx::format_val`] and
+/// [`LiveSession::take_unhandled_rejections`](crate::LiveSession::take_unhandled_rejections).
+pub(crate) fn format_val_readonly(vm: &Vm, v: Value) -> String {
     match v {
         Value::Undef | Value::Uninit => "undefined".to_owned(),
         Value::Null => "null".to_owned(),
         Value::Bool(b) => (if b { "true" } else { "false" }).to_owned(),
         Value::Num(n) => crate::value::num_to_string(n),
-        Value::Str(s) => crate::strings::host_text(vm.text(s)).into_owned(),
+        Value::Str(s) => {
+            let text = crate::strings::host_text(vm.text(s));
+            let mut out = String::new();
+            push_bounded(&mut out, &text, FORMAT_MAX_LEN);
+            out
+        }
         Value::Sym(s) => crate::ops::symbol_text(s).to_owned(),
-        Value::Big(id) => format!("{}n", vm.big_text(id)),
+        Value::Big(id) => {
+            let mut out = String::new();
+            push_bounded(&mut out, &vm.big_text(id), FORMAT_MAX_LEN);
+            if out.len() < FORMAT_MAX_LEN {
+                out.push('n');
+            }
+            out
+        }
         Value::Obj(_) => {
             let mut out = String::new();
             let mut seen = Vec::new();
-            format_readonly_inner(vm, v, &mut out, &mut seen, 0);
+            format_readonly_inner(vm, v, &mut out, &mut seen, 0, FORMAT_MAX_LEN);
             out
         }
     }
@@ -727,14 +785,33 @@ fn format_val_readonly(vm: &Vm, v: Value) -> String {
 const FORMAT_MAX_DEPTH: usize = 16;
 const FORMAT_MAX_LEN: usize = 4096;
 
+/// Appends `s` to `out` up to `max_len` bytes, appending `"..."` if truncated.
+fn push_bounded(out: &mut String, s: &str, max_len: usize) {
+    if out.len() >= max_len {
+        return;
+    }
+    let avail = max_len - out.len();
+    if s.len() <= avail {
+        out.push_str(s);
+        return;
+    }
+    let mut cut = avail;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&s[..cut]);
+    out.push_str("...");
+}
+
 fn format_readonly_inner(
     vm: &Vm,
     v: Value,
     out: &mut String,
     seen: &mut Vec<crate::value::Id>,
     depth: usize,
+    max_len: usize,
 ) {
-    if out.len() >= FORMAT_MAX_LEN {
+    if out.len() >= max_len {
         return;
     }
     match v {
@@ -754,17 +831,19 @@ fn format_readonly_inner(
                     '\t' => out.push_str("\\t"),
                     c => out.push(c),
                 }
-                if out.len() >= FORMAT_MAX_LEN {
-                    out.push_str("...");
+                if out.len() >= max_len {
+                    out.push_str("...\"");
                     return;
                 }
             }
             out.push('"');
         }
-        Value::Sym(s) => out.push_str(crate::ops::symbol_text(s)),
+        Value::Sym(s) => push_bounded(out, crate::ops::symbol_text(s), max_len),
         Value::Big(id) => {
-            out.push_str(&vm.big_text(id));
-            out.push('n');
+            push_bounded(out, &vm.big_text(id), max_len);
+            if out.len() < max_len {
+                out.push('n');
+            }
         }
         Value::Obj(id) => {
             if depth >= FORMAT_MAX_DEPTH {
@@ -779,17 +858,22 @@ fn format_readonly_inner(
             let obj = &vm.heap[id as usize];
             match &obj.kind {
                 Kind::Error(_) => {
-                    let name =
-                        peek_str_prop(vm, id, vm.names.name).unwrap_or_else(|| "Error".to_owned());
-                    let msg = peek_str_prop(vm, id, vm.names.message).unwrap_or_default();
+                    let budget = max_len.saturating_sub(out.len());
+                    let name = peek_str_prop(vm, id, vm.names.name, seen, depth + 1, budget)
+                        .unwrap_or_else(|| "Error".to_owned());
+                    let msg_budget = budget.saturating_sub(name.len());
+                    let msg = peek_str_prop(vm, id, vm.names.message, seen, depth + 1, msg_budget)
+                        .unwrap_or_default();
                     if msg.is_empty() {
-                        out.push_str(&name);
+                        push_bounded(out, &name, max_len);
                     } else if name.is_empty() {
-                        out.push_str(&msg);
+                        push_bounded(out, &msg, max_len);
                     } else {
-                        out.push_str(&name);
-                        out.push_str(": ");
-                        out.push_str(&msg);
+                        push_bounded(out, &name, max_len);
+                        if out.len() < max_len {
+                            out.push_str(": ");
+                            push_bounded(out, &msg, max_len);
+                        }
                     }
                 }
                 Kind::Array(items) => {
@@ -798,16 +882,19 @@ fn format_readonly_inner(
                         if i > 0 {
                             out.push_str(", ");
                         }
-                        if out.len() >= FORMAT_MAX_LEN {
+                        if out.len() >= max_len {
                             out.push_str("...");
                             break;
                         }
                         if !matches!(item, Value::Uninit) {
-                            format_readonly_inner(vm, item, out, seen, depth + 1);
+                            format_readonly_inner(vm, item, out, seen, depth + 1, max_len);
                         }
                     }
                     if obj.flags & crate::object::SPARSE != 0 {
-                        out.push_str(", ...");
+                        if !items.is_empty() {
+                            out.push_str(", ");
+                        }
+                        out.push_str("...");
                     }
                     out.push(']');
                 }
@@ -817,7 +904,7 @@ fn format_readonly_inner(
                         out.push_str("[Function (anonymous)]");
                     } else {
                         out.push_str("[Function: ");
-                        out.push_str(&n);
+                        push_bounded(out, &n, max_len);
                         out.push(']');
                     }
                 }
@@ -827,7 +914,7 @@ fn format_readonly_inner(
                         out.push_str("[Function (anonymous)]");
                     } else {
                         out.push_str("[Function: ");
-                        out.push_str(&n);
+                        push_bounded(out, &n, max_len);
                         out.push(']');
                     }
                 }
@@ -850,9 +937,11 @@ fn format_readonly_inner(
                 }
                 Kind::RegExp(r) => {
                     out.push('/');
-                    out.push_str(&crate::strings::host_text(&r.source));
-                    out.push('/');
-                    out.push_str(&crate::strings::host_text(&r.flags));
+                    push_bounded(out, &crate::strings::host_text(&r.source), max_len);
+                    if out.len() < max_len {
+                        out.push('/');
+                        push_bounded(out, &crate::strings::host_text(&r.flags), max_len);
+                    }
                 }
                 Kind::Map(m) => {
                     out.push_str("Map(");
@@ -875,7 +964,7 @@ fn format_readonly_inner(
                         {
                             continue;
                         }
-                        if out.len() >= FORMAT_MAX_LEN {
+                        if out.len() >= max_len {
                             out.push_str(", ...");
                             break;
                         }
@@ -885,12 +974,19 @@ fn format_readonly_inner(
                         } else {
                             out.push_str(", ");
                         }
-                        out.push_str(&crate::strings::host_text(vm.atoms.text(p.key)));
+                        push_bounded(
+                            out,
+                            &crate::strings::host_text(vm.atoms.text(p.key)),
+                            max_len,
+                        );
+                        if out.len() >= max_len {
+                            break;
+                        }
                         out.push_str(": ");
                         if p.flags & crate::object::ACCESSOR != 0 {
                             out.push_str("[Getter]");
                         } else {
-                            format_readonly_inner(vm, p.value(), out, seen, depth + 1);
+                            format_readonly_inner(vm, p.value(), out, seen, depth + 1, max_len);
                         }
                     }
                     if !first {
@@ -905,8 +1001,16 @@ fn format_readonly_inner(
     }
 }
 
-/// Walks `id`'s prototype chain without invoking getters to read a plain string property.
-fn peek_str_prop(vm: &Vm, mut id: crate::value::Id, key: crate::strings::Atom) -> Option<String> {
+/// Walks `id`'s prototype chain without invoking getters to read a plain string property, threading
+/// `seen`, `depth`, and `max_len` so cyclic `Error` prototypes cannot overflow the stack.
+fn peek_str_prop(
+    vm: &Vm,
+    mut id: crate::value::Id,
+    key: crate::strings::Atom,
+    seen: &mut Vec<crate::value::Id>,
+    depth: usize,
+    max_len: usize,
+) -> Option<String> {
     for _ in 0..64 {
         let obj = &vm.heap[id as usize];
         if let Some(p) = obj.props.prop(key) {
@@ -914,9 +1018,17 @@ fn peek_str_prop(vm: &Vm, mut id: crate::value::Id, key: crate::strings::Atom) -
                 return None;
             }
             return match p.value() {
-                Value::Str(s) => Some(crate::strings::host_text(vm.text(s)).into_owned()),
+                Value::Str(s) => {
+                    let mut buf = String::new();
+                    push_bounded(&mut buf, &crate::strings::host_text(vm.text(s)), max_len);
+                    Some(buf)
+                }
                 Value::Undef | Value::Uninit => None,
-                other => Some(format_val_readonly(vm, other)),
+                other => {
+                    let mut buf = String::new();
+                    format_readonly_inner(vm, other, &mut buf, seen, depth, max_len);
+                    Some(buf)
+                }
             };
         }
         id = obj.proto?;

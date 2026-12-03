@@ -521,7 +521,7 @@ impl Program {
                         c.enter();
                     }
                     r.vm.slice_start(&r.carried);
-                    if round_trips(&self.shared) {
+                    if round_trips(&self.shared, &r.vm) {
                         r.vm.start_roundtrip(r.round_trip_every);
                     }
                     snapshot::restart_calls(&mut r.vm);
@@ -632,7 +632,7 @@ impl Program {
             if r.vm.host.tasks.has_ready() {
                 continue;
             }
-            if round_trips(&self.shared) && !r.vm.host.calls.is_empty() {
+            if round_trips(&self.shared, &r.vm) && !r.vm.host.calls.is_empty() {
                 // A host stop: save and restore before waiting.
                 r.vm.suspend_wanted = true;
                 r.vm.suspended = true;
@@ -923,9 +923,10 @@ impl Running {
     }
 }
 
-/// Round-trip mode leaves alone a program that has a `Suspender`: its owner suspends it.
-fn round_trips(shared: &Shared) -> bool {
-    roundtrip() && !shared.watched.load(Ordering::Relaxed)
+/// Round-trip mode leaves alone a program that has a `Suspender` (its owner suspends it) and
+/// non-snapshotable `LiveSession` runs.
+fn round_trips(shared: &Shared, vm: &Vm) -> bool {
+    roundtrip() && !shared.watched.load(Ordering::Relaxed) && vm.live.is_none()
 }
 
 /// Whether the round-trip test mode is on: every run is saved to bytes and restored into a brand-new VM at every

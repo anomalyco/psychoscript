@@ -1608,7 +1608,7 @@ fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
     }
     let entry = vm.host.functions.get(*index as usize)?;
     match &entry.f {
-        Callee::Fn(f) if !entry.installed && !entry.reclaimable => Some(f.clone()),
+        Callee::Fn(f) if !entry.installed => Some(f.clone()),
         _ => None,
     }
 }
@@ -2551,8 +2551,8 @@ pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) 
         generation,
     } = entry.f
     {
-        let label = entry.label.clone();
-        return crate::live_session::call_local(vm, live_id, slot, generation, this, args, &label);
+        let label = vm.host.shared.watched().then(|| entry.label.clone());
+        return crate::live_session::call_local(vm, live_id, slot, generation, this, args, label);
     }
     if matches!(entry.f, Callee::Reclaimed) {
         return Err(vm.type_error("Local host function has been reclaimed."));

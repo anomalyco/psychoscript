@@ -22,28 +22,9 @@ impl Drop for DropGuard {
 fn enter_borrows_local_stack_and_drains_microtasks() {
     let rt = Runtime::make();
     let mut session = rt
-        .live_session(
-            r#"
-            let log = [];
-            function record(x) {
-                log.push("sync:" + x);
-                Promise.resolve(x).then(v => {
-                    log.push("micro1:" + v);
-                    return v * 2;
-                }).then(v => {
-                    log.push("micro2:" + v);
-                });
-                return x + 1;
-            }
-            function getLog() { return log; }
-            return { record, getLog };
-            "#,
-            &ProgramOptions::new(),
-        )
+        .live_session("undefined;", &ProgramOptions::new())
         .expect("live session should start");
 
-    // Capture the functions into globals or via eval_compiled; here let's register via eval_module
-    // or test via globals set in top-level. Wait: let's also test top-level globals directly!
     let mut local_vec: Vec<String> = Vec::new();
     let out = session
         .enter(|ctx| {
@@ -894,4 +875,318 @@ fn live_session_startup_errors_return_err() {
         .expect("top-level throw should return Err");
     assert_eq!(throw_err.kind, DiagnosticKind::ExecutionFailure);
     assert!(throw_err.message.to_string_lossy().contains("startup fail"));
+}
+
+#[test]
+fn format_val_handles_cyclic_error_long_strings_and_empty_sparse_arrays() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            // Cyclic Error: E.prototype.name = e must NOT stack-overflow format_val!
+            let cyc_err = ctx
+                .eval_module(
+                    r#"
+                    class E extends Error {}
+                    const e = new E("boom");
+                    E.prototype.name = e;
+                    return e;
+                    "#,
+                    "cyclic_err.js",
+                )
+                .unwrap();
+            let formatted = ctx.format_val(cyc_err);
+            assert!(
+                formatted.contains("[Circular]") && formatted.contains("boom"),
+                "unexpected cyclic error formatting: {formatted}"
+            );
+
+            // Cyclic Error via message property as well.
+            let cyc_msg = ctx
+                .eval_module(
+                    r#"
+                    class E2 extends Error {}
+                    const e = new E2();
+                    E2.prototype.message = e;
+                    return e;
+                    "#,
+                    "cyclic_msg.js",
+                )
+                .unwrap();
+            let formatted_msg = ctx.format_val(cyc_msg);
+            assert!(
+                formatted_msg.contains("[Circular]"),
+                "unexpected cyclic message formatting: {formatted_msg}"
+            );
+
+            // Truncated long string closes quotes cleanly when nested, and bounds top-level strings.
+            let huge = ctx
+                .eval_module(
+                    r#"
+                    const s = "a".repeat(10000);
+                    return { s, nested: [s] };
+                    "#,
+                    "huge_str.js",
+                )
+                .unwrap();
+            let s_val = ctx.get(huge, "s").unwrap();
+            let top = ctx.format_val(s_val);
+            assert!(
+                top.len() <= 4100 && top.ends_with("..."),
+                "top len={}",
+                top.len()
+            );
+
+            let nested_val = ctx.get(huge, "nested").unwrap();
+            let nested = ctx.format_val(nested_val);
+            assert!(nested.len() <= 4120, "nested len={}", nested.len());
+            assert!(
+                nested.contains("...\""),
+                "nested should close truncated string: {nested}"
+            );
+
+            // Sparse array with empty dense prefix should format as `[...]` rather than `[, ...]`.
+            let sparse = ctx
+                .eval_module("const a = []; a[20_000_000] = 1; return a;", "sparse.js")
+                .unwrap();
+            let sparse_fmt = ctx.format_val(sparse);
+            assert_eq!(sparse_fmt, "[...]");
+        })
+        .unwrap();
+}
+
+#[test]
+fn globals_preserve_custom_entries_across_lazy_builtins_host_overrides_and_compiled_slots() {
+    let rt = Runtime::make().globals(|_| {
+        let custom_console =
+            HostValue::Object(vec![("tag".into(), HostValue::from("from-runtime-host"))]);
+        let host_val = HostValue::from("runtime-override");
+        vec![("console", custom_console), ("hostThing", host_val)]
+    });
+    let mut s_compiled = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let reader_mod = rt
+        .compile_module(
+            "return () => typeof preboundGlobal === 'undefined' ? 'missing' : preboundGlobal;",
+            "reader.js",
+        )
+        .unwrap();
+
+    s_compiled
+        .enter(|ctx| {
+            // 1. set_global("Buffer", 1) + new_bytes + get_global("Buffer") === 1
+            ctx.set_global("Buffer", Val::num(1.0)).unwrap();
+            let b = ctx.new_bytes(&[7, 8, 9]);
+            assert_eq!(ctx.bytes(b), Some(&[7u8, 8, 9][..]));
+            let buf = ctx.get_global("Buffer").unwrap();
+            assert_eq!(buf.as_f64(), Some(1.0));
+
+            // 2. set_global("Map", custom) + get_global("Set") preserves custom Map!
+            let custom_map = ctx.object();
+            ctx.set(custom_map, "custom", Val::bool(true)).unwrap();
+            ctx.set_global("Map", custom_map).unwrap();
+            let set_ctor = ctx.get_global("Set").unwrap();
+            assert_eq!(ctx.type_of(set_ctor), "function");
+            let map_after = ctx.get_global("Map").unwrap();
+            assert_eq!(ctx.get(map_after, "custom").unwrap().as_bool(), Some(true));
+
+            // 3. get_global("console") resolves runtime host override of base built-in!
+            let host_console = ctx.get_global("console").unwrap();
+            let tag = ctx.get(host_console, "tag").unwrap();
+            assert_eq!(ctx.text(tag).as_deref(), Some("from-runtime-host"));
+
+            // 4. set_global("hostThing", ...) is NOT clobbered by a subsequent eval_module!
+            let custom_host = ctx.string("from-set-global");
+            ctx.set_global("hostThing", custom_host).unwrap();
+            let seen_in_mod = ctx
+                .eval_module("return hostThing;", "check_host.js")
+                .unwrap();
+            assert_eq!(ctx.text(seen_in_mod).as_deref(), Some("from-set-global"));
+
+            // 5. set_global updates an ALREADY-COMPILED global slot!
+            let reader = ctx.eval_compiled(&reader_mod).unwrap();
+            let before = ctx.call(reader, Val::undefined(), &[]).unwrap();
+            assert_eq!(ctx.text(before).as_deref(), Some("missing"));
+            let updated = ctx.string("live-updated");
+            ctx.set_global("preboundGlobal", updated).unwrap();
+            let after = ctx.call(reader, Val::undefined(), &[]).unwrap();
+            assert_eq!(ctx.text(after).as_deref(), Some("live-updated"));
+        })
+        .unwrap();
+}
+
+#[test]
+fn for_each_own_rechecks_own_enumerability_after_getter_mutation() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let obj = ctx
+                .eval_module(
+                    r#"
+                    const proto = { deletedKey: "FROM_PROTO", hiddenKey: "FROM_PROTO" };
+                    const o = Object.create(proto);
+                    Object.defineProperty(o, "first", {
+                        enumerable: true,
+                        get() {
+                            delete this.deletedKey;
+                            Object.defineProperty(this, "hiddenKey", { enumerable: false });
+                            return "firstVal";
+                        },
+                    });
+                    o.deletedKey = "ownDeleted";
+                    o.hiddenKey = "ownHidden";
+                    o.kept = "ownKept";
+                    return o;
+                    "#,
+                    "getter_mut.js",
+                )
+                .unwrap();
+
+            let mut raw = Vec::new();
+            ctx.for_each_own(obj, |k, v| {
+                raw.push((k.to_owned(), v));
+                Ok(())
+            })
+            .unwrap();
+            let visited: Vec<(String, String)> = raw
+                .into_iter()
+                .map(|(k, v)| (k, ctx.format_val(v)))
+                .collect();
+            assert_eq!(
+                visited,
+                vec![
+                    ("first".to_owned(), "firstVal".to_owned()),
+                    ("kept".to_owned(), "ownKept".to_owned()),
+                ]
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn take_logs_and_take_unhandled_rejections_drain_and_release_gc_roots() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let _ = ctx
+                .eval_module(
+                    r#"
+                    console.log("frame", 1);
+                    console.warn("careful");
+                    const big = [];
+                    for (let i = 0; i < 1500; i++) {
+                        big.push({ i, pad: "payload_" + i + "_" + "z".repeat(32) });
+                    }
+                    Promise.reject({ label: "unhandled-big", big });
+                    "#,
+                    "logs_rej.js",
+                )
+                .unwrap();
+        })
+        .unwrap();
+
+    // Logs drain cleanly and do not repeat.
+    let logs = session.take_logs();
+    assert_eq!(logs, vec!["frame 1", "[warn] careful"]);
+    assert!(session.take_logs().is_empty());
+
+    // While queued in vm.host.unhandled, the rejected payload stays pinned across GC.
+    session.collect_garbage();
+    let before = session.heap_bytes();
+    assert!(
+        before > 80_000,
+        "expected rejected payload pinned, got {before}"
+    );
+
+    // Draining unhandled rejections returns formatted reasons and frees the GC root!
+    let rejections = session.take_unhandled_rejections();
+    assert_eq!(rejections.len(), 1);
+    assert!(
+        rejections[0].contains("unhandled-big"),
+        "unexpected rejection format: {}",
+        rejections[0]
+    );
+    assert!(session.take_unhandled_rejections().is_empty());
+
+    session.collect_garbage();
+    let after = session.heap_bytes();
+    assert!(
+        after < before / 2,
+        "expected heap_bytes to drop after draining unhandled rejections: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn host_panic_inside_enter_poisons_session_cleanly() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(500),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = session.enter(|_ctx| {
+            panic!("intentional host panic");
+        });
+    }));
+    assert!(panic_res.is_err());
+    assert!(
+        session.is_fatal(),
+        "panic inside enter must poison LiveSession"
+    );
+
+    let mut ran = false;
+    let err = session
+        .enter(|_| {
+            ran = true;
+        })
+        .unwrap_err();
+    assert!(!ran);
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        err.message.to_string_lossy().contains("panicked"),
+        "unexpected fatal msg: {}",
+        err.message
+    );
+}
+
+#[test]
+fn max_heap_bytes_enforced_on_rust_ctx_set_loops() {
+    let rt = Runtime::make().limits(Limits {
+        max_heap_bytes: Some(256 * 1024),
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let err = session
+        .enter(|ctx| {
+            let obj = ctx.object();
+            ctx.set_global("grower", obj).unwrap();
+            for i in 0..15_000 {
+                let key = format!("prop_{i}");
+                if ctx.set(obj, &key, Val::num(i as f64)).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+    assert!(session.is_fatal());
 }
