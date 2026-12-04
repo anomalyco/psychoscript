@@ -2263,6 +2263,87 @@ impl<'a, 's> Compiler<'a, 's> {
             })
     }
 
+    /// Exact integer literal fitting in `i16` (excluding `-0.0`), for local-immediate-to-local ops.
+    fn i16_literal(e: &Expression) -> Option<i16> {
+        Self::i32_literal(e).and_then(|k| i16::try_from(k).ok())
+    }
+
+    /// Emits a 3-operand local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
+    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i16` literal (excluding `-0.0`).
+    fn try_emit_local_imm_to(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
+        let Expression::BinaryExpression(b) = rhs.without_parentheses() else {
+            return false;
+        };
+        let lhs = b.left.without_parentheses();
+        let rhs = b.right.without_parentheses();
+        let op = match b.operator {
+            BinaryOperator::Addition => {
+                let Expression::Identifier(id) = lhs else {
+                    return false;
+                };
+                let (Some(src), Some(k)) = (
+                    self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
+                    Self::i16_literal(rhs),
+                ) else {
+                    return false;
+                };
+                Op::AddLocalITo(dst, src, k)
+            }
+            BinaryOperator::Subtraction => {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i16_literal(rhs)) {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    Op::SubLocalITo(dst, src, k)
+                } else if let (Some(k), Expression::Identifier(id)) = (Self::i16_literal(lhs), rhs)
+                {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    Op::SubImmLocalTo(dst, k, src)
+                } else {
+                    return false;
+                }
+            }
+            BinaryOperator::Multiplication => {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i16_literal(rhs)) {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    Op::MulLocalITo(dst, src, k)
+                } else if let (Some(k), Expression::Identifier(id)) = (Self::i16_literal(lhs), rhs)
+                {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    Op::MulLocalITo(dst, src, k)
+                } else {
+                    return false;
+                }
+            }
+            BinaryOperator::Division => {
+                let Expression::Identifier(id) = lhs else {
+                    return false;
+                };
+                let (Some(src), Some(k)) = (
+                    self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
+                    Self::i16_literal(rhs),
+                ) else {
+                    return false;
+                };
+                Op::DivLocalITo(dst, src, k)
+            }
+            _ => return false,
+        };
+        self.pos = b.span.start;
+        self.emit(op);
+        true
+    }
+
     /// Exact integer literal fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`.
     fn i32_literal(e: &Expression) -> Option<i32> {
         let v = match e.without_parentheses() {
@@ -2800,7 +2881,8 @@ impl<'a, 's> Compiler<'a, 's> {
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
         {
             if let Some(dst) = self.plain_local_write(id)
-                && self.try_emit_local_store(dst, &a.right)
+                && (self.try_emit_local_store(dst, &a.right)
+                    || self.try_emit_local_imm_to(dst, &a.right))
             {
                 return Ok(());
             }
@@ -2858,6 +2940,23 @@ impl<'a, 's> Compiler<'a, 's> {
         {
             self.pos = a.span.start;
             self.emit(Op::SubLocalI(l, k));
+            return Ok(());
+        }
+        if let Expression::AssignmentExpression(a) = e
+            && matches!(
+                a.operator,
+                AssignmentOperator::Multiplication | AssignmentOperator::Division
+            )
+            && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+            && let Some(dst) = self.plain_local(id).and_then(|l| u8::try_from(l).ok())
+            && let Some(k) = Self::i16_literal(&a.right)
+        {
+            self.pos = a.span.start;
+            self.emit(if a.operator == AssignmentOperator::Multiplication {
+                Op::MulLocalITo(dst, dst, k)
+            } else {
+                Op::DivLocalITo(dst, dst, k)
+            });
             return Ok(());
         }
         if let Expression::YieldExpression(y) = e
@@ -2982,7 +3081,8 @@ impl<'a, 's> Compiler<'a, 's> {
             match &decl.init {
                 Some(init) => {
                     if let Some(dst) = self.plain_local_init(&decl.id)
-                        && self.try_emit_local_store(dst, init)
+                        && (self.try_emit_local_store(dst, init)
+                            || self.try_emit_local_imm_to(dst, init))
                     {
                         continue;
                     }
@@ -3192,6 +3292,53 @@ impl<'a, 's> Compiler<'a, 's> {
                 _ => None,
             })
             .collect();
+        if per_iteration.is_empty()
+            && let Some(t) = &f.test
+            && let Expression::BinaryExpression(b) = t.without_parentheses()
+            && let Some(is_le) = match b.operator {
+                BinaryOperator::LessThan => Some(false),
+                BinaryOperator::LessEqualThan => Some(true),
+                _ => None,
+            }
+            && let Expression::Identifier(lhs_id) = b.left.without_parentheses()
+            && let Expression::Identifier(rhs_id) = b.right.without_parentheses()
+            && let Some(u) = &f.update
+            && let Expression::UpdateExpression(upd) = u.without_parentheses()
+            && upd.operator == UpdateOperator::Increment
+            && let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
+            && let Some(idx_u32) = self.plain_local(upd_id)
+            && let Ok(idx) = u8::try_from(idx_u32)
+            && self.plain_local_read(lhs_id) == Some(idx_u32)
+            && let Some(lim) = self
+                .plain_local_read(rhs_id)
+                .and_then(|l| u8::try_from(l).ok())
+            && idx != lim
+        {
+            self.pos = t.span().start;
+            self.expr(t)?;
+            let exit = self.emit(Op::JumpIfFalse(0));
+            let body_start = self.here();
+            self.push_loop(labels, None);
+            self.stmt(&f.body)?;
+            let cont = self.here();
+            let breaks = self.pop_loop_continues(cont);
+            let upd_pos = u.span().start;
+            let test_pos = t.span().start;
+            self.pos = upd_pos;
+            let at = self.emit(if is_le {
+                Op::ForLoopLe(idx, lim, body_start)
+            } else {
+                Op::ForLoopLt(idx, lim, body_start)
+            });
+            if test_pos != upd_pos {
+                self.f().sites.push((at as u32, [upd_pos, test_pos]));
+            }
+            self.patch(exit);
+            for b in breaks {
+                self.patch(b);
+            }
+            return Ok(());
+        }
         // The first iteration gets its own copy too, so closures made by the initializer keep the initial binding.
         for c in &per_iteration {
             self.emit(Op::GetCell(*c));

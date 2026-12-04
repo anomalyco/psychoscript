@@ -131,6 +131,12 @@ pub(crate) mod code {
     pub const ARITH_LOCAL: u8 = 39;
     /// Direct destination-register element load into local `extra`: `a[b]` (`extra2 == 0`) or `a[b + extra2]`.
     pub const GET_ELEM_LOCAL: u8 = 40;
+    /// `extra` is `arith_code(Lt/Le)`, `extra2` is the loop body target taken when the comparison is truthy.
+    pub const FOR_LOOP_CMP: u8 = 41;
+    /// `extra` packs `idx | (lim << 8) | (is_le << 16)`, `extra2` is the loop body target.
+    pub const FOR_LOOP_INC: u8 = 42;
+    /// `extra` is `arith_code(op)`, `extra2` is the destination local slot.
+    pub const ARITH_LOCAL_IMM: u8 = 43;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -477,8 +483,13 @@ impl Vm {
                     None => false,
                 })
             }
-            ARITH | JUMP_UNLESS => self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?,
+            ARITH | JUMP_UNLESS | ARITH_LOCAL_IMM => {
+                self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?
+            }
             ARITH_LOCAL => self.arith(ARITHS[extra2 as usize % ARITHS.len()], a, b)?,
+            FOR_LOOP_CMP => self
+                .arith(ARITHS[extra as usize % ARITHS.len()], a, b)
+                .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?,
             EQ | NE => {
                 self.loose_eq_operands(&a, &b)?;
                 Value::Bool(self.loose_eq(&a, &b)? == (code == EQ))
@@ -544,6 +555,15 @@ impl Vm {
                 }
                 let x = self.number_of(&p)?;
                 Value::Num(if extra2 == 0 { x + 1.0 } else { x - 1.0 })
+            }
+            FOR_LOOP_INC => {
+                self.data_operand(&a, "'++' requires a data value.")?;
+                let p = self.primitive_of(&a, Hint::Number)?;
+                if let Value::Big(id) = p {
+                    return self.big_unary(INC, id);
+                }
+                let x = self.number_of(&p)?;
+                Value::Num(x + 1.0)
             }
             TO_STR => Value::Str(self.string_of(&a)?),
             // A program getter or setter the access meets is handed back for the convert frame to call (`run_op`).
@@ -1115,6 +1135,68 @@ fn finish_op(
         code::JUMP_UNLESS => {
             if !vm.truthy(&v) {
                 vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::FOR_LOOP_CMP => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            if vm.truthy(&v) && (extra2 as usize) < vm.frames[caller].func.code.len() {
+                vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::FOR_LOOP_INC => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            let idx = (extra & 0xff) as usize;
+            let lim = ((extra >> 8) & 0xff) as usize;
+            let is_le = ((extra >> 16) & 1) != 0;
+            let caller_base = vm.frames[caller].base;
+            if let Some(at) = caller_base.checked_add(idx)
+                && let Some(s) = vm.stack.get_mut(at)
+            {
+                *s = Slot::pack(v);
+            }
+            let lv = caller_base
+                .checked_add(lim)
+                .and_then(|at| vm.stack.get(at))
+                .copied()
+                .unwrap_or_default()
+                .get();
+            let cmp = if is_le { Arith::Le } else { Arith::Lt };
+            let ac = arith_code(cmp);
+            if vm.operand_calls(&lv) {
+                fr.set_index(vm, STAGE, 0);
+                fr.set(vm, ANSWERS, Value::Undef);
+                fr.set_index(vm, PHASE, CONVERTING);
+                fr.set_index(vm, CODE, code::FOR_LOOP_CMP as usize);
+                fr.set(vm, A, v);
+                fr.set(vm, B, lv);
+                fr.set(vm, C, Value::Undef);
+                fr.set_index(vm, EXTRA, ac as usize);
+                fr.set_index(vm, EXTRA2, extra2 as usize);
+                fr.set(vm, LISTING, Value::Bool(false));
+                return run_op(vm, fr);
+            }
+            let r = vm
+                .arith(cmp, v, lv)
+                .map_err(|e| vm.at_site(e, crate::bytecode::Site::Key))?;
+            if vm.truthy(&r) && (extra2 as usize) < vm.frames[caller].func.code.len() {
+                vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::ARITH_LOCAL_IMM => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            if let Some(at) = vm.frames[caller].base.checked_add(extra2 as usize)
+                && let Some(s) = vm.stack.get_mut(at)
+            {
+                *s = Slot::pack(v);
             }
             Ok(Step::DoneEmpty)
         }

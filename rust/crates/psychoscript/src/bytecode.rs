@@ -192,6 +192,20 @@ pub enum Op {
     IncLocal(u32),
     /// `local--` on a plain local in statement position.
     DecLocal(u32),
+    /// `dst = src + k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
+    AddLocalITo(u8, u8, i16),
+    /// `dst = src - k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
+    SubLocalITo(u8, u8, i16),
+    /// `dst = k - src` on plain locals with an exact `i16` immediate (excluding `-0.0`).
+    SubImmLocalTo(u8, i16, u8),
+    /// `dst = src * k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
+    MulLocalITo(u8, u8, i16),
+    /// `dst = src / k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
+    DivLocalITo(u8, u8, i16),
+    /// Counted `for` loop footer (`(idx, limit, body_target)`): back-edge tick, `idx++`, branch to `body_target` while `idx < limit`.
+    ForLoopLt(u8, u8, u32),
+    /// Counted `for` loop footer (`(idx, limit, body_target)`): back-edge tick, `idx++`, branch to `body_target` while `idx <= limit`.
+    ForLoopLe(u8, u8, u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -542,6 +556,13 @@ pub(crate) fn rebase_op(
         | Op::LocalStore(_, _, _)
         | Op::IncLocal(_)
         | Op::DecLocal(_)
+        | Op::AddLocalITo(_, _, _)
+        | Op::SubLocalITo(_, _, _)
+        | Op::SubImmLocalTo(_, _, _)
+        | Op::MulLocalITo(_, _, _)
+        | Op::DivLocalITo(_, _, _)
+        | Op::ForLoopLt(_, _, _)
+        | Op::ForLoopLe(_, _, _)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
         | Op::JumpIfTrue(_)
