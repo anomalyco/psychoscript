@@ -4383,30 +4383,6 @@ impl Vm {
                                             continue;
                                         }
                                     }
-                                    Kind::Bytes(b)
-                                        if matches!(
-                                            b.elem,
-                                            crate::builtins::bytes::Elem::U8
-                                                | crate::builtins::bytes::Elem::U8C
-                                        ) =>
-                                    {
-                                        let v = if i < b.len {
-                                            b.start
-                                                .checked_add(i)
-                                                .and_then(|at| {
-                                                    crate::builtins::bytes::storage(self, b.store)
-                                                        .get(at)
-                                                })
-                                                .map_or(Slot::UNDEF, |&byte| {
-                                                    Slot::finite(byte as f64)
-                                                })
-                                        } else {
-                                            Slot::UNDEF
-                                        };
-                                        self.stack[n - 2] = v;
-                                        self.stack.pop();
-                                        continue;
-                                    }
                                     Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
                                         let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
                                         self.stack[n - 2] = v;
@@ -4430,67 +4406,6 @@ impl Vm {
                                     continue 'outer;
                                 }
                             }
-                        }
-                    }
-                    Op::GetElemLocalTo(dst, arr, idx, off) => {
-                        let arr_s = self.stack[base + arr as usize];
-                        let idx_s = self.stack[base + idx as usize];
-                        if let Some(id) = arr_s.obj()
-                            && idx_s.is_num()
-                        {
-                            let n = if off == 0 {
-                                idx_s.f()
-                            } else {
-                                idx_s.f() + off as f64
-                            };
-                            let i = n as usize;
-                            if i as f64 == n {
-                                match &self.heap[id as usize].kind {
-                                    Kind::Bytes(b)
-                                        if matches!(
-                                            b.elem,
-                                            crate::builtins::bytes::Elem::U8
-                                                | crate::builtins::bytes::Elem::U8C
-                                        ) =>
-                                    {
-                                        let v = if i < b.len {
-                                            b.start
-                                                .checked_add(i)
-                                                .and_then(|at| {
-                                                    crate::builtins::bytes::storage(self, b.store)
-                                                        .get(at)
-                                                })
-                                                .map_or(Slot::UNDEF, |&byte| {
-                                                    Slot::finite(byte as f64)
-                                                })
-                                        } else {
-                                            Slot::UNDEF
-                                        };
-                                        self.stack[base + dst as usize] = v;
-                                        continue;
-                                    }
-                                    Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
-                                        let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
-                                        self.stack[base + dst as usize] = v;
-                                        continue;
-                                    }
-                                    Kind::Array(items) => {
-                                        if let Some(v) = items.get(i)
-                                            && !matches!(v, Value::Uninit)
-                                        {
-                                            self.stack[base + dst as usize] = Slot::pack(*v);
-                                            continue;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        self.frames[fi].pc = pc;
-                        match self.get_elem_local_to_slow(arr_s, idx_s, dst, off) {
-                            Ok(Some(v)) => self.stack[base + dst as usize] = Slot::pack(v),
-                            Ok(None) => continue 'outer,
-                            Err(e) => throw!(e),
                         }
                     }
                     Op::SetElem => {
@@ -5103,62 +5018,6 @@ impl Vm {
                             }
                         };
                         self.stack[slot] = Slot::pack(r);
-                    }
-                    Op::AddLocal3(dst, a, b) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
-                        if va.is_num() && vb.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(va.f() + vb.f());
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local3_slow(va, vb, dst, Arith::Add) {
-                                Ok(Some(v)) => self.stack[base + dst as usize] = Slot::pack(v),
-                                Ok(None) => continue 'outer,
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::SubLocal3(dst, a, b) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
-                        if va.is_num() && vb.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(va.f() - vb.f());
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local3_slow(va, vb, dst, Arith::Sub) {
-                                Ok(Some(v)) => self.stack[base + dst as usize] = Slot::pack(v),
-                                Ok(None) => continue 'outer,
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::MulLocal3(dst, a, b) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
-                        if va.is_num() && vb.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(va.f() * vb.f());
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local3_slow(va, vb, dst, Arith::Mul) {
-                                Ok(Some(v)) => self.stack[base + dst as usize] = Slot::pack(v),
-                                Ok(None) => continue 'outer,
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::DivLocal3(dst, a, b) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
-                        if va.is_num() && vb.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(va.f() / vb.f());
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local3_slow(va, vb, dst, Arith::Div) {
-                                Ok(Some(v)) => self.stack[base + dst as usize] = Slot::pack(v),
-                                Ok(None) => continue 'outer,
-                                Err(e) => throw!(e),
-                            }
-                        }
                     }
                     Op::IncLocal(i) => {
                         let slot = base + i as usize;
@@ -5810,6 +5669,11 @@ impl Vm {
                         ));
                         self.stack[base + slot as usize] = Slot::pack(Value::Obj(id));
                     }
+                    Op::LocalStore(kind, x, y) => {
+                        if !tri!(self.exec_local_op(pc, kind, x, y)) {
+                            continue 'outer;
+                        }
+                    }
                 }
             }
         }
@@ -5929,7 +5793,104 @@ impl Vm {
         }
     }
 
-    /// Cold slow path for `AddLocal3`, `SubLocal3`, `MulLocal3`, and `DivLocal3`.
+    /// Out-of-line body for `Op::LocalStore(kind, x, y)` so 3-register arithmetic and direct
+    /// destination-register element loads add minimal code and zero register pressure to `Vm::run_frames`.
+    #[cold]
+    #[inline(never)]
+    fn exec_local_op(&mut self, pc: usize, kind: u8, x: u32, y: u32) -> Result<bool, Value> {
+        let fi = self.frames.len() - 1;
+        let base = self.frames[fi].base;
+        let dst = x as u8;
+        if kind != crate::bytecode::LOCAL_OP_GET_ELEM {
+            let va = self.stack[base + (x >> 16) as usize];
+            let vb = self.stack[base + y as usize];
+            let op = match kind {
+                crate::bytecode::LOCAL_OP_ADD => Arith::Add,
+                crate::bytecode::LOCAL_OP_SUB => Arith::Sub,
+                crate::bytecode::LOCAL_OP_MUL => Arith::Mul,
+                _ => Arith::Div,
+            };
+            if va.is_num() && vb.is_num() {
+                let (a, b) = (va.f(), vb.f());
+                let r = match op {
+                    Arith::Add => a + b,
+                    Arith::Sub => a - b,
+                    Arith::Mul => a * b,
+                    _ => a / b,
+                };
+                self.stack[base + dst as usize] = Slot::num(r);
+                return Ok(true);
+            }
+            self.frames[fi].pc = pc;
+            return match self.arith_local3_slow(va, vb, dst, op)? {
+                Some(v) => {
+                    self.stack[base + dst as usize] = Slot::pack(v);
+                    Ok(true)
+                }
+                None => Ok(false),
+            };
+        }
+        let arr_s = self.stack[base + (x >> 16) as usize];
+        let idx_s = self.stack[base + (y & 0xffff) as usize];
+        let off = (y >> 16) as u8;
+        if let Some(id) = arr_s.obj()
+            && idx_s.is_num()
+        {
+            let n = if off == 0 {
+                idx_s.f()
+            } else {
+                idx_s.f() + off as f64
+            };
+            let i = n as usize;
+            if i as f64 == n {
+                match &self.heap[id as usize].kind {
+                    Kind::Bytes(b)
+                        if matches!(
+                            b.elem,
+                            crate::builtins::bytes::Elem::U8 | crate::builtins::bytes::Elem::U8C
+                        ) =>
+                    {
+                        let v = if i < b.len {
+                            b.start
+                                .checked_add(i)
+                                .and_then(|at| {
+                                    crate::builtins::bytes::storage(self, b.store).get(at)
+                                })
+                                .map_or(Slot::UNDEF, |&byte| Slot::finite(byte as f64))
+                        } else {
+                            Slot::UNDEF
+                        };
+                        self.stack[base + dst as usize] = v;
+                        return Ok(true);
+                    }
+                    Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
+                        let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
+                        self.stack[base + dst as usize] = v;
+                        return Ok(true);
+                    }
+                    Kind::Array(items) => {
+                        if let Some(v) = items.get(i)
+                            && !matches!(v, Value::Uninit)
+                        {
+                            self.stack[base + dst as usize] = Slot::pack(*v);
+                            return Ok(true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.frames[fi].pc = pc;
+        match self.get_elem_local_to_slow(arr_s, idx_s, dst, off)? {
+            Some(v) => {
+                self.stack[base + dst as usize] = Slot::pack(v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Cold slow path for `ArithLocal3`.
     #[cold]
     #[inline(never)]
     fn arith_local3_slow(

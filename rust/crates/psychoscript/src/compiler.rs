@@ -2126,8 +2126,8 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    /// Emits a register-destination superinstruction writing directly into plain local `dst`
-    /// (`AddLocal3`, `SubLocal3`, `MulLocal3`, `DivLocal3`, or `GetElemLocalTo`) when `rhs` matches.
+    /// Emits a register-destination superinstruction (`Op::LocalStore`) writing directly into plain
+    /// local `dst` for 3-register binary `+`/`-`/`*`/`/` or `arr[idx]` / `arr[idx + off]`.
     fn try_emit_local_store(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
         let rhs = rhs.without_parentheses();
         match rhs {
@@ -2138,14 +2138,15 @@ impl<'a, 's> Compiler<'a, 's> {
                 let Some(c) = self.plain_local_read(&b.right) else {
                     return false;
                 };
-                let op = match b.operator {
-                    BinaryOperator::Addition => Op::AddLocal3(dst, a, c),
-                    BinaryOperator::Subtraction => Op::SubLocal3(dst, a, c),
-                    BinaryOperator::Multiplication => Op::MulLocal3(dst, a, c),
-                    BinaryOperator::Division => Op::DivLocal3(dst, a, c),
+                let kind = match b.operator {
+                    BinaryOperator::Addition => crate::bytecode::LOCAL_OP_ADD,
+                    BinaryOperator::Subtraction => crate::bytecode::LOCAL_OP_SUB,
+                    BinaryOperator::Multiplication => crate::bytecode::LOCAL_OP_MUL,
+                    BinaryOperator::Division => crate::bytecode::LOCAL_OP_DIV,
                     _ => return false,
                 };
-                self.emit_at(b.span.start, op);
+                let dst_a = (dst as u32) | ((a as u32) << 16);
+                self.emit_at(b.span.start, Op::LocalStore(kind, dst_a, c as u32));
                 true
             }
             Expression::ComputedMemberExpression(m) if !m.optional => {
@@ -2168,8 +2169,10 @@ impl<'a, 's> Compiler<'a, 's> {
                     return false;
                 };
                 let saved = std::mem::replace(&mut self.pos, m.span.start);
+                let dst_arr = (dst as u32) | ((arr as u32) << 16);
+                let idx_off = (idx as u32) | ((off as u32) << 16);
                 self.emit_member(
-                    Op::GetElemLocalTo(dst, arr, idx, off),
+                    Op::LocalStore(crate::bytecode::LOCAL_OP_GET_ELEM, dst_arr, idx_off),
                     &m.object,
                     Some(&m.expression),
                 );
