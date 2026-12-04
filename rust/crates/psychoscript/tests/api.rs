@@ -588,19 +588,31 @@ fn local_arith_superinstructions_soundness_and_slow_paths() {
         ("let a = 3; return a + (a = 10);", json!(13)),
         ("let a = 3; return a + (++a);", json!(7)),
         ("let a = 3; return a + (a++);", json!(6)),
+        ("let a = 3; return a + (--a);", json!(5)),
+        ("let a = 3; return a + (a--);", json!(6)),
         ("let a = 3; return a + (a += 10);", json!(16)),
+        ("let a = 0; return a + (a ||= 10);", json!(10)),
+        ("let a = 3; return a + (a &&= 10);", json!(13)),
+        ("let a = null; return a + (a ??= 10);", json!(10)),
         ("let a = 3; return a - (a = 10);", json!(-7)),
         ("let a = 3; return a + ([a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; let y; return a + (([y = (a = 9)] = []), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (([a = 9] = []), 5);", json!(8)),
         (
             "let a = 3; return a + (({ x: a } = { x: 10 }), 5);",
             json!(8),
         ),
         ("let a = 3; return a + (({ a } = { a: 10 }), 5);", json!(8)),
+        ("let a = 3; return a + (({ a = 10 } = {}), 5);", json!(8)),
         ("let a = 3; return a + ([...a] = [10], 5);", json!(8)),
         (
             "let a = 3; return a + (({ ...a } = { x: 10 }), 5);",
             json!(8),
         ),
+        ("let a = 3; return a + (({ [a = 9]: 1 }), 5);", json!(8)),
         (
             "let a = 3; const o = {}; return a + (o[a = 1] = 5);",
             json!(8),
@@ -608,6 +620,26 @@ fn local_arith_superinstructions_soundness_and_slow_paths() {
         (
             "let a = 3; const o = { 3: 0 }; return a + (o[a] = 5);",
             json!(8),
+        ),
+        (
+            "class B {} let a = 3; return a + ((class C extends (a = 9, B) {}), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((class { [a = 9]() {} }), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((class { [a = 9] = 1; }), 5);",
+            json!(8),
+        ),
+        (
+            "function tag(s, v) { return v; } let a = 3; return a + tag`${a = 9}`;",
+            json!(12),
+        ),
+        (
+            "let a = 3; const o = { f(x) { return x; } }; return a + o?.f(a = 9);",
+            json!(12),
         ),
         (
             "let a = 3; function bump() { return 5; } return a + bump();",
@@ -701,8 +733,7 @@ fn local_arith_superinstructions_soundness_and_slow_paths() {
         ])
     );
 
-    // ValueOf re-entrancy with string builder local on slow path: mutating a builder in valueOf
-    // must not corrupt the LHS already captured for the pending .
+    // Captured string local mutated inside valueOf must preserve the already-read LHS.
     let reentrant = run(
         &rt,
         r#"
@@ -714,4 +745,70 @@ fn local_arith_superinstructions_soundness_and_slow_paths() {
         "#,
     );
     assert_eq!(reentrant.result.unwrap(), json!(["abcdXY", "abcd!!"]));
+
+    // Uncaptured string-builder local on ArithLocals / ArithLocalL / ArithLocalR slow paths:
+    // builder flag must be cleared before slow-path concatenation so later `+=` cannot alias.
+    let uncaptured_builder = run(
+        &rt,
+        r#"
+        const box = { valueOf() { return ""; } };
+        const mkBox = () => box;
+        let s = "ab";
+        s += "cd";
+        const a = s + box;
+        const b = box + s;
+        const c = s + mkBox();
+        const d = mkBox() + s;
+        s += "!!";
+        return [a, b, c, d, s];
+        "#,
+    );
+    assert_eq!(
+        uncaptured_builder.result.unwrap(),
+        json!(["abcd", "abcd", "abcd", "abcd", "abcd!!"])
+    );
+
+    // Left-before-right valueOf evaluation order on <, <=, >, >=, -, % across all 3 fused ops.
+    let value_of_order = run(
+        &rt,
+        r#"
+        const log = [];
+        const mk = (tag, v) => ({ valueOf() { log.push(tag); return v; } });
+        const l = mk("L", 10), r = mk("R", 3);
+        const getL = () => l, getR = () => r;
+        const res = [
+            // ArithLocals
+            l < r, l <= r, l > r, l >= r, l - r, l % r,
+            // ArithLocalR
+            getL() < r, getL() <= r, getL() > r, getL() >= r, getL() - r, getL() % r,
+            // ArithLocalL
+            l < getR(), l <= getR(), l > getR(), l >= getR(), l - getR(), l % getR(),
+        ];
+        return [res, log.join("")];
+        "#,
+    );
+    assert_eq!(
+        value_of_order.result.unwrap(),
+        json!([
+            [
+                false, false, true, true, 7, 1, false, false, true, true, 7, 1, false, false, true,
+                true, 7, 1,
+            ],
+            "LR".repeat(18),
+        ])
+    );
+
+    // Deep right-nested local chain compiles in O(1) stack in expr_writes_symbol and runs cleanly.
+    let depth = 400;
+    let mut deep_src = String::from("let a = 1; return ");
+    for _ in 0..depth {
+        deep_src.push_str("a + (");
+    }
+    deep_src.push('a');
+    for _ in 0..depth {
+        deep_src.push(')');
+    }
+    deep_src.push(';');
+    let deep_out = run(&rt, &deep_src);
+    assert_eq!(deep_out.result.unwrap(), json!(depth + 1));
 }

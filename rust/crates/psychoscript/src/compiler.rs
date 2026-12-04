@@ -2075,111 +2075,41 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// A plain, initialized-for-sure local (including `const`) of the current function whose
-    /// slot fits in `u8`, for fused local-operand arithmetic instructions.
+    /// slot fits in `u8`, for fused local-operand arithmetic instructions. Returns the original
+    /// `oxc_semantic` `SymbolId` (valid for `scoping.get_resolved_reference_ids`) and slot index.
     fn plain_local_read(&self, expr: &Expression<'a>) -> Option<(SymbolId, u8)> {
         let Expression::Identifier(id) = expr.without_parentheses() else {
             return None;
         };
-        let s = self.ident_symbol(id)?;
-        let s = self.class_inner.get(&s).copied().unwrap_or(s);
-        let info = self.syms.get(&s)?;
+        let orig = self.ident_symbol(id)?;
+        let mapped = self.class_inner.get(&orig).copied().unwrap_or(orig);
+        let info = self.syms.get(&mapped)?;
         if info.depth != self.depth() || self.needs_check(info, id.span.start) {
             return None;
         }
         match info.store {
-            Store::Local(l) => u8::try_from(l).ok().map(|l| (s, l)),
+            Store::Local(l) => u8::try_from(l).ok().map(|l| (orig, l)),
             Store::Cell(_) => None,
         }
     }
 
-    /// Whether `expr` may directly assign or update `target`. Because `target` is a non-captured
-    /// `Store::Local` of the current function, nested functions and calls/getters/`valueOf` cannot
-    /// mutate it; only a direct assignment, update, or destructuring write inside `expr` can.
+    /// Whether `expr` contains any write reference to `target` (assignment, update, or
+    /// destructuring target). Because `target` is a non-captured `Store::Local` of the current
+    /// function, nested functions and calls/getters/`valueOf` cannot mutate it; scanning
+    /// `scoping`'s precomputed references is O(1)-stack and avoids walking `expr`.
     fn expr_writes_symbol(&self, expr: &Expression<'a>, target: SymbolId) -> bool {
-        struct Writes<'s, 'c> {
-            scoping: &'s Scoping,
-            class_inner: &'c FxHashMap<SymbolId, SymbolId>,
-            target: SymbolId,
-            writes: bool,
-        }
-        impl<'a> Writes<'_, '_> {
-            fn check_write(&mut self, id: &IdentifierReference<'a>) {
-                if self.writes {
-                    return;
+        let rhs = expr.span();
+        self.scoping
+            .get_resolved_reference_ids(target)
+            .iter()
+            .any(|rid| {
+                let reference = self.scoping.get_reference(*rid);
+                if !reference.is_write() {
+                    return false;
                 }
-                match id.reference_id.get() {
-                    Some(r) => {
-                        if let Some(s) = self.scoping.get_reference(r).symbol_id() {
-                            let s = self.class_inner.get(&s).copied().unwrap_or(s);
-                            if s == self.target {
-                                self.writes = true;
-                            }
-                        }
-                    }
-                    None => self.writes = true,
-                }
-            }
-        }
-        impl<'a> Visit<'a> for Writes<'_, '_> {
-            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-                if self.writes {
-                    return;
-                }
-                match it.reference_id.get() {
-                    Some(r) => {
-                        let reference = self.scoping.get_reference(r);
-                        if reference.is_write()
-                            && let Some(s) = reference.symbol_id()
-                        {
-                            let s = self.class_inner.get(&s).copied().unwrap_or(s);
-                            if s == self.target {
-                                self.writes = true;
-                            }
-                        }
-                    }
-                    None => self.writes = true,
-                }
-            }
-
-            fn visit_assignment_target(&mut self, it: &AssignmentTarget<'a>) {
-                if self.writes {
-                    return;
-                }
-                if let AssignmentTarget::AssignmentTargetIdentifier(id) = it {
-                    self.check_write(id);
-                }
-                walk::walk_assignment_target(self, it);
-            }
-
-            fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
-                if self.writes {
-                    return;
-                }
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
-                    self.check_write(id);
-                }
-                walk::walk_simple_assignment_target(self, it);
-            }
-
-            fn visit_assignment_target_property_identifier(
-                &mut self,
-                it: &AssignmentTargetPropertyIdentifier<'a>,
-            ) {
-                if self.writes {
-                    return;
-                }
-                self.check_write(&it.binding);
-                walk::walk_assignment_target_property_identifier(self, it);
-            }
-        }
-        let mut v = Writes {
-            scoping: self.scoping,
-            class_inner: &self.class_inner,
-            target,
-            writes: false,
-        };
-        v.visit_expression(expr);
-        v.writes
+                let span = self.nodes.kind(reference.node_id()).span();
+                span.start >= rhs.start && span.end <= rhs.end
+            })
     }
 
     // ---------- functions ----------
