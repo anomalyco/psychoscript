@@ -1151,3 +1151,128 @@ fn typed_array_fill_all_element_sizes_subranges_and_offset_views() {
         ])
     );
 }
+
+#[test]
+fn u8_and_u8c_inline_element_store_edge_cases() {
+    let rt = Runtime::make();
+    let got = value(
+        &rt,
+        r#"
+        const inputs = [
+            -0, NaN, Infinity, -Infinity, -1, -0.5, 0, 0.5, 1.5, 2.5,
+            254.5, 255, 255.5, 255.9, 256, 257, 1e20, -257
+        ];
+        const u8 = new Uint8Array(inputs.length);
+        const u8c = new Uint8ClampedArray(inputs.length);
+        for (let i = 0; i < inputs.length; i++) {
+            u8[i] = inputs[i];
+            u8c[i] = inputs[i];
+        }
+
+        // Assignment expression result preserves the original RHS value.
+        const negZeroU8 = (u8[0] = -0);
+        const negZeroU8c = (u8c[0] = -0);
+        const overU8 = (u8[0] = 257);
+        const nanU8c = (u8c[0] = NaN);
+        u8[0] = -0;
+        u8c[0] = -0;
+
+        // Offset subarray views and OOB writes.
+        const backing = new Uint8Array([10, 20, 30, 40, 50, 60]);
+        const sub = backing.subarray(2, 5);
+        sub[0] = 257.9;
+        sub[1] = -1;
+        sub[2] = 123.7;
+        const oob1 = (sub[3] = 99);
+        const oob2 = (sub[100] = 88);
+        const oobNeg = (sub[-1] = 77);
+        const oobFrac = (sub[1.5] = 66);
+        const oobNan = (sub[NaN] = 55);
+        const oobInf = (sub[Infinity] = 44);
+
+        const cBacking = new Uint8ClampedArray([10, 20, 30, 40, 50, 60]);
+        const cSub = cBacking.subarray(2, 5);
+        cSub[-0] = 2.5;
+        cSub[1] = 254.5;
+        cSub[2] = 255.5;
+        cSub[3] = 99;
+        cSub[-1] = 88;
+
+        // Explicitly exercise SetElemLocalOff (off > 0) and SetElemDrop (non-local base) on U8 & U8C.
+        const offU8 = new Uint8Array(6);
+        const offU8c = new Uint8ClampedArray(6);
+        const baseIdx = 1;
+        offU8[baseIdx + 0] = -1;
+        offU8[baseIdx + 1] = 256.9;
+        offU8[baseIdx + 2] = 255.9;
+        offU8[baseIdx + 3] = NaN;
+        offU8[baseIdx + 4] = Infinity;
+        offU8[baseIdx + 5] = 99; // OOB
+        offU8c[baseIdx + 0] = -0.5;
+        offU8c[baseIdx + 1] = 0.5;
+        offU8c[baseIdx + 2] = 1.5;
+        offU8c[baseIdx + 3] = 254.5;
+        offU8c[baseIdx + 4] = 255.5;
+        offU8c[baseIdx + 5] = 99; // OOB
+
+        const holders = { u8: new Uint8Array(4), u8c: new Uint8ClampedArray(4) };
+        holders.u8[0] = 257;
+        holders.u8[1] = -2;
+        holders.u8[2] = 42.9;
+        holders.u8[3] = -Infinity;
+        holders.u8[4] = 77; // OOB
+        holders.u8c[0] = 2.5;
+        holders.u8c[1] = 3.5;
+        holders.u8c[2] = 300;
+        holders.u8c[3] = NaN;
+        holders.u8c[4] = 77; // OOB
+
+        // Non-numeric RHS still routes through the slow path, and other typed arrays use set_num.
+        const slow = new Uint8ClampedArray(4);
+        slow[0] = "1.5";
+        slow[1] = true;
+        slow[2] = null;
+        slow[3] = undefined;
+        const f32 = new Float32Array(2);
+        f32[0] = 1.5;
+        f32[1] = -2.25;
+        f32[2] = 99;
+
+        return {
+            u8: Array.from(u8),
+            u8c: Array.from(u8c),
+            rhs: [
+                Object.is(negZeroU8, -0),
+                Object.is(negZeroU8c, -0),
+                overU8,
+                Number.isNaN(nanU8c),
+                oob1, oob2, oobNeg, oobFrac, oobNan, oobInf,
+            ],
+            backing: Array.from(backing),
+            cBacking: Array.from(cBacking),
+            offU8: Array.from(offU8),
+            offU8c: Array.from(offU8c),
+            dropU8: Array.from(holders.u8),
+            dropU8c: Array.from(holders.u8c),
+            slow: Array.from(slow),
+            f32: Array.from(f32),
+        };
+        "#,
+    );
+    assert_eq!(
+        got,
+        json!({
+            "u8":  [0, 0, 0, 0, 255, 0, 0, 0, 1, 2, 254, 255, 255, 255, 0, 1, 0, 255],
+            "u8c": [0, 0, 255, 0, 0, 0, 0, 0, 2, 2, 254, 255, 255, 255, 255, 255, 255, 0],
+            "rhs": [true, true, 257, true, 99, 88, 77, 66, 55, 44],
+            "backing": [10, 20, 1, 255, 123, 60],
+            "cBacking": [10, 20, 2, 254, 255, 60],
+            "offU8": [0, 255, 0, 255, 0, 0],
+            "offU8c": [0, 0, 0, 2, 254, 255],
+            "dropU8": [1, 254, 42, 0],
+            "dropU8c": [2, 4, 255, 0],
+            "slow": [2, 1, 0, 0],
+            "f32": [1.5, -2.25],
+        })
+    );
+}

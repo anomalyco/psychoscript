@@ -1296,16 +1296,23 @@ impl Vm {
 
     /// The reference's fuel alone, spent where the clock is not checked: a native call costs this VM's own count
     /// nothing.
-    #[inline]
+    #[inline(always)]
     fn spend(&mut self, n: i32) {
         self.budget -= n;
         self.host.meter.fuel += n;
         if self.budget <= 0 {
-            let _ = self.budget_out(false);
+            self.spend_out();
         }
     }
 
     #[cold]
+    #[inline(never)]
+    fn spend_out(&mut self) {
+        let _ = self.budget_out(false);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn budget_out(&mut self, check: bool) -> Result<(), Value> {
         let spent = self.host.meter.start - self.budget;
         self.settle_budget();
@@ -1371,11 +1378,11 @@ impl Vm {
 
     /// A back-edge of a built-in's loop, which the reference's bytecode runs: it counts for this VM's own checks
     /// too, as a back-edge of the program's does.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fuel_step(&mut self) {
         self.budget -= 1;
         if self.budget <= 0 {
-            let _ = self.budget_out(false);
+            self.spend_out();
         }
     }
 
@@ -3962,6 +3969,28 @@ impl Vm {
         r.map(|_| ())
     }
 
+    /// Writes a numeric typed-array element, handling `U8` / `U8C` inline with checked index arithmetic
+    /// and delegating all other element kinds to out-of-line `Bytes::set_num`.
+    #[inline(always)]
+    fn write_bytes_elem(&mut self, b: crate::builtins::bytes::Bytes, i: usize, val: f64) {
+        match b.elem {
+            crate::builtins::bytes::Elem::U8 | crate::builtins::bytes::Elem::U8C => {
+                if i < b.len
+                    && let Some(at) = b.start.checked_add(i)
+                    && let Some(slot) =
+                        crate::builtins::bytes::storage_mut(self, b.store).get_mut(at)
+                {
+                    *slot = if b.elem == crate::builtins::bytes::Elem::U8 {
+                        crate::builtins::bytes::to_u8(val)
+                    } else {
+                        crate::builtins::bytes::to_u8_clamped(val)
+                    };
+                }
+            }
+            _ => b.set_num(self, i, val),
+        }
+    }
+
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
         // Keep the two most recent `Arc<FuncProto>`s across frame switches so recursive and caller↔callee loops
@@ -4560,7 +4589,7 @@ impl Vm {
                                             && !b.elem.is_big() =>
                                     {
                                         let b = **b;
-                                        b.set_num(self, i, vs.f());
+                                        self.write_bytes_elem(b, i, vs.f());
                                         self.stack[n - 3] = vs;
                                         self.stack.truncate(n - 2);
                                         continue;
@@ -4626,7 +4655,7 @@ impl Vm {
                                             && vs.is_num() =>
                                     {
                                         let b = **b;
-                                        b.set_num(self, i, vs.f());
+                                        self.write_bytes_elem(b, i, vs.f());
                                         continue;
                                     }
                                     Kind::Array(items)
@@ -4710,7 +4739,7 @@ impl Vm {
                                             && vs.is_num() =>
                                     {
                                         let b = **b;
-                                        b.set_num(self, i, vs.f());
+                                        self.write_bytes_elem(b, i, vs.f());
                                         continue;
                                     }
                                     Kind::Array(items)
