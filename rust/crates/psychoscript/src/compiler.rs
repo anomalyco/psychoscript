@@ -1447,9 +1447,22 @@ impl<'a, 's> Compiler<'a, 's> {
                     if let Some(p) = f.pos.last_mut() {
                         *p = pos;
                     }
-                    Op::ArithI(a, k)
+                    match a {
+                        Arith::Add => Op::AddI(k),
+                        Arith::Sub => Op::SubI(k),
+                        Arith::Mul => Op::MulI(k),
+                        Arith::Div => Op::DivI(k),
+                        _ => Op::ArithI(a, k),
+                    }
                 }),
                 (Op::GetLocal(a), Op::GetLocal(b)) => Some(Op::GetLocal2(a, b)),
+                // The member read raises any error, so the fused instruction is at the member expression.
+                (Op::GetLocal(i), Op::GetProp(a)) => {
+                    if let Some(p) = f.pos.last_mut() {
+                        *p = pos;
+                    }
+                    Some(Op::GetPropLocal(i, a))
+                }
                 (Op::ArithI(a, k), Op::JumpIfFalse(t)) if a.is_comparison() => {
                     Some(Op::JumpUnlessI(a, k, t))
                 }
@@ -1474,6 +1487,14 @@ impl<'a, 's> Compiler<'a, 's> {
             };
             if let Some(fused) = fused {
                 *prev = fused;
+                return f.code.len() - 1;
+            }
+            // Split `GetLocal2(a, b) + GetProp(k)` into `GetLocal(a) + GetPropLocal(b, k)` so
+            // `i < arr.length`, `sum += o.x`, `f(a, b.c)`, and `x * o.y` skip pushing `b`.
+            if let (Op::GetLocal2(a, b), Op::GetProp(k)) = (*prev, op) {
+                *prev = Op::GetLocal(a);
+                f.code.push(Op::GetPropLocal(b, k));
+                f.pos.push(pos);
                 return f.code.len() - 1;
             }
             // A binding's TDZ marker that its initialization overwrites at once is dead.
@@ -2430,6 +2451,93 @@ impl<'a, 's> Compiler<'a, 's> {
             }
             _ => false,
         }
+    }
+
+    /// Two plain, initialized-for-sure local reads multiplied together (`a * b`).
+    fn plain_local_mul(&self, e: &Expression) -> Option<(u8, u8)> {
+        let Expression::BinaryExpression(b) = e.without_parentheses() else {
+            return None;
+        };
+        if b.operator != BinaryOperator::Multiplication {
+            return None;
+        }
+        Some((
+            self.plain_local_read_u8(&b.left)?,
+            self.plain_local_read_u8(&b.right)?,
+        ))
+    }
+
+    /// Emits a fused 3- or 4-local linear-algebra op when `b` matches a plain-local multiply-add,
+    /// multiply-sub, or 2-term dot-product pattern, recording inner-multiply source positions in
+    /// `sites` so runtime errors report the exact same column as unfused bytecode.
+    fn try_emit_linear_op(&mut self, b: &BinaryExpression<'a>) -> bool {
+        let pos = self.pos;
+        let (op, site0, site1) = match b.operator {
+            BinaryOperator::Addition => {
+                if let (Some((a, bl)), Some((c, d))) = (
+                    self.plain_local_mul(&b.left),
+                    self.plain_local_mul(&b.right),
+                ) {
+                    (
+                        Op::Dot2Locals(
+                            (a as u32) | ((bl as u32) << 16),
+                            (c as u32) | ((d as u32) << 16),
+                        ),
+                        b.left.without_parentheses().span().start,
+                        b.right.without_parentheses().span().start,
+                    )
+                } else if let (Some(a), Some((bl, c))) = (
+                    self.plain_local_read_u8(&b.left),
+                    self.plain_local_mul(&b.right),
+                ) {
+                    (
+                        Op::AddMulLocals(a, bl as u32, c as u32),
+                        b.right.without_parentheses().span().start,
+                        pos,
+                    )
+                } else if let (Some((a, bl)), Some(c)) = (
+                    self.plain_local_mul(&b.left),
+                    self.plain_local_read_u8(&b.right),
+                ) {
+                    (
+                        Op::MulAddLocals(a, bl as u32, c as u32),
+                        b.left.without_parentheses().span().start,
+                        pos,
+                    )
+                } else {
+                    return false;
+                }
+            }
+            BinaryOperator::Subtraction => {
+                if let (Some(a), Some((bl, c))) = (
+                    self.plain_local_read_u8(&b.left),
+                    self.plain_local_mul(&b.right),
+                ) {
+                    (
+                        Op::SubMulLocals(a, bl as u32, c as u32),
+                        b.right.without_parentheses().span().start,
+                        pos,
+                    )
+                } else if let (Some((a, bl)), Some(c)) = (
+                    self.plain_local_mul(&b.left),
+                    self.plain_local_read_u8(&b.right),
+                ) {
+                    (
+                        Op::MulSubLocals(a, bl as u32, c as u32),
+                        b.left.without_parentheses().span().start,
+                        pos,
+                    )
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        };
+        let at = self.emit(op);
+        if site0 != pos || site1 != pos {
+            self.f().sites.push((at as u32, [site0, site1]));
+        }
+        true
     }
 
     // ---------- functions ----------
@@ -4001,6 +4109,9 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::FunctionExpression(f) => self.closure_for_function(f, None)?,
             Expression::UnaryExpression(u) => self.unary(u)?,
             Expression::BinaryExpression(b) => {
+                if self.try_emit_linear_op(b) {
+                    return Ok(());
+                }
                 let op = binary_op(b.operator);
                 if let Some(arith) = Arith::of(op) {
                     let lhs = self.plain_local_expr(&b.left);

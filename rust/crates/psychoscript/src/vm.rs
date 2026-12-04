@@ -696,42 +696,63 @@ impl Vm {
         // Step 1: Install any missing lazy built-ins and host globals using borrowed `&str` names
         // BEFORE populating any local unrooted atom cache, while preserving pre-existing
         // `self.global_map` entries (e.g. custom `console`, `Map`, `require`).
-        let saved_globals: Vec<(Atom, Value)> =
-            self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
-        let saved_keys: rustc_hash::FxHashSet<Atom> =
-            saved_globals.iter().map(|&(k, _)| k).collect();
-        let referenced_globals: rustc_hash::FxHashSet<Atom> =
-            self.global_names.iter().copied().collect();
+        let ctor_bits = crate::builtins::LAZY_COLLECTIONS
+            | crate::builtins::LAZY_SYMBOLS
+            | crate::builtins::LAZY_FROM_ASYNC;
+        let need_lazy = (program.names_constructor
+            && self.realm.std.loaded & ctor_bits != ctor_bits)
+            || program
+                .globals
+                .iter()
+                .any(|&a| crate::builtins::has_unloaded_global(self, module_atoms.text(a)));
+        let has_host_globals = !self.host.globals.is_empty();
 
-        for &a in &program.globals {
-            crate::builtins::ensure_global(self, module_atoms.text(a));
-        }
-        if program.names_constructor {
-            crate::builtins::ensure(self, crate::builtins::LAZY_COLLECTIONS);
-            crate::builtins::ensure(self, crate::builtins::LAZY_SYMBOLS);
-            crate::builtins::ensure(self, crate::builtins::LAZY_FROM_ASYNC);
-        }
-        for &(k, v) in &saved_globals {
-            self.gc_shade_atom(k);
-            if self.heap.marking {
-                self.gc_shade_value(v);
+        if need_lazy {
+            let saved_globals: Vec<(Atom, Value)> =
+                self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
+            let saved_keys: rustc_hash::FxHashSet<Atom> =
+                saved_globals.iter().map(|&(k, _)| k).collect();
+
+            for &a in &program.globals {
+                crate::builtins::ensure_global(self, module_atoms.text(a));
             }
-            self.global_map.insert(k, v);
-        }
-        for &a in &program.globals {
-            let name = module_atoms.text(a);
-            let existing = self.atoms.lookup(name);
-            let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
-            let first_host_override = crate::host::has_host_global(self, name)
-                && existing.is_none_or(|k| {
-                    !referenced_globals.contains(&k)
-                        && !self
-                            .resolved_globals
-                            .as_deref()
-                            .is_some_and(|s| s.contains(&k))
-                });
-            if unmapped || first_host_override {
-                crate::host::define_host_global_by_name(self, name);
+            if program.names_constructor {
+                crate::builtins::ensure(self, crate::builtins::LAZY_COLLECTIONS);
+                crate::builtins::ensure(self, crate::builtins::LAZY_SYMBOLS);
+                crate::builtins::ensure(self, crate::builtins::LAZY_FROM_ASYNC);
+            }
+            for &(k, v) in &saved_globals {
+                self.gc_shade_atom(k);
+                if self.heap.marking {
+                    self.gc_shade_value(v);
+                }
+                self.global_map.insert(k, v);
+            }
+            for &a in &program.globals {
+                let name = module_atoms.text(a);
+                let existing = self.atoms.lookup(name);
+                let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
+                let first_host_override = has_host_globals
+                    && crate::host::has_host_global(self, name)
+                    && existing.is_none_or(|k| !self.is_global_resolved(k));
+                if unmapped || first_host_override {
+                    crate::host::define_host_global_by_name(self, name);
+                }
+            }
+        } else {
+            // Fast path: every lazy built-in needed by this module is already loaded, so
+            // `self.global_map` needs no snapshot/restore and we avoid cloning `global_map` /
+            // `global_names`.
+            for &a in &program.globals {
+                let name = module_atoms.text(a);
+                let existing = self.atoms.lookup(name);
+                let unmapped = existing.is_none_or(|k| !self.global_map.contains_key(&k));
+                let first_host_override = has_host_globals
+                    && crate::host::has_host_global(self, name)
+                    && existing.is_none_or(|k| !self.is_global_resolved(k));
+                if unmapped || first_host_override {
+                    crate::host::define_host_global_by_name(self, name);
+                }
             }
         }
         if self.fatal.is_some() {
@@ -1671,7 +1692,10 @@ impl Vm {
     /// Under `Clock::ThreadCpu`, the run's clock, idle until its first stretch.
     pub(crate) fn start_cpu_meter(&mut self) {
         if self.limits.clock == crate::Clock::ThreadCpu {
-            self.cpu = Some(Box::new(crate::cpu::CpuMeter::new()));
+            match self.cpu.as_deref_mut() {
+                Some(c) => c.reset(),
+                None => self.cpu = Some(Box::new(crate::cpu::CpuMeter::new())),
+            }
         }
     }
 
@@ -1753,7 +1777,7 @@ impl Vm {
         }
         let wall = Some(Instant::now());
         match self.slice.as_deref_mut() {
-            Some(s) => (s.from, s.wall) = (None, wall),
+            Some(s) => s.reset(wall),
             None => self.slice = Some(Box::new(crate::cpu::Slice { from: None, wall })),
         }
     }
@@ -1779,10 +1803,15 @@ impl Vm {
         // A resumed run with no frames or jobs left is waiting on the host: no stretch is in progress until an outcome
         // arrives.
         if self.resumed && self.frames.is_empty() && self.jobs.is_empty() {
-            self.slice = Some(Box::new(crate::cpu::Slice {
-                from: None,
-                wall: None,
-            }));
+            match self.slice.as_deref_mut() {
+                Some(s) => s.reset(None),
+                None => {
+                    self.slice = Some(Box::new(crate::cpu::Slice {
+                        from: None,
+                        wall: None,
+                    }));
+                }
+            }
             return;
         }
         self.slice_restart();
@@ -2944,7 +2973,13 @@ impl Vm {
         };
         match stepped? {
             crate::native::Step::Call(argc) => {
-                self.call_op(argc)?;
+                self.call_op(argc).map_err(|e| {
+                    if matches!(op, crate::native::NativeOp::Convert) {
+                        crate::conversion::tag_op_error(self, sub, base, e)
+                    } else {
+                        e
+                    }
+                })?;
                 if self.park
                     && let Some(result) = self.parked()
                 {
@@ -3979,6 +4014,26 @@ impl Vm {
         true
     }
 
+    /// Out-of-line slow path for `Op::GetProp` and `Op::GetPropLocal` on an IC miss or non-object receiver.
+    /// Returns `Ok(true)` when a getter frame was pushed (dispatch must reload frame state).
+    #[inline(never)]
+    fn get_prop_slow(&mut self, fi: usize, pc: usize, os: Slot, a: Atom) -> Result<bool, Value> {
+        if os.is_str() {
+            self.atoms.bufs[os.payload() as usize].builder = false;
+        }
+        let o = os.get();
+        match self.op_read(&o, a)? {
+            Read::Value(v) => {
+                self.push(v);
+                Ok(false)
+            }
+            Read::Getter(g) => {
+                self.frames[fi].pc = pc;
+                self.enter_getter(g, o)
+            }
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or_default().get()
@@ -4113,6 +4168,7 @@ impl Vm {
                 .op_slow(
                     code::INC_LOCAL,
                     iv_val,
+                    Value::Undef,
                     Value::Undef,
                     Value::Undef,
                     idx as u32,
@@ -4355,6 +4411,62 @@ impl Vm {
                             self.stack.push(v);
                         }
                     }
+                    Op::AddI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() + k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Add, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::SubI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() - k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Sub, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::MulI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() * k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Mul, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::DivI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() / k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Div, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
                     Op::ArithI(op, k) => {
                         let n = self.stack.len();
                         let a = self.stack[n - 1];
@@ -4362,14 +4474,12 @@ impl Vm {
                         if a.is_num() {
                             self.stack[n - 1] = arith_num(op, a.f(), y);
                         } else {
-                            self.stack.pop();
                             self.frames[fi].pc = pc;
-                            let r = match self.arith_slow(op, a, Slot(y.to_bits())) {
-                                Ok(Some(v)) => v,
-                                Ok(None) => continue 'outer,
+                            match self.arith_imm_slow(op, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
                                 Err(e) => throw!(e),
-                            };
-                            self.push(r);
+                            }
                         }
                     }
                     Op::ArithLocals(op, a, b) => {
@@ -4419,6 +4529,83 @@ impl Vm {
                                 Err(e) => throw!(e),
                             };
                             self.push(r);
+                        }
+                    }
+                    Op::AddMulLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num(va.f() + (vb.f() * vc.f())));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::ADD_MUL, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::MulAddLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num((va.f() * vb.f()) + vc.f()));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::MUL_ADD, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::SubMulLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num(va.f() - (vb.f() * vc.f())));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::SUB_MUL, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::MulSubLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num((va.f() * vb.f()) - vc.f()));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::MUL_SUB, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::Dot2Locals(ab, cd) => {
+                        let va = self.stack[base + (ab & 0xffff) as usize];
+                        let vb = self.stack[base + (ab >> 16) as usize];
+                        let vc = self.stack[base + (cd & 0xffff) as usize];
+                        let vd = self.stack[base + (cd >> 16) as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() && vd.is_num() {
+                            self.stack
+                                .push(Slot::num((va.f() * vb.f()) + (vc.f() * vd.f())));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.dot2_slow(va, vb, vc, vd) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
                         }
                     }
                     Op::SetLocal(i) => {
@@ -4602,15 +4789,36 @@ impl Vm {
                             self.stack[n - 1] = v;
                             continue;
                         }
-                        let o = self.pop();
-                        match tri!(self.op_read(&o, a)) {
-                            Read::Value(v) => self.push(v),
-                            Read::Getter(g) => {
-                                self.frames[fi].pc = pc;
-                                if tri!(self.enter_getter(g, o)) {
-                                    continue 'outer;
+                        let os = self.stack.pop().unwrap_or_default();
+                        if tri!(self.get_prop_slow(fi, pc, os, a)) {
+                            continue 'outer;
+                        }
+                    }
+                    Op::GetPropLocal(i, a) => {
+                        let os = self.stack[base + i as usize];
+                        if a == self.names.length {
+                            if let Some(id) = os.obj() {
+                                let o = &self.heap[id as usize];
+                                if let Kind::Array(items) = &o.kind
+                                    && o.flags & SPARSE == 0
+                                {
+                                    self.stack.push(Slot::index(items.len()));
+                                    continue;
                                 }
+                            } else if os.is_str() {
+                                self.stack
+                                    .push(Slot::index(self.atoms.sref(os.payload()).len16()));
+                                continue;
                             }
+                        }
+                        if let Some(id) = os.obj()
+                            && let Some(v) = self.ic_read(func, pc, id, a)
+                        {
+                            self.stack.push(v);
+                            continue;
+                        }
+                        if tri!(self.get_prop_slow(fi, pc, os, a)) {
+                            continue 'outer;
                         }
                     }
                     Op::GetPropW(a) => {
@@ -6508,6 +6716,59 @@ impl Vm {
         self.reference_error(&format!("Cannot access '{n}' before initialization."))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn arith_imm_slow(&mut self, op: Arith, k: i32) -> Result<bool, Value> {
+        let a = self.stack.pop().unwrap_or_default();
+        match self.arith_slow(op, a, Slot((k as f64).to_bits()))? {
+            Some(v) => {
+                self.push(v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn linear3_slow(&mut self, op_code: u8, va: Slot, vb: Slot, vc: Slot) -> Result<bool, Value> {
+        for s in [va, vb, vc] {
+            if s.is_str() {
+                self.atoms.bufs[s.payload() as usize].builder = false;
+            }
+        }
+        let (a, b, c) = (va.get(), vb.get(), vc.get());
+        if self.operand_calls(&a) || self.operand_calls(&b) || self.operand_calls(&c) {
+            self.convert_op(op_code, a, b, c, 0, 0)?;
+            return Ok(false);
+        }
+        let r = self.op_slow(op_code, a, b, c, Value::Undef, 0, 0)?;
+        self.push(r);
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dot2_slow(&mut self, va: Slot, vb: Slot, vc: Slot, vd: Slot) -> Result<bool, Value> {
+        for s in [va, vb, vc, vd] {
+            if s.is_str() {
+                self.atoms.bufs[s.payload() as usize].builder = false;
+            }
+        }
+        let (a, b, c, d) = (va.get(), vb.get(), vc.get(), vd.get());
+        if self.operand_calls(&a)
+            || self.operand_calls(&b)
+            || self.operand_calls(&c)
+            || self.operand_calls(&d)
+        {
+            self.convert_op4(crate::conversion::code::DOT2, a, b, c, d, 0, 0)?;
+            return Ok(false);
+        }
+        let r = self.op_slow(crate::conversion::code::DOT2, a, b, c, d, 0, 0)?;
+        self.push(r);
+        Ok(true)
+    }
+
     /// Runs `f` (typically lazy built-in initialization) while preserving every pre-existing
     /// `global_map` entry with GC barriers, so sibling built-ins never overwrite custom globals.
     pub(crate) fn preserving_global_map(&mut self, f: impl FnOnce(&mut Vm)) {
@@ -7015,6 +7276,11 @@ mod layout {
     #[test]
     fn kind_is_small() {
         assert_eq!(std::mem::size_of::<crate::object::Kind>(), 32);
+    }
+
+    #[test]
+    fn op_is_small() {
+        assert_eq!(std::mem::size_of::<crate::bytecode::Op>(), 12);
     }
 }
 
