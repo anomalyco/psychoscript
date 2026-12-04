@@ -2260,8 +2260,9 @@ fn for_loop_superinstruction_and_local_imm_to_semantics() {
         .unwrap_err();
     assert_eq!(cmp_obj_err.location, Some((4, 3)));
 
-    // Update error inside a fused ForLoopLt (mutating index to Object.create(null))
-    // must still point at the update clause (`i++`), not the test clause (`i < lim`).
+    // Update error inside a fused ForLoopLt (mutating index to Object.create(null) or
+    // an unconvertible object with valueOf/toString returning objects) must still point
+    // at the update clause (`i++`), not the test clause (`i < lim`).
     let upd_err = rt
         .execute(
             "const lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) i = Object.create(null);\n}\n",
@@ -2269,4 +2270,18 @@ fn for_loop_superinstruction_and_local_imm_to_semantics() {
         .result
         .unwrap_err();
     assert_eq!(upd_err.location, Some((5, 3)));
+    let upd_conv_err = rt
+        .execute(
+            "const lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) i = { valueOf() { return {}; }, toString() { return {}; } };\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(upd_conv_err.location, Some((5, 3)));
+    let cmp_exotic_err = rt
+        .execute(
+            "let lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) lim = { [Symbol.toPrimitive]: 123 };\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(cmp_exotic_err.location, Some((4, 3)));
 }

@@ -4073,34 +4073,6 @@ impl Vm {
         Value::Obj(id)
     }
 
-    /// Out-of-line slow path for `AddLocalITo` / `SubLocalITo` / `SubImmLocalTo` / `MulLocalITo` / `DivLocalITo`.
-    /// Returns `Ok(true)` when a convert frame was pushed and `run_frames` must re-enter `'outer`.
-    #[cold]
-    #[inline(never)]
-    fn arith_local_i_slow(
-        &mut self,
-        base: usize,
-        op: Arith,
-        a: Value,
-        b: Value,
-        dst: u8,
-    ) -> Result<bool, Value> {
-        if let Value::Str(s) = a {
-            self.atoms.bufs[s as usize].builder = false;
-        }
-        if let Value::Str(s) = b {
-            self.atoms.bufs[s as usize].builder = false;
-        }
-        let ac = crate::conversion::arith_code(op);
-        match self.slow_op(code::ARITH_LOCAL_IMM, a, b, ac, dst as u32)? {
-            Some(v) => {
-                self.stack[base + dst as usize] = Slot::pack(v);
-                Ok(false)
-            }
-            None => Ok(true),
-        }
-    }
-
     /// Out-of-line slow path for `ForLoopLt` / `ForLoopLe` when `idx` or `limit` is non-numeric.
     /// Returns `Ok(Some(branch))` when synchronous, or `Ok(None)` when a convert frame was pushed.
     #[cold]
@@ -5605,102 +5577,7 @@ impl Vm {
                             self.stack[slot] = Slot::pack(r);
                         }
                     }
-                    Op::AddLocalITo(dst, src, k) => {
-                        let a = self.stack[base + src as usize];
-                        if a.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(a.f() + f64::from(k));
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local_i_slow(
-                                base,
-                                Arith::Add,
-                                a.get(),
-                                Value::Num(f64::from(k)),
-                                dst,
-                            ) {
-                                Ok(true) => continue 'outer,
-                                Ok(false) => {}
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::SubLocalITo(dst, src, k) => {
-                        let a = self.stack[base + src as usize];
-                        if a.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(a.f() - f64::from(k));
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local_i_slow(
-                                base,
-                                Arith::Sub,
-                                a.get(),
-                                Value::Num(f64::from(k)),
-                                dst,
-                            ) {
-                                Ok(true) => continue 'outer,
-                                Ok(false) => {}
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::SubImmLocalTo(dst, k, src) => {
-                        let b = self.stack[base + src as usize];
-                        if b.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(f64::from(k) - b.f());
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local_i_slow(
-                                base,
-                                Arith::Sub,
-                                Value::Num(f64::from(k)),
-                                b.get(),
-                                dst,
-                            ) {
-                                Ok(true) => continue 'outer,
-                                Ok(false) => {}
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::MulLocalITo(dst, src, k) => {
-                        let a = self.stack[base + src as usize];
-                        if a.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(a.f() * f64::from(k));
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local_i_slow(
-                                base,
-                                Arith::Mul,
-                                a.get(),
-                                Value::Num(f64::from(k)),
-                                dst,
-                            ) {
-                                Ok(true) => continue 'outer,
-                                Ok(false) => {}
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::DivLocalITo(dst, src, k) => {
-                        let a = self.stack[base + src as usize];
-                        if a.is_num() {
-                            self.stack[base + dst as usize] = Slot::num(a.f() / f64::from(k));
-                        } else {
-                            self.frames[fi].pc = pc;
-                            match self.arith_local_i_slow(
-                                base,
-                                Arith::Div,
-                                a.get(),
-                                Value::Num(f64::from(k)),
-                                dst,
-                            ) {
-                                Ok(true) => continue 'outer,
-                                Ok(false) => {}
-                                Err(e) => throw!(e),
-                            }
-                        }
-                    }
-                    Op::ForLoopLt(idx, lim, target) => {
+                    Op::ForLoopLt(ab, target) => {
                         tri!(self.tick());
                         if self.suspend_wanted && resumable && !self.gc_point() {
                             self.budget += 1;
@@ -5708,17 +5585,19 @@ impl Vm {
                             self.suspended = true;
                             return Ok(Exit::Suspend);
                         }
-                        let iv = self.stack[base + idx as usize];
-                        let lv = self.stack[base + lim as usize];
+                        let idx = (ab & 0xffff) as usize;
+                        let lim = (ab >> 16) as usize;
+                        let iv = self.stack[base + idx];
+                        let lv = self.stack[base + lim];
                         if iv.is_num() && lv.is_num() {
                             let next = iv.f() + 1.0;
-                            self.stack[base + idx as usize] = Slot::num(next);
+                            self.stack[base + idx] = Slot::num(next);
                             if next < lv.f() {
                                 pc = target as usize;
                             }
                         } else {
                             self.frames[fi].pc = pc;
-                            match self.for_loop_slow(base, idx, lim, false, target) {
+                            match self.for_loop_slow(base, idx as u8, lim as u8, false, target) {
                                 Ok(Some(true)) => pc = target as usize,
                                 Ok(Some(false)) => {}
                                 Ok(None) => continue 'outer,
@@ -5726,7 +5605,7 @@ impl Vm {
                             }
                         }
                     }
-                    Op::ForLoopLe(idx, lim, target) => {
+                    Op::ForLoopLe(ab, target) => {
                         tri!(self.tick());
                         if self.suspend_wanted && resumable && !self.gc_point() {
                             self.budget += 1;
@@ -5734,17 +5613,19 @@ impl Vm {
                             self.suspended = true;
                             return Ok(Exit::Suspend);
                         }
-                        let iv = self.stack[base + idx as usize];
-                        let lv = self.stack[base + lim as usize];
+                        let idx = (ab & 0xffff) as usize;
+                        let lim = (ab >> 16) as usize;
+                        let iv = self.stack[base + idx];
+                        let lv = self.stack[base + lim];
                         if iv.is_num() && lv.is_num() {
                             let next = iv.f() + 1.0;
-                            self.stack[base + idx as usize] = Slot::num(next);
+                            self.stack[base + idx] = Slot::num(next);
                             if next <= lv.f() {
                                 pc = target as usize;
                             }
                         } else {
                             self.frames[fi].pc = pc;
-                            match self.for_loop_slow(base, idx, lim, true, target) {
+                            match self.for_loop_slow(base, idx as u8, lim as u8, true, target) {
                                 Ok(Some(true)) => pc = target as usize,
                                 Ok(Some(false)) => {}
                                 Ok(None) => continue 'outer,
@@ -6733,13 +6614,26 @@ impl Vm {
         let base = self.frames[fi].base;
         let dst = x as u8;
         if kind != crate::bytecode::LOCAL_OP_GET_ELEM {
-            let va = self.stack[base + (x >> 16) as usize];
-            let vb = self.stack[base + y as usize];
-            let op = match kind {
-                crate::bytecode::LOCAL_OP_ADD => Arith::Add,
-                crate::bytecode::LOCAL_OP_SUB => Arith::Sub,
-                crate::bytecode::LOCAL_OP_MUL => Arith::Mul,
-                _ => Arith::Div,
+            let (va, vb, op) = if kind <= crate::bytecode::LOCAL_OP_DIV {
+                let va = self.stack[base + (x >> 16) as usize];
+                let vb = self.stack[base + y as usize];
+                let op = match kind {
+                    crate::bytecode::LOCAL_OP_ADD => Arith::Add,
+                    crate::bytecode::LOCAL_OP_SUB => Arith::Sub,
+                    crate::bytecode::LOCAL_OP_MUL => Arith::Mul,
+                    _ => Arith::Div,
+                };
+                (va, vb, op)
+            } else {
+                let s = self.stack[base + (x >> 16) as usize];
+                let k = Slot::num(f64::from(y as i32));
+                match kind {
+                    crate::bytecode::LOCAL_OP_ADD_I => (s, k, Arith::Add),
+                    crate::bytecode::LOCAL_OP_SUB_I => (s, k, Arith::Sub),
+                    crate::bytecode::LOCAL_OP_SUB_IMM => (k, s, Arith::Sub),
+                    crate::bytecode::LOCAL_OP_MUL_I => (s, k, Arith::Mul),
+                    _ => (s, k, Arith::Div),
+                }
             };
             if va.is_num() && vb.is_num() {
                 let (a, b) = (va.f(), vb.f());

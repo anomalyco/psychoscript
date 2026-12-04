@@ -135,8 +135,6 @@ pub(crate) mod code {
     pub const FOR_LOOP_CMP: u8 = 41;
     /// `extra` packs `idx | (lim << 8) | (is_le << 16)`, `extra2` is the loop body target.
     pub const FOR_LOOP_INC: u8 = 42;
-    /// `extra` is `arith_code(op)`, `extra2` is the destination local slot.
-    pub const ARITH_LOCAL_IMM: u8 = 43;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -483,9 +481,7 @@ impl Vm {
                     None => false,
                 })
             }
-            ARITH | JUMP_UNLESS | ARITH_LOCAL_IMM => {
-                self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?
-            }
+            ARITH | JUMP_UNLESS => self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?,
             ARITH_LOCAL => self.arith(ARITHS[extra2 as usize % ARITHS.len()], a, b)?,
             FOR_LOOP_CMP => self
                 .arith(ARITHS[extra as usize % ARITHS.len()], a, b)
@@ -714,6 +710,20 @@ impl Frame {
 
 /// The step of a convert frame.
 pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
+    let res = step_inner(vm, sub, fr, input);
+    if sub == OP
+        && let Err(e) = res
+    {
+        return Err(match fr.index(vm, CODE) as u8 {
+            code::FOR_LOOP_INC => vm.at_site(e, crate::bytecode::Site::Instruction),
+            code::FOR_LOOP_CMP => vm.at_site(e, crate::bytecode::Site::Key),
+            _ => e,
+        });
+    }
+    res
+}
+
+fn step_inner(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
     match input {
         Input::Start => match sub {
             OP => run_op(vm, fr),
@@ -1168,11 +1178,11 @@ fn finish_op(
                 .get();
             let cmp = if is_le { Arith::Le } else { Arith::Lt };
             let ac = arith_code(cmp);
+            fr.set_index(vm, CODE, code::FOR_LOOP_CMP as usize);
             if vm.operand_calls(&lv) {
                 fr.set_index(vm, STAGE, 0);
                 fr.set(vm, ANSWERS, Value::Undef);
                 fr.set_index(vm, PHASE, CONVERTING);
-                fr.set_index(vm, CODE, code::FOR_LOOP_CMP as usize);
                 fr.set(vm, A, v);
                 fr.set(vm, B, lv);
                 fr.set(vm, C, Value::Undef);
@@ -1186,17 +1196,6 @@ fn finish_op(
                 .map_err(|e| vm.at_site(e, crate::bytecode::Site::Key))?;
             if vm.truthy(&r) && (extra2 as usize) < vm.frames[caller].func.code.len() {
                 vm.frames[caller].pc = extra2 as usize;
-            }
-            Ok(Step::DoneEmpty)
-        }
-        code::ARITH_LOCAL_IMM => {
-            let Some(caller) = vm.frames.len().checked_sub(2) else {
-                return Ok(Step::DoneEmpty);
-            };
-            if let Some(at) = vm.frames[caller].base.checked_add(extra2 as usize)
-                && let Some(s) = vm.stack.get_mut(at)
-            {
-                *s = Slot::pack(v);
             }
             Ok(Step::DoneEmpty)
         }

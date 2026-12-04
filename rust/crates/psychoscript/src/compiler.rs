@@ -2263,64 +2263,59 @@ impl<'a, 's> Compiler<'a, 's> {
             })
     }
 
-    /// Exact integer literal fitting in `i16` (excluding `-0.0`), for local-immediate-to-local ops.
-    fn i16_literal(e: &Expression) -> Option<i16> {
-        Self::i32_literal(e).and_then(|k| i16::try_from(k).ok())
-    }
-
-    /// Emits a 3-operand local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
-    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i16` literal (excluding `-0.0`).
+    /// Emits a `LocalStore` local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
+    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i32` literal (excluding `-0.0`).
     fn try_emit_local_imm_to(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
         let Expression::BinaryExpression(b) = rhs.without_parentheses() else {
             return false;
         };
         let lhs = b.left.without_parentheses();
         let rhs = b.right.without_parentheses();
-        let op = match b.operator {
+        let (kind, src, k) = match b.operator {
             BinaryOperator::Addition => {
                 let Expression::Identifier(id) = lhs else {
                     return false;
                 };
                 let (Some(src), Some(k)) = (
                     self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
-                    Self::i16_literal(rhs),
+                    Self::i32_literal(rhs),
                 ) else {
                     return false;
                 };
-                Op::AddLocalITo(dst, src, k)
+                (crate::bytecode::LOCAL_OP_ADD_I, src, k)
             }
             BinaryOperator::Subtraction => {
-                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i16_literal(rhs)) {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
-                    Op::SubLocalITo(dst, src, k)
-                } else if let (Some(k), Expression::Identifier(id)) = (Self::i16_literal(lhs), rhs)
+                    (crate::bytecode::LOCAL_OP_SUB_I, src, k)
+                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
                 {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
-                    Op::SubImmLocalTo(dst, k, src)
+                    (crate::bytecode::LOCAL_OP_SUB_IMM, src, k)
                 } else {
                     return false;
                 }
             }
             BinaryOperator::Multiplication => {
-                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i16_literal(rhs)) {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
-                    Op::MulLocalITo(dst, src, k)
-                } else if let (Some(k), Expression::Identifier(id)) = (Self::i16_literal(lhs), rhs)
+                    (crate::bytecode::LOCAL_OP_MUL_I, src, k)
+                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
                 {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
-                    Op::MulLocalITo(dst, src, k)
+                    (crate::bytecode::LOCAL_OP_MUL_I, src, k)
                 } else {
                     return false;
                 }
@@ -2331,16 +2326,16 @@ impl<'a, 's> Compiler<'a, 's> {
                 };
                 let (Some(src), Some(k)) = (
                     self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
-                    Self::i16_literal(rhs),
+                    Self::i32_literal(rhs),
                 ) else {
                     return false;
                 };
-                Op::DivLocalITo(dst, src, k)
+                (crate::bytecode::LOCAL_OP_DIV_I, src, k)
             }
             _ => return false,
         };
-        self.pos = b.span.start;
-        self.emit(op);
+        let dst_src = (dst as u32) | ((src as u32) << 16);
+        self.emit_at(b.span.start, Op::LocalStore(kind, dst_src, k as u32));
         true
     }
 
@@ -2949,14 +2944,15 @@ impl<'a, 's> Compiler<'a, 's> {
             )
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && let Some(dst) = self.plain_local(id).and_then(|l| u8::try_from(l).ok())
-            && let Some(k) = Self::i16_literal(&a.right)
+            && let Some(k) = Self::i32_literal(&a.right)
         {
-            self.pos = a.span.start;
-            self.emit(if a.operator == AssignmentOperator::Multiplication {
-                Op::MulLocalITo(dst, dst, k)
+            let kind = if a.operator == AssignmentOperator::Multiplication {
+                crate::bytecode::LOCAL_OP_MUL_I
             } else {
-                Op::DivLocalITo(dst, dst, k)
-            });
+                crate::bytecode::LOCAL_OP_DIV_I
+            };
+            let dst_src = (dst as u32) | ((dst as u32) << 16);
+            self.emit_at(a.span.start, Op::LocalStore(kind, dst_src, k as u32));
             return Ok(());
         }
         if let Expression::YieldExpression(y) = e
@@ -3325,10 +3321,11 @@ impl<'a, 's> Compiler<'a, 's> {
             let upd_pos = u.span().start;
             let test_pos = t.span().start;
             self.pos = upd_pos;
+            let ab = (idx as u32) | ((lim as u32) << 16);
             let at = self.emit(if is_le {
-                Op::ForLoopLe(idx, lim, body_start)
+                Op::ForLoopLe(ab, body_start)
             } else {
-                Op::ForLoopLt(idx, lim, body_start)
+                Op::ForLoopLt(ab, body_start)
             });
             if test_pos != upd_pos {
                 self.f().sites.push((at as u32, [upd_pos, test_pos]));

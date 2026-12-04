@@ -192,20 +192,12 @@ pub enum Op {
     IncLocal(u32),
     /// `local--` on a plain local in statement position.
     DecLocal(u32),
-    /// `dst = src + k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
-    AddLocalITo(u8, u8, i16),
-    /// `dst = src - k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
-    SubLocalITo(u8, u8, i16),
-    /// `dst = k - src` on plain locals with an exact `i16` immediate (excluding `-0.0`).
-    SubImmLocalTo(u8, i16, u8),
-    /// `dst = src * k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
-    MulLocalITo(u8, u8, i16),
-    /// `dst = src / k` on plain locals with an exact `i16` immediate (excluding `-0.0`).
-    DivLocalITo(u8, u8, i16),
-    /// Counted `for` loop footer (`(idx, limit, body_target)`): back-edge tick, `idx++`, branch to `body_target` while `idx < limit`.
-    ForLoopLt(u8, u8, u32),
-    /// Counted `for` loop footer (`(idx, limit, body_target)`): back-edge tick, `idx++`, branch to `body_target` while `idx <= limit`.
-    ForLoopLe(u8, u8, u32),
+    /// Counted `for` loop footer (`((idx as u32) | ((lim as u32) << 16), body_target)`):
+    /// back-edge tick, `idx++`, branch to `body_target` while `idx < lim`.
+    ForLoopLt(u32, u32),
+    /// Counted `for` loop footer (`((idx as u32) | ((lim as u32) << 16), body_target)`):
+    /// back-edge tick, `idx++`, branch to `body_target` while `idx <= lim`.
+    ForLoopLe(u32, u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -273,6 +265,7 @@ pub enum Op {
     /// Direct destination-register local superinstruction (`LOCAL_OP_*`):
     /// - `LOCAL_OP_ADD/SUB/MUL/DIV`: `local[dst] = local[a] op local[b]` with `x = dst | (a << 16)`, `y = b`.
     /// - `LOCAL_OP_GET_ELEM`: `local[dst] = local[arr][local[idx] + off]` with `x = dst | (arr << 16)`, `y = idx | (off << 16)`.
+    /// - `LOCAL_OP_ADD_I/SUB_I/SUB_IMM/MUL_I/DIV_I`: `local[dst] = local[src] op k` (or `k - local[src]`) with `x = dst | (src << 16)`, `y = k as u32`.
     ///
     /// Uses `Op`'s existing `(u8, u32, u32)` payload shape so the dispatch header stays at 4 loads.
     LocalStore(u8, u32, u32),
@@ -286,6 +279,11 @@ pub const LOCAL_OP_SUB: u8 = 1;
 pub const LOCAL_OP_MUL: u8 = 2;
 pub const LOCAL_OP_DIV: u8 = 3;
 pub const LOCAL_OP_GET_ELEM: u8 = 4;
+pub const LOCAL_OP_ADD_I: u8 = 5;
+pub const LOCAL_OP_SUB_I: u8 = 6;
+pub const LOCAL_OP_SUB_IMM: u8 = 7;
+pub const LOCAL_OP_MUL_I: u8 = 8;
+pub const LOCAL_OP_DIV_I: u8 = 9;
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
 pub const ITER_DELEGATE: u8 = 2;
@@ -556,13 +554,8 @@ pub(crate) fn rebase_op(
         | Op::LocalStore(_, _, _)
         | Op::IncLocal(_)
         | Op::DecLocal(_)
-        | Op::AddLocalITo(_, _, _)
-        | Op::SubLocalITo(_, _, _)
-        | Op::SubImmLocalTo(_, _, _)
-        | Op::MulLocalITo(_, _, _)
-        | Op::DivLocalITo(_, _, _)
-        | Op::ForLoopLt(_, _, _)
-        | Op::ForLoopLe(_, _, _)
+        | Op::ForLoopLt(_, _)
+        | Op::ForLoopLe(_, _)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
         | Op::JumpIfTrue(_)
