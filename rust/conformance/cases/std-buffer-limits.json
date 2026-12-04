@@ -55,7 +55,42 @@
       null
     ],
     0,
-    2
+    2,
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ]
   ],
   "logs": [],
   "metadata": null

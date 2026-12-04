@@ -163,16 +163,26 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
     return coerceToNumber(value)
   }
   const bytesFrom = (value: Value, second: Value, third: Value): Uint8Array => {
-    if (typeof value === "string") return new Uint8Array(Buffer.from(value, encoding(second) ?? "utf8"))
+    if (typeof value === "string") {
+      const enc = encoding(second) ?? "utf8"
+      checkArrayLength(Buffer.byteLength(value, enc))
+      return new Uint8Array(Buffer.from(value, enc))
+    }
     // As in Node, the offset and length apply only to an ArrayBuffer, so bytes are copied whole.
     if (value instanceof Bytes) return value.bytes.slice()
-    if (value instanceof Arr) return Uint8Array.from(value.items, coerceToNumber)
+    if (value instanceof Arr) {
+      checkArrayLength(value.items.length)
+      return Uint8Array.from(value.items, coerceToNumber)
+    }
     if (value instanceof Obj) {
       const data = get(value, "data")
       const type = get(value, "type")
       // `type` and `data` decide the path, so a getter among them is read before `length` could be.
       if (readsPending()) return new Uint8Array()
-      if (type === "Buffer" && data instanceof Arr) return Uint8Array.from(data.items, coerceToNumber)
+      if (type === "Buffer" && data instanceof Arr) {
+        checkArrayLength(data.items.length)
+        return Uint8Array.from(data.items, coerceToNumber)
+      }
       const length = get(value, "length")
       if (typeof length === "number") {
         // Checked as the copy reads it: a fraction truncates, as in ToLength.
@@ -266,6 +276,7 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
         const list = args[0]
         if (!(list instanceof Arr))
           throw typeError(`Buffer.concat expects an array of Buffers, received ${describeValue(list)}.`)
+        checkArrayLength(list.items.length)
         const parts = list.items.map((item) => {
           if (item instanceof Bytes) return item.bytes
           throw typeError(`Buffer.concat expects an array of Buffers, received ${describeValue(item)} in it.`)
