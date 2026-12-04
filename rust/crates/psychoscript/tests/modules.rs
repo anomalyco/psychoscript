@@ -1231,3 +1231,460 @@ fn compiled_module_rebases_get_prop_local_atoms_and_roundtrips() {
         serde_json::json!(232)
     );
 }
+
+// ---------- Binary CompiledModule serialization (to_bytes / from_bytes) ----------
+
+#[test]
+fn compiled_module_bytes_round_trip_all_js_features() {
+    let rich_src = r#"
+class Base {
+    static tag = "base";
+    #unused = 0;
+    baseField = 10;
+    constructor(x) {
+        this.x = x;
+    }
+    describe() {
+        return `Base(${this.x})`;
+    }
+    get doubled() {
+        return this.x * 2;
+    }
+}
+
+class Derived extends Base {
+    extra = 5;
+    constructor(x, y) {
+        super(x);
+        this.y = y;
+    }
+    describe() {
+        return super.describe() + `+Derived(${this.y},${this.extra},${this.baseField})`;
+    }
+    ['comp_' + 'method'](k) {
+        return this.doubled + k;
+    }
+}
+
+function makeCounter(start) {
+    let n = start;
+    return function outer(step) {
+        return function inner() {
+            n += step;
+            return n;
+        };
+    };
+}
+
+function* innerGen() {
+    yield 10;
+    yield 20;
+}
+
+function* outerGen() {
+    yield 1;
+    yield* innerGen();
+    yield 30;
+}
+
+async function asyncSum(xs) {
+    let acc = 0;
+    for await (const x of xs) {
+        acc += x;
+    }
+    return acc;
+}
+
+function tag(parts, ...vals) {
+    return {
+        cooked0: parts[0],
+        raw0: parts.raw[0],
+        vals,
+    };
+}
+
+function testAll(input) {
+    const d = new Derived(3, 4);
+    const inc = makeCounter(100)(7);
+    const c1 = inc();
+    const c2 = inc();
+
+    const genVals = [...outerGen()];
+    const bigZero = 0n;
+    const bigNeg = -42n;
+    const bigLarge = 9007199254740993n;
+    const bigHuge = 1234567890123456789012345678901234567890n;
+
+    const negZero = -0.0;
+    const pi = 3.141592653589793;
+
+    const loneHi = "\uD800";
+    const loneLo = "\uDC00";
+    const maxChar = "\u{10FFFF}";
+    const surrObj = { ["\uD800k"]: 99 };
+
+    const re = /^item-(\d+)-([a-z]+)$/i;
+    const m = re.exec("item-42-ok");
+
+    const { a, b = 2, ...restObj } = { a: 1, c: 3, d: 4 };
+    const [head, ...tail] = [10, 20, 30];
+
+    const u8 = new Uint8Array([4, 5, 6]);
+    let u8Sum = 0;
+    for (let i = 0; i < u8.length; i++) u8Sum += u8[i];
+
+    let tryLog = "";
+    try {
+        switch (input) {
+            case 1:
+                tryLog += "one;";
+                throw new RangeError("inner");
+            default:
+                tryLog += "other;";
+        }
+    } catch (e) {
+        tryLog += "caught:" + e.message + ";";
+    } finally {
+        tryLog += "finally";
+    }
+
+    const keys = [];
+    for (const k in { p: 1, q: 2 }) keys.push(k);
+
+    const opt = ({ nested: { v: 77 } })?.nested?.v ?? 0;
+    const optMiss = (null)?.nested?.v ?? 88;
+
+    const tpl = tag`hello\n${42}world`;
+    const badEsc = tag`\unicode${9}`;
+
+    return {
+        desc: d.describe(),
+        comp: d.comp_method(1),
+        baseTag: Base.tag,
+        counts: [c1, c2],
+        genVals,
+        bigs: [
+            bigZero.toString(),
+            bigNeg.toString(),
+            bigLarge.toString(),
+            bigHuge.toString(),
+        ],
+        isNegZero: Object.is(negZero, -0),
+        pi,
+        loneHiCode: loneHi.charCodeAt(0),
+        loneLoCode: loneLo.charCodeAt(0),
+        maxCodePoint: maxChar.codePointAt(0),
+        surrProp: surrObj["\uD800k"],
+        reMatch: m ? [m[1], m[2]] : null,
+        destr: { a, b, restObj, head, tail },
+        u8Sum,
+        tryLog,
+        keys,
+        opt,
+        optMiss,
+        tpl,
+        badEscCookedIsUndef: badEsc.cooked0 === undefined,
+        badEscRaw: badEsc.raw0,
+    };
+}
+
+function boomInRich() {
+    throw new Error("rich-boom");
+}
+
+function vmFailInRich() {
+    const o = null;
+    return o.missingProp;
+}
+
+function describeFn() { return "fn-body"; }
+
+return { testAll, asyncSum, boomInRich, vmFailInRich, describeFn };
+"#;
+
+    let compiler_rt = Runtime::make();
+    // Private fields (`#unused`) aren't supported syntax; check if compile_module compiles cleanly without it.
+    let rich_src = rich_src.replace("    #unused = 0;\n", "");
+    let compiled = compiler_rt
+        .compile_module(&rich_src, "rich_module.js")
+        .expect("compile rich_module.js");
+
+    let bytes = compiled.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("from_bytes rich_module.js");
+
+    assert_eq!(decoded.name(), "rich_module.js");
+    assert_eq!(decoded.code(), compiled.code());
+    // Canonical deterministic encoding: re-encoding decoded bytes matches bit-for-bit.
+    assert_eq!(decoded.to_bytes(), bytes);
+
+    // Run both original and decoded modules in independent sessions (across threads too) and compare.
+    let run_mod = |m: CompiledModule| {
+        let rt = Runtime::make().globals(move |_| {
+            let m = m.clone();
+            vec![(
+                "loadRich",
+                HostValue::Function(HostFunction::direct(move |ctx, _| ctx.eval_compiled(&m))),
+            )]
+        });
+        let (mut sess, init) = rt.session(
+            r#"
+            const r = loadRich();
+            return {
+                testAll: (x) => r.testAll(x),
+                asyncSum: () => r.asyncSum([1, 2, 3, 4]),
+                boom: () => r.boomInRich(),
+                vmFail: () => r.vmFailInRich(),
+                toStr: () => r.describeFn.toString(),
+            };
+            "#,
+            &ProgramOptions::new(),
+        );
+        init.json().expect("init");
+        let all = sess
+            .call("testAll", &[Data::from(serde_json::json!(1))])
+            .json()
+            .expect("testAll");
+        let asum = sess.call("asyncSum", &[]).json().expect("asyncSum");
+        let boom_err = sess.call("boom", &[]).result.expect_err("boom");
+        let vm_err = sess.call("vmFail", &[]).result.expect_err("vmFail");
+        let to_str = sess.call("toStr", &[]).json().expect("toStr");
+        (all, asum, boom_err, vm_err, to_str)
+    };
+
+    let (orig_all, orig_asum, orig_boom, orig_vm, orig_tostr) = run_mod(compiled);
+    let dec_clone = decoded.clone();
+    let (dec_all, dec_asum, dec_boom, dec_vm, dec_tostr) =
+        std::thread::spawn(move || run_mod(dec_clone))
+            .join()
+            .expect("thread");
+
+    assert_eq!(dec_all, orig_all);
+    assert_eq!(dec_asum, orig_asum);
+    assert_eq!(dec_asum, serde_json::json!(10));
+    assert_eq!(dec_tostr, orig_tostr);
+    assert_eq!(
+        dec_tostr,
+        serde_json::json!("function describeFn() { return \"fn-body\"; }")
+    );
+    assert_eq!(dec_boom.location, orig_boom.location);
+    assert_eq!(dec_boom.message_lossy(), orig_boom.message_lossy());
+    assert!(
+        dec_boom
+            .message_lossy()
+            .contains("at boomInRich (rich_module.js:")
+    );
+    assert_eq!(dec_vm.location, orig_vm.location);
+    assert_eq!(dec_vm.message_lossy(), orig_vm.message_lossy());
+    assert!(
+        dec_vm
+            .message_lossy()
+            .contains("at vmFailInRich (rich_module.js:")
+    );
+
+    assert_eq!(dec_all["isNegZero"], serde_json::json!(true));
+    assert_eq!(dec_all["loneHiCode"], serde_json::json!(0xD800));
+    assert_eq!(dec_all["loneLoCode"], serde_json::json!(0xDC00));
+    assert_eq!(dec_all["maxCodePoint"], serde_json::json!(0x10FFFF));
+    assert_eq!(dec_all["surrProp"], serde_json::json!(99));
+    assert_eq!(dec_all["badEscCookedIsUndef"], serde_json::json!(true));
+    assert_eq!(dec_all["badEscRaw"], serde_json::json!("\\unicode"));
+}
+
+#[test]
+fn compiled_module_from_bytes_durable_session_and_suspend_resume() {
+    let mod_bytes = Runtime::make()
+        .compile_module(
+            r#"
+            let total = 100;
+            const big = 9007199254740993n;
+            function step(delta) {
+                total += delta;
+                return { total, big: (big + BigInt(total)).toString() };
+            }
+            function crunch(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s = (s + i * 3) % 1_000_003;
+                return s;
+            }
+            function failHere() {
+                throw new Error("from-bytes-boom");
+            }
+            return { step, crunch, failHere };
+            "#,
+            "durable_psbc.js",
+        )
+        .expect("compile durable_psbc.js")
+        .to_bytes();
+
+    let make_rt = || {
+        let m = CompiledModule::from_bytes(&mod_bytes).expect("from_bytes");
+        Runtime::make().globals(move |_| {
+            let m = m.clone();
+            vec![(
+                "loadDurable",
+                HostValue::Function(HostFunction::direct(move |ctx, _| ctx.eval_compiled(&m))),
+            )]
+        })
+    };
+
+    // 1. Durable Session: load from_bytes module -> call -> save -> to_bytes -> from_bytes -> restore -> call.
+    let rt1 = make_rt();
+    let (mut sess1, init) = rt1.session(
+        r#"
+        const d = loadDurable();
+        return {
+            step: (n) => d.step(n),
+            fail: () => d.failHere(),
+            src: () => d.step.toString(),
+        };
+        "#,
+        &ProgramOptions::new(),
+    );
+    init.json().expect("sess1 init");
+    assert_eq!(
+        sess1
+            .call("step", &[Data::from(serde_json::json!(25))])
+            .json()
+            .expect("step 1"),
+        serde_json::json!({ "total": 125, "big": "9007199254741118" })
+    );
+
+    let snap_bytes = to_bytes(&sess1.save().expect("save sess1"));
+    let restored_snap = from_bytes(&snap_bytes).expect("from_bytes snap");
+
+    let rt2 = make_rt();
+    let mut sess2 = rt2
+        .restore_session(&restored_snap)
+        .expect("restore_session");
+    assert_eq!(
+        sess2
+            .call("step", &[Data::from(serde_json::json!(5))])
+            .json()
+            .expect("step 2 after restore"),
+        serde_json::json!({ "total": 130, "big": "9007199254741123" })
+    );
+    let err = sess2.call("fail", &[]).result.expect_err("fail");
+    assert!(
+        err.message_lossy()
+            .contains("at failHere (durable_psbc.js:"),
+        "expected durable_psbc.js stack after restore, got: {}",
+        err.message_lossy()
+    );
+    assert!(
+        sess2
+            .call("src", &[])
+            .json()
+            .expect("src")
+            .as_str()
+            .unwrap()
+            .starts_with("function step(delta)"),
+        "Function.prototype.toString must survive restore"
+    );
+
+    // 2. Suspend / resume mid-loop on a Program that loaded a CompiledModule::from_bytes module.
+    let code = "const d = loadDurable(); return d.crunch(1_500_000);";
+    let expected = make_rt().execute(code).json().expect("baseline");
+
+    let rt3 = make_rt();
+    let prog = rt3.program(code, &ProgramOptions::new());
+    let suspender = prog.suspender();
+    let (outcome, _answer) = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            suspender.suspend(None)
+        });
+        (
+            prog.run_resumable().expect("run_resumable"),
+            h.join().unwrap(),
+        )
+    });
+    if let RunOutcome::Suspended(suspended) = outcome {
+        let wire = to_bytes(&suspended.state);
+        let resumed = make_rt()
+            .resume_bytes(&wire)
+            .expect("resume_bytes")
+            .run()
+            .expect("resumed run")
+            .json()
+            .expect("resumed json");
+        assert_eq!(resumed, expected);
+    }
+}
+
+#[test]
+fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
+    let valid = Runtime::make()
+        .compile_module(
+            r#"
+            const big = 9007199254740993n;
+            function tag(p, v) { return p.raw[0] + v; }
+            function add(a, b) {
+                const arr = [a, b];
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) s += arr[i];
+                return tag`sum=${s}` + big.toString();
+            }
+            return { add };
+            "#,
+            "fuzz_target.js",
+        )
+        .expect("compile")
+        .to_bytes();
+
+    // 1. Every truncated prefix 0..valid.len() must return Err without panicking.
+    for len in 0..valid.len() {
+        assert!(
+            CompiledModule::from_bytes(&valid[..len]).is_err(),
+            "truncated prefix of length {len} unexpectedly succeeded"
+        );
+    }
+
+    // 2. Trailing garbage bytes must return Err.
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert!(CompiledModule::from_bytes(&trailing).is_err());
+
+    // 3. Corrupted magic, version, and build/format fingerprint must all return Err.
+    for idx in 0..16 {
+        let mut bad = valid.clone();
+        bad[idx] ^= 0x01;
+        assert!(
+            CompiledModule::from_bytes(&bad).is_err(),
+            "header byte flip at {idx} unexpectedly succeeded"
+        );
+    }
+    let mut bad_ver = valid.clone();
+    bad_ver[4..8].copy_from_slice(&999u32.to_le_bytes());
+    let ver_err = CompiledModule::from_bytes(&bad_ver).expect_err("wrong version");
+    assert!(ver_err.to_string().contains("version"));
+
+    // 4. Valid header followed by huge varint length prefixes (u32::MAX) must fail without OOM/panic.
+    let header = &valid[..16];
+    let hostile_tails: [&[u8]; 8] = [
+        &[0xff, 0xff, 0xff, 0xff, 0x0f],
+        &[0xff, 0xff, 0xff, 0xff, 0xff],
+        &[0x01, 0xff],                                     // invalid UTF-8 in name
+        &[0x00, 0x01, 0xff],                               // invalid UTF-8 in code
+        &[0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f],       // huge delta text len
+        &[0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f], // huge delta bufs count
+        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x02],             // invalid bool for names_constructor
+        &[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ], // 0 protos
+    ];
+    for tail in hostile_tails {
+        let mut buf = Vec::with_capacity(header.len() + tail.len());
+        buf.extend_from_slice(header);
+        buf.extend_from_slice(tail);
+        assert!(CompiledModule::from_bytes(&buf).is_err());
+    }
+
+    // 5. Deterministic fuzz sweep: mutate every byte in payload with several patterns; never panic!
+    for i in 16..valid.len() {
+        for &mask in &[0x01u8, 0x80, 0xff] {
+            let mut mutated = valid.clone();
+            mutated[i] ^= mask;
+            let _ = CompiledModule::from_bytes(&mutated);
+        }
+    }
+}
