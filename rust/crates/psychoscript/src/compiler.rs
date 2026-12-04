@@ -2074,6 +2074,114 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
+    /// A plain, initialized-for-sure local (including `const`) of the current function whose
+    /// slot fits in `u8`, for fused local-operand arithmetic instructions.
+    fn plain_local_read(&self, expr: &Expression<'a>) -> Option<(SymbolId, u8)> {
+        let Expression::Identifier(id) = expr.without_parentheses() else {
+            return None;
+        };
+        let s = self.ident_symbol(id)?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth() || self.needs_check(info, id.span.start) {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => u8::try_from(l).ok().map(|l| (s, l)),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// Whether `expr` may directly assign or update `target`. Because `target` is a non-captured
+    /// `Store::Local` of the current function, nested functions and calls/getters/`valueOf` cannot
+    /// mutate it; only a direct assignment, update, or destructuring write inside `expr` can.
+    fn expr_writes_symbol(&self, expr: &Expression<'a>, target: SymbolId) -> bool {
+        struct Writes<'s, 'c> {
+            scoping: &'s Scoping,
+            class_inner: &'c FxHashMap<SymbolId, SymbolId>,
+            target: SymbolId,
+            writes: bool,
+        }
+        impl<'a> Writes<'_, '_> {
+            fn check_write(&mut self, id: &IdentifierReference<'a>) {
+                if self.writes {
+                    return;
+                }
+                match id.reference_id.get() {
+                    Some(r) => {
+                        if let Some(s) = self.scoping.get_reference(r).symbol_id() {
+                            let s = self.class_inner.get(&s).copied().unwrap_or(s);
+                            if s == self.target {
+                                self.writes = true;
+                            }
+                        }
+                    }
+                    None => self.writes = true,
+                }
+            }
+        }
+        impl<'a> Visit<'a> for Writes<'_, '_> {
+            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+                if self.writes {
+                    return;
+                }
+                match it.reference_id.get() {
+                    Some(r) => {
+                        let reference = self.scoping.get_reference(r);
+                        if reference.is_write()
+                            && let Some(s) = reference.symbol_id()
+                        {
+                            let s = self.class_inner.get(&s).copied().unwrap_or(s);
+                            if s == self.target {
+                                self.writes = true;
+                            }
+                        }
+                    }
+                    None => self.writes = true,
+                }
+            }
+
+            fn visit_assignment_target(&mut self, it: &AssignmentTarget<'a>) {
+                if self.writes {
+                    return;
+                }
+                if let AssignmentTarget::AssignmentTargetIdentifier(id) = it {
+                    self.check_write(id);
+                }
+                walk::walk_assignment_target(self, it);
+            }
+
+            fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+                if self.writes {
+                    return;
+                }
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+                    self.check_write(id);
+                }
+                walk::walk_simple_assignment_target(self, it);
+            }
+
+            fn visit_assignment_target_property_identifier(
+                &mut self,
+                it: &AssignmentTargetPropertyIdentifier<'a>,
+            ) {
+                if self.writes {
+                    return;
+                }
+                self.check_write(&it.binding);
+                walk::walk_assignment_target_property_identifier(self, it);
+            }
+        }
+        let mut v = Writes {
+            scoping: self.scoping,
+            class_inner: &self.class_inner,
+            target,
+            writes: false,
+        };
+        v.visit_expression(expr);
+        v.writes
+    }
+
     // ---------- functions ----------
 
     fn compile_program(&mut self, program: &'a oxc_ast::ast::Program<'a>) -> R<()> {
@@ -3520,9 +3628,34 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::FunctionExpression(f) => self.closure_for_function(f, None)?,
             Expression::UnaryExpression(u) => self.unary(u)?,
             Expression::BinaryExpression(b) => {
+                let op = binary_op(b.operator);
+                if let Some(arith) = Arith::of(op) {
+                    let lhs = self.plain_local_read(&b.left);
+                    let rhs = self.plain_local_read(&b.right);
+                    match (lhs, rhs) {
+                        (Some((_, a)), Some((_, bi))) => {
+                            self.emit(Op::ArithLocals(arith, a, bi));
+                            return Ok(());
+                        }
+                        (None, Some((_, bi))) => {
+                            self.expr(&b.left)?;
+                            self.emit(Op::ArithLocalR(arith, bi));
+                            return Ok(());
+                        }
+                        (Some((sym, ai)), None)
+                            if !is_int_literal(&b.right)
+                                && !self.expr_writes_symbol(&b.right, sym) =>
+                        {
+                            self.expr(&b.right)?;
+                            self.emit(Op::ArithLocalL(arith, ai));
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 self.expr(&b.left)?;
                 self.expr(&b.right)?;
-                self.emit(binary_op(b.operator));
+                self.emit(op);
             }
             Expression::LogicalExpression(l) => {
                 self.expr(&l.left)?;
@@ -4400,6 +4533,21 @@ fn pattern_name<'x>(p: &'x BindingPattern) -> Option<&'x str> {
 
 fn is_builtin_global(name: &str) -> bool {
     crate::builtins::GLOBAL_NAMES.contains(&name)
+}
+
+fn is_int_literal(expr: &Expression<'_>) -> bool {
+    let n = match expr.without_parentheses() {
+        Expression::NumericLiteral(n) => n.value,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = &u.argument {
+                -n.value
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
 }
 
 fn binary_op(op: BinaryOperator) -> Op {

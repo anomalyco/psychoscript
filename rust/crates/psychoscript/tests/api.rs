@@ -578,3 +578,140 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
         assert_eq!(h.join().unwrap(), json!(12000));
     }
 }
+
+#[test]
+fn local_arith_superinstructions_soundness_and_slow_paths() {
+    let rt = Runtime::make();
+
+    // ArithLocalL evaluation-order guards: LHS must be read before RHS mutates it.
+    let order_cases: &[(&str, serde_json::Value)] = &[
+        ("let a = 3; return a + (a = 10);", json!(13)),
+        ("let a = 3; return a + (++a);", json!(7)),
+        ("let a = 3; return a + (a++);", json!(6)),
+        ("let a = 3; return a + (a += 10);", json!(16)),
+        ("let a = 3; return a - (a = 10);", json!(-7)),
+        ("let a = 3; return a + ([a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; return a + (({ x: a } = { x: 10 }), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (({ a } = { a: 10 }), 5);", json!(8)),
+        ("let a = 3; return a + ([...a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; return a + (({ ...a } = { x: 10 }), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; const o = {}; return a + (o[a = 1] = 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; const o = { 3: 0 }; return a + (o[a] = 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; function bump() { return 5; } return a + bump();",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((() => { let a = 1; a = 99; return 5; })());",
+            json!(8),
+        ),
+    ];
+    for (src, expected) in order_cases {
+        let out = run(&rt, src);
+        assert_eq!(out.result.unwrap(), *expected, "case failed: {src}");
+    }
+
+    // Non-commutative ops across ArithLocals, ArithLocalR, and ArithLocalL.
+    let non_comm = run(
+        &rt,
+        r#"
+        const a = 10, b = 3, f = () => 3, g = () => 10;
+        return [
+            a - b, a / b > 3.33, a % b, a < b, a <= b, a > b, a >= b,
+            g() - b, g() / b > 3.33, g() % b, g() < b, g() > b,
+            a - f(), a / f() > 3.33, a % f(), a < f(), a > f(),
+        ];
+        "#,
+    );
+    assert_eq!(
+        non_comm.result.unwrap(),
+        json!([
+            7, true, 1, false, false, true, true, 7, true, 1, false, true, 7, true, 1, false, true,
+        ])
+    );
+
+    // Non-numeric slow paths: strings (incl. builder safety), NaN, -0.0, BigInt, valueOf, StrictEq/Ne.
+    let slow_paths = run(
+        &rt,
+        r#"
+        let s1 = "a", s2 = "b";
+        const fStr = () => "c";
+        let bld = "hi";
+        bld += "!";
+        const empty = "";
+        const copy1 = empty + bld;
+        const copy2 = bld + empty;
+        const copy3 = ("" + "") + bld;
+        const copy4 = bld + ("" + "");
+        bld += "?";
+
+        let nan = NaN, one = 1, nz = -0.0, pz = 0.0;
+        const fOne = () => 1;
+        const fNz = () => -0.0;
+
+        let b1 = 10n, b2 = 3n;
+        const fBig = () => 3n;
+
+        let calls = 0;
+        const obj = { valueOf() { calls++; return 7; } };
+        const obj2 = { valueOf() { calls++; return 4; } };
+        const fObj = () => obj2;
+        const seq = obj === obj2;
+        const sne = obj !== obj2;
+        const seqL = obj === fObj();
+        const seqR = fObj() === obj;
+        const callsAfterStrict = calls;
+        const sumVO = obj + obj2;
+        const sumVOL = obj + fObj();
+        const sumVOR = fObj() + obj;
+
+        const u = undefined, n = null, t = true, fl = false;
+        return [
+            s1 + s2, s1 + fStr(), fStr() + s2,
+            copy1, copy2, copy3, copy4, bld,
+            Number.isNaN(nan + one), nan === nan, nan !== nan, nan < one, nan <= one, nan > one, nan >= one,
+            nz === pz, nz !== pz, Object.is(nz + nz, -0), Object.is(nz + fNz(), -0), Object.is(nz % one, -0), Object.is(nz % fOne(), -0),
+            String(b1 + b2), String(b1 - b2), String(b1 * b2), String(b1 / b2), String(b1 % b2),
+            b1 < b2, b1 > b2, b1 === b1, b1 !== b2, b1 === one,
+            String(b1 + fBig()), String(fBig() - b1),
+            seq, sne, seqL, seqR, callsAfterStrict, sumVO, sumVOL, sumVOR, calls,
+            u === n, u !== n, u === u, n === n, t === fl, t !== fl, t === t,
+        ];
+        "#,
+    );
+    assert_eq!(
+        slow_paths.result.unwrap(),
+        json!([
+            "ab", "ac", "cb", "hi!", "hi!", "hi!", "hi!", "hi!?", true, false, true, false, false,
+            false, false, true, false, true, true, true, true, "13", "7", "30", "3", "1", false,
+            true, true, true, false, "13", "-7", false, true, false, false, 0, 11, 11, 11, 6,
+            false, true, true, true, false, true, true,
+        ])
+    );
+
+    // ValueOf re-entrancy with string builder local on slow path: mutating a builder in valueOf
+    // must not corrupt the LHS already captured for the pending .
+    let reentrant = run(
+        &rt,
+        r#"
+        let s = "ab";
+        s += "cd";
+        const o = { valueOf() { s += "!!"; return "XY"; } };
+        const res = s + o;
+        return [res, s];
+        "#,
+    );
+    assert_eq!(reentrant.result.unwrap(), json!(["abcdXY", "abcd!!"]));
+}
