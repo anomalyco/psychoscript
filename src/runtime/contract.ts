@@ -123,13 +123,19 @@ export class Interrupted extends Error {
  */
 export const functionMarker: unique symbol = Symbol("psychoscript.function")
 
+/**
+ * Whether a host function is safe to run twice: always, never, or decided per call from the arguments it was called
+ * with. A predicate is called once, when the call is queued, and its answer is saved with the call.
+ */
+export type Idempotent = boolean | ((args: ReadonlyArray<unknown>) => boolean)
+
 /** A host function; see `Host.fn`. */
 export class Fn<R = never> {
   declare readonly requirements?: (_: never) => R
   constructor(
     readonly run: (args: ReadonlyArray<unknown>, call: Call) => unknown,
     readonly type: Type,
-    readonly idempotent: boolean,
+    readonly idempotent: Idempotent,
     readonly snapshot: Snapshot | undefined,
     readonly constructible = false,
     readonly takesFunctions = false,
