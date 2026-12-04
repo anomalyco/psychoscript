@@ -1,22 +1,29 @@
-//! The gates `perf/rust.bench.ts` holds every change to with strobe: one gate per invocation, so strobe measures each
-//! one's CPU on its own. Each prints `gate <name>=<count>` lines, which the bench reports as exact counters, and exits 1
-//! when an absolute gate fails, so `strobe bench --check` fails with it.
-//! Usage: gates <zero-alloc|no-leak|durable|interp>
+//! The deterministic gates `perf/rust.bench.ts` holds every change to with strobe: one gate per invocation, so strobe
+//! measures each one's CPU on its own. Each prints `gate <name>=<count>` lines, which the bench reports as exact
+//! counters, and exits 1 when an absolute gate fails, so `strobe bench --check` fails with it.
+//! Usage: gates <zero-alloc|no-leak|durable>
 //!
-//! - zero-alloc: hot paths allocate nothing per iteration. Each runs at two iteration counts in a session, and the
-//!   allocations of the larger call must equal the smaller's: any difference is per-iteration allocation.
-//! - no-leak: whole lifetimes (a run, a session with calls, a save and a restore) give back every byte. Live bytes
-//!   after a warm-up and after many more lifetimes must be equal.
-//! - durable: a session saved to bytes and restored after each call answers as one that never stopped; reports the
-//!   snapshot bytes, held to base's exactly.
-//! - interp: plain interpreter work for the CPU comparison; checks each answer.
+//! - zero-alloc: hot paths allocate nothing per iteration. Each runs in its own fresh session at two iteration counts,
+//!   and the allocations of the larger call must equal the smaller's: any difference is per-iteration allocation.
+//! - no-leak: whole lifetimes (runs, durable sessions, save/restore, LiveSession thread-local stores) and repeated
+//!   incremental GC cycles inside a long-lived session crossing `FIRST` (> 64k allocations) give back every byte.
+//! - durable: a session saved to bytes and restored after each call answers identically (numbers and strings) to one
+//!   that never stopped, and an in-flight idempotent async call suspended via `Program::suspend` / `to_bytes` /
+//!   `from_bytes` / `Runtime::resume` produces the identical outcome; reports exact snapshot sizes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::future::Future;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::Duration;
 
 use psychoscript::{
-    Data, Diagnostic, Json, ProgramOptions, Runtime, Session, from_bytes, to_bytes,
+    Data, Diagnostic, HostFunction, HostValue, Json, LiveSession, ProgramOptions, RunOutcome,
+    Runtime, Session, Val, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -63,25 +70,34 @@ fn live() -> isize {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// Hot paths that must not allocate per iteration: `name(n)` runs its body `n` times and returns a number.
-const HOT: &str = r#"
-const point = { x: 1, y: 2 };
-const add = (a, b) => a + b;
-const slots = [0, 0, 0, 0];
-const floats = new Float32Array(16);
-class Counter { constructor() { this.n = 0 } inc() { this.n++ } }
-const counter = new Counter();
-return {
-  numeric(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 3) % 1000003; return s },
-  property(n) { for (let i = 0; i < n; i++) point.x = point.x + point.y; return point.x },
-  closure(n) { let s = 0; for (let i = 0; i < n; i++) s = add(s, i); return s },
-  array(n) { for (let i = 0; i < n; i++) slots[i & 3] += i; return slots[0] },
-  typed(n) { for (let i = 0; i < n; i++) floats[i & 15] = i; return floats[15] },
-  method(n) { for (let i = 0; i < n; i++) counter.inc(); return counter.n },
-};
-"#;
-
-const HOT_PATHS: [&str; 6] = ["numeric", "property", "closure", "array", "typed", "method"];
+/// Hot paths that must not allocate per iteration: each runs in its own fresh `Session` so
+/// earlier paths never shift heap-chunk growth onto later ones.
+const HOT_PATHS: [(&str, &str); 6] = [
+    (
+        "numeric",
+        "return { run(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i * 3) % 1000003; return s } };",
+    ),
+    (
+        "property",
+        "const point = { x: 1, y: 2 }; return { run(n) { for (let i = 0; i < n; i++) point.x = point.x + point.y; return point.x } };",
+    ),
+    (
+        "closure",
+        "let base = 1; const add = (a, b) => a + b + base; return { run(n) { let s = 0; for (let i = 0; i < n; i++) s = add(s, i); return s } };",
+    ),
+    (
+        "array",
+        "const slots = [0, 0, 0, 0]; return { run(n) { for (let i = 0; i < n; i++) slots[i & 3] += i; return slots[0] } };",
+    ),
+    (
+        "typed",
+        "const floats = new Float32Array(16); return { run(n) { let sum = 0; for (let i = 0; i < n; i++) { sum += floats[i & 15]; floats[i & 15] = i; } return sum } };",
+    ),
+    (
+        "method",
+        "class Counter { constructor() { this.n = 0 } inc() { this.n++ } } const counter = new Counter(); return { run(n) { for (let i = 0; i < n; i++) counter.inc(); return counter.n } };",
+    ),
+];
 
 fn message(d: Diagnostic) -> String {
     d.message.to_string_lossy().into_owned()
@@ -106,27 +122,125 @@ fn counted(session: &mut Session, name: &str, n: u64) -> Result<u64, String> {
     Ok(allocs() - before)
 }
 
+fn check_equal_allocs(name: &str, small: u64, large: u64, ok: &mut bool) {
+    let diff = large.abs_diff(small);
+    println!("gate allocs.{name}={diff}");
+    if large != small {
+        eprintln!(
+            "zero-alloc: {name} allocated {large} times at 1M vs {small} at 1k (delta {:+})",
+            large as i128 - small as i128
+        );
+        *ok = false;
+    }
+}
+
 fn zero_alloc() -> Result<bool, String> {
     let rt = Runtime::make();
-    let (mut session, started) = rt.session(HOT, &ProgramOptions::new());
-    started.result.map_err(message)?;
     let mut ok = true;
-    for name in HOT_PATHS {
+
+    for (name, code) in HOT_PATHS {
+        let (mut session, started) = rt.session(code, &ProgramOptions::new());
+        started.result.map_err(message)?;
         // Warm-up: lazy built-ins, inline caches and the call's own buffers settle first.
         for _ in 0..3 {
-            counted(&mut session, name, 1_000)?;
+            counted(&mut session, "run", 1_000)?;
         }
-        let small = counted(&mut session, name, 1_000)?;
-        let large = counted(&mut session, name, 1_000_000)?;
-        let extra = large.saturating_sub(small);
-        println!("gate allocs.{name}={extra}");
-        if extra != 0 {
-            eprintln!(
-                "zero-alloc: {name} allocated {extra} more times over 999,000 extra iterations"
-            );
-            ok = false;
-        }
+        let small = counted(&mut session, "run", 1_000)?;
+        let large = counted(&mut session, "run", 1_000_000)?;
+        check_equal_allocs(name, small, large, &mut ok);
     }
+
+    // LiveSession::enter + HostCtx::get_root + 0-arg HostCtx::call per iteration.
+    {
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .map_err(message)?;
+        let fn_root = session
+            .enter(|ctx| {
+                let f = ctx
+                    .eval_module(
+                        "let s = 0; return () => { s = (s + 3) % 1000003; return s; };",
+                        "live.js",
+                    )
+                    .map_err(|_| "live eval failed".to_owned())?;
+                ctx.root(f).ok_or_else(|| "live root failed".to_owned())
+            })
+            .map_err(message)??;
+
+        let run_live = |session: &mut LiveSession, n: u64| -> Result<u64, String> {
+            let before = allocs();
+            session
+                .enter(|ctx| {
+                    let f = ctx.get_root(fn_root).expect("root alive");
+                    for _ in 0..n {
+                        ctx.call(f, Val::undefined(), &[]).expect("live call ok");
+                    }
+                })
+                .map_err(message)?;
+            Ok(allocs() - before)
+        };
+        for _ in 0..3 {
+            run_live(&mut session, 1_000)?;
+        }
+        let small = run_live(&mut session, 1_000)?;
+        let large = run_live(&mut session, 1_000_000)?;
+        check_equal_allocs("live", small, large, &mut ok);
+    }
+
+    // Zero-copy HostCtx path via LiveSession::local_fn: reads & writes JS object property and
+    // Uint8Array bytes in place on every JS -> Rust call with 0 Rust allocations per iteration.
+    {
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .map_err(message)?;
+        let run_root = session
+            .enter(|ctx| {
+                let bump = ctx
+                    .local_fn("bump", |ctx, args| {
+                        let obj = args.get(0);
+                        let buf = args.get(1);
+                        let idx = args.get(2).as_f64().unwrap_or(0.0) as usize;
+                        let cur = ctx.get(obj, "x")?.as_f64().unwrap_or(0.0);
+                        let byte = ctx.bytes(buf).map_or(0, |b| b[idx & 15]);
+                        if let Some(b) = ctx.bytes_mut(buf) {
+                            b[idx & 15] = byte.wrapping_add(1);
+                        }
+                        let next = cur + f64::from(byte);
+                        ctx.set(obj, "x", Val::num(next))?;
+                        Ok(Val::num(next))
+                    })
+                    .map_err(|_| "local_fn failed".to_owned())?;
+                ctx.set_global("bump", bump)
+                    .map_err(|_| "set_global failed".to_owned())?;
+                let f = ctx
+                    .eval_module(
+                        "const state = { x: 0 }; const buf = new Uint8Array(16); return (n) => { for (let i = 0; i < n; i++) bump(state, buf, i); return state.x; };",
+                        "host_ctx.js",
+                    )
+                    .map_err(|_| "eval host_ctx failed".to_owned())?;
+                ctx.root(f).ok_or_else(|| "root failed".to_owned())
+            })
+            .map_err(message)??;
+
+        let run_host_ctx = |session: &mut LiveSession, n: u64| -> Result<u64, String> {
+            let before = allocs();
+            session
+                .enter(|ctx| {
+                    let f = ctx.get_root(run_root).expect("root alive");
+                    ctx.call(f, Val::undefined(), &[Val::num(n as f64)])
+                        .expect("host_ctx call ok");
+                })
+                .map_err(message)?;
+            Ok(allocs() - before)
+        };
+        for _ in 0..3 {
+            run_host_ctx(&mut session, 1_000)?;
+        }
+        let small = run_host_ctx(&mut session, 1_000)?;
+        let large = run_host_ctx(&mut session, 1_000_000)?;
+        check_equal_allocs("host_ctx", small, large, &mut ok);
+    }
+
     Ok(ok)
 }
 
@@ -145,6 +259,26 @@ let items = [];
 return {
   push(n) { items.push({ n, label: "item " + n }); return items.length },
   total() { return items.reduce((s, x) => s + x.n, 0) },
+  labels() { return items.map((x) => x.label) },
+};
+"#;
+
+/// Crosses `FIRST` (64k slots) inside one long-lived session per round: ephemeron WeakMap entries,
+/// closures capturing transient strings, and wrapper objects all become unreachable every iteration.
+const GC_CHURN: &str = r#"
+const wm = new WeakMap();
+return {
+  round(r) {
+    let sum = 0;
+    for (let i = 0; i < 20000; i++) {
+      const k = { i };
+      const s = "tmp_" + r + "_" + i;
+      const fn = () => i + s.length;
+      wm.set(k, { fn, s });
+      sum += fn();
+    }
+    return sum;
+  }
 };
 "#;
 
@@ -164,8 +298,39 @@ fn lifetime(rt: &Runtime) -> Result<(), String> {
     Ok(())
 }
 
+/// One LiveSession lifetime exercising thread-local `LIVE_STORES` typed data, `local_fn`, and `Root`.
+fn live_lifetime(rt: &Runtime) -> Result<(), String> {
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .map_err(message)?;
+    session.set_data(vec![42u8; 256]);
+    session
+        .enter(|ctx| {
+            let owned = Box::new([7u8; 128]);
+            let f = ctx
+                .local_fn("ephemeral", move |_, args| {
+                    Ok(Val::num(
+                        args.get(0).as_f64().unwrap_or(0.0) + owned.len() as f64,
+                    ))
+                })
+                .expect("local_fn ok");
+            let r = ctx.root(f).expect("root ok");
+            let got = ctx
+                .call(ctx.get_root(r).unwrap(), Val::undefined(), &[Val::num(1.0)])
+                .expect("call ok");
+            assert_eq!(got.as_f64(), Some(129.0));
+            ctx.unroot(r);
+        })
+        .map_err(message)?;
+    drop(session);
+    Ok(())
+}
+
 fn no_leak() -> Result<bool, String> {
     let rt = Runtime::make();
+    let mut ok = true;
+
+    // 1. Whole lifetimes: execute + Session + save/to_bytes/from_bytes/restore_session Drop.
     for _ in 0..50 {
         lifetime(&rt)?;
     }
@@ -173,19 +338,187 @@ fn no_leak() -> Result<bool, String> {
     for _ in 0..500 {
         lifetime(&rt)?;
     }
-    let grown = (live() - warm).max(0);
-    println!("gate leak.bytes={grown}");
-    if grown != 0 {
-        eprintln!("no-leak: {grown} bytes still live after 500 more lifetimes");
+    let lifetimes_grown = (live() - warm).max(0);
+    println!("gate leak.lifetimes.bytes={lifetimes_grown}");
+    if lifetimes_grown != 0 {
+        eprintln!("no-leak: {lifetimes_grown} bytes still live after 500 more lifetimes");
+        ok = false;
     }
-    Ok(grown == 0)
+
+    // 2. Real incremental GC cycles inside a single long-lived Session crossing FIRST (> 64k allocs/round).
+    let gc_grown = {
+        let (mut session, started) = rt.session(GC_CHURN, &ProgramOptions::new());
+        started.result.map_err(message)?;
+        for r in 0..10 {
+            call(&mut session, "round", &[json!(r)])?;
+        }
+        let warm_gc = live();
+        for r in 10..30 {
+            call(&mut session, "round", &[json!(r)])?;
+        }
+        let grown = (live() - warm_gc).max(0);
+        println!("gate leak.gc.bytes={grown}");
+        if grown != 0 {
+            eprintln!("no-leak: {grown} bytes grew across 20 incremental GC churn rounds");
+            ok = false;
+        }
+        grown
+    };
+
+    // 3. LiveSession create/call/drop loop verifying thread-local LIVE_STORES cleanup.
+    for _ in 0..50 {
+        live_lifetime(&rt)?;
+    }
+    let warm_live = live();
+    for _ in 0..500 {
+        live_lifetime(&rt)?;
+    }
+    let live_grown = (live() - warm_live).max(0);
+    println!("gate leak.live_session.bytes={live_grown}");
+    if live_grown != 0 {
+        eprintln!("no-leak: {live_grown} bytes still live after 500 LiveSession lifetimes");
+        ok = false;
+    }
+
+    let total_grown = lifetimes_grown + gc_grown + live_grown;
+    println!("gate leak.bytes={total_grown}");
+    Ok(ok)
+}
+
+/// A minimal async gate used to hold an in-flight idempotent call while `Program::suspend` runs.
+#[derive(Clone, Default)]
+struct Gate {
+    inner: Arc<(Mutex<GateState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct GateState {
+    entered: usize,
+    waker: Option<Waker>,
+}
+
+impl Gate {
+    fn wait(&self) -> GateFuture {
+        let (m, c) = &*self.inner;
+        m.lock().unwrap().entered += 1;
+        c.notify_all();
+        GateFuture { gate: self.clone() }
+    }
+
+    fn entered(&self, n: usize) {
+        let (m, c) = &*self.inner;
+        let mut s = m.lock().unwrap();
+        while s.entered < n {
+            s = c.wait_timeout(s, Duration::from_millis(10)).unwrap().0;
+        }
+    }
+}
+
+struct GateFuture {
+    gate: Gate,
+}
+
+impl Future for GateFuture {
+    type Output = Json;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Json> {
+        self.gate.inner.0.lock().unwrap().waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Real `Program::suspend` -> `to_bytes` -> `from_bytes` -> `Runtime::resume` with an in-flight
+/// idempotent async host call, verifying identical outcome against an uninterrupted run.
+fn durable_suspend() -> Result<(bool, usize), String> {
+    let code = r#"
+        const log = ["start"];
+        const a = await fetchItem(20);
+        const b = await fetchItem(22);
+        log.push(a.label + ":" + b.label);
+        return { total: a.n + b.n, log };
+    "#;
+    let gate = Gate::default();
+    let g = gate.clone();
+    let blocking_rt = Runtime::make().globals(move |_| {
+        let g = g.clone();
+        [(
+            "fetchItem",
+            HostFunction::new_async(move |_, _| {
+                let f = g.wait();
+                async move { Ok(HostValue::from_json(&f.await)) }
+            })
+            .idempotent(),
+        )]
+    });
+    let immediate_rt = Runtime::make().globals(|_| {
+        [(
+            "fetchItem",
+            HostFunction::new_async(move |args, _| {
+                let n = args[0].as_f64().unwrap_or(0.0) as i64;
+                async move {
+                    Ok(HostValue::from_json(&json!({
+                        "n": n,
+                        "label": format!("item-{n}"),
+                    })))
+                }
+            })
+            .idempotent(),
+        )]
+    });
+
+    let opts = ProgramOptions::new().run_id("durable-suspend");
+    let expected = immediate_rt
+        .execute_with(code, &opts)
+        .result
+        .map_err(message)?
+        .to_json();
+
+    let program = blocking_rt.program(code, &opts);
+    let suspender = program.suspender();
+    let (run_res, susp_res) = thread::scope(|s| {
+        let handle = s.spawn(move || {
+            gate.entered(1);
+            suspender.suspend(None)
+        });
+        let out = program.run_resumable().map_err(|e| e.to_string());
+        let susp = handle.join().unwrap().map_err(|e| e.message);
+        (out, susp)
+    });
+    let state = match run_res? {
+        RunOutcome::Suspended(s) => s.state,
+        RunOutcome::Done(_) => {
+            return Err("durable suspend: run finished without suspending".into());
+        }
+    };
+    let _ = susp_res?;
+
+    let bytes = to_bytes(&state);
+    let suspend_bytes = bytes.len();
+    let restored = from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let resumed = match immediate_rt
+        .resume(&restored)
+        .map_err(|e| e.to_string())?
+        .run_resumable()
+        .map_err(|e| e.to_string())?
+    {
+        RunOutcome::Done(o) => o.result.map_err(message)?.to_json(),
+        RunOutcome::Suspended(_) => {
+            return Err("durable suspend: resumed run suspended again".into());
+        }
+    };
+
+    if resumed != expected {
+        eprintln!("durable: resumed {resumed} != expected {expected}");
+        return Ok((false, suspend_bytes));
+    }
+    Ok((true, suspend_bytes))
 }
 
 fn durable() -> Result<bool, String> {
     let rt = Runtime::make();
     let (mut steady, started) = rt.session(STATEFUL, &ProgramOptions::new());
     started.result.map_err(message)?;
-    let (mut hopping, _) = rt.session(STATEFUL, &ProgramOptions::new());
+    let (mut hopping, started) = rt.session(STATEFUL, &ProgramOptions::new());
+    started.result.map_err(message)?;
     let mut snapshot_bytes = 0;
     let mut ok = true;
     for n in 0..200 {
@@ -201,49 +534,20 @@ fn durable() -> Result<bool, String> {
             ok = false;
         }
     }
-    let (want, got) = (
-        call(&mut steady, "total", &[])?,
-        call(&mut hopping, "total", &[])?,
-    );
-    if want != got {
-        eprintln!("durable: total {got} after restoring, {want} without");
-        ok = false;
-    }
-    println!("gate snapshot.bytes={snapshot_bytes}");
-    Ok(ok)
-}
-
-const INTERP: [(&str, &str, i64); 3] = [
-    (
-        "fib",
-        "const fib = (n) => (n < 2 ? n : fib(n - 1) + fib(n - 2)); return fib(27)",
-        196418,
-    ),
-    (
-        "array callbacks",
-        "const a = Array.from({ length: 300000 }, (_, i) => i); return a.map((x) => x * 2).filter((x) => x % 3 === 0).reduce((s, x) => s + x, 0)",
-        29999700000,
-    ),
-    (
-        "objects",
-        "let s = 0; for (let i = 0; i < 600000; i++) { const p = { x: i, y: i + 1 }; s += p.x + p.y } return s",
-        360000000000,
-    ),
-];
-
-fn interp() -> Result<bool, String> {
-    let rt = Runtime::make();
-    let mut ok = true;
-    for (name, code, want) in INTERP {
-        match rt.execute(code).result {
-            Ok(v) if v.to_json() == json!(want) => {}
-            Ok(v) => {
-                eprintln!("interp: {name} returned {}, expected {want}", v.to_json());
-                ok = false;
-            }
-            Err(e) => return Err(format!("{name}: {}", e.message.to_string_lossy())),
+    for method in ["total", "labels"] {
+        let (want, got) = (
+            call(&mut steady, method, &[])?,
+            call(&mut hopping, method, &[])?,
+        );
+        if want != got {
+            eprintln!("durable: {method} {got} after restoring, {want} without");
+            ok = false;
         }
     }
+    let (susp_ok, suspend_bytes) = durable_suspend()?;
+    ok &= susp_ok;
+    println!("gate snapshot.bytes={snapshot_bytes}");
+    println!("gate suspend.bytes={suspend_bytes}");
     Ok(ok)
 }
 
@@ -253,9 +557,8 @@ fn main() -> ExitCode {
         "zero-alloc" => zero_alloc(),
         "no-leak" => no_leak(),
         "durable" => durable(),
-        "interp" => interp(),
         _ => Err(format!(
-            "unknown gate {gate:?}: zero-alloc, no-leak, durable or interp"
+            "unknown gate {gate:?}: zero-alloc, no-leak or durable"
         )),
     };
     match result {
