@@ -2110,11 +2110,12 @@ impl Vm {
         argc: usize,
         is_base: bool,
     ) -> Result<(), Value> {
+        let mut c = match &self.heap[id as usize].kind {
+            Kind::Closure(c) => c.as_ref(),
+            _ => return Ok(()),
+        };
         // A class constructor runs only for `new` (see `classes.rs`).
-        if let Kind::Closure(c) = &self.heap[id as usize].kind
-            && c.proto.class != 0
-            && !std::mem::take(&mut self.constructing)
-        {
+        if c.proto.class != 0 && !std::mem::take(&mut self.constructing) {
             self.stack.truncate(fpos);
             return Err(self.class_call_error(id));
         }
@@ -2129,46 +2130,41 @@ impl Vm {
         if self.budget <= 0 {
             return self.push_closure_frame_out(id, fpos, argc, is_base);
         }
-        let Kind::Closure(c) = &self.heap[id as usize].kind else {
-            return Ok(());
-        };
-        let is_arrow = c.proto.is_arrow;
-        let arrow_this = c.this;
-        let np = c.proto.nparams as usize;
-        let needs_extra = c.proto.needs_extra;
-        let nlocals = c.proto.nlocals as usize;
-        let is_async_fn = c.proto.is_async && !c.proto.is_generator;
-        let is_program = c.proto.is_program;
-        if is_arrow {
-            self.stack[fpos + 1] = Slot::pack(arrow_this);
+        if c.proto.is_arrow {
+            self.stack[fpos + 1] = Slot::pack(c.this);
         }
         let base = fpos + 2;
+        let np = c.proto.nparams as usize;
         let mut extra: Box<[Value]> = Box::default();
         if argc > np {
-            if needs_extra {
+            if c.proto.needs_extra {
                 extra = self.stack.drain(base + np..).map(Slot::get).collect();
             } else {
                 self.stack.truncate(base + np);
             }
         }
-        self.stack.resize(base + nlocals, Slot::UNDEF);
-        let kind = if is_async_fn {
+        self.stack
+            .resize(base + c.proto.nlocals as usize, Slot::UNDEF);
+        let hbase = self.handlers.len() as u32;
+        let kind = if c.proto.is_async && !c.proto.is_generator {
+            let is_program = c.proto.is_program;
             let promise = if is_program {
                 None
             } else {
                 Some(self.new_promise())
             };
-            FrameKind::Async(self.new_coroutine(promise))
+            let coro = self.new_coroutine(promise);
+            let Kind::Closure(reloaded) = &self.heap[id as usize].kind else {
+                return Ok(());
+            };
+            c = reloaded.as_ref();
+            FrameKind::Async(coro)
         } else {
             FrameKind::Normal
         };
-        let hbase = self.handlers.len() as u32;
         // Reuse a retired frame and write its fields in place: building a fresh one on the stack and copying it in
         // stalls on store forwarding. Keep its existing `func`/`upvals` `Arc`s when they already match to avoid
         // atomic refcount churn on recursive and callback-heavy calls.
-        let Kind::Closure(c) = &self.heap[id as usize].kind else {
-            return Ok(());
-        };
         match self.spare_frames.pop() {
             Some(mut spare) => {
                 if !Arc::ptr_eq(&spare.func, &c.proto) {
@@ -2190,19 +2186,22 @@ impl Vm {
                 f.is_base = is_base;
                 f.yield_pc = NO_YIELD;
             }
-            None => self.push_frame(Box::new(Frame {
-                func: c.proto.clone(),
-                pc: 0,
-                base,
-                upvals: c.upvals.clone(),
-                hbase,
-                extra,
-                argc: argc as u32,
-                kind,
-                is_base,
-                yield_pc: NO_YIELD,
-                depth: 0,
-            })),
+            None => {
+                let frame = Box::new(Frame {
+                    func: c.proto.clone(),
+                    pc: 0,
+                    base,
+                    upvals: c.upvals.clone(),
+                    hbase,
+                    extra,
+                    argc: argc as u32,
+                    kind,
+                    is_base,
+                    yield_pc: NO_YIELD,
+                    depth: 0,
+                });
+                self.push_frame(frame);
+            }
         }
         Ok(())
     }
