@@ -548,11 +548,6 @@ impl Slot {
         self.0 >> 48 == T_STR
     }
 
-    #[inline(always)]
-    pub fn is_big(self) -> bool {
-        self.0 >> 48 == T_BIG
-    }
-
     /// The object this holds.
     #[inline(always)]
     pub fn obj(self) -> Option<Id> {
@@ -673,10 +668,6 @@ mod slot_tests {
             Value::Bool(true)
         ));
         assert!(matches!(Slot::UNINIT.get(), Value::Uninit));
-        assert!(Slot::pack(Value::Big(3)).is_big());
-        assert!(!Slot::pack(Value::Num(3.0)).is_big());
-        assert!(!Slot::pack(Value::Obj(3)).is_big());
-        assert!(!Slot::UNDEF.is_big());
     }
 
     impl Slot {

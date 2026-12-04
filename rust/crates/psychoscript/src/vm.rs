@@ -1099,6 +1099,23 @@ impl Vm {
         }
     }
 
+    #[inline(never)]
+    fn str_eq(&self, a: StrId, b: StrId) -> bool {
+        self.atoms.get(a) == self.atoms.get(b)
+    }
+
+    #[inline(never)]
+    fn array_append_slot(&mut self, id: Id, i: usize, vs: Slot) -> bool {
+        if i >= crate::ops::MAX_ARRAY_LEN || self.accessors_on_chain(id) {
+            return false;
+        }
+        let v = vs.get();
+        if let Kind::Array(items) = &mut self.heap[id as usize].kind {
+            items.push(v);
+        }
+        true
+    }
+
     /// SameValue (`Object.is`).
     pub fn same_value(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
@@ -3835,30 +3852,6 @@ impl Vm {
                     }
                 }};
             }
-            macro_rules! int_op {
-                ($code:expr) => {{
-                    let n = self.stack.len();
-                    let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
-                    if a.is_num() && b.is_num() {
-                        let (x, y) = (to_i32(a.f()), to_i32(b.f()));
-                        let r = match $code {
-                            code::BIT_AND => (x & y) as f64,
-                            code::BIT_OR => (x | y) as f64,
-                            code::BIT_XOR => (x ^ y) as f64,
-                            code::SHL => x.wrapping_shl(y as u32 & 31) as f64,
-                            code::SHR => (x >> (y as u32 & 31)) as f64,
-                            _ => ((x as u32) >> (y as u32 & 31)) as f64,
-                        };
-                        self.stack[n - 2] = Slot::num(r);
-                        self.stack.pop();
-                        continue;
-                    }
-                    let b = self.pop();
-                    let a = self.pop();
-                    let r = slow!($code, a, b, 0, 0);
-                    self.push(r);
-                }};
-            }
             macro_rules! cmp_op {
                 ($code:expr, $op:tt) => {{
                     let n = self.stack.len();
@@ -4278,24 +4271,21 @@ impl Vm {
                                         continue;
                                     }
                                     Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
-                                        let can_write = if i < items.len() {
-                                            !matches!(items[i], Value::Uninit)
-                                        } else {
-                                            i == items.len()
-                                                && i < crate::ops::MAX_ARRAY_LEN
-                                                && !self.accessors_on_chain(id)
-                                        };
-                                        if can_write {
-                                            let v = vs.get();
-                                            if let Kind::Array(items) =
-                                                &mut self.heap[id as usize].kind
-                                            {
-                                                if i < items.len() {
+                                        if i < items.len() {
+                                            if !matches!(items[i], Value::Uninit) {
+                                                let v = vs.get();
+                                                if let Kind::Array(items) =
+                                                    &mut self.heap[id as usize].kind
+                                                {
                                                     items[i] = v;
-                                                } else {
-                                                    items.push(v);
                                                 }
+                                                self.stack[n - 3] = vs;
+                                                self.stack.truncate(n - 2);
+                                                continue;
                                             }
+                                        } else if i == items.len()
+                                            && self.array_append_slot(id, i, vs)
+                                        {
                                             self.stack[n - 3] = vs;
                                             self.stack.truncate(n - 2);
                                             continue;
@@ -4617,12 +4607,36 @@ impl Vm {
                     Op::Div => num_op!(code::DIV, |x, y| x / y),
                     Op::Mod => num_op!(code::MOD, js_rem),
                     Op::Pow => num_op!(code::POW, js_pow),
-                    Op::BitAnd => int_op!(code::BIT_AND),
-                    Op::BitOr => int_op!(code::BIT_OR),
-                    Op::BitXor => int_op!(code::BIT_XOR),
-                    Op::Shl => int_op!(code::SHL),
-                    Op::Shr => int_op!(code::SHR),
-                    Op::UShr => int_op!(code::USHR),
+                    Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                        let n = self.stack.len();
+                        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                        if a.is_num() && b.is_num() {
+                            let (x, y) = (to_i32(a.f()), to_i32(b.f()));
+                            let r = match op {
+                                Op::BitAnd => (x & y) as f64,
+                                Op::BitOr => (x | y) as f64,
+                                Op::BitXor => (x ^ y) as f64,
+                                Op::Shl => x.wrapping_shl(y as u32 & 31) as f64,
+                                Op::Shr => (x >> (y as u32 & 31)) as f64,
+                                _ => ((x as u32) >> (y as u32 & 31)) as f64,
+                            };
+                            self.stack[n - 2] = Slot::num(r);
+                            self.stack.pop();
+                            continue;
+                        }
+                        let c = match op {
+                            Op::BitAnd => code::BIT_AND,
+                            Op::BitOr => code::BIT_OR,
+                            Op::BitXor => code::BIT_XOR,
+                            Op::Shl => code::SHL,
+                            Op::Shr => code::SHR,
+                            _ => code::USHR,
+                        };
+                        let b = self.pop();
+                        let a = self.pop();
+                        let r = slow!(c, a, b, 0, 0);
+                        self.push(r);
+                    }
                     Op::Eq => {
                         let b = self.pop();
                         let a = self.pop();
@@ -4640,13 +4654,12 @@ impl Vm {
                         let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                         let eq = if a.is_num() && b.is_num() {
                             a.f() == b.f()
-                        } else if !a.is_str() && !b.is_str() && !a.is_big() && !b.is_big() {
-                            a.0 == b.0
+                        } else if a.0 == b.0 {
+                            true
                         } else if a.is_str() && b.is_str() {
-                            a.0 == b.0 || self.atoms.get(a.payload()) == self.atoms.get(b.payload())
+                            self.str_eq(a.payload(), b.payload())
                         } else {
-                            let (a, b) = (a.get(), b.get());
-                            self.strict_eq(&a, &b)
+                            false
                         };
                         let r = if matches!(op, Op::StrictEq) { eq } else { !eq };
                         self.stack[n - 2] = Slot::pack(Value::Bool(r));
@@ -5682,30 +5695,20 @@ fn to_i32(x: f64) -> i32 {
 
 #[inline]
 pub fn js_rem(x: f64, y: f64) -> f64 {
-    // Fast 32-bit integer path: avoids 64-bit `idiv` and uses bitmasking for power-of-two divisors.
+    // Fast non-negative 32-bit integer path: avoids 64-bit `idiv` and uses bitmasking for power-of-two divisors.
     let (ai, bi) = (x as i32, y as i32);
-    if ai as f64 == x && bi as f64 == y && bi > 0 {
-        let bu = bi as u32;
-        if ai > 0 {
-            let au = ai as u32;
-            let r = if bu.is_power_of_two() {
-                au & (bu - 1)
-            } else {
-                au % bu
-            };
-            return r as f64;
-        }
+    if ai >= 0 && bi > 0 && ai as f64 == x && bi as f64 == y {
         if ai == 0 {
             // Preserves -0.0 when x is -0.0 and +0.0 when x is +0.0.
             return x;
         }
-        let au = ai.unsigned_abs();
+        let (au, bu) = (ai as u32, bi as u32);
         let r = if bu.is_power_of_two() {
             au & (bu - 1)
         } else {
             au % bu
         };
-        return if r == 0 { -0.0 } else { -(r as f64) };
+        return r as f64;
     }
     js_rem_slow(x, y)
 }
