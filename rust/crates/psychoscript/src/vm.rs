@@ -4270,7 +4270,7 @@ impl Vm {
                     Op::GetProp(a) => {
                         let n = self.stack.len();
                         if let Some(id) = self.stack[n - 1].obj()
-                            && let Some(v) = self.ic_read(&func, pc, id, a)
+                            && let Some(v) = self.ic_read(func, pc, id, a)
                         {
                             self.stack[n - 1] = v;
                             continue;
@@ -4476,7 +4476,7 @@ impl Vm {
                     Op::GetMethod(a) => {
                         let n = self.stack.len();
                         if let Some(id) = self.stack[n - 1].obj()
-                            && let Some(f) = self.ic_read(&func, pc, id, a)
+                            && let Some(f) = self.ic_read(func, pc, id, a)
                         {
                             let o = self.stack[n - 1];
                             self.stack[n - 1] = f;
