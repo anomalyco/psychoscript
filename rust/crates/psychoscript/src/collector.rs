@@ -369,12 +369,16 @@ impl Heap {
     }
 
     /// Marks `id` as referenced by a data container without triggering the GC write barrier or cloning `base`.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn mark_contained_id(&mut self, id: Id) {
         let base_len = self.base.get().len();
         if (id as usize) >= base_len {
             let i = id as usize - base_len;
-            self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained = true;
+            if let Some(chunk) = self.chunks.get_mut(i >> HEAP_CHUNK_BITS)
+                && let Some(obj) = chunk.get_mut(i & HEAP_CHUNK_MASK)
+            {
+                obj.contained = true;
+            }
         }
     }
 
@@ -385,11 +389,19 @@ impl Heap {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub(crate) fn mark_contained_slice(&mut self, vals: &[Value]) {
+        let base_len = self.base.get().len();
         for v in vals {
-            if let Value::Obj(id) = *v {
-                self.mark_contained_id(id);
+            if let Value::Obj(id) = *v
+                && (id as usize) >= base_len
+            {
+                let i = id as usize - base_len;
+                if let Some(chunk) = self.chunks.get_mut(i >> HEAP_CHUNK_BITS)
+                    && let Some(obj) = chunk.get_mut(i & HEAP_CHUNK_MASK)
+                {
+                    obj.contained = true;
+                }
             }
         }
     }

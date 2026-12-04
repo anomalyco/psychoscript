@@ -1069,15 +1069,66 @@ impl Vm {
         self.alloc(Obj::new(Some(proto), Kind::Ordinary))
     }
 
-    // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
+    /// Creates a new ordinary object with its initial `contained` flag set.
     #[inline(never)]
-    pub fn new_array(&mut self, items: Vec<Value>) -> Value {
+    pub(crate) fn new_object_contained(&mut self, contained: bool) -> Id {
+        let proto = self.realm.object_proto;
+        self.alloc(Obj::new_contained(Some(proto), Kind::Ordinary, contained))
+    }
+
+    #[inline(always)]
+    fn new_array_inner(&mut self, items: Vec<Value>, contained: bool) -> Value {
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += crate::heap::ELEMENT_BYTES * items.len() as u64;
         }
-        self.heap.mark_contained_slice(&items);
         let proto = self.realm.array_proto;
-        Value::Obj(self.alloc(Obj::new(Some(proto), Kind::Array(items))))
+        Value::Obj(self.alloc(Obj::new_contained(
+            Some(proto),
+            Kind::Array(items),
+            contained,
+        )))
+    }
+
+    // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
+    #[inline(never)]
+    pub fn new_array(&mut self, items: Vec<Value>) -> Value {
+        if !items.is_empty() {
+            self.heap.mark_contained_slice(&items);
+        }
+        self.new_array_inner(items, false)
+    }
+
+    /// Creates a new array whose object elements are already marked `contained`.
+    #[inline(never)]
+    pub(crate) fn new_array_marked(&mut self, items: Vec<Value>) -> Value {
+        self.new_array_inner(items, false)
+    }
+
+    /// Creates a new array whose object elements are already marked `contained`, with its own `contained` flag set.
+    #[inline(never)]
+    pub(crate) fn new_array_marked_contained(
+        &mut self,
+        items: Vec<Value>,
+        contained: bool,
+    ) -> Value {
+        self.new_array_inner(items, contained)
+    }
+
+    /// Builds a new array directly from the top `n` stack slots, marking any objects contained in one pass.
+    #[inline(never)]
+    fn new_array_from_stack(&mut self, n: usize) -> Value {
+        let start = self.stack.len() - n;
+        let Vm { stack, heap, .. } = self;
+        let items: Vec<Value> = stack
+            .drain(start..)
+            .map(|s| {
+                if let Some(id) = s.obj() {
+                    heap.mark_contained_id(id);
+                }
+                s.get()
+            })
+            .collect();
+        self.new_array_inner(items, false)
     }
 
     pub fn char_str(&mut self, c: u16) -> Value {
@@ -5369,12 +5420,7 @@ impl Vm {
                         self.push(Value::Obj(id));
                     }
                     Op::NewArray(n) => {
-                        let items = self
-                            .stack
-                            .drain(self.stack.len() - n as usize..)
-                            .map(Slot::get)
-                            .collect();
-                        let a = self.new_array(items);
+                        let a = self.new_array_from_stack(n as usize);
                         self.push(a);
                     }
                     Op::ArrayPush => {
