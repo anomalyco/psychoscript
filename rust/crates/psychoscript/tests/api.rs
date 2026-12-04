@@ -759,12 +759,34 @@ fn loop_and_elem_superinstructions_preserve_spec_semantics() {
         const sb = "banana";
         let strLt = false;
         if (sa < sb) { strLt = true; }
-        return [hitLt, hitLe, nanLt, nanLe, strLt, order];
+        // String builder local compared with object whose valueOf mutates it via += must not alias.
+        let bs = "a";
+        bs += "b";
+        const mutL = { valueOf() { bs += "zzz"; return "abm"; } };
+        let bLt = false;
+        if (bs < mutL) { bLt = true; }
+        let bs2 = "a";
+        bs2 += "b";
+        const mutR = { valueOf() { bs2 += "zzz"; return "abm"; } };
+        let bLe = false;
+        if (mutR <= bs2) { bLe = true; }
+        return [hitLt, hitLe, nanLt, nanLe, strLt, order, bLt, bs, bLe, bs2];
         "#,
     );
     assert_eq!(
         out.result.unwrap(),
-        json!([true, false, false, false, true, ["a", "b", "b", "a"]])
+        json!([
+            true,
+            false,
+            false,
+            false,
+            true,
+            ["a", "b", "b", "a"],
+            true,
+            "abzzz",
+            false,
+            "abzzz"
+        ])
     );
 
     // Strict ECMA-262 evaluation order: coercing/throwing RHS MUST run AFTER target/key prep.

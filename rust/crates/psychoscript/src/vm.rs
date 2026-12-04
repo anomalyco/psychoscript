@@ -4435,7 +4435,7 @@ impl Vm {
                             }
                         }
                     }
-                    Op::GetElemLocalOff(arr_l, idx_l, off) => {
+                    Op::GetElemLocalOff(off, arr_l, idx_l) => {
                         let arr_s = self.stack[base + arr_l as usize];
                         let idx_s = self.stack[base + idx_l as usize];
                         if let Some(id) = arr_s.obj()
@@ -4594,7 +4594,7 @@ impl Vm {
                             }
                         }
                     }
-                    Op::PrepElemLocalOff(arr_l, idx_l, off) => {
+                    Op::PrepElemLocalOff(off, arr_l, idx_l) => {
                         let arr_s = self.stack[base + arr_l as usize];
                         let idx_s = self.stack[base + idx_l as usize];
                         if let Some(id) = arr_s.obj()
@@ -4624,7 +4624,7 @@ impl Vm {
                             }
                         }
                     }
-                    Op::SetElemLocalOff(arr_l, idx_l, off) => {
+                    Op::SetElemLocalOff(off, arr_l, idx_l) => {
                         let vs = self.stack.pop().unwrap_or_default();
                         let arr_s = self.stack[base + arr_l as usize];
                         let idx_s = self.stack[base + idx_l as usize];
@@ -5230,8 +5230,7 @@ impl Vm {
                         if v.is_num() {
                             self.stack[slot] = Slot::num(v.f() + d as f64);
                         } else {
-                            let r =
-                                slow!(code::ADD_LOCAL, v.get(), Value::Num(d as f64), i as u32, 0);
+                            let r = slow!(code::ADD_LOCAL, v.get(), Value::Num(d as f64), i, 0);
                             if let Value::Str(id) = r {
                                 self.atoms.bufs[id as usize].builder = true;
                             }
@@ -5244,8 +5243,7 @@ impl Vm {
                         if v.is_num() {
                             self.stack[slot] = Slot::num(v.f() - d as f64);
                         } else {
-                            let r =
-                                slow!(code::SUB_LOCAL, v.get(), Value::Num(d as f64), i as u32, 0);
+                            let r = slow!(code::SUB_LOCAL, v.get(), Value::Num(d as f64), i, 0);
                             self.stack[slot] = Slot::pack(r);
                         }
                     }
@@ -5319,12 +5317,18 @@ impl Vm {
                             pc = t as usize;
                         }
                     }
-                    Op::JumpIfFalseLtLocal(a, b, t) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
+                    Op::JumpIfFalseLtLocal(ab, t) => {
+                        let va = self.stack[base + (ab & 0xffff) as usize];
+                        let vb = self.stack[base + (ab >> 16) as usize];
                         let r = if va.is_num() && vb.is_num() {
                             va.f() < vb.f()
                         } else {
+                            if va.is_str() {
+                                self.atoms.bufs[va.payload() as usize].builder = false;
+                            }
+                            if vb.is_str() {
+                                self.atoms.bufs[vb.payload() as usize].builder = false;
+                            }
                             let ac = crate::conversion::arith_code(Arith::Lt);
                             let r = slow!(code::JUMP_UNLESS, va.get(), vb.get(), ac, t);
                             self.truthy(&r)
@@ -5333,12 +5337,18 @@ impl Vm {
                             pc = t as usize;
                         }
                     }
-                    Op::JumpIfFalseLeLocal(a, b, t) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
+                    Op::JumpIfFalseLeLocal(ab, t) => {
+                        let va = self.stack[base + (ab & 0xffff) as usize];
+                        let vb = self.stack[base + (ab >> 16) as usize];
                         let r = if va.is_num() && vb.is_num() {
                             va.f() <= vb.f()
                         } else {
+                            if va.is_str() {
+                                self.atoms.bufs[va.payload() as usize].builder = false;
+                            }
+                            if vb.is_str() {
+                                self.atoms.bufs[vb.payload() as usize].builder = false;
+                            }
                             let ac = crate::conversion::arith_code(Arith::Le);
                             let r = slow!(code::JUMP_UNLESS, va.get(), vb.get(), ac, t);
                             self.truthy(&r)
