@@ -1357,6 +1357,22 @@ function testAll(input) {
     const tpl = tag`hello\n${42}world`;
     const badEsc = tag`\unicode${9}`;
 
+    // Exercise GetPropLocal, AddI..DivI, AddMulLocals..Dot2Locals, ForLoopLt/Le, LocalStore imm ops.
+    let accLt = 0;
+    const lim = 5;
+    for (let i = 0; i < lim; i++) {
+        let p = i + 3;
+        let q = p - 1;
+        let r = q * 2;
+        let s = r / 2;
+        let lin = (p * q) + (r * s) + (p + q * r) + (p * q - r);
+        accLt += lin;
+    }
+    let accLe = 0;
+    for (let j = 0; j <= lim; j++) accLe += j;
+    const propHolder = { alpha: 11, beta: 22 };
+    const propSum = propHolder.alpha + propHolder.beta;
+
     return {
         desc: d.describe(),
         comp: d.comp_method(1),
@@ -1385,6 +1401,7 @@ function testAll(input) {
         tpl,
         badEscCookedIsUndef: badEsc.cooked0 === undefined,
         badEscRaw: badEsc.raw0,
+        superinst: [accLt, accLe, propSum],
     };
 }
 
@@ -1951,6 +1968,77 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
     );
     assert!(
         CompiledModule::from_bytes(&build_two_protos(&closure_ops, 2, 1 << 4, &[], 0)).is_err()
+    );
+
+    // 6h. New superinstruction validators: ForLoopLt unused bits & NewCell clobber, and LocalStore imm kind cap.
+    let mut bad_for_bits = vec![173u8]; // Op::ForLoopLt(ab = 0x0100, target = 0)
+    push_var_u32(&mut bad_for_bits, 0x0100);
+    push_var_u32(&mut bad_for_bits, 0);
+    bad_for_bits.push(140u8);
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        2,
+        ENTRY_FLAGS,
+        &bad_for_bits,
+        2,
+    ))
+    .expect_err("ForLoopLt unused bits");
+    assert!(err.message().contains("ForLoop"), "got: {}", err.message());
+
+    // ForLoopLt clobbering a NewCell slot (slot 0) must fail NewCell provenance.
+    let mut clobber_for = vec![18u8, 0u8, 173u8]; // NewCell(0), ForLoopLt(idx=0, lim=1, target=0)
+    push_var_u32(&mut clobber_for, 1 << 16);
+    push_var_u32(&mut clobber_for, 0);
+    clobber_for.extend_from_slice(&[19u8, 0u8, 140u8]); // GetCell(0), Return
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        2,
+        ENTRY_FLAGS,
+        &clobber_for,
+        4,
+    ))
+    .expect_err("ForLoopLt clobbering NewCell");
+    assert!(err.message().contains("NewCell"), "got: {}", err.message());
+
+    // LocalStore with immediate kind (LOCAL_OP_ADD_I = 5) allows arbitrary i32 y, while kind = 10 is rejected.
+    let mut ok_ls_imm = vec![162u8, 5u8]; // LocalStore(LOCAL_OP_ADD_I, dst=0 | src=1<<16, y = -7i32 as u32)
+    push_var_u32(&mut ok_ls_imm, 1 << 16);
+    push_var_u32(&mut ok_ls_imm, (-7i32) as u32);
+    ok_ls_imm.push(140u8);
+    assert!(
+        CompiledModule::from_bytes(&build_single_proto(
+            &[0],
+            &[0],
+            0,
+            0,
+            2,
+            ENTRY_FLAGS,
+            &ok_ls_imm,
+            2,
+        ))
+        .is_ok()
+    );
+
+    let mut bad_ls_kind = vec![162u8, 10u8, 0u8, 0u8, 140u8];
+    let _ = &mut bad_ls_kind;
+    assert!(
+        CompiledModule::from_bytes(&build_single_proto(
+            &[0],
+            &[0],
+            0,
+            0,
+            2,
+            ENTRY_FLAGS,
+            &bad_ls_kind,
+            2,
+        ))
+        .is_err()
     );
 
     // 7. Deterministic fuzz sweep with re-signed checksum so mutated bytes hit the full decoder & validator.

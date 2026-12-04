@@ -25,7 +25,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::bytecode::{
     Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_FOR_AWAIT, Ic, LOCAL_OP_DIV,
-    LOCAL_OP_GET_ELEM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, TemplateSite,
+    LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, TemplateSite,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
@@ -131,6 +131,7 @@ pub(crate) fn bytecode_format_id() -> u64 {
         h.u64(CLASS_DERIVED as u64);
         h.u64(LOCAL_OP_DIV as u64);
         h.u64(LOCAL_OP_GET_ELEM as u64);
+        h.u64(LOCAL_OP_DIV_I as u64);
         h.u64(ITER_FOR_AWAIT as u64);
         hash_arith_schema(&mut h);
         hash_op_schema(&mut h);
@@ -637,6 +638,18 @@ define_op_codec! {
     160 => IterCloseQuiet u32,
     161 => ForIn u32,
     162 => LocalStore u8_u32_u32,
+    163 => GetPropLocal u32_u32,
+    164 => AddI i32,
+    165 => SubI i32,
+    166 => MulI i32,
+    167 => DivI i32,
+    168 => AddMulLocals u8_u32_u32,
+    169 => MulAddLocals u8_u32_u32,
+    170 => SubMulLocals u8_u32_u32,
+    171 => MulSubLocals u8_u32_u32,
+    172 => Dot2Locals u32_u32,
+    173 => ForLoopLt u32_u32,
+    174 => ForLoopLe u32_u32,
 }
 
 // ---------- encode ----------
@@ -1412,6 +1425,37 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                     check_local(arr)?;
                     check_local(idx)?;
                 }
+                Op::GetPropLocal(l, a) => {
+                    check_local(l)?;
+                    check_atom(a)?;
+                }
+                Op::AddMulLocals(a, b, c)
+                | Op::MulAddLocals(a, b, c)
+                | Op::SubMulLocals(a, b, c)
+                | Op::MulSubLocals(a, b, c) => {
+                    check_local(u32::from(a))?;
+                    check_local(b)?;
+                    check_local(c)?;
+                }
+                Op::Dot2Locals(ab, cd) => {
+                    check_local(ab & 0xffff)?;
+                    check_local(ab >> 16)?;
+                    check_local(cd & 0xffff)?;
+                    check_local(cd >> 16)?;
+                }
+                Op::ForLoopLt(ab, t) | Op::ForLoopLe(ab, t) => {
+                    if ab & 0xff00_ff00 != 0 {
+                        return Err(DecodeError::new(
+                            "Invalid module bytes: non-zero unused bits in ForLoop operands.",
+                        ));
+                    }
+                    let idx = ab & 0xff;
+                    let lim = (ab >> 16) & 0xff;
+                    check_local(idx)?;
+                    check_local(lim)?;
+                    slot_flags[idx as usize] |= SLOT_NON_CELL_WRITE;
+                    check_jump(t)?;
+                }
                 Op::GetLocalChk(l, a) => {
                     check_local(l)?;
                     check_atom(a)?;
@@ -1551,7 +1595,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                 }
 
                 Op::LocalStore(kind, x, y) => {
-                    if kind > LOCAL_OP_GET_ELEM {
+                    if kind > LOCAL_OP_DIV_I {
                         return Err(DecodeError::new(format!(
                             "Invalid module bytes: invalid LocalStore kind {kind}."
                         )));
@@ -1567,7 +1611,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                     slot_flags[dst as usize] |= SLOT_NON_CELL_WRITE;
                     if kind <= LOCAL_OP_DIV {
                         check_local(y)?;
-                    } else {
+                    } else if kind == LOCAL_OP_GET_ELEM {
                         if y >> 24 != 0 {
                             return Err(DecodeError::new(
                                 "Invalid module bytes: non-zero unused bits in LocalStore element offset.",
@@ -1575,6 +1619,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                         }
                         check_local(y & 0xffff)?;
                     }
+                    // LOCAL_OP_ADD_I..=LOCAL_OP_DIV_I carry an arbitrary i32 immediate in `y`.
                 }
 
                 Op::Nop
@@ -1639,6 +1684,10 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                 | Op::Le
                 | Op::Gt
                 | Op::Ge
+                | Op::AddI(_)
+                | Op::SubI(_)
+                | Op::MulI(_)
+                | Op::DivI(_)
                 | Op::ArithI(_, _)
                 | Op::Neg
                 | Op::ToNumber
