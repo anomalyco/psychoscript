@@ -4044,10 +4044,12 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
-        // Keep the two most recent `Arc<FuncProto>`s across frame switches so recursive and caller↔callee loops
-        // swap pointers instead of cloning/dropping on every frame transition.
-        let mut func: Option<Arc<FuncProto>> = None;
-        let mut other: Option<Arc<FuncProto>> = None;
+        // Keep up to 8 recent `Arc<FuncProto>`s across frame switches so call chains up to depth 8
+        // resolve by pointer equality with zero atomic refcount churn.
+        const FUNC_CACHE: usize = 8;
+        let mut func_cache: [Option<Arc<FuncProto>>; FUNC_CACHE] = [const { None }; FUNC_CACHE];
+        let mut func_idx: usize = 0;
+        let mut func_evict: usize = 0;
         'outer: loop {
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
@@ -4065,19 +4067,27 @@ impl Vm {
                     }
                 }
             }
-            if !func
+            let target = &self.frames[fi].func;
+            if !func_cache[func_idx]
                 .as_ref()
-                .is_some_and(|f| Arc::ptr_eq(f, &self.frames[fi].func))
+                .is_some_and(|f| Arc::ptr_eq(f, target))
             {
-                std::mem::swap(&mut func, &mut other);
-                if !func
-                    .as_ref()
-                    .is_some_and(|f| Arc::ptr_eq(f, &self.frames[fi].func))
+                if let Some(i) = func_cache
+                    .iter()
+                    .position(|slot| slot.as_ref().is_some_and(|f| Arc::ptr_eq(f, target)))
                 {
-                    func = Some(self.frames[fi].func.clone());
+                    func_idx = i;
+                } else {
+                    let mut slot = func_evict;
+                    if func_cache[slot].is_some() && slot == func_idx {
+                        slot = (slot + 1) % FUNC_CACHE;
+                    }
+                    func_evict = (slot + 1) % FUNC_CACHE;
+                    func_cache[slot] = Some(target.clone());
+                    func_idx = slot;
                 }
             }
-            let Some(func) = func.as_deref() else {
+            let Some(func) = func_cache[func_idx].as_deref() else {
                 unreachable!();
             };
             let code: &[Op] = &func.code;
@@ -5607,8 +5617,50 @@ impl Vm {
                         self.push(c);
                     }
                     Op::Call(argc) => {
+                        let argc = argc as usize;
+                        let fpos = self.stack.len() - argc - 2;
+                        if self.budget > 1
+                            && self.frames.len() < MAX_DEPTH
+                            && let Some(id) = self.stack[fpos].obj()
+                            && let Kind::Closure(c) = &self.heap[id as usize].kind
+                            && c.proto.class == 0
+                            && !c.proto.is_async
+                            && argc <= c.proto.nparams as usize
+                            && let Some(mut spare) = self.spare_frames.pop()
+                        {
+                            self.frames[fi].pc = pc;
+                            self.budget -= 1;
+                            let base = fpos + 2;
+                            if c.proto.is_arrow {
+                                self.stack[fpos + 1] = Slot::pack(c.this);
+                            }
+                            let nlocals = c.proto.nlocals as usize;
+                            if !Arc::ptr_eq(&spare.func, &c.proto) {
+                                spare.func = c.proto.clone();
+                            }
+                            if !Arc::ptr_eq(&spare.upvals, &c.upvals)
+                                && !(spare.upvals.is_empty() && c.upvals.is_empty())
+                            {
+                                spare.upvals = c.upvals.clone();
+                            }
+                            if !spare.extra.is_empty() {
+                                spare.extra = Box::default();
+                            }
+                            spare.pc = 0;
+                            spare.base = base;
+                            spare.hbase = self.handlers.len() as u32;
+                            spare.argc = argc as u32;
+                            spare.kind = FrameKind::Normal;
+                            spare.is_base = false;
+                            spare.yield_pc = NO_YIELD;
+                            self.frames.push(spare);
+                            if nlocals != argc {
+                                self.stack.resize(base + nlocals, Slot::UNDEF);
+                            }
+                            continue 'outer;
+                        }
                         self.frames[fi].pc = pc;
-                        if tri!(self.call_op(argc as usize)) {
+                        if tri!(self.call_op(argc)) {
                             if self.park
                                 && let Some(result) = self.parked()
                             {
