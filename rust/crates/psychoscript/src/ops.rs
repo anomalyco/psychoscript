@@ -1107,17 +1107,29 @@ impl Vm {
     #[inline(never)]
     pub fn define(&mut self, id: Id, key: Atom, val: Value) {
         self.heap.mark_contained(val);
-        self.define_inner(id, key, val);
+        let o = &mut self.heap[id as usize];
+        if matches!(o.kind, Kind::Ordinary) {
+            o.props.define_field(key, val);
+            self.guard(id, key);
+            return;
+        }
+        self.define_other(id, key, val);
     }
 
     /// Like `define`, when any object in `val` is already marked `contained`.
     #[inline(never)]
     pub(crate) fn define_marked(&mut self, id: Id, key: Atom, val: Value) {
-        self.define_inner(id, key, val);
+        let o = &mut self.heap[id as usize];
+        if matches!(o.kind, Kind::Ordinary) {
+            o.props.define_field(key, val);
+            self.guard(id, key);
+            return;
+        }
+        self.define_other(id, key, val);
     }
 
-    #[inline(always)]
-    fn define_inner(&mut self, id: Id, key: Atom, val: Value) {
+    #[inline(never)]
+    fn define_other(&mut self, id: Id, key: Atom, val: Value) {
         let index = self.atoms.index(key);
         let o = &mut self.heap[id as usize];
         if let (Kind::Array(items), Some(i)) = (&mut o.kind, index) {
@@ -1135,13 +1147,7 @@ impl Vm {
             }
             return;
         }
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(val);
-                o.props.items[i].flags = DEFAULT_FLAGS;
-            }
-            None => o.props.push_new(key, val, DEFAULT_FLAGS),
-        }
+        o.props.define_field(key, val);
         self.guard(id, key);
     }
 
@@ -1878,8 +1884,11 @@ impl Vm {
         })
     }
 
-    pub fn map_key(&mut self, v: &Value) -> MapKey {
-        match v {
+    /// `map_key` for a read (`get`, `has`, `delete`): `None` for a string no key was ever made of, which no Map or
+    /// Set holds, rather than interning it.
+    #[inline]
+    pub fn lookup_map_key(&self, v: &Value) -> Option<MapKey> {
+        Some(match v {
             Value::Undef | Value::Uninit => MapKey::Undef,
             Value::Null => MapKey::Null,
             Value::Bool(b) => MapKey::Bool(*b),
@@ -1891,10 +1900,19 @@ impl Vm {
                     n.to_bits()
                 })
             }
-            Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
+            Value::Str(s) => MapKey::Str(self.atoms.lookup(self.atoms.get(*s))?),
             // The interner gives each BigInt value one object.
             Value::Obj(id) | Value::Big(id) => MapKey::Obj(*id),
             Value::Sym(s) => MapKey::Sym(*s),
+        })
+    }
+
+    #[inline]
+    pub fn map_key(&mut self, v: &Value) -> MapKey {
+        match v {
+            Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
+            // Only a string's key can be missing.
+            _ => self.lookup_map_key(v).unwrap_or(MapKey::Undef),
         }
     }
 
