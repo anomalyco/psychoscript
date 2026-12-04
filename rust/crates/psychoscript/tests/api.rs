@@ -2109,6 +2109,13 @@ fn get_prop_local_semantics_getters_primitives_and_error_locations() {
         const numDoubled = num.doubled;
         delete Number.prototype.doubled;
 
+        // Function.length and arguments.length on locals must bypass dense Array.length fast path.
+        function threeArgs(a, b, c) {
+            const args = arguments;
+            return [threeArgs.length, args.length];
+        }
+        const fnAndArgsLen = threeArgs(1, 2, 3, 4);
+
         return {
             monoSum,
             splitSum,
@@ -2125,6 +2132,7 @@ fn get_prop_local_semantics_getters_primitives_and_error_locations() {
             capturedStr,
             s,
             numDoubled,
+            fnAndArgsLen,
         };
         "#,
     );
@@ -2146,7 +2154,23 @@ fn get_prop_local_semantics_getters_primitives_and_error_locations() {
             "capturedStr": "hello world",
             "s": "hello world!",
             "numDoubled": 42,
+            "fnAndArgsLen": [3, 4],
         })
+    );
+
+    // TDZ: accessing a property of a lexical local before its declaration must stay GetLocalChk
+    // and throw ReferenceError (not fuse into GetPropLocal).
+    let tdz_err = run(
+        &rt,
+        "function f() { return x.foo; let x = { foo: 1 }; }\nreturn f();",
+    )
+    .result
+    .unwrap_err();
+    assert_eq!(tdz_err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        tdz_err.message.to_string_lossy().contains("ReferenceError"),
+        "unexpected TDZ error: {}",
+        tdz_err.message.to_string_lossy()
     );
 
     // 2. Null/undefined error message AND exact (line, col) location parity between fused

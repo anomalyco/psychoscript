@@ -1451,12 +1451,12 @@ impl<'a, 's> Compiler<'a, 's> {
                 }),
                 (Op::GetLocal(a), Op::GetLocal(b)) => Some(Op::GetLocal2(a, b)),
                 // The member read raises any error, so the fused instruction is at the member expression.
-                (Op::GetLocal(i), Op::GetProp(a)) => u16::try_from(i).ok().map(|i| {
+                (Op::GetLocal(i), Op::GetProp(a)) => {
                     if let Some(p) = f.pos.last_mut() {
                         *p = pos;
                     }
-                    Op::GetPropLocal(i, a)
-                }),
+                    Some(Op::GetPropLocal(i, a))
+                }
                 (Op::ArithI(a, k), Op::JumpIfFalse(t)) if a.is_comparison() => {
                     Some(Op::JumpUnlessI(a, k, t))
                 }
@@ -1485,9 +1485,7 @@ impl<'a, 's> Compiler<'a, 's> {
             }
             // Split `GetLocal2(a, b) + GetProp(k)` into `GetLocal(a) + GetPropLocal(b, k)` so
             // `i < arr.length`, `sum += o.x`, `f(a, b.c)`, and `x * o.y` skip pushing `b`.
-            if let (Op::GetLocal2(a, b), Op::GetProp(k)) = (*prev, op)
-                && let Ok(b) = u16::try_from(b)
-            {
+            if let (Op::GetLocal2(a, b), Op::GetProp(k)) = (*prev, op) {
                 *prev = Op::GetLocal(a);
                 f.code.push(Op::GetPropLocal(b, k));
                 f.pos.push(pos);

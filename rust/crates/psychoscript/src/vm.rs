@@ -2188,13 +2188,8 @@ impl Vm {
             if argc > np {
                 self.stack.truncate(base + np);
             }
-            let end = base + nlocals;
-            let need = end.saturating_add(32);
-            if self.stack.capacity() < need {
-                self.stack.reserve(need.saturating_sub(self.stack.len()));
-            }
-            if self.stack.len() != end {
-                self.stack.resize(end, Slot::UNDEF);
+            if self.stack.len() != base + nlocals {
+                self.stack.resize(base + nlocals, Slot::UNDEF);
             }
             let Some(mut spare) = self.spare_frames.pop() else {
                 unreachable!();
@@ -2265,13 +2260,9 @@ impl Vm {
                 self.stack.truncate(base + np);
             }
         }
-        let end = base + c.proto.nlocals as usize;
-        let need = end.saturating_add(32);
-        if self.stack.capacity() < need {
-            self.stack.reserve(need.saturating_sub(self.stack.len()));
-        }
-        if self.stack.len() != end {
-            self.stack.resize(end, Slot::UNDEF);
+        let target_len = base + c.proto.nlocals as usize;
+        if self.stack.len() != target_len {
+            self.stack.resize(target_len, Slot::UNDEF);
         }
         let hbase = self.handlers.len() as u32;
         let kind = if c.proto.is_async && !c.proto.is_generator {

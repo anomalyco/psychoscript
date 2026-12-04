@@ -60,7 +60,7 @@ pub enum Op {
 
     GetProp(Atom),
     /// `GetLocal(i)` followed by `GetProp(a)`: reads property `a` of local `i` without pushing the receiver.
-    GetPropLocal(u16, Atom),
+    GetPropLocal(u32, Atom),
     SetProp(Atom),
     GetElem,
     /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
