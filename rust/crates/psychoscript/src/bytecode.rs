@@ -160,7 +160,12 @@ pub enum Op {
     Le,
     Gt,
     Ge,
-    /// A binary operator whose right operand is an integer immediate.
+    /// Direct binary arithmetic with an integer immediate right operand (1-stage dispatch).
+    AddI(i32),
+    SubI(i32),
+    MulI(i32),
+    DivI(i32),
+    /// A binary operator whose right operand is an integer immediate (mod and comparisons).
     ArithI(Arith, i32),
     /// `local[a] op local[b]` -> pushes result.
     ArithLocals(Arith, u32, u32),
@@ -168,6 +173,17 @@ pub enum Op {
     ArithLocalR(Arith, u32),
     /// `local[a] op <tos>` -> replaces top of stack in place (when RHS does not write `local[a]`).
     ArithLocalL(Arith, u32),
+    /// Fused 3-local linear-algebra ops (plain local slots < 256):
+    /// `local[a] + (local[b] * local[c])`
+    AddMulLocals(u8, u8, u8),
+    /// `(local[a] * local[b]) + local[c]`
+    MulAddLocals(u8, u8, u8),
+    /// `local[a] - (local[b] * local[c])`
+    SubMulLocals(u8, u8, u8),
+    /// `(local[a] * local[b]) - local[c]`
+    MulSubLocals(u8, u8, u8),
+    /// Fused 4-local dot-product op: `(local[a] * local[b]) + (local[c] * local[d])`.
+    Dot2Locals(u8, u8, u8, u8),
     Neg,
     ToNumber,
     ToNumeric,
@@ -521,10 +537,19 @@ pub(crate) fn rebase_op(
         | Op::Le
         | Op::Gt
         | Op::Ge
+        | Op::AddI(_)
+        | Op::SubI(_)
+        | Op::MulI(_)
+        | Op::DivI(_)
         | Op::ArithI(_, _)
         | Op::ArithLocals(_, _, _)
         | Op::ArithLocalR(_, _)
         | Op::ArithLocalL(_, _)
+        | Op::AddMulLocals(_, _, _)
+        | Op::MulAddLocals(_, _, _)
+        | Op::SubMulLocals(_, _, _)
+        | Op::MulSubLocals(_, _, _)
+        | Op::Dot2Locals(_, _, _, _)
         | Op::Neg
         | Op::ToNumber
         | Op::ToNumeric
