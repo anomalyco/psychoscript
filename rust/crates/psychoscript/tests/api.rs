@@ -639,6 +639,21 @@ fn inline_math_and_numeric_ops_match_ecma262() {
         ok("override", Math.floor(3.7) === 103.7 && origFloor(3.7) === 3);
         Math.floor = origFloor;
 
+        // BigInt rejection, bound Math / chained bind, and Generator.prototype.next fast path + fallback
+        let bigintThrew = false;
+        try { Math.floor(1n); } catch (e) { bigintThrew = e instanceof TypeError; }
+        ok("bigint throws", bigintThrew);
+        const boundMin = Math.min.bind(null, 5);
+        const chained = ((a, b, c) => a + b + c).bind(null, 1).bind(null, 2);
+        ok("bound", boundMin(2) === 2 && boundMin(9) === 5 && chained(3) === 6);
+        function* gen() { const x = yield 10; return x + 1; }
+        const g = gen();
+        const r1 = g.next();
+        const r2 = g.next(41);
+        let badGenThrew = false;
+        try { g.next.call({}); } catch (e) { badGenThrew = e instanceof TypeError; }
+        ok("gen next", r1.value === 10 && !r1.done && r2.value === 42 && r2.done && badGenThrew);
+
         // Inline num_op! arithmetic and GetLocal2 with numbers & strings
         let a = 15, b = 4;
         ok("num_op", (a - b) === 11 && (a * b) === 60 && (a / b) === 3.75 && (a % b) === 3 && (2 ** 10) === 1024);

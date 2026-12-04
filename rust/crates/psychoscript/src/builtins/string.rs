@@ -118,48 +118,47 @@ pub fn setup(vm: &mut Vm) {
     ] {
         vm.constant(math, name, Value::Num(v));
     }
-    vm.methods(
-        math,
-        &[
-            ("random", 0, m_random),
-            ("max", 2, m_max),
-            ("min", 2, m_min),
-            ("hypot", 2, m_hypot),
-            ("abs", 1, m_abs),
-            ("acos", 1, m_acos),
-            ("acosh", 1, m_acosh),
-            ("asin", 1, m_asin),
-            ("asinh", 1, m_asinh),
-            ("atan", 1, m_atan),
-            ("atan2", 2, m_atan2),
-            ("atanh", 1, m_atanh),
-            ("floor", 1, m_floor),
-            ("ceil", 1, m_ceil),
-            ("round", 1, m_round),
-            ("trunc", 1, m_trunc),
-            ("sign", 1, m_sign),
-            ("sqrt", 1, m_sqrt),
-            ("cbrt", 1, m_cbrt),
-            ("pow", 2, m_pow),
-            ("cos", 1, m_cos),
-            ("cosh", 1, m_cosh),
-            ("sin", 1, m_sin),
-            ("sinh", 1, m_sinh),
-            ("tan", 1, m_tan),
-            ("tanh", 1, m_tanh),
-            ("log", 1, m_log),
-            ("log2", 1, m_log2),
-            ("log10", 1, m_log10),
-            ("log1p", 1, m_log1p),
-            ("exp", 1, m_exp),
-            ("expm1", 1, m_expm1),
-            ("f16round", 1, m_f16round),
-            ("fround", 1, m_fround),
-            ("clz32", 1, m_clz32),
-            ("imul", 2, m_imul),
-            ("sumPrecise", 1, m_sum_precise),
-        ],
-    );
+    for &(name, len, f) in &[
+        ("random", 0, m_random as crate::vm::NativeFn),
+        ("max", 2, m_max),
+        ("min", 2, m_min),
+        ("hypot", 2, m_hypot),
+        ("abs", 1, m_abs),
+        ("acos", 1, m_acos),
+        ("acosh", 1, m_acosh),
+        ("asin", 1, m_asin),
+        ("asinh", 1, m_asinh),
+        ("atan", 1, m_atan),
+        ("atan2", 2, m_atan2),
+        ("atanh", 1, m_atanh),
+        ("floor", 1, m_floor),
+        ("ceil", 1, m_ceil),
+        ("round", 1, m_round),
+        ("trunc", 1, m_trunc),
+        ("sign", 1, m_sign),
+        ("sqrt", 1, m_sqrt),
+        ("cbrt", 1, m_cbrt),
+        ("pow", 2, m_pow),
+        ("cos", 1, m_cos),
+        ("cosh", 1, m_cosh),
+        ("sin", 1, m_sin),
+        ("sinh", 1, m_sinh),
+        ("tan", 1, m_tan),
+        ("tanh", 1, m_tanh),
+        ("log", 1, m_log),
+        ("log2", 1, m_log2),
+        ("log10", 1, m_log10),
+        ("log1p", 1, m_log1p),
+        ("exp", 1, m_exp),
+        ("expm1", 1, m_expm1),
+        ("f16round", 1, m_f16round),
+        ("fround", 1, m_fround),
+        ("clz32", 1, m_clz32),
+        ("imul", 2, m_imul),
+        ("sumPrecise", 1, m_sum_precise),
+    ] {
+        vm.fast_method(math, name, len, f, fast_math_of(f));
+    }
     vm.global("Math", Value::Obj(math));
 }
 
@@ -1642,7 +1641,9 @@ pub(crate) fn math_max2(x: f64, y: f64) -> f64 {
 /// Maps a built-in `Math.*` function pointer to its inline fast-path tag (called at built-in setup and snapshot restore).
 pub(crate) fn fast_math_of(f: crate::vm::NativeFn) -> FastMath {
     use crate::vm::NativeFn;
-    if std::ptr::fn_addr_eq(f, m_floor as NativeFn) {
+    if std::ptr::fn_addr_eq(f, super::collections::gen_next as NativeFn) {
+        FastMath::GeneratorNext
+    } else if std::ptr::fn_addr_eq(f, m_floor as NativeFn) {
         FastMath::Floor
     } else if std::ptr::fn_addr_eq(f, m_ceil as NativeFn) {
         FastMath::Ceil

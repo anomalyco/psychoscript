@@ -724,6 +724,7 @@ pub struct AsyncRequest {
 pub enum FastMath {
     #[default]
     None = 0,
+    GeneratorNext,
     Floor,
     Ceil,
     Trunc,

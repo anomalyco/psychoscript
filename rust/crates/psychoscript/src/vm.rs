@@ -2354,42 +2354,105 @@ impl Vm {
         res
     }
 
-    /// Inline pure-numeric 1-arg and 2-arg `Math.*` evaluation directly on stack `Slot`s.
-    #[inline(always)]
-    fn eval_fast_math(&self, fast: FastMath, fpos: usize, argc: usize) -> Option<f64> {
+    /// Fast native dispatch for `Generator.prototype.next` and pure-numeric 1-arg/2-arg `Math.*`
+    /// directly on stack `Slot`s, falling back to `call_native_dispatch` otherwise. Outlined with the
+    /// same 4-arg register signature as `call_native_dispatch` so `call_op` stays small and tail-calls
+    /// both paths without spilling `argc`.
+    #[inline(never)]
+    fn call_fast_native(
+        &mut self,
+        fast: FastMath,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+    ) -> Result<bool, Value> {
         use crate::builtins::string::{imul, math_max2, math_min2, math_round};
-        if argc == 1 {
-            let a = self.stack[fpos + 2];
-            if !a.is_num() {
-                return None;
+        if fast == FastMath::GeneratorNext {
+            if let Some(g) = self.suspended_generator(self.stack[fpos + 1]) {
+                let sent = if argc > 0 {
+                    self.stack[fpos + 2]
+                } else {
+                    Slot::UNDEF
+                };
+                self.stack.truncate(fpos);
+                self.spend(NATIVE_FUEL);
+                if self.enter_generator(g, Resume::Result, false) {
+                    self.stack.push(sent);
+                }
+                return Ok(true);
             }
-            let x = a.f();
-            Some(match fast {
-                FastMath::Floor => x.floor(),
-                FastMath::Ceil => x.ceil(),
-                FastMath::Trunc => x.trunc(),
-                FastMath::Round => math_round(x),
-                FastMath::Abs => x.abs(),
-                FastMath::Sqrt => x.sqrt(),
-                FastMath::Sin => x.sin(),
-                FastMath::Cos => x.cos(),
-                FastMath::Log => x.ln(),
-                FastMath::Fround => x as f32 as f64,
-                _ => return None,
-            })
         } else {
-            let a = self.stack[fpos + 2];
-            let b = self.stack[fpos + 3];
-            if !a.is_num() || !b.is_num() {
-                return None;
+            let res = if argc == 1 {
+                let a = self.stack[fpos + 2];
+                if a.is_num() {
+                    let x = a.f();
+                    match fast {
+                        FastMath::Floor => Some(x.floor()),
+                        FastMath::Ceil => Some(x.ceil()),
+                        FastMath::Trunc => Some(x.trunc()),
+                        FastMath::Round => Some(math_round(x)),
+                        FastMath::Abs => Some(x.abs()),
+                        FastMath::Sqrt => Some(x.sqrt()),
+                        FastMath::Sin => Some(x.sin()),
+                        FastMath::Cos => Some(x.cos()),
+                        FastMath::Log => Some(x.ln()),
+                        FastMath::Fround => Some(x as f32 as f64),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else if argc == 2 {
+                let a = self.stack[fpos + 2];
+                let b = self.stack[fpos + 3];
+                if a.is_num() && b.is_num() {
+                    let (x, y) = (a.f(), b.f());
+                    match fast {
+                        FastMath::Min => Some(math_min2(x, y)),
+                        FastMath::Max => Some(math_max2(x, y)),
+                        FastMath::Imul => Some(imul(x, y)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(res) = res {
+                self.stack[fpos] = Slot::num(res);
+                self.stack.truncate(fpos + 1);
+                self.spend(NATIVE_FUEL);
+                return Ok(false);
             }
-            let (x, y) = (a.f(), b.f());
-            Some(match fast {
-                FastMath::Min => math_min2(x, y),
-                FastMath::Max => math_max2(x, y),
-                FastMath::Imul => imul(x, y),
-                _ => return None,
-            })
+        }
+        let Kind::Native { f, .. } = self.heap[id as usize].kind else {
+            unreachable!();
+        };
+        self.call_native_dispatch(f, id, fpos, argc)
+    }
+
+    /// Outlined from `call_op` so bound-function argument splicing and its loop do not cause LLVM
+    /// to hoist loop-invariant constants into `call_op`'s prologue.
+    #[cold]
+    #[inline(never)]
+    fn call_bound(&mut self, mut id: Id, fpos: usize, mut argc: usize) -> Result<bool, Value> {
+        loop {
+            let Kind::Bound(b) = &self.heap[id as usize].kind else {
+                return self.call_op(argc);
+            };
+            let (target, bthis, bargs) = (b.0, b.1, b.2.clone());
+            let n = bargs.len();
+            self.stack[fpos] = Slot::pack(target);
+            self.stack[fpos + 1] = Slot::pack(bthis);
+            let tail = self.stack.split_off(fpos + 2);
+            self.stack.extend(bargs.into_iter().map(Slot::pack));
+            self.stack.extend(tail);
+            argc += n;
+            let Some(next) = self.stack[fpos].obj() else {
+                return self.call_op(argc);
+            };
+            id = next;
         }
     }
 
@@ -2397,8 +2460,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
-        let callee = self.stack[fpos].get();
-        let Value::Obj(id) = callee else {
+        let Some(id) = self.stack[fpos].obj() else {
             self.stack.truncate(fpos);
             return Err(self.not_a_function());
         };
@@ -2407,35 +2469,14 @@ impl Vm {
                 self.push_closure_frame(id, fpos, argc, false)?;
                 Ok(true)
             }
-            Kind::Native { f, .. } => {
-                let f = *f;
-                if id == self.realm.generator_next
-                    && let Some(g) = self.suspended_generator(self.stack[fpos + 1])
-                {
-                    let sent = if argc > 0 {
-                        self.stack[fpos + 2]
-                    } else {
-                        Slot::UNDEF
-                    };
-                    self.stack.truncate(fpos);
-                    self.spend(NATIVE_FUEL);
-                    if self.enter_generator(g, Resume::Result, false) {
-                        self.stack.push(sent);
-                    }
-                    return Ok(true);
+            Kind::Native { f, fast, .. } => {
+                let (f, fast) = (*f, *fast);
+                if fast != FastMath::None {
+                    return self.call_fast_native(fast, id, fpos, argc);
                 }
                 self.call_native_dispatch(f, id, fpos, argc)
             }
-            Kind::Bound(b) => {
-                let (target, bthis, bargs) = (b.0, b.1, b.2.clone());
-                let n = bargs.len();
-                self.stack[fpos] = Slot::pack(target);
-                self.stack[fpos + 1] = Slot::pack(bthis);
-                let tail = self.stack.split_off(fpos + 2);
-                self.stack.extend(bargs.into_iter().map(Slot::pack));
-                self.stack.extend(tail);
-                self.call_op(argc + n)
-            }
+            Kind::Bound(_) => self.call_bound(id, fpos, argc),
             // The namespace itself is not a function.
             Kind::Namespace(ns) if ns.is_root() => {
                 self.stack.truncate(fpos);
@@ -4115,16 +4156,13 @@ impl Vm {
                         self.stack.push(v);
                     }
                     Op::GetLocal2(a, b) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
-                        if va.is_str() {
-                            self.atoms.bufs[va.payload() as usize].builder = false;
+                        for i in [a, b] {
+                            let v = self.stack[base + i as usize];
+                            if v.is_str() {
+                                self.atoms.bufs[v.payload() as usize].builder = false;
+                            }
+                            self.stack.push(v);
                         }
-                        if vb.is_str() {
-                            self.atoms.bufs[vb.payload() as usize].builder = false;
-                        }
-                        self.stack.push(va);
-                        self.stack.push(vb);
                     }
                     Op::ArithI(op, k) => {
                         let n = self.stack.len();
@@ -5184,21 +5222,8 @@ impl Vm {
                         self.push(c);
                     }
                     Op::Call(argc) => {
-                        let argc = argc as usize;
-                        let fpos = self.stack.len() - argc - 2;
-                        if (argc == 1 || argc == 2)
-                            && let Some(id) = self.stack[fpos].obj()
-                            && let Kind::Native { fast, .. } = self.heap[id as usize].kind
-                            && fast != FastMath::None
-                            && let Some(res) = self.eval_fast_math(fast, fpos, argc)
-                        {
-                            self.stack[fpos] = Slot::num(res);
-                            self.stack.truncate(fpos + 1);
-                            self.spend(NATIVE_FUEL);
-                            continue;
-                        }
                         self.frames[fi].pc = pc;
-                        if tri!(self.call_op(argc)) {
+                        if tri!(self.call_op(argc as usize)) {
                             if self.park
                                 && let Some(result) = self.parked()
                             {
