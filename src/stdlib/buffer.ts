@@ -18,6 +18,7 @@ import {
   type Value,
 } from "../runtime/objects.js"
 import { describeValue } from "../runtime/references.js"
+import { checkArrayLength, MAX_ARRAY_LENGTH } from "../runtime/limits.js"
 
 /** A Node Buffer: a Uint8Array whose text conversions default to UTF-8. */
 export class BufferObj extends Bytes {
@@ -173,8 +174,11 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
       if (readsPending()) return new Uint8Array()
       if (type === "Buffer" && data instanceof Arr) return Uint8Array.from(data.items, coerceToNumber)
       const length = get(value, "length")
-      if (typeof length === "number")
+      if (typeof length === "number") {
+        // Checked as the copy reads it: a fraction truncates, as in ToLength.
+        checkArrayLength(Math.trunc(length))
         return Uint8Array.from({ length }, (_, index) => coerceToNumber(get(value, String(index))))
+      }
     }
     throw fail(
       "TypeError",
@@ -184,7 +188,8 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
   }
   const size = (value: Value) => {
     const length = coerceToNumber(value)
-    if (!Number.isInteger(length) || length < 0) {
+    // Like any built-in, a Buffer may not be longer than MAX_ARRAY_LENGTH.
+    if (!Number.isInteger(length) || length < 0 || length > MAX_ARRAY_LENGTH) {
       throw fail("RangeError", `The argument 'size' is invalid. Received ${coerceToString(value)}`, "ERR_OUT_OF_RANGE")
     }
     return length
@@ -266,6 +271,8 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
           throw typeError(`Buffer.concat expects an array of Buffers, received ${describeValue(item)} in it.`)
         })
         const total = args[1] === undefined ? parts.reduce((sum, part) => sum + part.length, 0) : size(args[1])
+        // The same Buffer listed many times would otherwise join into one far past the limit.
+        checkArrayLength(total)
         const joined = new Uint8Array(total)
         parts.reduce((offset, part) => {
           if (offset < total) joined.set(part.subarray(0, total - offset), offset)

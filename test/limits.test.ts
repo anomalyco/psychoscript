@@ -56,6 +56,29 @@ describe("one built-in cannot build an unbounded value", () => {
     }
   }, 15_000)
 
+  test("buffers: alloc, allocUnsafe, concat, from an array-like", async () => {
+    expect(await value(`return Buffer.alloc(${A}).length`)).toBe(A)
+    for (const code of [
+      `Buffer.alloc(${A + 1}, 1)`,
+      `Buffer.allocUnsafe(${A + 1})`,
+      `Buffer.allocUnsafeSlow(${A + 1})`,
+      `Buffer.concat([], ${A + 1})`,
+    ]) {
+      expect(await failure(`try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(
+        `RangeError: The argument 'size' is invalid. Received ${A + 1}`,
+      )
+    }
+    for (const code of [
+      `const b = Buffer.alloc(${A / 2}); Buffer.concat([b, b, Buffer.of(1)])`,
+      `Buffer.concat(Array(1000).fill(Buffer.alloc(${A})))`,
+      `Buffer.from({ length: ${A + 1} })`,
+    ]) {
+      expect(await failure(`try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(
+        "RangeError: Invalid array length",
+      )
+    }
+  })
+
   test("promises: too many pending at once, while settled ones do not count", async () => {
     const n = MAX_PENDING_PROMISES
     expect(await value(`for (let i = 0; i < ${n * 2}; i++) Promise.resolve(i); return 1`)).toBe(1)

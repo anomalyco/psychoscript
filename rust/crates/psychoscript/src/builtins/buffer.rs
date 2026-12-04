@@ -284,7 +284,11 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
         }
         let lk = vm.names.length;
         if let Value::Num(n) = vm.get_obj(id, lk) {
-            let n = to_integer(n).clamp(0.0, MAX_ARRAY_LEN as f64) as usize;
+            let n = to_integer(n).max(0.0);
+            if n > MAX_ARRAY_LEN as f64 {
+                return Err(vm.range_error("Invalid array length"));
+            }
+            let n = n as usize;
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let v = vm.get_elem(value, &Value::Num(i as f64))?;
@@ -517,9 +521,11 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             "Buffer.concat expects an array of Buffers, received {d}."
         )));
     }
+    // Only the views here: copying each part before the total is checked would let one buffer listed many times
+    // fill the host's memory.
     let mut parts = Vec::with_capacity(items.len());
     for item in &items {
-        match bytes_of(vm, item) {
+        match as_bytes(vm, item) {
             Some(b) => parts.push(b),
             None => {
                 let d = describe_value(vm, item);
@@ -530,10 +536,23 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         }
     }
     let total = match arg(args, 1) {
-        Value::Undef => parts.iter().map(Vec::len).sum(),
+        Value::Undef => parts
+            .iter()
+            .fold(0usize, |sum, part| sum.saturating_add(part.byte_len())),
         v => size(vm, &v)?,
     };
-    let mut out: Vec<u8> = parts.concat();
+    if total > MAX_ARRAY_LEN {
+        return Err(vm.range_error("Invalid array length"));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    for part in &parts {
+        let data = part.data(vm);
+        let take = data.len().min(total - out.len());
+        out.extend_from_slice(&data[..take]);
+        if out.len() == total {
+            break;
+        }
+    }
     out.resize(total, 0);
     Ok(wrap(vm, out))
 }
