@@ -4092,8 +4092,12 @@ impl Vm {
                             self.stack[n - 1] = arith_num(op, a.f(), y);
                         } else {
                             self.stack.pop();
-                            let ac = crate::conversion::arith_code(op);
-                            let r = slow!(code::ARITH, a.get(), Value::Num(y), ac, 0);
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, a, Slot(y.to_bits())) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
                             self.push(r);
                         }
                     }
@@ -4102,19 +4106,13 @@ impl Vm {
                         let vb = self.stack[base + b as usize];
                         if va.is_num() && vb.is_num() {
                             self.stack.push(arith_num(op, va.f(), vb.f()));
-                        } else if matches!(op, Arith::StrictEq | Arith::StrictNe) {
-                            let eq = self.strict_eq(&va.get(), &vb.get());
-                            self.stack
-                                .push(Slot::bool(eq == matches!(op, Arith::StrictEq)));
                         } else {
-                            if va.is_str() {
-                                self.atoms.bufs[va.payload() as usize].builder = false;
-                            }
-                            if vb.is_str() {
-                                self.atoms.bufs[vb.payload() as usize].builder = false;
-                            }
-                            let ac = crate::conversion::arith_code(op);
-                            let r = slow!(code::ARITH, va.get(), vb.get(), ac, 0);
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, va, vb) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
                             self.push(r);
                         }
                     }
@@ -4124,16 +4122,14 @@ impl Vm {
                         let vb = self.stack[base + b as usize];
                         if va.is_num() && vb.is_num() {
                             self.stack[n - 1] = arith_num(op, va.f(), vb.f());
-                        } else if matches!(op, Arith::StrictEq | Arith::StrictNe) {
-                            let eq = self.strict_eq(&va.get(), &vb.get());
-                            self.stack[n - 1] = Slot::bool(eq == matches!(op, Arith::StrictEq));
                         } else {
-                            if vb.is_str() {
-                                self.atoms.bufs[vb.payload() as usize].builder = false;
-                            }
                             self.stack.pop();
-                            let ac = crate::conversion::arith_code(op);
-                            let r = slow!(code::ARITH, va.get(), vb.get(), ac, 0);
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, va, vb) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
                             self.push(r);
                         }
                     }
@@ -4143,16 +4139,14 @@ impl Vm {
                         let vb = self.stack[n - 1];
                         if va.is_num() && vb.is_num() {
                             self.stack[n - 1] = arith_num(op, va.f(), vb.f());
-                        } else if matches!(op, Arith::StrictEq | Arith::StrictNe) {
-                            let eq = self.strict_eq(&va.get(), &vb.get());
-                            self.stack[n - 1] = Slot::bool(eq == matches!(op, Arith::StrictEq));
                         } else {
-                            if va.is_str() {
-                                self.atoms.bufs[va.payload() as usize].builder = false;
-                            }
                             self.stack.pop();
-                            let ac = crate::conversion::arith_code(op);
-                            let r = slow!(code::ARITH, va.get(), vb.get(), ac, 0);
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, va, vb) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
                             self.push(r);
                         }
                     }
@@ -5891,6 +5885,32 @@ impl Vm {
             self.outcome = Some(Err(e));
             return Ok(());
         }
+    }
+}
+
+impl Vm {
+    /// Non-numeric slow path for fused arithmetic opcodes, kept out of `run_frames` to avoid
+    /// bloating the dispatch loop.
+    #[cold]
+    #[inline(never)]
+    fn arith_slow(&mut self, op: Arith, a: Slot, b: Slot) -> Result<Option<Value>, Value> {
+        let va = a.get();
+        let vb = b.get();
+        if matches!(op, Arith::StrictEq | Arith::StrictNe) {
+            let eq = self.strict_eq(&va, &vb);
+            return Ok(Some(Value::Bool(eq == matches!(op, Arith::StrictEq))));
+        }
+        if let Value::Str(id) = va {
+            self.atoms.bufs[id as usize].builder = false;
+        }
+        if let Value::Str(id) = vb {
+            self.atoms.bufs[id as usize].builder = false;
+        }
+        if op == Arith::Add && !matches!((&va, &vb), (Value::Obj(_), _) | (_, Value::Obj(_))) {
+            return self.add(va, vb).map(Some);
+        }
+        let ac = crate::conversion::arith_code(op);
+        self.slow_op(crate::conversion::code::ARITH, va, vb, ac, 0)
     }
 }
 

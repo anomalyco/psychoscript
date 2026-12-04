@@ -2074,10 +2074,10 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    /// A plain, initialized-for-sure local (including `const`) of the current function whose
-    /// slot fits in `u8`, for fused local-operand arithmetic instructions. Returns the original
-    /// `oxc_semantic` `SymbolId` (valid for `scoping.get_resolved_reference_ids`) and slot index.
-    fn plain_local_read(&self, expr: &Expression<'a>) -> Option<(SymbolId, u8)> {
+    /// A plain, initialized-for-sure local (including `const`) of the current function,
+    /// for fused local-operand arithmetic instructions. Returns the original `oxc_semantic`
+    /// `SymbolId` (valid for `scoping.get_resolved_reference_ids`) and slot index.
+    fn plain_local_read(&self, expr: &Expression<'a>) -> Option<(SymbolId, u32)> {
         let Expression::Identifier(id) = expr.without_parentheses() else {
             return None;
         };
@@ -2088,7 +2088,7 @@ impl<'a, 's> Compiler<'a, 's> {
             return None;
         }
         match info.store {
-            Store::Local(l) => u8::try_from(l).ok().map(|l| (orig, l)),
+            Store::Local(l) => Some((orig, l)),
             Store::Cell(_) => None,
         }
     }

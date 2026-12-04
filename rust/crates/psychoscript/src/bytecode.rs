@@ -154,11 +154,11 @@ pub enum Op {
     /// A binary operator whose right operand is an integer immediate.
     ArithI(Arith, i32),
     /// `local[a] op local[b]` -> pushes result.
-    ArithLocals(Arith, u8, u8),
+    ArithLocals(Arith, u32, u32),
     /// `<tos> op local[b]` -> replaces top of stack in place.
-    ArithLocalR(Arith, u8),
+    ArithLocalR(Arith, u32),
     /// `local[a] op <tos>` -> replaces top of stack in place (when RHS does not write `local[a]`).
-    ArithLocalL(Arith, u8),
+    ArithLocalL(Arith, u32),
     Neg,
     ToNumber,
     ToNumeric,
