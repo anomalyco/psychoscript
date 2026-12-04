@@ -378,6 +378,10 @@ pub struct Vm {
     /// Globals explicitly resolved or written via `HostCtx::get_global` / `set_global`, so a
     /// later `load_module` does not clobber them with a runtime host global.
     pub(crate) resolved_globals: Option<Box<rustc_hash::FxHashSet<Atom>>>,
+    /// A synchronous `Returned::Block` host call waiting cooperatively on the driving thread (`host.rs`).
+    pub(crate) pending_block: Option<Box<crate::host::PendingBlock>>,
+    /// Whether a `Returned::Block` at `run_depth == 1` may unwind to `Program::poll_run` to wait cooperatively.
+    pub(crate) cooperative_block: bool,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -539,7 +543,14 @@ impl Vm {
             live: None,
             object_ids: std::cell::RefCell::new(None),
             resolved_globals: None,
+            pending_block: None,
+            cooperative_block: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn run_depth(&self) -> u32 {
+        self.run_depth
     }
 
     /// Makes a program's BigInt constants. A run makes them before its snapshot base, so they are part of the fresh
@@ -1097,6 +1108,23 @@ impl Vm {
             (Value::Sym(x), Value::Sym(y)) => x == y,
             _ => false,
         }
+    }
+
+    #[inline(never)]
+    fn str_eq(&self, a: StrId, b: StrId) -> bool {
+        self.atoms.get(a) == self.atoms.get(b)
+    }
+
+    #[inline(never)]
+    fn array_append_slot(&mut self, id: Id, i: usize, vs: Slot) -> bool {
+        if i >= crate::ops::MAX_ARRAY_LEN || self.accessors_on_chain(id) {
+            return false;
+        }
+        let v = vs.get();
+        if let Kind::Array(items) = &mut self.heap[id as usize].kind {
+            items.push(v);
+        }
+        true
     }
 
     /// SameValue (`Object.is`).
@@ -2110,11 +2138,12 @@ impl Vm {
         argc: usize,
         is_base: bool,
     ) -> Result<(), Value> {
+        let mut c = match &self.heap[id as usize].kind {
+            Kind::Closure(c) => c.as_ref(),
+            _ => return Ok(()),
+        };
         // A class constructor runs only for `new` (see `classes.rs`).
-        if let Kind::Closure(c) = &self.heap[id as usize].kind
-            && c.proto.class != 0
-            && !std::mem::take(&mut self.constructing)
-        {
+        if c.proto.class != 0 && !std::mem::take(&mut self.constructing) {
             self.stack.truncate(fpos);
             return Err(self.class_call_error(id));
         }
@@ -2129,47 +2158,55 @@ impl Vm {
         if self.budget <= 0 {
             return self.push_closure_frame_out(id, fpos, argc, is_base);
         }
-        let Kind::Closure(c) = &self.heap[id as usize].kind else {
-            return Ok(());
-        };
-        let proto = c.proto.clone();
-        let upvals = c.upvals.clone();
-        if proto.is_arrow {
+        if c.proto.is_arrow {
             self.stack[fpos + 1] = Slot::pack(c.this);
         }
         let base = fpos + 2;
-        let np = proto.nparams as usize;
+        let np = c.proto.nparams as usize;
         let mut extra: Box<[Value]> = Box::default();
         if argc > np {
-            if proto.needs_extra {
+            if c.proto.needs_extra {
                 extra = self.stack.drain(base + np..).map(Slot::get).collect();
             } else {
                 self.stack.truncate(base + np);
             }
         }
         self.stack
-            .resize(base + proto.nlocals as usize, Slot::UNDEF);
-        let kind = if proto.is_async && !proto.is_generator {
-            let promise = if proto.is_program {
+            .resize(base + c.proto.nlocals as usize, Slot::UNDEF);
+        let hbase = self.handlers.len() as u32;
+        let kind = if c.proto.is_async && !c.proto.is_generator {
+            let is_program = c.proto.is_program;
+            let promise = if is_program {
                 None
             } else {
                 Some(self.new_promise())
             };
-            FrameKind::Async(self.new_coroutine(promise))
+            let coro = self.new_coroutine(promise);
+            let Kind::Closure(reloaded) = &self.heap[id as usize].kind else {
+                return Ok(());
+            };
+            c = reloaded.as_ref();
+            FrameKind::Async(coro)
         } else {
             FrameKind::Normal
         };
-        let hbase = self.handlers.len() as u32;
         // Reuse a retired frame and write its fields in place: building a fresh one on the stack and copying it in
-        // stalls on store forwarding.
+        // stalls on store forwarding. Keep its existing `func`/`upvals` `Arc`s when they already match to avoid
+        // atomic refcount churn on recursive and callback-heavy calls.
         match self.spare_frames.pop() {
-            Some(spare) => {
+            Some(mut spare) => {
+                if !Arc::ptr_eq(&spare.func, &c.proto) {
+                    spare.func = c.proto.clone();
+                }
+                if !Arc::ptr_eq(&spare.upvals, &c.upvals)
+                    && !(spare.upvals.is_empty() && c.upvals.is_empty())
+                {
+                    spare.upvals = c.upvals.clone();
+                }
                 self.push_frame(spare);
                 let f = self.frames.last_mut().expect("frame");
-                f.func = proto;
                 f.pc = 0;
                 f.base = base;
-                f.upvals = upvals;
                 f.hbase = hbase;
                 f.extra = extra;
                 f.argc = argc as u32;
@@ -2177,19 +2214,22 @@ impl Vm {
                 f.is_base = is_base;
                 f.yield_pc = NO_YIELD;
             }
-            None => self.push_frame(Box::new(Frame {
-                func: proto,
-                pc: 0,
-                base,
-                upvals,
-                hbase,
-                extra,
-                argc: argc as u32,
-                kind,
-                is_base,
-                yield_pc: NO_YIELD,
-                depth: 0,
-            })),
+            None => {
+                let frame = Box::new(Frame {
+                    func: c.proto.clone(),
+                    pc: 0,
+                    base,
+                    upvals: c.upvals.clone(),
+                    hbase,
+                    extra,
+                    argc: argc as u32,
+                    kind,
+                    is_base,
+                    yield_pc: NO_YIELD,
+                    depth: 0,
+                });
+                self.push_frame(frame);
+            }
         }
         Ok(())
     }
@@ -2248,6 +2288,72 @@ impl Vm {
         self.push_closure_frame(id, fpos, argc, false)
     }
 
+    #[inline]
+    fn call_native_op(
+        &mut self,
+        f: NativeFn,
+        id: Id,
+        this: Value,
+        args: &[Value],
+    ) -> Result<bool, Value> {
+        self.host.meter.counted = true;
+        self.convert_ok = true;
+        self.reads.fault = None;
+        let r = f(self, this, args, id);
+        let r = self.checked_native(r);
+        self.convert_ok = false;
+        if self.convert_req.is_some() {
+            self.convert_native(id, this, args, true, false)?;
+            return Ok(true);
+        }
+        if self.entered {
+            // The frame says how its call ends when it finishes; nothing set before that counts.
+            self.entered = false;
+            self.host.meter.bytecode = false;
+            if let Some(f) = self.frames.last_mut() {
+                f.argc = 1;
+            }
+            return Ok(true);
+        }
+        self.push(r?);
+        self.native_spent();
+        Ok(false)
+    }
+
+    /// Outlined from `call_op` so the `[Value; 8]` stack buffer and native-call bookkeeping do not
+    /// grow `call_op`'s frame or spill registers on the `Kind::Closure` fast path.
+    #[inline(never)]
+    fn call_native_dispatch(
+        &mut self,
+        f: NativeFn,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+    ) -> Result<bool, Value> {
+        if argc == 0 {
+            let this = self.stack[fpos + 1].get();
+            self.stack.truncate(fpos);
+            return self.call_native_op(f, id, this, &[]);
+        }
+        if argc <= 8 {
+            let mut buf = [Value::Undef; 8];
+            for (dst, slot) in buf[..argc].iter_mut().zip(&self.stack[fpos + 2..]) {
+                *dst = slot.get();
+            }
+            let this = self.stack[fpos + 1].get();
+            self.stack.truncate(fpos);
+            return self.call_native_op(f, id, this, &buf[..argc]);
+        }
+        let mut args = self.arg_pool.pop().unwrap_or_default();
+        args.extend(self.stack.drain(fpos + 2..).map(Slot::get));
+        let this = self.pop();
+        self.stack.pop();
+        let res = self.call_native_op(f, id, this, &args);
+        args.clear();
+        self.arg_pool.push(args);
+        res
+    }
+
     /// The `Call` instruction: returns whether a frame was pushed.
     #[inline(never)]
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
@@ -2279,37 +2385,7 @@ impl Vm {
                     }
                     return Ok(true);
                 }
-                let mut args = self.arg_pool.pop().unwrap_or_default();
-                args.extend(self.stack.drain(fpos + 2..).map(Slot::get));
-                let this = self.pop();
-                self.stack.pop();
-                self.host.meter.counted = true;
-                self.convert_ok = true;
-                self.reads.fault = None;
-                let r = f(self, this, &args, id);
-                let r = self.checked_native(r);
-                self.convert_ok = false;
-                if self.convert_req.is_some() {
-                    let c = self.convert_native(id, this, &args, true, false);
-                    args.clear();
-                    self.arg_pool.push(args);
-                    c?;
-                    return Ok(true);
-                }
-                args.clear();
-                self.arg_pool.push(args);
-                if self.entered {
-                    // The frame says how its call ends when it finishes; nothing set before that counts.
-                    self.entered = false;
-                    self.host.meter.bytecode = false;
-                    if let Some(f) = self.frames.last_mut() {
-                        f.argc = 1;
-                    }
-                    return Ok(true);
-                }
-                self.push(r?);
-                self.native_spent();
-                Ok(false)
+                self.call_native_dispatch(f, id, fpos, argc)
             }
             Kind::Bound(b) => {
                 let (target, bthis, bargs) = (b.0, b.1, b.2.clone());
@@ -3823,6 +3899,10 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
+        // Keep the two most recent `Arc<FuncProto>`s across frame switches so recursive and caller↔callee loops
+        // swap pointers instead of cloning/dropping on every frame transition.
+        let mut func: Option<Arc<FuncProto>> = None;
+        let mut other: Option<Arc<FuncProto>> = None;
         'outer: loop {
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
@@ -3840,7 +3920,21 @@ impl Vm {
                     }
                 }
             }
-            let func = self.frames[fi].func.clone();
+            if !func
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(f, &self.frames[fi].func))
+            {
+                std::mem::swap(&mut func, &mut other);
+                if !func
+                    .as_ref()
+                    .is_some_and(|f| Arc::ptr_eq(f, &self.frames[fi].func))
+                {
+                    func = Some(self.frames[fi].func.clone());
+                }
+            }
+            let Some(func) = func.as_deref() else {
+                unreachable!();
+            };
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
@@ -3849,7 +3943,7 @@ impl Vm {
                 ($e:expr) => {{
                     let e = $e;
                     self.frames[fi].pc = pc;
-                    self.locate(&e, &func, pc);
+                    self.locate(&e, func, pc);
                     match self.handle_throw(e) {
                         Ok(()) => continue 'outer,
                         Err(r) => return r,
@@ -3910,14 +4004,6 @@ impl Vm {
                         let r = slow!($code, a, b, 0, 0);
                         self.push(r);
                     }
-                }};
-            }
-            macro_rules! int_op {
-                ($code:expr) => {{
-                    let b = self.pop();
-                    let a = self.pop();
-                    let r = slow!($code, a, b, 0, 0);
-                    self.push(r);
                 }};
             }
             macro_rules! cmp_op {
@@ -4279,19 +4365,36 @@ impl Vm {
                         self.push(v);
                     }
                     Op::GetElem => {
+                        let n = self.stack.len();
+                        let (os, ks) = (self.stack[n - 2], self.stack[n - 1]);
+                        if let Some(id) = os.obj()
+                            && ks.is_num()
+                        {
+                            let x = ks.f();
+                            let i = x as usize;
+                            if i as f64 == x {
+                                match &self.heap[id as usize].kind {
+                                    Kind::Array(items) => {
+                                        if let Some(v) = items.get(i)
+                                            && !matches!(v, Value::Uninit)
+                                        {
+                                            self.stack[n - 2] = Slot::pack(*v);
+                                            self.stack.pop();
+                                            continue;
+                                        }
+                                    }
+                                    Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
+                                        let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
+                                        self.stack[n - 2] = v;
+                                        self.stack.pop();
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         let k = self.pop();
                         let o = self.pop();
-                        // A typed array's element, read in place without the general path's bookkeeping.
-                        if let (Value::Obj(id), Value::Num(n)) = (o, k)
-                            && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem.has_elements()
-                            && !b.elem.is_big()
-                            && n as usize as f64 == n
-                        {
-                            let v = b.num(self, n as usize).map_or(Value::Undef, Value::Num);
-                            self.push(v);
-                            continue;
-                        }
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::GET_ELEM, o, k, Value::Undef, 0, 0);
                         }
@@ -4306,21 +4409,56 @@ impl Vm {
                         }
                     }
                     Op::SetElem => {
+                        let n = self.stack.len();
+                        let (os, ks, vs) =
+                            (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+                        if let Some(id) = os.obj()
+                            && ks.is_num()
+                        {
+                            let x = ks.f();
+                            let i = x as usize;
+                            if i as f64 == x {
+                                let o = &self.heap[id as usize];
+                                match &o.kind {
+                                    Kind::Bytes(b)
+                                        if vs.is_num()
+                                            && b.elem.has_elements()
+                                            && !b.elem.is_big() =>
+                                    {
+                                        let b = **b;
+                                        b.set_num(self, i, vs.f());
+                                        self.stack[n - 3] = vs;
+                                        self.stack.truncate(n - 2);
+                                        continue;
+                                    }
+                                    Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
+                                        if i < items.len() {
+                                            if !matches!(items[i], Value::Uninit) {
+                                                let v = vs.get();
+                                                if let Kind::Array(items) =
+                                                    &mut self.heap[id as usize].kind
+                                                {
+                                                    items[i] = v;
+                                                }
+                                                self.stack[n - 3] = vs;
+                                                self.stack.truncate(n - 2);
+                                                continue;
+                                            }
+                                        } else if i == items.len()
+                                            && self.array_append_slot(id, i, vs)
+                                        {
+                                            self.stack[n - 3] = vs;
+                                            self.stack.truncate(n - 2);
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         let v = self.pop();
                         let k = self.pop();
                         let o = self.pop();
-                        // A number into a typed array's element, written in place.
-                        if let (Value::Obj(id), Value::Num(n), Value::Num(x)) = (o, k, v)
-                            && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem.has_elements()
-                            && !b.elem.is_big()
-                            && n as usize as f64 == n
-                        {
-                            let b = **b;
-                            b.set_num(self, n as usize, x);
-                            self.push(v);
-                            continue;
-                        }
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::SET_ELEM, o, k, v, 0, 0);
                         }
@@ -4639,12 +4777,36 @@ impl Vm {
                     Op::Div => num_op!(code::DIV, |x, y| x / y),
                     Op::Mod => num_op!(code::MOD, js_rem),
                     Op::Pow => num_op!(code::POW, js_pow),
-                    Op::BitAnd => int_op!(code::BIT_AND),
-                    Op::BitOr => int_op!(code::BIT_OR),
-                    Op::BitXor => int_op!(code::BIT_XOR),
-                    Op::Shl => int_op!(code::SHL),
-                    Op::Shr => int_op!(code::SHR),
-                    Op::UShr => int_op!(code::USHR),
+                    Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                        let n = self.stack.len();
+                        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                        if a.is_num() && b.is_num() {
+                            let (x, y) = (to_i32(a.f()), to_i32(b.f()));
+                            let r = match op {
+                                Op::BitAnd => (x & y) as f64,
+                                Op::BitOr => (x | y) as f64,
+                                Op::BitXor => (x ^ y) as f64,
+                                Op::Shl => x.wrapping_shl(y as u32 & 31) as f64,
+                                Op::Shr => (x >> (y as u32 & 31)) as f64,
+                                _ => ((x as u32) >> (y as u32 & 31)) as f64,
+                            };
+                            self.stack[n - 2] = Slot::num(r);
+                            self.stack.pop();
+                            continue;
+                        }
+                        let c = match op {
+                            Op::BitAnd => code::BIT_AND,
+                            Op::BitOr => code::BIT_OR,
+                            Op::BitXor => code::BIT_XOR,
+                            Op::Shl => code::SHL,
+                            Op::Shr => code::SHR,
+                            _ => code::USHR,
+                        };
+                        let b = self.pop();
+                        let a = self.pop();
+                        let r = slow!(c, a, b, 0, 0);
+                        self.push(r);
+                    }
                     Op::Eq => {
                         let b = self.pop();
                         let a = self.pop();
@@ -4657,17 +4819,21 @@ impl Vm {
                         let r = slow!(code::NE, a, b, 0, 0);
                         self.push(r);
                     }
-                    Op::StrictEq => {
-                        let b = self.pop();
-                        let a = self.pop();
-                        let r = self.strict_eq(&a, &b);
-                        self.push(Value::Bool(r));
-                    }
-                    Op::StrictNe => {
-                        let b = self.pop();
-                        let a = self.pop();
-                        let r = !self.strict_eq(&a, &b);
-                        self.push(Value::Bool(r));
+                    Op::StrictEq | Op::StrictNe => {
+                        let n = self.stack.len();
+                        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                        let eq = if a.is_num() && b.is_num() {
+                            a.f() == b.f()
+                        } else if a.0 == b.0 {
+                            true
+                        } else if a.is_str() && b.is_str() {
+                            self.str_eq(a.payload(), b.payload())
+                        } else {
+                            false
+                        };
+                        let r = if matches!(op, Op::StrictEq) { eq } else { !eq };
+                        self.stack[n - 2] = Slot::pack(Value::Bool(r));
+                        self.stack.pop();
                     }
                     Op::Lt => cmp_op!(code::LT, <),
                     Op::Gt => cmp_op!(code::GT, >),
@@ -5697,7 +5863,29 @@ fn to_i32(x: f64) -> i32 {
     crate::value::to_int32(x)
 }
 
+#[inline]
 pub fn js_rem(x: f64, y: f64) -> f64 {
+    // Fast non-negative 32-bit integer path: avoids 64-bit `idiv` and uses bitmasking for power-of-two divisors.
+    let (ai, bi) = (x as i32, y as i32);
+    if ai >= 0 && bi > 0 && ai as f64 == x && bi as f64 == y {
+        if ai == 0 {
+            // Preserves -0.0 when x is -0.0 and +0.0 when x is +0.0.
+            return x;
+        }
+        let (au, bu) = (ai as u32, bi as u32);
+        let r = if bu.is_power_of_two() {
+            au & (bu - 1)
+        } else {
+            au % bu
+        };
+        return r as f64;
+    }
+    js_rem_slow(x, y)
+}
+
+#[cold]
+#[inline(never)]
+fn js_rem_slow(x: f64, y: f64) -> f64 {
     const EXACT: u64 = 1 << 53;
     // Integers below 2^53 convert exactly both ways (NaN converts to 0 and fails the check), and their remainder is
     // the integer one.
@@ -5793,5 +5981,65 @@ mod layout {
     #[test]
     fn kind_is_small() {
         assert_eq!(std::mem::size_of::<crate::object::Kind>(), 32);
+    }
+}
+
+#[cfg(test)]
+mod js_rem_tests {
+    #[test]
+    fn js_rem_fast_matches_slow() {
+        let vals = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            4.0,
+            -4.0,
+            7.0,
+            -7.0,
+            8.0,
+            -8.0,
+            1000003.0,
+            -1000003.0,
+            (1u32 << 30) as f64,
+            -((1u32 << 30) as f64),
+            i32::MAX as f64,
+            i32::MIN as f64,
+            i32::MAX as f64 + 1.0,
+            i32::MIN as f64 - 1.0,
+            0.5,
+            -0.5,
+            3.5,
+            -3.5,
+            4.5,
+            -4.5,
+            1e-300,
+            -1e-300,
+            9_007_199_254_740_991.0,
+            -9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &x in &vals {
+            for &y in &vals {
+                let fast = super::js_rem(x, y);
+                let slow = super::js_rem_slow(x, y);
+                if slow.is_nan() {
+                    assert!(fast.is_nan(), "expected NaN for {x} % {y}, got {fast}");
+                } else {
+                    assert_eq!(
+                        fast.to_bits(),
+                        slow.to_bits(),
+                        "mismatch for {x} % {y}: fast={fast:?}, slow={slow:?}"
+                    );
+                }
+            }
+        }
     }
 }
