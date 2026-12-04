@@ -119,10 +119,18 @@ pub(crate) mod code {
     pub const INC_LOCAL: u8 = 33;
     /// `Vm::write_key` of key `a` on base `b`.
     pub const WRITE_KEY: u8 = 34;
+    /// Subtracts `b` from local `extra`.
+    pub const SUB_LOCAL: u8 = 35;
+    /// `GetElemLocalOff` slow path: `a[b + extra]` (`extra == 0` means `a[b]`).
+    pub const GET_ELEM_OFF: u8 = 36;
+    /// `SetElemLocalOff` slow path: `a[b + extra] = c` in statement position.
+    pub const SET_ELEM_OFF: u8 = 37;
+    /// `PrepElemLocalOff` slow path: evaluates `b + extra` (when `extra > 0`) and `write_key(a, k)`.
+    pub const PREP_ELEM_OFF: u8 = 38;
     /// Direct 3-register binary arithmetic into local `extra` (`extra2` is `arith_code`).
-    pub const ARITH_LOCAL: u8 = 35;
+    pub const ARITH_LOCAL: u8 = 39;
     /// Direct destination-register element load into local `extra`: `a[b]` (`extra2 == 0`) or `a[b + extra2]`.
-    pub const GET_ELEM_LOCAL: u8 = 36;
+    pub const GET_ELEM_LOCAL: u8 = 40;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -444,6 +452,16 @@ impl Vm {
                     _ => (to_u32(x) >> (to_u32(y) & 31)) as f64,
                 })
             }
+            SUB_LOCAL => {
+                self.data_operands(&a, &b)?;
+                let pa = self.op_primitive(&a, &b, Hint::Number)?;
+                let pb = self.op_primitive(&b, &a, Hint::Number)?;
+                if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
+                    return self.big_binary(SUB, &pa, &pb);
+                }
+                let (x, y) = (self.operand_number(&pa)?, self.operand_number(&pb)?);
+                Value::Num(x - y)
+            }
             ADD | ADD_LOCAL => self.add(a, b)?,
             LT..=GE => {
                 self.data_operands(&a, &b)?;
@@ -563,6 +581,47 @@ impl Vm {
                 r?;
                 c
             }
+            GET_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))
+                        .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?
+                };
+                self.op_access = true;
+                let v = self.get_elem(&a, &k);
+                self.op_access = false;
+                v?
+            }
+            SET_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))?
+                };
+                let k = self.write_key(&a, &k)?;
+                // `write_key` checks primitive writability via `set` with `op_access = false`, which
+                // records `reads.fault` when a primitive prototype setter exists; clear it before
+                // running the actual setter below so `native_op` does not reject the write.
+                self.reads.fault = None;
+                let key = self.key_of(&k)?;
+                self.check_assignment_at(&a, key, &c)?;
+                self.op_access = true;
+                let r = self.set(&a, key, c);
+                self.op_access = false;
+                r?;
+                c
+            }
+            PREP_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))?
+                };
+                let key = self.write_key(&a, &k)?;
+                self.reads.fault = None;
+                key
+            }
             DEL_ELEM => {
                 let k = self.key_of(&b)?;
                 Value::Bool(self.delete(&a, k)?)
@@ -642,16 +701,22 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Ste
             _ => begin(vm, fr),
         },
         Input::Returned(r) if fr.index(vm, PHASE) == WAITING => {
-            if sub == OP && fr.index(vm, CODE) as u8 == code::GET_ELEM_LOCAL {
-                let caller = vm.frames.len().saturating_sub(2);
-                if let Some(s) = vm.frames[caller]
-                    .base
-                    .checked_add(fr.index(vm, EXTRA))
-                    .and_then(|at| vm.stack.get_mut(at))
-                {
-                    *s = r;
+            if sub == OP {
+                let c = fr.index(vm, CODE) as u8;
+                if c == code::GET_ELEM_LOCAL {
+                    let caller = vm.frames.len().saturating_sub(2);
+                    if let Some(s) = vm.frames[caller]
+                        .base
+                        .checked_add(fr.index(vm, EXTRA))
+                        .and_then(|at| vm.stack.get_mut(at))
+                    {
+                        *s = r;
+                    }
+                    return Ok(Step::DoneEmpty);
                 }
-                return Ok(Step::DoneEmpty);
+                if c == code::SET_ELEM_OFF {
+                    return Ok(Step::DoneEmpty);
+                }
             }
             Ok(Step::Done(r.get()))
         }
@@ -1053,7 +1118,12 @@ fn finish_op(
             }
             Ok(Step::DoneEmpty)
         }
-        code::ADD_LOCAL | code::INC_LOCAL | code::ARITH_LOCAL | code::GET_ELEM_LOCAL => {
+        code::SET_ELEM_OFF => Ok(Step::DoneEmpty),
+        code::ADD_LOCAL
+        | code::SUB_LOCAL
+        | code::INC_LOCAL
+        | code::ARITH_LOCAL
+        | code::GET_ELEM_LOCAL => {
             if let Some(s) = vm.frames[caller]
                 .base
                 .checked_add(extra as usize)

@@ -1,10 +1,13 @@
 //! Host-facing behavior the conformance cases do not cover: limits, diagnostics and the data boundary.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use psychoscript::{
     Data, DiagnosticKind, HostFunction, HostString, HostValue, Json, Limits, ProgramOptions,
-    Runtime, Translate, TranslateFunctions,
+    RunOutcome, Runtime, Translate, TranslateFunctions, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -577,6 +580,1110 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
     for h in handles {
         assert_eq!(h.join().unwrap(), json!(12000));
     }
+}
+
+#[test]
+fn inline_math_and_numeric_ops_match_ecma262() {
+    let rt = Runtime::make();
+    let code = r#"
+        const checks = [];
+        const ok = (name, cond) => { if (!cond) checks.push(name); };
+
+        // 1-arg Math.* fast path: normal, -0/+0, NaN, +/-Infinity
+        ok("floor normal", Math.floor(3.7) === 3 && Math.floor(-3.2) === -4);
+        ok("floor zeros", Object.is(Math.floor(-0), -0) && Object.is(Math.floor(0), 0));
+        ok("floor special", Number.isNaN(Math.floor(NaN)) && Math.floor(Infinity) === Infinity && Math.floor(-Infinity) === -Infinity);
+
+        ok("ceil normal", Math.ceil(3.2) === 4 && Math.ceil(-3.7) === -3);
+        ok("ceil zeros", Object.is(Math.ceil(-0.5), -0) && Object.is(Math.ceil(-0), -0) && Object.is(Math.ceil(0), 0));
+        ok("ceil special", Number.isNaN(Math.ceil(NaN)) && Math.ceil(Infinity) === Infinity && Math.ceil(-Infinity) === -Infinity);
+
+        ok("trunc normal", Math.trunc(3.7) === 3 && Math.trunc(-3.7) === -3);
+        ok("trunc zeros", Object.is(Math.trunc(-0.5), -0) && Object.is(Math.trunc(-0), -0) && Object.is(Math.trunc(0), 0));
+        ok("trunc special", Number.isNaN(Math.trunc(NaN)) && Math.trunc(Infinity) === Infinity && Math.trunc(-Infinity) === -Infinity);
+
+        ok("round ties", Math.round(0.5) === 1 && Math.round(2.5) === 3 && Math.round(-1.5) === -1 && Math.round(-0.5000000000000001) === -1);
+        ok("round 0.5 next_down", Object.is(Math.round(0.49999999999999994), 0));
+        ok("round -0.5", Object.is(Math.round(-0.5), -0) && Object.is(Math.round(-0.1), -0) && Object.is(Math.round(-0), -0) && Object.is(Math.round(0), 0));
+        ok("round large", Math.round(4503599627370495.5) === 4503599627370496 && Math.round(4503599627370496) === 4503599627370496);
+        ok("round special", Number.isNaN(Math.round(NaN)) && Math.round(Infinity) === Infinity && Math.round(-Infinity) === -Infinity);
+
+        ok("abs", Math.abs(-5.5) === 5.5 && Object.is(Math.abs(-0), 0) && Math.abs(-Infinity) === Infinity && Number.isNaN(Math.abs(NaN)));
+        ok("sqrt", Math.sqrt(9) === 3 && Object.is(Math.sqrt(-0), -0) && Object.is(Math.sqrt(0), 0) && Number.isNaN(Math.sqrt(-1)) && Math.sqrt(Infinity) === Infinity);
+        ok("sin", Object.is(Math.sin(-0), -0) && Object.is(Math.sin(0), 0) && Math.abs(Math.sin(Math.PI / 2) - 1) < 1e-15 && Number.isNaN(Math.sin(Infinity)));
+        ok("cos", Math.cos(-0) === 1 && Math.cos(0) === 1 && Math.abs(Math.cos(Math.PI) + 1) < 1e-15 && Number.isNaN(Math.cos(-Infinity)));
+        ok("log", Math.log(1) === 0 && Math.log(0) === -Infinity && Math.log(-0) === -Infinity && Number.isNaN(Math.log(-1)) && Math.log(Infinity) === Infinity);
+        ok("fround", Object.is(Math.fround(-0), -0) && Object.is(Math.fround(0), 0) && Math.fround(1.337) === 1.3370000123977661 && Math.fround(Infinity) === Infinity && Number.isNaN(Math.fround(NaN)));
+
+        // 2-arg Math.* fast path: min, max, imul
+        ok("min order", Math.min(2, 5) === 2 && Math.min(5, 2) === 2 && Math.min(-Infinity, 0) === -Infinity && Math.min(Infinity, 5) === 5);
+        ok("min signed zero", Object.is(Math.min(0, -0), -0) && Object.is(Math.min(-0, 0), -0) && Object.is(Math.min(0, 0), 0) && Object.is(Math.min(-0, -0), -0));
+        ok("min NaN", Number.isNaN(Math.min(1, NaN)) && Number.isNaN(Math.min(NaN, 1)) && Number.isNaN(Math.min(NaN, NaN)));
+
+        ok("max order", Math.max(2, 5) === 5 && Math.max(5, 2) === 5 && Math.max(Infinity, 0) === Infinity && Math.max(-Infinity, -5) === -5);
+        ok("max signed zero", Object.is(Math.max(-0, 0), 0) && Object.is(Math.max(0, -0), 0) && Object.is(Math.max(-0, -0), -0) && Object.is(Math.max(0, 0), 0));
+        ok("max NaN", Number.isNaN(Math.max(1, NaN)) && Number.isNaN(Math.max(NaN, 1)) && Number.isNaN(Math.max(NaN, NaN)));
+
+        ok("imul", Math.imul(0xffffffff, 5) === -5 && Math.imul(0xfffffffe, 5) === -10 && Object.is(Math.imul(-0, 1), 0) && Math.imul(NaN, 5) === 0 && Math.imul(Infinity, 5) === 0);
+
+        // Hoisted aliases (direct function calls without property lookup)
+        const FLOOR = Math.floor, MIN = Math.min, MAX = Math.max, SQRT = Math.sqrt;
+        ok("hoisted", FLOOR(9.9) === 9 && Object.is(MIN(0, -0), -0) && Object.is(MAX(-0, 0), 0) && SQRT(16) === 4);
+
+        // Fallbacks: non-numeric args, valueOf side effects, arity != 1/2, overridden property
+        let side = 0;
+        const box = { valueOf() { side++; return 3.7; } };
+        ok("non-num str", Math.floor("3.7") === 3 && Math.min("2", "1") === 1 && Math.max(null, -1) === 0);
+        ok("non-num obj", Math.floor(box) === 3 && side === 1);
+        ok("arity fallback", Math.min(1, 2, 3) === 1 && Math.min(4) === 4 && Math.min() === Infinity && Math.max(1, 5, 3) === 5 && Math.max() === -Infinity && Math.floor(3.7, 99) === 3 && Number.isNaN(Math.floor()));
+
+        const origFloor = Math.floor;
+        Math.floor = (x) => x + 100;
+        ok("override", Math.floor(3.7) === 103.7 && origFloor(3.7) === 3);
+        Math.floor = origFloor;
+
+        // BigInt rejection, bound Math / chained bind, and Generator.prototype.next fast path + fallback
+        let bigintThrew = false;
+        try { Math.floor(1n); } catch (e) { bigintThrew = e instanceof TypeError; }
+        ok("bigint throws", bigintThrew);
+        const boundMin = Math.min.bind(null, 5);
+        const chained = ((a, b, c) => a + b + c).bind(null, 1).bind(null, 2);
+        ok("bound", boundMin(2) === 2 && boundMin(9) === 5 && chained(3) === 6);
+        function* gen() { const x = yield 10; return x + 1; }
+        const g = gen();
+        const r1 = g.next();
+        const r2 = g.next(41);
+        let badGenThrew = false;
+        try { g.next.call({}); } catch (e) { badGenThrew = e instanceof TypeError; }
+        ok("gen next", r1.value === 10 && !r1.done && r2.value === 42 && r2.done && badGenThrew);
+
+        // Inline num_op! arithmetic and GetLocal2 with numbers & strings
+        let a = 15, b = 4;
+        ok("num_op", (a - b) === 11 && (a * b) === 60 && (a / b) === 3.75 && (a % b) === 3 && (2 ** 10) === 1024);
+        ok("num_op fallback", ("6" * "7") === 42 && ("10" - "3") === 7);
+        let s1 = "hel", s2 = "lo";
+        s1 += "p";
+        let joined = s1 + s2;
+        ok("getlocal2 str", joined === "helplo" && s1 === "help");
+
+        return checks;
+    "#;
+    assert_eq!(run(&rt, code).result.unwrap(), json!([]));
+}
+
+#[test]
+fn set_prop_ic_and_length_fast_path_soundness() {
+    let rt = Runtime::make();
+
+    // 1. Monomorphic & polymorphic SetProp IC hits, assignment expression results, and slot shifts via delete.
+    let outcome = run(
+        &rt,
+        r#"
+        function update(o, v) {
+            const ret = (o.x = v);
+            o.y = ret * 2;
+            return ret;
+        }
+        const blocks = [];
+        for (let i = 0; i < 16; i++) {
+            blocks.push({ a: i, x: 0, y: 0, asleep: false });
+        }
+        let sum = 0;
+        for (let step = 0; step < 50; step++) {
+            for (let i = 0; i < blocks.length; i++) {
+                const b = blocks[i];
+                sum += update(b, step + i);
+                b.asleep = (step & 1) === 1;
+            }
+        }
+        // Polymorphic shapes at the same warmed SetProp site (x at slot 0, 1, 2, 3).
+        const s0 = { x: 0, y: 0 };
+        const s1 = { pad1: 1, x: 0, y: 0 };
+        const s2 = { pad1: 1, pad2: 2, y: 0, x: 0 };
+        const s3 = { pad1: 1, pad2: 2, pad3: 3, x: 0, y: 0 };
+        for (const s of [s0, s1, s2, s3, s0, s2, s1, s3]) {
+            update(s, 7);
+        }
+        // Slot shift via delete + re-insert on the same object.
+        const shifted = { first: 1, x: 10, y: 20 };
+        update(shifted, 11);
+        delete shifted.first;
+        update(shifted, 12);
+        return [
+            sum,
+            blocks[15].x,
+            blocks[15].y,
+            blocks[15].asleep,
+            s0.x + s1.x + s2.x + s3.x,
+            s0.y + s1.y + s2.y + s3.y,
+            shifted.x,
+            shifted.y,
+        ];
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([25600, 64, 128, true, 28, 56, 12, 24])
+    );
+
+    // 2. Frozen, sealed, non-writable, and accessor properties after warming up the same SetProp site.
+    let outcome = run(
+        &rt,
+        r#"
+        function writeX(o, v) {
+            o.x = v;
+        }
+        function catchWrite(o, v) {
+            try {
+                writeX(o, v);
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        }
+        // Warm up the IC slot for `o.x = v` at index 1.
+        const warm = { k: 0, x: 1 };
+        for (let i = 0; i < 10; i++) writeX(warm, i);
+
+        // Frozen object with `x` at the SAME index 1.
+        const frozen = Object.freeze({ k: 0, x: 42 });
+        const frozenRes = catchWrite(frozen, 99);
+
+        // Sealed object: existing writable prop succeeds; new prop throws TypeError.
+        const sealed = Object.seal({ k: 0, x: 10 });
+        const sealedExisting = catchWrite(sealed, 55);
+        const sealedNew = (() => {
+            try {
+                sealed.z = 1;
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        })();
+
+        // Object.defineProperty changing an existing data prop IN-PLACE at the SAME slot index (1).
+        const mutated = { k: 0, x: 1 };
+        writeX(mutated, 2);
+        Object.defineProperty(mutated, "x", { writable: false });
+        const roRes = catchWrite(mutated, 3);
+
+        // Change data prop in-place at index 1 to accessor with setter.
+        let setterLog = [];
+        const toAccessor = { k: 0, x: 1 };
+        writeX(toAccessor, 5);
+        Object.defineProperty(toAccessor, "x", {
+            get() { return setterLog.length; },
+            set(v) { setterLog.push(v); },
+            configurable: true,
+        });
+        writeX(toAccessor, 77);
+        writeX(toAccessor, 88);
+
+        // Change accessor in-place at index 1 to getter-only accessor.
+        Object.defineProperty(toAccessor, "x", {
+            get() { return 123; },
+            set: undefined,
+            configurable: true,
+        });
+        const getterOnlyRes = catchWrite(toAccessor, 99);
+
+        return [
+            warm.x,
+            frozenRes,
+            frozen.x,
+            sealedExisting,
+            sealed.x,
+            sealedNew,
+            roRes,
+            mutated.x,
+            setterLog,
+            getterOnlyRes,
+            toAccessor.x,
+        ];
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            9,
+            "TypeError",
+            42,
+            "ok",
+            55,
+            "TypeError",
+            "TypeError",
+            2,
+            [77, 88],
+            "TypeError",
+            123
+        ])
+    );
+
+    // 3. Array.length reads & writes (dense, truncation, growth, sparse, frozen, custom own property).
+    let outcome = run(
+        &rt,
+        r#"
+        function getLen(v) {
+            return v.length;
+        }
+        const a = [10, 20, 30, 40];
+        const l0 = getLen(a);
+        a.length = 2;
+        const l1 = getLen(a);
+        const truncElem = a[2];
+        a.length = 5;
+        const l2 = getLen(a);
+        // Custom own property on an array hits SetProp IC safely without affecting length.
+        a.tag = 1;
+        a.tag = 42;
+        // Sparse array must read length from own property, not dense prefix.
+        const sp = [];
+        sp[30000000] = 7;
+        const spLen = getLen(sp);
+        // Frozen array refuses length mutation and custom property mutation.
+        const fa = Object.freeze([1, 2, 3]);
+        let faLenErr = "";
+        try { fa.length = 0; } catch (e) { faLenErr = e.name; }
+        // Non-array/non-string objects with `.length` (plain, getter, function, typed array).
+        const plain = { length: 17 };
+        const withGetter = { get length() { return 99; } };
+        const fn = (x, y, z) => x + y + z;
+        const u8 = new Uint8Array(6);
+        return [
+            l0, l1, truncElem === undefined, l2, a.tag, spLen, faLenErr, fa.length,
+            getLen(plain), getLen(withGetter), getLen(fn), getLen(u8),
+        ];
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([4, 2, true, 5, 42, 30000001, "TypeError", 3, 17, 99, 3, 6])
+    );
+
+    // 4. String `.length` (empty, ASCII, BMP non-ASCII, surrogate pairs, concatenation, lone surrogate).
+    let outcome = run(
+        &rt,
+        r#"
+        function strLen(s) {
+            return s.length;
+        }
+        const empty = "";
+        const ascii = "hello";
+        const bmp = "caf\u00e9";
+        const emoji = "\u{1F600}";
+        const mixed = "a" + emoji + "b";
+        const lone = "\uD800";
+        return [
+            strLen(empty),
+            strLen(ascii),
+            strLen(bmp),
+            strLen(emoji),
+            strLen(mixed),
+            strLen(lone),
+        ];
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([0, 5, 4, 2, 4, 1]));
+
+    // 5. Circular object assignment after warming up SetProp with primitives must still throw.
+    let outcome = run(
+        &rt,
+        r#"
+        function setNext(o, v) {
+            o.next = v;
+        }
+        const node = { next: 0 };
+        for (let i = 0; i < 10; i++) setNext(node, i);
+        try {
+            setNext(node, node);
+            return "allowed";
+        } catch (e) {
+            return e.name;
+        }
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!("TypeError"));
+
+    // 6. Writing `.next` on ArrayIterator.prototype through a warmed SetProp site clears `arrays_walked`.
+    let outcome = run(
+        &rt,
+        r#"
+        function setNext(o, v) {
+            o.next = v;
+        }
+        const dummy = { next: 0 };
+        setNext(dummy, 1);
+        setNext(dummy, 2);
+        const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+        let calls = 0;
+        setNext(iterProto, function () {
+            calls++;
+            return calls <= 2 ? { value: calls * 10, done: false } : { value: undefined, done: true };
+        });
+        const out = [];
+        for (const x of [1, 2, 3]) out.push(x);
+        return out;
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([10, 20]));
+}
+
+#[test]
+fn loop_and_elem_superinstructions_preserve_spec_semantics() {
+    let rt = Runtime::make();
+
+    // Critical ECMA-262 evaluation-order check: RHS mutating index/array MUST NOT fuse into SetElemLocalOff.
+    let out = run(
+        &rt,
+        r#"
+        let a = [0, 0, 0, 0, 0, 0, 0];
+        let i = 0;
+        a[i + 1] = (i = 5, 99);
+        let b = [0, 0, 0, 0];
+        let j = 0;
+        b[j + 1] = ++j;
+        let log = [];
+        let n = null;
+        let k = 0;
+        let err = "";
+        try {
+            n[k + 1] = (log.push("rhs"), 42);
+        } catch (e) {
+            err = e.name;
+        }
+        return [a[1], a[6], i, b[1], b[2], j, log.length, err];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([99, 0, 5, 1, 0, 1, 0, "TypeError"])
+    );
+
+    // TypedArray and dense Array fast paths + out-of-bounds + holes + accessors + non-num slow paths.
+    let out = run(
+        &rt,
+        r#"
+        const buf = new Uint8Array(12);
+        let at = 0;
+        for (let x = 0; x <= 2; x++) {
+            buf[at] = x * 10 + 1;
+            buf[at + 1] = x * 10 + 2;
+            buf[at + 2] = x * 10 + 3;
+            buf[at + 3] = x * 10 + 4;
+            at += 4;
+        }
+        let sum = 0;
+        let p = 0;
+        const limit = 12;
+        while (p < limit) {
+            sum += buf[p] + buf[p + 1] + buf[p + 2] + buf[p + 3];
+            p += 4;
+        }
+        const oobRead = buf[p];
+        buf[p] = 77;
+
+        // Dense array write + hole fallback + setter in statement position (must keep stack balanced).
+        const arr = [1, 2, 3, 4];
+        let idx = 1;
+        arr[idx] = 20;
+        arr[idx + 1] = 30;
+        const setterLog = [];
+        const obj = {
+            set 2(v) { setterLog.push(v); },
+            get 2() { return 200; }
+        };
+        obj[idx + 1] = 55;
+        const readGetter = obj[idx + 1];
+
+        // String index with offset: "2" + 1 === "21", NOT 3!
+        const dict = { "21": 420, "3": -1 };
+        let sk = "2";
+        const strOffRead = dict[sk + 1];
+        dict[sk + 1] = 421;
+        const strOffAfter = dict["21"];
+
+        // Object index with custom valueOf on GetElemLocalOff & SetElemLocalOff.
+        let convOrder = [];
+        const keyObj = { valueOf() { convOrder.push("k"); return 1; } };
+        const box = [10, 20, 30, 40];
+        const convRead = box[keyObj + 1];
+        box[keyObj + 2] = 999;
+
+        return [
+            sum,
+            oobRead === undefined,
+            arr[1],
+            arr[2],
+            setterLog,
+            readGetter,
+            strOffRead,
+            strOffAfter,
+            convRead,
+            box[3],
+            convOrder,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([150, true, 20, 30, [55], 200, 420, 421, 30, 999, ["k", "k"]])
+    );
+
+    // AddLocalI / SubLocalI / DecLocal fast & slow paths (including string concat, BigInt, -0, const error).
+    let out = run(
+        &rt,
+        r#"
+        let n = 10;
+        n += 4;
+        n -= 3;
+        n--;
+        n += -2;
+        n -= -5;
+        let s = "5";
+        s += 4;
+        let s2 = "5";
+        s2 -= 1;
+        let s3 = "5";
+        s3--;
+        let b = 5n;
+        b--;
+        let negZeroAdd = -0;
+        negZeroAdd += 0;
+        let negZeroSub = -0;
+        negZeroSub -= 0;
+        let bigAddErr = "";
+        try { let bg = 1n; bg += 4; } catch (e) { bigAddErr = e.name; }
+        let bigSubErr = "";
+        try { let bg = 1n; bg -= 4; } catch (e) { bigSubErr = e.name; }
+        let constErr = "";
+        try { const c = 1; c += 4; } catch (e) { constErr = e.name; }
+        return [
+            n,
+            s,
+            s2,
+            s3,
+            b.toString(),
+            Object.is(negZeroAdd, 0),
+            Object.is(negZeroSub, -0),
+            bigAddErr,
+            bigSubErr,
+            constErr,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            13,
+            "54",
+            4,
+            4,
+            "4",
+            true,
+            true,
+            "TypeError",
+            "TypeError",
+            "TypeError"
+        ])
+    );
+
+    // JumpIfFalseLtLocal / JumpIfFalseLeLocal edge cases (NaN, strings, left-to-right valueOf).
+    let out = run(
+        &rt,
+        r#"
+        let order = [];
+        const la = { valueOf() { order.push("a"); return 1; } };
+        const lb = { valueOf() { order.push("b"); return 2; } };
+        let hitLt = false;
+        if (la < lb) { hitLt = true; }
+        let hitLe = false;
+        if (lb <= la) { hitLe = true; }
+        const nan = NaN;
+        const one = 1;
+        let nanLt = false;
+        if (nan < one) { nanLt = true; }
+        let nanLe = false;
+        if (one <= nan) { nanLe = true; }
+        const sa = "apple";
+        const sb = "banana";
+        let strLt = false;
+        if (sa < sb) { strLt = true; }
+        // String builder local compared with object whose valueOf mutates it via += must not alias.
+        let bs = "a";
+        bs += "b";
+        const mutL = { valueOf() { bs += "zzz"; return "abm"; } };
+        let bLt = false;
+        if (bs < mutL) { bLt = true; }
+        let bs2 = "a";
+        bs2 += "b";
+        const mutR = { valueOf() { bs2 += "zzz"; return "abm"; } };
+        let bLe = false;
+        if (mutR <= bs2) { bLe = true; }
+        return [hitLt, hitLe, nanLt, nanLe, strLt, order, bLt, bs, bLe, bs2];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            true,
+            false,
+            false,
+            false,
+            true,
+            ["a", "b", "b", "a"],
+            true,
+            "abzzz",
+            false,
+            "abzzz"
+        ])
+    );
+
+    // Strict ECMA-262 evaluation order: coercing/throwing RHS MUST run AFTER target/key prep.
+    let out = run(
+        &rt,
+        r#"
+        const log = [];
+        const a = [0, 0, 0];
+        const idx = { valueOf() { log.push("idx"); return 0; } };
+        const rhs = { valueOf() { log.push("rhs"); return 77; } };
+        a[idx + 1] = rhs + 0;
+
+        let rhsCalled = false;
+        const rhs2 = { valueOf() { rhsCalled = true; return 1; } };
+        let n = null;
+        let k = 0;
+        let nullErr = "";
+        try {
+            n[k] = rhs2 + 0;
+        } catch (e) {
+            nullErr = e.name;
+        }
+
+        let divZeroErr = "";
+        try {
+            n[k] = 1n / 0n;
+        } catch (e) {
+            divZeroErr = e.name;
+        }
+
+        // Primitive prototype setter with custom valueOf key: both pure literal (SetElemLocalOff)
+        // and coercing expression (PrepElemLocalOff + SetElemDrop) must invoke the setter cleanly.
+        const seen = [];
+        Object.defineProperty(Number.prototype, "2", {
+            set(v) { seen.push(v); },
+            configurable: true,
+        });
+        try {
+            let x = 42;
+            const pk = { valueOf() { return 1; } };
+            x[pk + 1] = 55;
+            x[pk + 1] = 50 + 6;
+        } finally {
+            delete Number.prototype["2"];
+        }
+
+        return [a[1], log, rhsCalled, nullErr, divZeroErr, seen];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            77,
+            ["idx", "rhs"],
+            false,
+            "TypeError",
+            "TypeError",
+            [55, 56]
+        ])
+    );
+}
+
+#[test]
+fn local_arith_superinstructions_soundness_and_slow_paths() {
+    let rt = Runtime::make();
+
+    // ArithLocalL evaluation-order guards: LHS must be read before RHS mutates it.
+    let order_cases: &[(&str, serde_json::Value)] = &[
+        ("let a = 3; return a + (a = 10);", json!(13)),
+        ("let a = 3; return a + (++a);", json!(7)),
+        ("let a = 3; return a + (a++);", json!(6)),
+        ("let a = 3; return a + (--a);", json!(5)),
+        ("let a = 3; return a + (a--);", json!(6)),
+        ("let a = 3; return a + (a += 10);", json!(16)),
+        ("let a = 0; return a + (a ||= 10);", json!(10)),
+        ("let a = 3; return a + (a &&= 10);", json!(13)),
+        ("let a = null; return a + (a ??= 10);", json!(10)),
+        ("let a = 3; return a - (a = 10);", json!(-7)),
+        ("let a = 3; return a + ([a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; let y; return a + (([y = (a = 9)] = []), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (([a = 9] = []), 5);", json!(8)),
+        (
+            "let a = 3; return a + (({ x: a } = { x: 10 }), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (({ a } = { a: 10 }), 5);", json!(8)),
+        ("let a = 3; return a + (({ a = 10 } = {}), 5);", json!(8)),
+        ("let a = 3; return a + ([...a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; return a + (({ ...a } = { x: 10 }), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (({ [a = 9]: 1 }), 5);", json!(8)),
+        (
+            "let a = 3; const o = {}; return a + (o[a = 1] = 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; const o = { 3: 0 }; return a + (o[a] = 5);",
+            json!(8),
+        ),
+        (
+            "class B {} let a = 3; return a + ((class C extends (a = 9, B) {}), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((class { [a = 9]() {} }), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((class { [a = 9] = 1; }), 5);",
+            json!(8),
+        ),
+        (
+            "function tag(s, v) { return v; } let a = 3; return a + tag`${a = 9}`;",
+            json!(12),
+        ),
+        (
+            "let a = 3; const o = { f(x) { return x; } }; return a + o?.f(a = 9);",
+            json!(12),
+        ),
+        (
+            "let a = 3; function bump() { return 5; } return a + bump();",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((() => { let a = 1; a = 99; return 5; })());",
+            json!(8),
+        ),
+    ];
+    for (src, expected) in order_cases {
+        let out = run(&rt, src);
+        assert_eq!(out.result.unwrap(), *expected, "case failed: {src}");
+    }
+
+    // Non-commutative ops across ArithLocals, ArithLocalR, and ArithLocalL.
+    let non_comm = run(
+        &rt,
+        r#"
+        const a = 10, b = 3, f = () => 3, g = () => 10;
+        return [
+            a - b, a / b > 3.33, a % b, a < b, a <= b, a > b, a >= b,
+            g() - b, g() / b > 3.33, g() % b, g() < b, g() > b,
+            a - f(), a / f() > 3.33, a % f(), a < f(), a > f(),
+        ];
+        "#,
+    );
+    assert_eq!(
+        non_comm.result.unwrap(),
+        json!([
+            7, true, 1, false, false, true, true, 7, true, 1, false, true, 7, true, 1, false, true,
+        ])
+    );
+
+    // Non-numeric slow paths: strings (incl. builder safety), NaN, -0.0, BigInt, valueOf, StrictEq/Ne.
+    let slow_paths = run(
+        &rt,
+        r#"
+        let s1 = "a", s2 = "b";
+        const fStr = () => "c";
+        let bld = "hi";
+        bld += "!";
+        const empty = "";
+        const copy1 = empty + bld;
+        const copy2 = bld + empty;
+        const copy3 = ("" + "") + bld;
+        const copy4 = bld + ("" + "");
+        bld += "?";
+
+        let nan = NaN, one = 1, nz = -0.0, pz = 0.0;
+        const fOne = () => 1;
+        const fNz = () => -0.0;
+
+        let b1 = 10n, b2 = 3n;
+        const fBig = () => 3n;
+
+        let calls = 0;
+        const obj = { valueOf() { calls++; return 7; } };
+        const obj2 = { valueOf() { calls++; return 4; } };
+        const fObj = () => obj2;
+        const seq = obj === obj2;
+        const sne = obj !== obj2;
+        const seqL = obj === fObj();
+        const seqR = fObj() === obj;
+        const callsAfterStrict = calls;
+        const sumVO = obj + obj2;
+        const sumVOL = obj + fObj();
+        const sumVOR = fObj() + obj;
+
+        const u = undefined, n = null, t = true, fl = false;
+        return [
+            s1 + s2, s1 + fStr(), fStr() + s2,
+            copy1, copy2, copy3, copy4, bld,
+            Number.isNaN(nan + one), nan === nan, nan !== nan, nan < one, nan <= one, nan > one, nan >= one,
+            nz === pz, nz !== pz, Object.is(nz + nz, -0), Object.is(nz + fNz(), -0), Object.is(nz % one, -0), Object.is(nz % fOne(), -0),
+            String(b1 + b2), String(b1 - b2), String(b1 * b2), String(b1 / b2), String(b1 % b2),
+            b1 < b2, b1 > b2, b1 === b1, b1 !== b2, b1 === one,
+            String(b1 + fBig()), String(fBig() - b1),
+            seq, sne, seqL, seqR, callsAfterStrict, sumVO, sumVOL, sumVOR, calls,
+            u === n, u !== n, u === u, n === n, t === fl, t !== fl, t === t,
+        ];
+        "#,
+    );
+    assert_eq!(
+        slow_paths.result.unwrap(),
+        json!([
+            "ab", "ac", "cb", "hi!", "hi!", "hi!", "hi!", "hi!?", true, false, true, false, false,
+            false, false, true, false, true, true, true, true, "13", "7", "30", "3", "1", false,
+            true, true, true, false, "13", "-7", false, true, false, false, 0, 11, 11, 11, 6,
+            false, true, true, true, false, true, true,
+        ])
+    );
+
+    // Captured string local mutated inside valueOf must preserve the already-read LHS.
+    let reentrant = run(
+        &rt,
+        r#"
+        let s = "ab";
+        s += "cd";
+        const o = { valueOf() { s += "!!"; return "XY"; } };
+        const res = s + o;
+        return [res, s];
+        "#,
+    );
+    assert_eq!(reentrant.result.unwrap(), json!(["abcdXY", "abcd!!"]));
+
+    // Uncaptured string-builder local on ArithLocals / ArithLocalL / ArithLocalR slow paths:
+    // builder flag must be cleared before slow-path concatenation so later `+=` cannot alias.
+    let uncaptured_builder = run(
+        &rt,
+        r#"
+        const box = { valueOf() { return ""; } };
+        const mkBox = () => box;
+        let s = "ab";
+        s += "cd";
+        const a = s + box;
+        const b = box + s;
+        const c = s + mkBox();
+        const d = mkBox() + s;
+        s += "!!";
+        return [a, b, c, d, s];
+        "#,
+    );
+    assert_eq!(
+        uncaptured_builder.result.unwrap(),
+        json!(["abcd", "abcd", "abcd", "abcd", "abcd!!"])
+    );
+
+    // Left-before-right valueOf evaluation order on <, <=, >, >=, -, % across all 3 fused ops.
+    let value_of_order = run(
+        &rt,
+        r#"
+        const log = [];
+        const mk = (tag, v) => ({ valueOf() { log.push(tag); return v; } });
+        const l = mk("L", 10), r = mk("R", 3);
+        const getL = () => l, getR = () => r;
+        const res = [
+            // ArithLocals
+            l < r, l <= r, l > r, l >= r, l - r, l % r,
+            // ArithLocalR
+            getL() < r, getL() <= r, getL() > r, getL() >= r, getL() - r, getL() % r,
+            // ArithLocalL
+            l < getR(), l <= getR(), l > getR(), l >= getR(), l - getR(), l % getR(),
+        ];
+        return [res, log.join("")];
+        "#,
+    );
+    assert_eq!(
+        value_of_order.result.unwrap(),
+        json!([
+            [
+                false, false, true, true, 7, 1, false, false, true, true, 7, 1, false, false, true,
+                true, 7, 1,
+            ],
+            "LR".repeat(18),
+        ])
+    );
+
+    // Deep right-nested local chain compiles in O(1) stack in expr_writes_symbol and runs cleanly.
+    let depth = 400;
+    let mut deep_src = String::from("let a = 1; return ");
+    for _ in 0..depth {
+        deep_src.push_str("a + (");
+    }
+    deep_src.push('a');
+    for _ in 0..depth {
+        deep_src.push(')');
+    }
+    deep_src.push(';');
+    let deep_out = run(&rt, &deep_src);
+    assert_eq!(deep_out.result.unwrap(), json!(depth + 1));
+}
+
+#[test]
+fn inline_closure_call_semantics_and_frame_cache() {
+    let rt = Runtime::make();
+
+    // 1. Strict `this`, method `this`, arrow lexical `this`, fewer/exact/extra args,
+    //    `arguments.length`, rest params, class-without-new fallback, async & generator calls.
+    let outcome = run(
+        &rt,
+        r#"
+        function warm(a, b) { return a + b; }
+        // Populate spare_frames first so subsequent calls exercise the inline closure fast path.
+        let sum = 0;
+        for (let i = 0; i < 16; i++) sum += warm(i, 1);
+
+        function strictThis() { return this === undefined; }
+        const obj = {
+            tag: 42,
+            method() { return this.tag; },
+            makeArrow() { return () => this.tag; },
+        };
+        const arrow = obj.makeArrow();
+        const other = { tag: 99, arrow };
+
+        function padAndArgs(a, b, c) {
+            let local;
+            return [
+                a === undefined ? "U" : a,
+                b === undefined ? "U" : b,
+                c === undefined ? "U" : c,
+                local === undefined ? "U" : local,
+                arguments.length,
+                arguments[0] === undefined ? "U" : arguments[0],
+                arguments[2] === undefined ? "U" : arguments[2],
+            ];
+        }
+        function withRest(a, ...rest) { return [a, rest.length, rest[0] ?? -1]; }
+
+        class Box { constructor(v) { this.v = v; } }
+        let classErr = "";
+        try { Box(1); } catch (e) { classErr = e.name; }
+
+        function* gen(x) { yield x + 1; yield x + 2; }
+        async function addAsync(x, y) { return x + y; }
+
+        const g = gen(10);
+        const asyncVal = await addAsync(7, 8);
+
+        return {
+            sum,
+            plainThisUndef: strictThis(),
+            methodThis: obj.method(),
+            arrowPlain: arrow(),
+            arrowAsMethod: other.arrow(),
+            pad0: padAndArgs(),
+            pad1: padAndArgs(5),
+            pad2: padAndArgs(5, 6),
+            pad3: padAndArgs(5, 6, 7),
+            pad4: padAndArgs(5, 6, 7, 8),
+            rest0: withRest(1),
+            rest2: withRest(1, 20, 30),
+            classErr,
+            genVals: [g.next().value, g.next().value],
+            asyncVal,
+        };
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!({
+            "sum": 136,
+            "plainThisUndef": true,
+            "methodThis": 42,
+            "arrowPlain": 42,
+            "arrowAsMethod": 42,
+            "pad0": ["U", "U", "U", "U", 0, "U", "U"],
+            "pad1": [5, "U", "U", "U", 1, 5, "U"],
+            "pad2": [5, 6, "U", "U", 2, 5, "U"],
+            "pad3": [5, 6, 7, "U", 3, 5, 7],
+            "pad4": [5, 6, 7, "U", 4, 5, 7],
+            "rest0": [1, 0, -1],
+            "rest2": [1, 2, 20],
+            "classErr": "TypeError",
+            "genVals": [11, 12],
+            "asyncVal": 15,
+        })
+    );
+
+    // 2. Depth 8 mutual recursion / call chain (all 8 protos hit the 8-slot frame cache)
+    //    and depth 10 chain (exercises eviction without corrupting caller frames).
+    let outcome = run(
+        &rt,
+        r#"
+        function c0(n) { return n <= 0 ? 1 : c1(n - 1) + 1; }
+        function c1(n) { return n <= 0 ? 1 : c2(n - 1) + 2; }
+        function c2(n) { return n <= 0 ? 1 : c3(n - 1) + 3; }
+        function c3(n) { return n <= 0 ? 1 : c4(n - 1) + 4; }
+        function c4(n) { return n <= 0 ? 1 : c5(n - 1) + 5; }
+        function c5(n) { return n <= 0 ? 1 : c6(n - 1) + 6; }
+        function c6(n) { return n <= 0 ? 1 : c7(n - 1) + 7; }
+        function c7(n) { return n <= 0 ? 1 : c0(n - 1) + 8; }
+
+        function d0(x) { return d1(x) + 1; }
+        function d1(x) { return d2(x) + 1; }
+        function d2(x) { return d3(x) + 1; }
+        function d3(x) { return d4(x) + 1; }
+        function d4(x) { return d5(x) + 1; }
+        function d5(x) { return d6(x) + 1; }
+        function d6(x) { return d7(x) + 1; }
+        function d7(x) { return d8(x) + 1; }
+        function d8(x) { return d9(x) + 1; }
+        function d9(x) { return x * 2; }
+
+        let total8 = 0;
+        for (let i = 0; i < 40; i++) total8 += c0(16);
+        let total10 = 0;
+        for (let i = 0; i < 20; i++) total10 += d0(i);
+        return [c0(16), total8, total10];
+        "#,
+    );
+    // 2 full cycles of (1+2+3+4+5+6+7+8 = 36) + base 1 = 73.
+    // d0(i) = 2*i + 9 -> sum_{i=0..19} (2*i + 9) = 380 + 180 = 560.
+    assert_eq!(outcome.result.unwrap().to_json(), json!([73, 2920, 560]));
+
+    // 3. Exact call-stack overflow depth parity (MAX_DEPTH = 10_000 frames above program),
+    //    both cold and after spare_frames are pre-populated.
+    let outcome = run(
+        &rt,
+        r#"
+        function warm(n) { return n > 0 ? warm(n - 1) : 0; }
+        warm(64);
+        let depth = 0;
+        function rec() {
+            depth += 1;
+            return rec();
+        }
+        try {
+            rec();
+            return ["no-throw", depth];
+        } catch (e) {
+            return [e.name, e.message, depth];
+        }
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!(["RangeError", "Maximum call stack size exceeded", 10_000])
+    );
+}
+
+#[test]
+fn inline_closure_call_suspends_and_resumes_mid_chain() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+
+    let make_rt = |entered: Option<Arc<AtomicBool>>, released: Option<Arc<AtomicBool>>| {
+        Runtime::make().globals(move |_| {
+            let e = entered.clone();
+            let r = released.clone();
+            let r2 = released.clone();
+            [
+                (
+                    "mark",
+                    HostFunction::new(move |_, _| {
+                        if let Some(flag) = &e {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        HostValue::Undefined
+                    }),
+                ),
+                (
+                    "held",
+                    HostFunction::new(move |_, _| {
+                        HostValue::Bool(r.as_ref().is_some_and(|f| !f.load(Ordering::SeqCst)))
+                    }),
+                ),
+                (
+                    "tick",
+                    HostFunction::new(move |args, _| {
+                        let _ = &r2;
+                        args.into_iter().next().unwrap_or_default()
+                    }),
+                ),
+            ]
+        })
+    };
+
+    // Pause deep inside an 8-closure call chain, serialize via to_bytes/from_bytes,
+    // and resume in a brand-new Runtime.
+    let code = r#"
+        function f1(x) { return f2(x + 1) + 10; }
+        function f2(x) { return f3(x + 2) + 20; }
+        function f3(x) { return f4(x + 3) + 30; }
+        function f4(x) { return f5(x + 4) + 40; }
+        function f5(x) { return f6(x + 5) + 50; }
+        function f6(x) { return f7(x + 6) + 60; }
+        function f7(x) { return f8(x + 7) + 70; }
+        function f8(x) {
+            mark();
+            while (held()) {}
+            return tick(x + 8);
+        }
+        // Pre-warm spare frames before the suspended call chain.
+        let pre = 0;
+        function leaf(a, b) { return a + b; }
+        for (let i = 0; i < 8; i++) pre += leaf(i, 1);
+        return pre + f1(100);
+    "#;
+
+    let rt = make_rt(Some(entered.clone()), Some(released.clone()));
+    let program = rt.program(code, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let (outcome, suspend_res) = thread::scope(|s| {
+        let e = entered.clone();
+        let r = released.clone();
+        let handle = s.spawn(move || {
+            while !e.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut res = suspender.suspend(None);
+            for _ in 0..1000 {
+                match res {
+                    Err(err) if !err.running.is_empty() => thread::sleep(Duration::from_millis(1)),
+                    _ => break,
+                }
+                res = suspender.suspend(None);
+            }
+            r.store(true, Ordering::SeqCst);
+            res
+        });
+        let outcome = program.run_resumable().expect("resumable");
+        (outcome, handle.join().unwrap())
+    });
+
+    assert!(suspend_res.is_ok(), "suspend failed: {suspend_res:?}");
+    let RunOutcome::Suspended(suspended) = outcome else {
+        panic!("expected suspended outcome");
+    };
+    let bytes = to_bytes(&suspended.state);
+    let restored = from_bytes(&bytes).expect("from_bytes");
+    let fresh_rt = make_rt(None, None);
+    let resumed = fresh_rt
+        .resume(&restored)
+        .expect("resume")
+        .run_resumable()
+        .expect("resumed");
+    let RunOutcome::Done(done) = resumed else {
+        panic!("expected completed outcome after resume");
+    };
+    // pre = sum_{i=0..7} (i + 1) = 36
+    // f8 arg = 100 + 1+2+3+4+5+6+7 = 128; f8 returns 136; + 70+60+50+40+30+20+10 = 280 -> 416
+    // total = 36 + 416 = 452
+    assert_eq!(done.result.unwrap().to_json(), json!(452));
 }
 
 #[test]

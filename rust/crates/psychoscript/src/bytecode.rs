@@ -61,7 +61,16 @@ pub enum Op {
     GetProp(Atom),
     SetProp(Atom),
     GetElem,
+    /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
+    GetElemLocalOff(u8, u32, u32),
     SetElem,
+    /// Statement-position `SetElem` that discards the assigned value.
+    SetElemDrop,
+    /// Pre-RHS target preparation for statement-position `local_arr[local_idx + off] = rhs`:
+    /// pushes `[arr, key]` after `write_key` so `rhs` runs after base/key evaluation and validation.
+    PrepElemLocalOff(u8, u32, u32),
+    /// Statement-position `local_arr[local_idx + off] = pop()` when RHS is proven pure: `(off, arr, idx)`.
+    SetElemLocalOff(u8, u32, u32),
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
     DestructProp(Atom),
     /// `obj key` -> `value`: [`Op::DestructProp`] with a key that `ToKey` made.
@@ -153,6 +162,12 @@ pub enum Op {
     Ge,
     /// A binary operator whose right operand is an integer immediate.
     ArithI(Arith, i32),
+    /// `local[a] op local[b]` -> pushes result.
+    ArithLocals(Arith, u32, u32),
+    /// `<tos> op local[b]` -> replaces top of stack in place.
+    ArithLocalR(Arith, u32),
+    /// `local[a] op <tos>` -> replaces top of stack in place (when RHS does not write `local[a]`).
+    ArithLocalL(Arith, u32),
     Neg,
     ToNumber,
     ToNumeric,
@@ -169,8 +184,14 @@ pub enum Op {
     Template(u32),
     /// `local += pop()` in statement position, appending in place to a string only this local holds.
     AddLocal(u32),
+    /// `local += k` on a plain local in statement position for an integer immediate.
+    AddLocalI(u32, i32),
+    /// `local -= k` on a plain local in statement position for an integer immediate.
+    SubLocalI(u32, i32),
     /// `local++` on a plain local in statement position.
     IncLocal(u32),
+    /// `local--` on a plain local in statement position.
+    DecLocal(u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -179,6 +200,10 @@ pub enum Op {
     JumpUnless(Arith, u32),
     /// `JumpUnless` with an integer immediate as the right operand: `a` -> ``.
     JumpUnlessI(Arith, i32, u32),
+    /// Fused `GetLocal2(a, b) + Lt + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLtLocal(u32, u32),
+    /// Fused `GetLocal2(a, b) + Le + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLeLocal(u32, u32),
     JumpIfFalseKeep(u32),
     JumpIfTrueKeep(u32),
     JumpIfNotNullishKeep(u32),
@@ -239,6 +264,7 @@ pub enum Op {
     LocalStore(u8, u32, u32),
 }
 
+// Keep bytecode dense: new superinstructions must fit within the existing 12-byte Op layout.
 const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
 pub const LOCAL_OP_ADD: u8 = 0;
@@ -246,7 +272,6 @@ pub const LOCAL_OP_SUB: u8 = 1;
 pub const LOCAL_OP_MUL: u8 = 2;
 pub const LOCAL_OP_DIV: u8 = 3;
 pub const LOCAL_OP_GET_ELEM: u8 = 4;
-
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
 pub const ITER_DELEGATE: u8 = 2;
@@ -446,7 +471,11 @@ pub(crate) fn rebase_op(
         | Op::Arguments
         | Op::Rest(_)
         | Op::GetElem
+        | Op::GetElemLocalOff(_, _, _)
         | Op::SetElem
+        | Op::SetElemDrop
+        | Op::PrepElemLocalOff(_, _, _)
+        | Op::SetElemLocalOff(_, _, _)
         | Op::DestructElem
         | Op::WriteKey
         | Op::DelElem
@@ -493,6 +522,9 @@ pub(crate) fn rebase_op(
         | Op::Gt
         | Op::Ge
         | Op::ArithI(_, _)
+        | Op::ArithLocals(_, _, _)
+        | Op::ArithLocalR(_, _)
+        | Op::ArithLocalL(_, _)
         | Op::Neg
         | Op::ToNumber
         | Op::ToNumeric
@@ -505,13 +537,18 @@ pub(crate) fn rebase_op(
         | Op::ToStr
         | Op::Concat(_)
         | Op::AddLocal(_)
+        | Op::AddLocalI(_, _)
+        | Op::SubLocalI(_, _)
         | Op::LocalStore(_, _, _)
         | Op::IncLocal(_)
+        | Op::DecLocal(_)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
         | Op::JumpIfTrue(_)
         | Op::JumpUnless(_, _)
         | Op::JumpUnlessI(_, _, _)
+        | Op::JumpIfFalseLtLocal(_, _)
+        | Op::JumpIfFalseLeLocal(_, _)
         | Op::JumpIfFalseKeep(_)
         | Op::JumpIfTrueKeep(_)
         | Op::JumpIfNotNullishKeep(_)
@@ -547,6 +584,8 @@ pub(crate) fn rebase_op(
     }
     true
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
 /// One inline-cache word per instruction: where a member instruction last found its key in the holder's
 /// properties. A hint only, checked on every use, so a stale or shared one is never wrong.
