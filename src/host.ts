@@ -304,7 +304,7 @@ export class HostCalls {
 // Whether a call of `fn` is safe to run twice, decided once when the call is queued. A predicate gets the arguments as
 // they crossed to the host; a throwing predicate, or one that gives something other than `true`, is not idempotent.
 const idempotentCall = (fn: Fn<unknown>, args: ReadonlyArray<unknown>): boolean => {
-  if (typeof fn.idempotent !== "function") return fn.idempotent
+  if (typeof fn.idempotent !== "function") return fn.idempotent === true
   try {
     return fn.idempotent(args) === true
   } catch {

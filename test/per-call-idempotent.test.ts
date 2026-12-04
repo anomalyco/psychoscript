@@ -111,6 +111,64 @@ describe("Promise API", () => {
     expect(await running).toMatchObject({ ok: true, value: "POST:/a" })
   })
 
+  test("Host.observe keeps the predicate's per-call decision", async () => {
+    const observedCase = (hold: { hang?: boolean }) => {
+      const calls: Array<string> = []
+      const gates: Array<() => void> = []
+      const reached = latch()
+      const state = { decisions: 0 }
+      const runtime = Runtime.make({
+        globals: () => ({
+          request: Host.observe(
+            Host.fn(
+              ([method, url], call) => {
+                calls.push(`${String(method)} ${String(url)} ${call.key}`)
+                reached.resolve()
+                if (!hold.hang) return `${String(method)}:${String(url)}`
+                return new Promise<unknown>((resolve) =>
+                  gates.push(() => resolve(`${String(method)}:${String(url)}`)),
+                )
+              },
+              requestOptions(state),
+            ),
+            { before: () => {} },
+          ),
+        }),
+      })
+      return {
+        runtime,
+        calls,
+        reached: reached.promise,
+        decisions: () => state.decisions,
+        release: () => gates.shift()?.(),
+      }
+    }
+
+    const first = observedCase({ hang: true })
+    const program = first.runtime.program('const a = await request("GET", "/a"); return a', { runId: "o" })
+    const running = program.run()
+    await first.reached
+    const suspended = await program.suspend()
+    expect(await running).toBe(suspended)
+    if (!("state" in suspended)) throw new Error("expected a suspended run")
+    expect(first.calls).toEqual(["GET /a o:0"])
+    expect(first.decisions()).toBe(1)
+
+    const second = observedCase({})
+    const outcome = await second.runtime.resume(toBytes(suspended.state)).run()
+    expect(outcome).toMatchObject({ ok: true, value: "GET:/a" })
+    expect(second.calls).toEqual(["GET /a o:0"])
+    expect(second.decisions()).toBe(0)
+
+    const post = observedCase({ hang: true })
+    const posting = post.runtime.program('return await request("POST", "/a")', { runId: "o-p" })
+    const postRun = posting.run()
+    await post.reached
+    await expect(posting.suspend()).rejects.toMatchObject({ name: "SuspendError" })
+    post.release()
+    expect(await postRun).toMatchObject({ ok: true, value: "POST:/a" })
+  })
+
   test("a throwing or non-boolean predicate is not idempotent", async () => {
     for (const predicate of [
       () => {

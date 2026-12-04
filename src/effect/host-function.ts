@@ -64,6 +64,7 @@ export type Options<P extends Properties = Properties> =
        * Safe to run twice: a suspend interrupts a call in progress, and the resumed run calls it again with the same
        * key. Without it, a suspend fails while a call is in progress. A predicate decides per call, from the arguments
        * as they crossed to the host; it is called once, when the call is queued, and the saved call keeps its answer.
+       * It must be synchronous, fast and pure, and must not mutate the arguments: they are the call's own.
        */
       readonly idempotent?: boolean | ((args: ReadonlyArray<unknown>) => boolean)
       readonly snapshot?: Snapshot | undefined
@@ -103,7 +104,11 @@ export const fn = <
       return adapt(f(args, call))
     },
     options.type ?? "sync",
-    options.type === "async" ? (options.idempotent ?? false) : false,
+    options.type === "async"
+      ? typeof options.idempotent === "function"
+        ? options.idempotent
+        : options.idempotent === true
+      : false,
     options.snapshot,
     options.constructible === true,
     options.takesFunctions === true,
