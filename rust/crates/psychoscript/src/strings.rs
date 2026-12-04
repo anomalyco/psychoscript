@@ -809,7 +809,9 @@ impl ModuleStrings {
         let mut ends = Vec::with_capacity(delta_bufs);
         for i in base_bufs..total_bufs {
             text.push_str(strings.get(i as StrId));
-            ends.push(text.len() as u32);
+            let end =
+                u32::try_from(text.len()).expect("module string table exceeds u32::MAX bytes");
+            ends.push(end);
         }
 
         let mut atom_str = Vec::with_capacity(delta_atoms);

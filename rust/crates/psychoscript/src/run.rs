@@ -138,8 +138,14 @@ impl CompiledModule {
     }
 
     /// Decodes a compiled module previously produced by [`CompiledModule::to_bytes`] in the same
-    /// build of `psychoscript`. Rejects wrong magic/version/build bytes and malformed or
-    /// truncated input without panicking.
+    /// build of `psychoscript`.
+    ///
+    /// **Trust model:** serialized `.psbc` blobs are host-trusted precompiled artifacts (e.g.
+    /// generated in `build.rs` or stored in a host-controlled cache). Untrusted user JavaScript
+    /// should be compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
+    /// Decoding verifies a 64-bit payload checksum and structurally validates all tables, slots,
+    /// spans, and jump targets, rejecting corrupted, truncated, or wrong-build bytes without
+    /// panicking.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
         crate::module_bytes::decode(bytes)
     }

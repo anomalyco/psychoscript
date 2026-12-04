@@ -1611,6 +1611,32 @@ fn compiled_module_from_bytes_durable_session_and_suspend_resume() {
     }
 }
 
+fn psbc_fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn psbc_with_checksum(header_prefix: &[u8], payload: &[u8]) -> Vec<u8> {
+    assert_eq!(header_prefix.len(), 16);
+    let mut buf = Vec::with_capacity(24 + payload.len());
+    buf.extend_from_slice(header_prefix);
+    buf.extend_from_slice(&psbc_fnv64(payload).to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+fn push_var_u32(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
 #[test]
 fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
     let valid = Runtime::make()
@@ -1639,13 +1665,14 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
         );
     }
 
-    // 2. Trailing garbage bytes must return Err.
+    // 2. Trailing garbage bytes must fail checksum check.
     let mut trailing = valid.clone();
     trailing.push(0);
-    assert!(CompiledModule::from_bytes(&trailing).is_err());
+    let trail_err = CompiledModule::from_bytes(&trailing).expect_err("trailing byte");
+    assert!(trail_err.message().contains("checksum"));
 
-    // 3. Corrupted magic, version, and build/format fingerprint must all return Err.
-    for idx in 0..16 {
+    // 3. Corrupted magic, version, build/format fingerprint, and checksum bytes must all return Err.
+    for idx in 0..24 {
         let mut bad = valid.clone();
         bad[idx] ^= 0x01;
         assert!(
@@ -1656,10 +1683,23 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
     let mut bad_ver = valid.clone();
     bad_ver[4..8].copy_from_slice(&999u32.to_le_bytes());
     let ver_err = CompiledModule::from_bytes(&bad_ver).expect_err("wrong version");
-    assert!(ver_err.to_string().contains("version"));
+    assert!(ver_err.message().contains("version"));
+    assert_eq!(ver_err.to_string(), ver_err.message());
 
-    // 4. Valid header followed by huge varint length prefixes (u32::MAX) must fail without OOM/panic.
-    let header = &valid[..16];
+    // 4. Payload 64-bit FNV-1a checksum rejects ANY single-bit flip anywhere in the body.
+    for i in 24..valid.len() {
+        let mut flipped = valid.clone();
+        flipped[i] ^= 0x01;
+        let err = CompiledModule::from_bytes(&flipped).expect_err("payload bit flip");
+        assert!(
+            err.message().contains("checksum"),
+            "expected checksum error at byte {i}, got: {}",
+            err.message()
+        );
+    }
+
+    // 5. Valid checksum + hostile/malformed tails exercise structural decoding without OOM/panic.
+    let header_prefix = &valid[..16];
     let hostile_tails: [&[u8]; 8] = [
         &[0xff, 0xff, 0xff, 0xff, 0x0f],
         &[0xff, 0xff, 0xff, 0xff, 0xff],
@@ -1673,18 +1713,253 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
         ], // 0 protos
     ];
     for tail in hostile_tails {
-        let mut buf = Vec::with_capacity(header.len() + tail.len());
-        buf.extend_from_slice(header);
-        buf.extend_from_slice(tail);
+        let buf = psbc_with_checksum(header_prefix, tail);
         assert!(CompiledModule::from_bytes(&buf).is_err());
     }
 
-    // 5. Deterministic fuzz sweep: mutate every byte in payload with several patterns; never panic!
-    for i in 16..valid.len() {
+    // 6. Targeted structural validator tests (each signed with a valid checksum so the validator itself rejects it).
+    // Helper to build a minimal single-proto payload with custom consts/bigints/entry flags/nlocals/ops.
+    let build_single_proto = |consts_raw: &[u8],
+                              bigints_raw: &[u8],
+                              nparams: u32,
+                              length: u32,
+                              nlocals: u32,
+                              flags: u8,
+                              ops_raw: &[u8],
+                              op_count: u32|
+     -> Vec<u8> {
+        // name="", code="", delta_text="", delta_bufs=0, delta_atoms=0, names_constructor=false
+        let mut p = vec![0u8; 6];
+        p.extend_from_slice(consts_raw);
+        p.extend_from_slice(bigints_raw);
+        p.push(0); // globals = 0
+        p.push(0); // templates = 0
+        p.push(1); // protos = 1
+        push_var_u32(&mut p, 4); // name = atom 4 (built-in)
+        push_var_u32(&mut p, nparams);
+        push_var_u32(&mut p, length);
+        push_var_u32(&mut p, nlocals);
+        p.push(flags);
+        p.push(0); // class = 0
+        p.push(0); // text = None
+        p.push(0); // captures = 0
+        push_var_u32(&mut p, op_count);
+        p.extend_from_slice(ops_raw);
+        p.extend(std::iter::repeat_n(0u8, op_count as usize));
+        p.push(0); // callees = 0
+        p.push(0); // sites = 0
+        psbc_with_checksum(header_prefix, &p)
+    };
+
+    const ENTRY_FLAGS: u8 = 1 << 4; // is_module_entry only
+
+    // Sanity check: valid minimal single-proto module decodes cleanly.
+    let ok_ops = [7u8, 140u8]; // Undef, Return
+    let ok_mod = build_single_proto(&[0], &[0], 0, 0, 0, ENTRY_FLAGS, &ok_ops, 2);
+    assert!(CompiledModule::from_bytes(&ok_mod).is_ok());
+
+    // 6a. Op::NewObject(u32::MAX) must be rejected (prevents reserve_exact OOM abort).
+    let mut new_obj_ops = vec![73u8]; // Op::NewObject
+    push_var_u32(&mut new_obj_ops, u32::MAX);
+    new_obj_ops.push(140u8); // Op::Return
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        0,
+        ENTRY_FLAGS,
+        &new_obj_ops,
+        2,
+    ))
+    .expect_err("NewObject(u32::MAX)");
+    assert!(
+        err.message().contains("NewObject"),
+        "got: {}",
+        err.message()
+    );
+
+    // 6b. Op::DelegateCall at code_len - 2 (pc + 2 >= code_len) must be rejected.
+    let mut del_ops = vec![152u8]; // Op::DelegateCall(slot=0, flags=0, target=1)
+    push_var_u32(&mut del_ops, 0);
+    del_ops.push(0);
+    push_var_u32(&mut del_ops, 1);
+    del_ops.push(140u8); // Op::Return (code_len == 2, pc == 0 -> pc + 2 >= 2)
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        2,
+        ENTRY_FLAGS,
+        &del_ops,
+        2,
+    ))
+    .expect_err("DelegateCall at code_len - 2");
+    assert!(
+        err.message().contains("DelegateCall"),
+        "got: {}",
+        err.message()
+    );
+
+    // 6c. GetCell without NewCell, and NewCell overwritten by SetLocal, must both be rejected.
+    let get_cell_ops = [19u8, 0u8, 140u8]; // GetCell(0), Return
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        1,
+        ENTRY_FLAGS,
+        &get_cell_ops,
+        2,
+    ))
+    .expect_err("GetCell without NewCell");
+    assert!(err.message().contains("NewCell"), "got: {}", err.message());
+
+    let clobbered_cell_ops = [18u8, 0u8, 7u8, 16u8, 0u8, 19u8, 0u8, 140u8]; // NewCell(0), Undef, SetLocal(0), GetCell(0), Return
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        1,
+        ENTRY_FLAGS,
+        &clobbered_cell_ops,
+        5,
+    ))
+    .expect_err("NewCell clobbered by SetLocal");
+    assert!(err.message().contains("NewCell"), "got: {}", err.message());
+
+    // 6d. Invalid entry proto flags (is_program, is_async, missing is_module_entry, nparams > 0).
+    for &(nparams, length, flags) in &[
+        (0, 0, ENTRY_FLAGS | (1 << 3)), // is_program = true
+        (0, 0, ENTRY_FLAGS | 1),        // is_async = true
+        (0, 0, 0),                      // is_module_entry = false
+        (1, 0, ENTRY_FLAGS),            // nparams != 0
+        (0, 1, ENTRY_FLAGS),            // length != 0
+    ] {
+        assert!(
+            CompiledModule::from_bytes(&build_single_proto(
+                &[0],
+                &[0],
+                nparams,
+                length,
+                nparams,
+                flags,
+                &ok_ops,
+                2,
+            ))
+            .is_err(),
+            "invalid entry flags ({nparams}, {length}, {flags:#x}) should fail"
+        );
+    }
+
+    // 6e. Duplicate BigInt const index must be rejected.
+    let dup_consts = [1u8, 0u8]; // 1 const: Undef at slot 0
+    let dup_bigints = [2u8, 0u8, 0u8, 0u8, 0u8]; // 2 bigints both targeting slot 0
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &dup_consts,
+        &dup_bigints,
+        0,
+        0,
+        0,
+        ENTRY_FLAGS,
+        &ok_ops,
+        2,
+    ))
+    .expect_err("duplicate bigint index");
+    assert!(err.message().contains("BigInt"), "got: {}", err.message());
+
+    // 6f. Op::LocalStore with non-zero unused high bits must be rejected.
+    let mut bad_ls_x = vec![162u8, 0u8]; // LocalStore(LOCAL_OP_ADD, x = 0x0100, y = 0)
+    push_var_u32(&mut bad_ls_x, 0x0100);
+    push_var_u32(&mut bad_ls_x, 0);
+    bad_ls_x.push(140u8);
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        2,
+        ENTRY_FLAGS,
+        &bad_ls_x,
+        2,
+    ))
+    .expect_err("LocalStore unused x bits");
+    assert!(
+        err.message().contains("unused bits"),
+        "got: {}",
+        err.message()
+    );
+
+    let mut bad_ls_y = vec![162u8, 4u8]; // LocalStore(LOCAL_OP_GET_ELEM, x = 0, y = 1 << 24)
+    push_var_u32(&mut bad_ls_y, 0);
+    push_var_u32(&mut bad_ls_y, 1 << 24);
+    bad_ls_y.push(140u8);
+    let err = CompiledModule::from_bytes(&build_single_proto(
+        &[0],
+        &[0],
+        0,
+        0,
+        2,
+        ENTRY_FLAGS,
+        &bad_ls_y,
+        2,
+    ))
+    .expect_err("LocalStore unused y bits");
+    assert!(
+        err.message().contains("unused bits"),
+        "got: {}",
+        err.message()
+    );
+
+    // 6g. Multi-proto checks: child Capture::Cell without parent NewCell, and invalid child flags.
+    let build_two_protos = |parent_ops: &[u8],
+                            parent_op_count: u32,
+                            child_flags: u8,
+                            child_caps: &[u8],
+                            child_cap_count: u32|
+     -> Vec<u8> {
+        // name, code, delta_text, delta_bufs, delta_atoms, names_constructor, consts, bigints, globals, templates, protos=2
+        let mut p = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        // proto 0 (entry)
+        push_var_u32(&mut p, 4);
+        p.extend_from_slice(&[0, 0, 2, ENTRY_FLAGS, 0, 0, 0]); // nparams=0, len=0, nlocals=2, flags, class=0, text=None, caps=0
+        push_var_u32(&mut p, parent_op_count);
+        p.extend_from_slice(parent_ops);
+        p.extend(std::iter::repeat_n(0u8, parent_op_count as usize));
+        p.extend_from_slice(&[0, 0]); // callees=0, sites=0
+        // proto 1 (child)
+        push_var_u32(&mut p, 4);
+        p.extend_from_slice(&[0, 0, 0, child_flags, 0, 0]); // nparams=0, len=0, nlocals=0, flags, class=0, text=None
+        push_var_u32(&mut p, child_cap_count);
+        p.extend_from_slice(child_caps);
+        p.extend_from_slice(&[2, 7, 140, 0, 0, 0, 0]); // code_len=2, Undef, Return, pos=[0,0], callees=0, sites=0
+        psbc_with_checksum(header_prefix, &p)
+    };
+
+    let closure_ops = [135u8, 1u8, 140u8]; // Closure(1), Return
+    // Child captures Capture::Cell(0) but parent has no NewCell(0) -> rejected.
+    let err = CompiledModule::from_bytes(&build_two_protos(&closure_ops, 2, 0, &[0, 0], 1))
+        .expect_err("Capture::Cell without parent NewCell");
+    assert!(err.message().contains("NewCell"), "got: {}", err.message());
+
+    // Child with is_program = true or is_module_entry = true -> rejected.
+    assert!(
+        CompiledModule::from_bytes(&build_two_protos(&closure_ops, 2, 1 << 3, &[], 0)).is_err()
+    );
+    assert!(
+        CompiledModule::from_bytes(&build_two_protos(&closure_ops, 2, 1 << 4, &[], 0)).is_err()
+    );
+
+    // 7. Deterministic fuzz sweep with re-signed checksum so mutated bytes hit the full decoder & validator.
+    for i in 24..valid.len() {
         for &mask in &[0x01u8, 0x80, 0xff] {
             let mut mutated = valid.clone();
             mutated[i] ^= mask;
-            let _ = CompiledModule::from_bytes(&mutated);
+            let re_signed = psbc_with_checksum(&mutated[..16], &mutated[24..]);
+            let _ = CompiledModule::from_bytes(&re_signed);
         }
     }
 }

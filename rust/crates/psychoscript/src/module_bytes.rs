@@ -1,17 +1,22 @@
 //! Compact binary serialization and decoding for [`CompiledModule`](crate::CompiledModule).
 //!
+//! **Trust model:** `.psbc` blobs are **host-trusted precompiled artifacts** (for example,
+//! precompiled in `build.rs` and embedded via `include_bytes!`, or stored in a host-controlled
+//! cache). Untrusted user JavaScript must always be compiled from source via
+//! [`Runtime::compile_module`](crate::Runtime::compile_module). Even so, decoding verifies a
+//! 64-bit payload checksum and structurally validates every length, tag, index, slot, and jump
+//! target so corrupted, truncated, or wrong-build blobs always return `Err(DecodeError)` without
+//! panicking or over-allocating.
+//!
 //! Format (`PSBC` v1):
-//! - Header: 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
+//! - Header (24 bytes): 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
 //!   (hashes `snapshot::build_id()`, `builtins::image().atoms`, and the exhaustive `Op`/`Arith`
-//!   codec schema; never includes `Runtime::locale`).
+//!   codec schema; never includes `Runtime::locale`), and `u64` LE FNV-1a checksum over the
+//!   entire payload following the header.
 //! - `ModuleSource`: module name and source text (UTF-8), preserved intact so stack traces,
 //!   `Function.prototype.toString`, and portable session snapshots work identically after decoding.
-//! - Delta `Strings`: only the strings and interned atoms beyond `builtins::image().atoms`.
+//! - Delta `ModuleStrings`: only the strings and interned atoms beyond `builtins::image().atoms`.
 //! - `Program`: `names_constructor`, `consts`, `bigints`, `globals`, `templates`, `protos`.
-//!
-//! Decoding validates every length, tag, UTF-8 slice, BigInt bound, source text span, table index,
-//! local/upvalue slot, and jump target so truncated, corrupted, wrong-version, or hostile bytes
-//! always return `Err(DecodeError)` without panicking or over-allocating.
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -28,16 +33,23 @@ use crate::value::Value;
 
 const MAGIC: [u8; 4] = *b"PSBC";
 const FORMAT_VERSION: u32 = 1;
-/// Maximum locals allowed in a single decoded prototype (prevents bogus huge allocations).
-const MAX_LOCALS: u32 = 1 << 20;
+/// Header length in bytes: magic (4) + version (4) + format_id (8) + payload_checksum (8).
+const HEADER_LEN: usize = 24;
+/// Maximum locals allowed in a single decoded prototype.
+const MAX_LOCALS: u32 = 65_535;
+/// Maximum upfront `Vec::with_capacity` reservation while decoding untrusted counts.
+const MAX_PREALLOC: usize = 4096;
+/// Maximum literal property reservation accepted on `Op::NewObject(n)`.
+const MAX_NEW_OBJECT_PROPS: usize = 65_536;
 /// Maximum byte length of a BigInt magnitude (`MAX_BIGINT_BITS` / 8 + 1).
 const MAX_BIGINT_BYTES: usize = (crate::builtins::bigint::MAX_BIGINT_BITS as usize / 8) + 1;
 
 /// Why serialized module bytes could not be decoded: wrong magic/version, another build,
-/// or malformed/truncated bytecode.
+/// checksum mismatch, or malformed/truncated bytecode.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
-    pub message: String,
+    message: String,
 }
 
 impl DecodeError {
@@ -45,6 +57,11 @@ impl DecodeError {
         Self {
             message: message.into(),
         }
+    }
+
+    /// Human-readable description of why decoding failed.
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -149,9 +166,24 @@ fn write_var_i32(out: &mut Vec<u8>, v: i32) {
     write_var_u32(out, zz);
 }
 
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn write_len(out: &mut Vec<u8>, len: usize) {
+    let n = u32::try_from(len).expect("serialized length exceeds u32::MAX");
+    write_var_u32(out, n);
+}
+
 #[inline]
 fn write_str(out: &mut Vec<u8>, s: &str) {
-    write_var_u32(out, s.len() as u32);
+    write_len(out, s.len());
     out.extend_from_slice(s.as_bytes());
 }
 
@@ -616,10 +648,12 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     let mut out =
         Vec::with_capacity(256 + source.name.len() + source.code.len() + program.protos.len() * 64);
 
-    // Header
+    // Header: magic (4) + version (4) + format_id (8) + payload_checksum (8, filled below)
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&bytecode_format_id().to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    debug_assert_eq!(out.len(), HEADER_LEN);
 
     // ModuleSource
     write_str(&mut out, &source.name);
@@ -629,14 +663,14 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     // one contiguous UTF-8 text blob, followed by per-string lengths and delta atom StrIds.
     write_str(&mut out, atoms.delta_text());
     let delta_ends = atoms.delta_ends();
-    write_var_u32(&mut out, delta_ends.len() as u32);
+    write_len(&mut out, delta_ends.len());
     let mut prev_end: u32 = 0;
     for &end in delta_ends {
         write_var_u32(&mut out, end - prev_end);
         prev_end = end;
     }
     let delta_atoms = atoms.delta_atom_str();
-    write_var_u32(&mut out, delta_atoms.len() as u32);
+    write_len(&mut out, delta_atoms.len());
     for &id in delta_atoms {
         write_var_u32(&mut out, id);
     }
@@ -645,7 +679,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     write_bool(&mut out, program.names_constructor);
 
     // Consts
-    write_var_u32(&mut out, program.consts.len() as u32);
+    write_len(&mut out, program.consts.len());
     for &v in &program.consts {
         match v {
             Value::Undef => write_u8(&mut out, 0),
@@ -666,7 +700,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     }
 
     // BigInts
-    write_var_u32(&mut out, program.bigints.len() as u32);
+    write_len(&mut out, program.bigints.len());
     for (idx, n) in &program.bigints {
         write_var_u32(&mut out, *idx);
         let (sign, mag) = n.to_bytes_le();
@@ -674,27 +708,27 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
             Sign::NoSign => write_u8(&mut out, 0),
             Sign::Plus => {
                 write_u8(&mut out, 1);
-                write_var_u32(&mut out, mag.len() as u32);
+                write_len(&mut out, mag.len());
                 out.extend_from_slice(&mag);
             }
             Sign::Minus => {
                 write_u8(&mut out, 2);
-                write_var_u32(&mut out, mag.len() as u32);
+                write_len(&mut out, mag.len());
                 out.extend_from_slice(&mag);
             }
         }
     }
 
     // Globals
-    write_var_u32(&mut out, program.globals.len() as u32);
+    write_len(&mut out, program.globals.len());
     for &a in &program.globals {
         write_var_u32(&mut out, a);
     }
 
     // Templates
-    write_var_u32(&mut out, program.templates.len() as u32);
+    write_len(&mut out, program.templates.len());
     for site in &program.templates {
-        write_var_u32(&mut out, site.cooked.len() as u32);
+        write_len(&mut out, site.cooked.len());
         for opt in &site.cooked {
             match opt {
                 None => write_u8(&mut out, 0),
@@ -705,7 +739,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
                 Some(_) => unreachable!("non-string Value in TemplateSite::cooked"),
             }
         }
-        write_var_u32(&mut out, site.raw.len() as u32);
+        write_len(&mut out, site.raw.len());
         for v in &site.raw {
             match v {
                 Value::Str(id) => write_var_u32(&mut out, *id),
@@ -715,7 +749,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     }
 
     // FuncProtos
-    write_var_u32(&mut out, program.protos.len() as u32);
+    write_len(&mut out, program.protos.len());
     for p in &program.protos {
         write_var_u32(&mut out, p.name);
         write_var_u32(&mut out, p.nparams);
@@ -741,7 +775,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
 
         // Captures
-        write_var_u32(&mut out, p.captures.len() as u32);
+        write_len(&mut out, p.captures.len());
         for cap in &p.captures {
             match *cap {
                 Capture::Cell(i) => {
@@ -757,7 +791,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
 
         // Code + delta-encoded pos (same length)
         debug_assert_eq!(p.code.len(), p.pos.len());
-        write_var_u32(&mut out, p.code.len() as u32);
+        write_len(&mut out, p.code.len());
         for &op in &p.code {
             encode_op(&mut out, op);
         }
@@ -768,14 +802,14 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
 
         // Callees
-        write_var_u32(&mut out, p.callees.len() as u32);
+        write_len(&mut out, p.callees.len());
         for (pc, name) in &p.callees {
             write_var_u32(&mut out, *pc);
             write_str(&mut out, name);
         }
 
         // Member sites
-        write_var_u32(&mut out, p.sites.len() as u32);
+        write_len(&mut out, p.sites.len());
         for &(pc, [obj_off, key_off]) in &p.sites {
             write_var_u32(&mut out, pc);
             write_var_u32(&mut out, obj_off);
@@ -783,6 +817,8 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
     }
 
+    let checksum = fnv64(&out[HEADER_LEN..]);
+    out[16..HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
     out
 }
 
@@ -791,7 +827,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
 pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let mut r = Reader::new(bytes);
 
-    // Header
+    // Header: magic (4) + version (4) + format_id (8) + payload_checksum (8)
     let magic = r.read_array::<4>()?;
     if magic != MAGIC {
         return Err(DecodeError::new(
@@ -809,6 +845,14 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     if format_id != expected_id {
         return Err(DecodeError::new(
             "Incompatible module bytes: produced by a different build of psychoscript.",
+        ));
+    }
+    let expected_checksum = r.read_u64_le()?;
+    debug_assert_eq!(r.pos, HEADER_LEN);
+    let actual_checksum = fnv64(&bytes[HEADER_LEN..]);
+    if actual_checksum != expected_checksum {
+        return Err(DecodeError::new(
+            "Invalid module bytes: payload checksum mismatch.",
         ));
     }
 
@@ -830,7 +874,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         .checked_add(delta_bufs)
         .filter(|&n| n <= crate::vm::MAX_STRINGS && u32::try_from(n).is_ok())
         .ok_or_else(|| DecodeError::new("Invalid module bytes: string table exceeds capacity."))?;
-    let mut ends = Vec::with_capacity(delta_bufs);
+    let mut ends = Vec::with_capacity(delta_bufs.min(MAX_PREALLOC));
     let mut cur_end: u32 = 0;
     for _ in 0..delta_bufs {
         let len = r.read_var_u32()?;
@@ -850,9 +894,9 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let delta_atoms = r.read_count(1)?;
     let total_atoms = base_atoms
         .checked_add(delta_atoms)
-        .filter(|&n| u32::try_from(n).is_ok())
+        .filter(|&n| n <= crate::vm::MAX_STRINGS && u32::try_from(n).is_ok())
         .ok_or_else(|| DecodeError::new("Invalid module bytes: atom table exceeds capacity."))?;
-    let mut atom_str = Vec::with_capacity(delta_atoms);
+    let mut atom_str = Vec::with_capacity(delta_atoms.min(MAX_PREALLOC));
     for _ in 0..delta_atoms {
         let id = r.read_var_u32()?;
         if (id as usize) >= total_bufs {
@@ -892,7 +936,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
 
     // Consts
     let const_count = r.read_count(1)?;
-    let mut consts = Vec::with_capacity(const_count);
+    let mut consts = Vec::with_capacity(const_count.min(MAX_PREALLOC));
     for _ in 0..const_count {
         let v = match r.read_u8()? {
             0 => Value::Undef,
@@ -910,11 +954,18 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         consts.push(v);
     }
 
-    // BigInts
+    // BigInts (strictly ascending const indices)
     let bigint_count = r.read_count(2)?;
-    let mut bigints = Vec::with_capacity(bigint_count);
+    let mut bigints = Vec::with_capacity(bigint_count.min(MAX_PREALLOC));
+    let mut prev_bigint_idx: Option<u32> = None;
     for _ in 0..bigint_count {
         let idx = r.read_var_u32()?;
+        if prev_bigint_idx.is_some_and(|p| idx <= p) {
+            return Err(DecodeError::new(format!(
+                "Invalid module bytes: duplicate or out-of-order BigInt const index {idx}."
+            )));
+        }
+        prev_bigint_idx = Some(idx);
         let Some(&slot) = consts.get(idx as usize) else {
             return Err(DecodeError::new(format!(
                 "Invalid module bytes: BigInt const index {idx} out of bounds."
@@ -958,17 +1009,17 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
 
     // Globals
     let global_count = r.read_count(1)?;
-    let mut globals = Vec::with_capacity(global_count);
+    let mut globals = Vec::with_capacity(global_count.min(MAX_PREALLOC));
     for _ in 0..global_count {
         globals.push(check_atom(r.read_var_u32()?)?);
     }
 
     // Templates
     let template_count = r.read_count(2)?;
-    let mut templates = Vec::with_capacity(template_count);
+    let mut templates = Vec::with_capacity(template_count.min(MAX_PREALLOC));
     for _ in 0..template_count {
         let cooked_len = r.read_count(1)?;
-        let mut cooked = Vec::with_capacity(cooked_len);
+        let mut cooked = Vec::with_capacity(cooked_len.min(MAX_PREALLOC));
         for _ in 0..cooked_len {
             let item = match r.read_u8()? {
                 0 => None,
@@ -982,7 +1033,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             cooked.push(item);
         }
         let raw_len = r.read_count(1)?;
-        let mut raw = Vec::with_capacity(raw_len);
+        let mut raw = Vec::with_capacity(raw_len.min(MAX_PREALLOC));
         for _ in 0..raw_len {
             raw.push(Value::Str(check_str(r.read_var_u32()?)?));
         }
@@ -1001,8 +1052,8 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             "Invalid module bytes: module contains no function prototypes.",
         ));
     }
-    let mut protos: Vec<Arc<FuncProto>> = Vec::with_capacity(proto_count);
-    for _ in 0..proto_count {
+    let mut protos: Vec<Arc<FuncProto>> = Vec::with_capacity(proto_count.min(MAX_PREALLOC));
+    for proto_idx in 0..proto_count {
         let name = check_atom(r.read_var_u32()?)?;
         let nparams = r.read_var_u32()?;
         let length = r.read_var_u32()?;
@@ -1013,11 +1064,45 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             ));
         }
         let flags = r.read_u8()?;
+        let is_async = flags & 1 != 0;
+        let is_generator = flags & (1 << 1) != 0;
+        let is_arrow = flags & (1 << 2) != 0;
+        let is_program = flags & (1 << 3) != 0;
+        let is_module_entry = flags & (1 << 4) != 0;
+        let home = flags & (1 << 5) != 0;
+        let needs_extra = flags & (1 << 6) != 0;
+        let implicit = flags & (1 << 7) != 0;
         let class = r.read_u8()?;
         if class != 0 && class != CLASS_BASE && class != CLASS_DERIVED {
             return Err(DecodeError::new(format!(
                 "Invalid module bytes: unknown class kind {class}."
             )));
+        }
+        if is_program {
+            return Err(DecodeError::new(
+                "Invalid module bytes: sync module prototype cannot set is_program.",
+            ));
+        }
+        if proto_idx == 0 {
+            if !is_module_entry
+                || is_async
+                || is_generator
+                || is_arrow
+                || home
+                || needs_extra
+                || implicit
+                || class != 0
+                || nparams != 0
+                || length != 0
+            {
+                return Err(DecodeError::new(
+                    "Invalid module bytes: invalid module entry prototype flags or signature.",
+                ));
+            }
+        } else if is_module_entry {
+            return Err(DecodeError::new(
+                "Invalid module bytes: non-entry prototype cannot set is_module_entry.",
+            ));
         }
         let text = match r.read_u8()? {
             0 => None,
@@ -1043,7 +1128,12 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         };
 
         let cap_count = r.read_count(2)?;
-        let mut captures = Vec::with_capacity(cap_count);
+        if proto_idx == 0 && cap_count != 0 {
+            return Err(DecodeError::new(
+                "Invalid module bytes: module entry prototype cannot have captures.",
+            ));
+        }
+        let mut captures = Vec::with_capacity(cap_count.min(MAX_PREALLOC));
         for _ in 0..cap_count {
             let cap = match r.read_u8()? {
                 0 => Capture::Cell(r.read_var_u32()?),
@@ -1064,11 +1154,11 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
                 "Invalid module bytes: function prototype has empty bytecode.",
             ));
         }
-        let mut code_ops = Vec::with_capacity(code_len);
+        let mut code_ops = Vec::with_capacity(code_len.min(MAX_PREALLOC));
         for _ in 0..code_len {
             code_ops.push(decode_op(&mut r)?);
         }
-        let mut pos = Vec::with_capacity(code_len);
+        let mut pos = Vec::with_capacity(code_len.min(MAX_PREALLOC));
         let mut prev_pos: u32 = 0;
         for _ in 0..code_len {
             let delta = r.read_var_i32()?;
@@ -1077,7 +1167,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         }
 
         let callee_count = r.read_count(2)?;
-        let mut callees = Vec::with_capacity(callee_count);
+        let mut callees = Vec::with_capacity(callee_count.min(MAX_PREALLOC));
         let mut prev_pc: Option<u32> = None;
         for _ in 0..callee_count {
             let pc = r.read_var_u32()?;
@@ -1091,7 +1181,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         }
 
         let site_count = r.read_count(3)?;
-        let mut sites = Vec::with_capacity(site_count);
+        let mut sites = Vec::with_capacity(site_count.min(MAX_PREALLOC));
         let mut prev_site_pc: Option<u32> = None;
         for _ in 0..site_count {
             let pc = r.read_var_u32()?;
@@ -1115,14 +1205,14 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             length,
             nlocals,
             captures,
-            is_async: flags & 1 != 0,
-            is_generator: flags & (1 << 1) != 0,
-            is_arrow: flags & (1 << 2) != 0,
-            is_program: flags & (1 << 3) != 0,
-            is_module_entry: flags & (1 << 4) != 0,
-            home: flags & (1 << 5) != 0,
-            needs_extra: flags & (1 << 6) != 0,
-            implicit: flags & (1 << 7) != 0,
+            is_async,
+            is_generator,
+            is_arrow,
+            is_program,
+            is_module_entry,
+            home,
+            needs_extra,
+            implicit,
             class,
             callees,
             sites,
@@ -1138,13 +1228,6 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         )));
     }
 
-    // Validate entry prototype and every instruction operand across all prototypes.
-    if !protos[0].captures.is_empty() || !protos[0].is_module_entry {
-        return Err(DecodeError::new(
-            "Invalid module bytes: invalid module entry prototype.",
-        ));
-    }
-
     let program = Program {
         protos,
         consts,
@@ -1153,18 +1236,23 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         templates,
         names_constructor,
     };
-    validate_program(&program, &atoms)?;
+    validate_program(&program, &atoms, source.code.len())?;
 
     Ok(CompiledModule::from_parts(source, program, atoms))
 }
 
+const SLOT_NEW_CELL: u8 = 1;
+const SLOT_NON_CELL_WRITE: u8 = 2;
+const SLOT_CELL_USE: u8 = 4;
+
 /// Validates every instruction operand across all prototypes so malformed bytecode can never
-/// cause out-of-bounds table, local, upvalue, atom, or jump-target indexing.
+/// cause out-of-bounds table, local, upvalue, cell, atom, or jump-target indexing or OOM
+/// reservation aborts.
 ///
 /// Exhaustive match on [`Op`]: adding a new opcode forces validation here too.
-fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
-    let (total_bufs, total_atoms) = atoms.counts();
-    let _ = total_bufs;
+fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: usize) -> R<()> {
+    let (_, total_atoms) = atoms.counts();
+    let max_new_object_props = source_code_len.clamp(64, MAX_NEW_OBJECT_PROPS) as u32;
     let check_atom = |a: Atom| -> R<()> {
         if (a as usize) < total_atoms && atoms.atom_str(a) != crate::strings::NO_ATOM {
             Ok(())
@@ -1202,6 +1290,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
         }
     };
 
+    let mut slot_flags: Vec<u8> = Vec::new();
     for proto in &program.protos {
         let code_len = proto.code.len();
         let nlocals = proto.nlocals;
@@ -1211,6 +1300,9 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                 "Invalid module bytes: function bytecode does not terminate with Return/Throw.",
             ));
         }
+
+        slot_flags.clear();
+        slot_flags.resize(nlocals as usize, 0);
 
         let check_local = |l: u32| -> R<()> {
             if l < nlocals {
@@ -1259,7 +1351,10 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                     };
                     for &cap in &child.captures {
                         match cap {
-                            Capture::Cell(slot) => check_local(slot)?,
+                            Capture::Cell(slot) => {
+                                check_local(slot)?;
+                                slot_flags[slot as usize] |= SLOT_CELL_USE;
+                            }
                             Capture::Upval(u) => check_upval(u)?,
                         }
                     }
@@ -1273,18 +1368,39 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                 Op::GetGlobal(i) | Op::TypeofGlobal(i) => check_global(i)?,
                 Op::Template(i) => check_template(i)?,
 
-                Op::GetLocal(l)
-                | Op::SetLocal(l)
-                | Op::NewCell(l)
-                | Op::GetCell(l)
-                | Op::SetCell(l)
-                | Op::ArithLocalR(_, l)
-                | Op::ArithLocalL(_, l)
+                Op::NewObject(n) => {
+                    if n > max_new_object_props {
+                        return Err(DecodeError::new(format!(
+                            "Invalid module bytes: NewObject property reservation {n} exceeds cap ({max_new_object_props})."
+                        )));
+                    }
+                }
+
+                Op::NewCell(l) => {
+                    check_local(l)?;
+                    slot_flags[l as usize] |= SLOT_NEW_CELL;
+                }
+                Op::GetCell(l) | Op::SetCell(l) => {
+                    check_local(l)?;
+                    slot_flags[l as usize] |= SLOT_CELL_USE;
+                }
+                Op::GetCellChk(l, a) => {
+                    check_local(l)?;
+                    check_atom(a)?;
+                    slot_flags[l as usize] |= SLOT_CELL_USE;
+                }
+
+                Op::SetLocal(l)
                 | Op::AddLocal(l)
                 | Op::AddLocalI(l, _)
                 | Op::SubLocalI(l, _)
                 | Op::IncLocal(l)
-                | Op::DecLocal(l) => check_local(l)?,
+                | Op::DecLocal(l) => {
+                    check_local(l)?;
+                    slot_flags[l as usize] |= SLOT_NON_CELL_WRITE;
+                }
+
+                Op::GetLocal(l) | Op::ArithLocalR(_, l) | Op::ArithLocalL(_, l) => check_local(l)?,
 
                 Op::GetLocal2(a, b) | Op::ArithLocals(_, a, b) => {
                     check_local(a)?;
@@ -1296,7 +1412,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                     check_local(arr)?;
                     check_local(idx)?;
                 }
-                Op::GetLocalChk(l, a) | Op::GetCellChk(l, a) => {
+                Op::GetLocalChk(l, a) => {
                     check_local(l)?;
                     check_atom(a)?;
                 }
@@ -1395,6 +1511,8 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                             "Invalid module bytes: invalid iterator context {ctx}."
                         )));
                     }
+                    slot_flags[slot as usize] |= SLOT_NON_CELL_WRITE;
+                    slot_flags[slot as usize + 1] |= SLOT_NON_CELL_WRITE;
                 }
                 Op::IterNext(slot, t) | Op::AsyncClose(slot, t) => {
                     check_iter_slot(slot)?;
@@ -1408,6 +1526,11 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                         )));
                     }
                     check_jump(t)?;
+                    if pc + 2 >= code_len {
+                        return Err(DecodeError::new(
+                            "Invalid module bytes: DelegateCall without continuation instruction.",
+                        ));
+                    }
                 }
                 Op::DelegateResult(t, kind) => {
                     check_jump(t)?;
@@ -1420,8 +1543,12 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                 Op::IterStep(slot)
                 | Op::IterRest(slot)
                 | Op::IterClose(slot)
-                | Op::IterCloseQuiet(slot)
-                | Op::ForIn(slot) => check_iter_slot(slot)?,
+                | Op::IterCloseQuiet(slot) => check_iter_slot(slot)?,
+                Op::ForIn(slot) => {
+                    check_iter_slot(slot)?;
+                    slot_flags[slot as usize] |= SLOT_NON_CELL_WRITE;
+                    slot_flags[slot as usize + 1] |= SLOT_NON_CELL_WRITE;
+                }
 
                 Op::LocalStore(kind, x, y) => {
                     if kind > LOCAL_OP_GET_ELEM {
@@ -1429,11 +1556,23 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                             "Invalid module bytes: invalid LocalStore kind {kind}."
                         )));
                     }
-                    check_local(x & 0xffff)?;
+                    if x & 0xff00 != 0 {
+                        return Err(DecodeError::new(
+                            "Invalid module bytes: non-zero unused bits in LocalStore destination.",
+                        ));
+                    }
+                    let dst = x & 0xff;
+                    check_local(dst)?;
                     check_local(x >> 16)?;
+                    slot_flags[dst as usize] |= SLOT_NON_CELL_WRITE;
                     if kind <= LOCAL_OP_DIV {
                         check_local(y)?;
                     } else {
+                        if y >> 24 != 0 {
+                            return Err(DecodeError::new(
+                                "Invalid module bytes: non-zero unused bits in LocalStore element offset.",
+                            ));
+                        }
                         check_local(y & 0xffff)?;
                     }
                 }
@@ -1473,7 +1612,6 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                 | Op::SetHome(_)
                 | Op::Home
                 | Op::CtorReturn(_)
-                | Op::NewObject(_)
                 | Op::NewArray(_)
                 | Op::ArrayPush
                 | Op::ArraySpread
@@ -1523,6 +1661,20 @@ fn validate_program(program: &Program, atoms: &ModuleStrings) -> R<()> {
                 | Op::Throw
                 | Op::PopTry
                 | Op::CheckObject => {}
+            }
+        }
+
+        // Every cell slot read by GetCell/SetCell or captured by a child closure must be
+        // initialized by NewCell in this prototype and never overwritten by a non-cell local write.
+        for (slot, &f) in slot_flags.iter().enumerate() {
+            if f & SLOT_CELL_USE != 0
+                && (slot < proto.nparams as usize
+                    || (f & SLOT_NEW_CELL == 0)
+                    || (f & SLOT_NON_CELL_WRITE != 0))
+            {
+                return Err(err_static(
+                    "Invalid module bytes: closure cell slot is not initialized exclusively by NewCell.",
+                ));
             }
         }
     }
