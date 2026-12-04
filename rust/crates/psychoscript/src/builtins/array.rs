@@ -611,6 +611,9 @@ pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
     if vm.heap_meter.is_some() {
         vm.charge_elements(1);
     }
+    if vm.heap.marking {
+        vm.gc_shade_value(val);
+    }
     if is_sparse(vm, id) {
         return push_sparse(vm, id, &[val]);
     }
@@ -618,10 +621,6 @@ pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
     if items.len() >= MAX_ARRAY_LEN {
         return Err(vm.range_error("Invalid array length."));
     }
-    if vm.heap.marking {
-        vm.gc_shade_value(val);
-    }
-    let items = array_items(vm, id)?;
     items.push(val);
     Ok(Value::Num(items.len() as f64))
 }
@@ -629,7 +628,7 @@ pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
 /// `push` on a sparse array: each value is a far element, up to the largest length an array may have.
 fn push_sparse(vm: &mut Vm, id: Id, args: &[Value]) -> Res {
     let n = len(vm, id);
-    if n + args.len() > u32::MAX as usize {
+    if (n as u64) + (args.len() as u64) > u32::MAX as u64 {
         // As the reference's host words it: one value and several take different paths there.
         return Err(vm.range_error(if args.len() == 1 {
             "Length exceeded the maximum array length"

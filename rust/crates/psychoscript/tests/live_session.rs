@@ -1672,3 +1672,89 @@ fn load_module_fast_path_preserves_custom_and_host_globals() {
         })
         .unwrap();
 }
+
+#[test]
+fn host_ctx_freeze_rejects_typed_array_and_namespace_and_sparse_push_checks_fault() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "ns",
+            HostValue::from(psychoscript::Namespace::new(
+                |_| Ok(vec!["ping".into()]),
+                |path| -> psychoscript::Resolved {
+                    if path.len() == 1 && path[0] == "ping" {
+                        HostFunction::new(|_, _| Ok(HostValue::from("pong"))).into()
+                    } else {
+                        psychoscript::Failure::missing("not found").into()
+                    }
+                },
+            )),
+        )]
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 1. Non-empty typed array and namespace return false from ctx.freeze without mutating flags.
+    session
+        .enter(|ctx| {
+            let u8arr = ctx.new_bytes(&[1, 2, 3]);
+            assert!(!ctx.freeze(u8arr));
+            assert!(!ctx.is_frozen(u8arr));
+            ctx.set_global("u8arr", u8arr).unwrap();
+            let js_frozen = ctx
+                .eval_module("return Object.isFrozen(u8arr);", "check_u8.js")
+                .unwrap();
+            assert_eq!(js_frozen.as_bool(), Some(false));
+
+            // Empty typed array and ArrayBuffer remain freezable.
+            let empty_u8 = ctx.new_bytes(&[]);
+            assert!(ctx.freeze(empty_u8));
+            assert!(ctx.is_frozen(empty_u8));
+
+            let ns = ctx.get_global("ns").unwrap();
+            assert!(!ctx.freeze(ns));
+        })
+        .unwrap();
+
+    // 2. Sparse array_push hitting an inherited prototype setter returns Err and does not
+    // leak `vm.reads.fault` into subsequent native calls.
+    session
+        .enter(|ctx| {
+            let sparse = ctx
+                .eval_module(
+                    r#"
+                    Object.defineProperty(Object.prototype, "20000001", {
+                        configurable: true,
+                        set(_v) {},
+                    });
+                    const a = [];
+                    a[20000000] = 9;
+                    return a;
+                    "#,
+                    "sparse_setter.js",
+                )
+                .unwrap();
+
+            let err = ctx.array_push(sparse, Val::num(77.0)).unwrap_err();
+            let msg = ctx.format_val(err);
+            assert!(
+                msg.contains("TypeError") && msg.contains("20000001"),
+                "expected TypeError for inherited setter on sparse push, got {msg}"
+            );
+
+            // Verify reads.fault was cleared and subsequent native calls work cleanly.
+            let after = ctx
+                .eval_module(
+                    r#"
+                    delete Object.prototype["20000001"];
+                    const b = [1, 2];
+                    b.push(3);
+                    return b.length + Object.keys({ a: 1, b: 2 }).length;
+                    "#,
+                    "after_sparse_fault.js",
+                )
+                .unwrap();
+            assert_eq!(after.as_f64(), Some(5.0));
+        })
+        .unwrap();
+}

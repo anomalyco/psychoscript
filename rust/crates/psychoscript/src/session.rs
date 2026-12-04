@@ -552,7 +552,11 @@ impl<'a> HostCtx<'a> {
                 | crate::object::SPARSE)
             != 0
         {
-            crate::builtins::array::push_slow(self.vm, id, val.v).map_err(Val::of)?;
+            let prev_fault = self.vm.reads.fault.take();
+            let res = crate::builtins::array::push_slow(self.vm, id, val.v);
+            let res = self.vm.checked_native(res);
+            self.vm.reads.fault = prev_fault;
+            res.map_err(Val::of)?;
             return Ok(true);
         }
         if matches!(val.v, Value::Obj(_)) {
@@ -565,15 +569,15 @@ impl<'a> HostCtx<'a> {
         {
             return Err(Val::of(self.vm.range_error("Invalid array length.")));
         }
+        if self.vm.heap_meter.is_some() {
+            self.vm.charge_elements(1);
+        }
         if self.vm.heap.marking {
             self.vm.gc_shade_value(val.v);
         }
         // Indexing `&mut self.vm.heap[id as usize]` runs the SATB write barrier while marking.
         if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
             items.push(val.v);
-        }
-        if self.vm.heap_meter.is_some() {
-            self.vm.charge_elements(1);
         }
         Ok(true)
     }
@@ -687,14 +691,26 @@ impl<'a> HostCtx<'a> {
         )
     }
 
-    /// Freezes object `v` in place with exact `Object.freeze` semantics (`FROZEN | SEALED |
-    /// NON_EXTENSIBLE`). Returns `true` if `v` is a live heap object, or `false` for primitives
-    /// and doomed/freed slots.
+    /// Freezes a plain object, array, or other freezable heap object in place (`FROZEN | SEALED |
+    /// NON_EXTENSIBLE`). Returns `false` for primitives, doomed/freed slots, namespaces, non-empty
+    /// typed arrays, or fatal VMs without mutating flags.
     pub fn freeze(&mut self, v: Val<'a>) -> bool {
+        if self.vm.fatal.is_some() {
+            return false;
+        }
         let Value::Obj(id) = v.v else {
             return false;
         };
         if (id as usize) >= self.vm.heap.len() || self.vm.gc_is_doomed(v.v) {
+            return false;
+        }
+        if self.vm.is_namespace(id) {
+            return false;
+        }
+        if let Kind::Bytes(b) = &self.vm.heap[id as usize].kind
+            && b.elem.has_elements()
+            && b.len > 0
+        {
             return false;
         }
         crate::builtins::object::freeze_object(self.vm, id);
