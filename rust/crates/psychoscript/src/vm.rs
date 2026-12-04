@@ -4480,11 +4480,11 @@ impl Vm {
                             }
                         }
                     }
-                    Op::Dot2Locals(a, b, c, d) => {
-                        let va = self.stack[base + a as usize];
-                        let vb = self.stack[base + b as usize];
-                        let vc = self.stack[base + c as usize];
-                        let vd = self.stack[base + d as usize];
+                    Op::Dot2Locals(ab, cd) => {
+                        let va = self.stack[base + (ab & 0xffff) as usize];
+                        let vb = self.stack[base + (ab >> 16) as usize];
+                        let vc = self.stack[base + (cd & 0xffff) as usize];
+                        let vd = self.stack[base + (cd >> 16) as usize];
                         if va.is_num() && vb.is_num() && vc.is_num() && vd.is_num() {
                             self.stack
                                 .push(Slot::num((va.f() * vb.f()) + (vc.f() * vd.f())));

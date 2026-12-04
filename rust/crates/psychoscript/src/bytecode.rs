@@ -173,17 +173,20 @@ pub enum Op {
     ArithLocalR(Arith, u32),
     /// `local[a] op <tos>` -> replaces top of stack in place (when RHS does not write `local[a]`).
     ArithLocalL(Arith, u32),
-    /// Fused 3-local linear-algebra ops (plain local slots < 256):
+    /// Fused 3-local linear-algebra ops (plain local slots < 256).
+    /// Uses `Op`'s existing `(u8, u32, u32)` / `(u32, u32)` payload shapes (leaving bytes 2..4
+    /// dead padding) so the dispatch header stays at 4 loads.
     /// `local[a] + (local[b] * local[c])`
-    AddMulLocals(u8, u8, u8),
+    AddMulLocals(u8, u32, u32),
     /// `(local[a] * local[b]) + local[c]`
-    MulAddLocals(u8, u8, u8),
+    MulAddLocals(u8, u32, u32),
     /// `local[a] - (local[b] * local[c])`
-    SubMulLocals(u8, u8, u8),
+    SubMulLocals(u8, u32, u32),
     /// `(local[a] * local[b]) - local[c]`
-    MulSubLocals(u8, u8, u8),
-    /// Fused 4-local dot-product op: `(local[a] * local[b]) + (local[c] * local[d])`.
-    Dot2Locals(u8, u8, u8, u8),
+    MulSubLocals(u8, u32, u32),
+    /// Fused 4-local dot-product op: `(local[a] * local[b]) + (local[c] * local[d])`,
+    /// packed as `((a as u32) | ((b as u32) << 16), (c as u32) | ((d as u32) << 16))`.
+    Dot2Locals(u32, u32),
     Neg,
     ToNumber,
     ToNumeric,
@@ -549,7 +552,7 @@ pub(crate) fn rebase_op(
         | Op::MulAddLocals(_, _, _)
         | Op::SubMulLocals(_, _, _)
         | Op::MulSubLocals(_, _, _)
-        | Op::Dot2Locals(_, _, _, _)
+        | Op::Dot2Locals(_, _)
         | Op::Neg
         | Op::ToNumber
         | Op::ToNumeric

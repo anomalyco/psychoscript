@@ -2387,7 +2387,10 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.plain_local_mul(&b.right),
                 ) {
                     (
-                        Op::Dot2Locals(a, bl, c, d),
+                        Op::Dot2Locals(
+                            (a as u32) | ((bl as u32) << 16),
+                            (c as u32) | ((d as u32) << 16),
+                        ),
                         b.left.without_parentheses().span().start,
                         b.right.without_parentheses().span().start,
                     )
@@ -2396,7 +2399,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.plain_local_mul(&b.right),
                 ) {
                     (
-                        Op::AddMulLocals(a, bl, c),
+                        Op::AddMulLocals(a, bl as u32, c as u32),
                         b.right.without_parentheses().span().start,
                         pos,
                     )
@@ -2405,7 +2408,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.plain_local_read_u8(&b.right),
                 ) {
                     (
-                        Op::MulAddLocals(a, bl, c),
+                        Op::MulAddLocals(a, bl as u32, c as u32),
                         b.left.without_parentheses().span().start,
                         pos,
                     )
@@ -2419,7 +2422,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.plain_local_mul(&b.right),
                 ) {
                     (
-                        Op::SubMulLocals(a, bl, c),
+                        Op::SubMulLocals(a, bl as u32, c as u32),
                         b.right.without_parentheses().span().start,
                         pos,
                     )
@@ -2428,7 +2431,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.plain_local_read_u8(&b.right),
                 ) {
                     (
-                        Op::MulSubLocals(a, bl, c),
+                        Op::MulSubLocals(a, bl as u32, c as u32),
                         b.left.without_parentheses().span().start,
                         pos,
                     )
