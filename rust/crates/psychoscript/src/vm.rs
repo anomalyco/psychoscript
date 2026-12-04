@@ -4391,8 +4391,12 @@ impl Vm {
                                         ) =>
                                     {
                                         let v = if i < b.len {
-                                            crate::builtins::bytes::storage(self, b.store)
-                                                .get(b.start + i)
+                                            b.start
+                                                .checked_add(i)
+                                                .and_then(|at| {
+                                                    crate::builtins::bytes::storage(self, b.store)
+                                                        .get(at)
+                                                })
                                                 .map_or(Slot::UNDEF, |&byte| {
                                                     Slot::finite(byte as f64)
                                                 })
@@ -4450,8 +4454,12 @@ impl Vm {
                                         ) =>
                                     {
                                         let v = if i < b.len {
-                                            crate::builtins::bytes::storage(self, b.store)
-                                                .get(b.start + i)
+                                            b.start
+                                                .checked_add(i)
+                                                .and_then(|at| {
+                                                    crate::builtins::bytes::storage(self, b.store)
+                                                        .get(at)
+                                                })
                                                 .map_or(Slot::UNDEF, |&byte| {
                                                     Slot::finite(byte as f64)
                                                 })
@@ -5973,7 +5981,8 @@ impl Vm {
         let k = if off == 0 {
             k_raw
         } else {
-            self.add(k_raw, Value::Num(off as f64))?
+            self.add(k_raw, Value::Num(off as f64))
+                .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?
         };
         match self.op_read_elem(&o, &k)? {
             Read::Value(v) => Ok(Some(v)),

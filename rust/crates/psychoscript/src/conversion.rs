@@ -546,7 +546,8 @@ impl Vm {
                 let k = if extra2 == 0 {
                     b
                 } else {
-                    self.add(b, Value::Num(extra2 as f64))?
+                    self.add(b, Value::Num(extra2 as f64))
+                        .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?
                 };
                 self.op_access = true;
                 let v = self.get_elem(&a, &k);
@@ -643,8 +644,11 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Ste
         Input::Returned(r) if fr.index(vm, PHASE) == WAITING => {
             if sub == OP && fr.index(vm, CODE) as u8 == code::GET_ELEM_LOCAL {
                 let caller = vm.frames.len().saturating_sub(2);
-                let at = vm.frames[caller].base + fr.index(vm, EXTRA);
-                if let Some(s) = vm.stack.get_mut(at) {
+                if let Some(s) = vm.frames[caller]
+                    .base
+                    .checked_add(fr.index(vm, EXTRA))
+                    .and_then(|at| vm.stack.get_mut(at))
+                {
                     *s = r;
                 }
                 return Ok(Step::DoneEmpty);
@@ -998,7 +1002,7 @@ fn listed(vm: &mut Vm, fr: Frame, r: Value) -> Result<Step, Value> {
 
 /// Runs the operation with the answers so far.
 fn run_op(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
-    if fr.index(vm, PHASE) == WAITING {
+    if fr.index(vm, PHASE) == WAITING && fr.index(vm, CODE) as u8 == code::GET_ELEM_LOCAL {
         let (a, g) = (fr.get(vm, A), fr.get(vm, B));
         return fr.call_slots(vm, Slot::pack(g), Slot::pack(a), []);
     }
@@ -1050,8 +1054,11 @@ fn finish_op(
             Ok(Step::DoneEmpty)
         }
         code::ADD_LOCAL | code::INC_LOCAL | code::ARITH_LOCAL | code::GET_ELEM_LOCAL => {
-            let at = vm.frames[caller].base + extra as usize;
-            if let Some(s) = vm.stack.get_mut(at) {
+            if let Some(s) = vm.frames[caller]
+                .base
+                .checked_add(extra as usize)
+                .and_then(|at| vm.stack.get_mut(at))
+            {
                 *s = Slot::pack(v);
             }
             Ok(Step::DoneEmpty)

@@ -858,4 +858,34 @@ fn register_arith_and_u8_fast_load_semantics() {
             50
         ])
     );
+
+    // Site::Key error location on fused `let v = arr[k + 1];` matches unfused `return arr[k + 1];`
+    // (both inline slow path and convert-frame valueOf path).
+    for init_k in [
+        "const k = 1n;",
+        "const k = Symbol.iterator;",
+        "const k = { valueOf() { return 1n; } };",
+        "const k = { valueOf() { return Symbol.iterator; } };",
+    ] {
+        let fused = run(
+            &rt,
+            &format!("const arr = [1, 2]; {init_k}\nlet v = arr[k + 1]; return v;"),
+        )
+        .result
+        .unwrap_err();
+        let unfused = run(
+            &rt,
+            &format!("const arr = [1, 2]; {init_k}\nreturn  arr[k + 1];"),
+        )
+        .result
+        .unwrap_err();
+        assert_eq!(
+            fused.location,
+            unfused.location,
+            "fused vs unfused error location mismatch for `{init_k}`: {} vs {}",
+            fused.message_lossy(),
+            unfused.message_lossy()
+        );
+        assert_eq!(fused.location, Some((2, 13)));
+    }
 }
