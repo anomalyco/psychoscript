@@ -2188,8 +2188,13 @@ impl Vm {
             if argc > np {
                 self.stack.truncate(base + np);
             }
-            if self.stack.len() != base + nlocals {
-                self.stack.resize(base + nlocals, Slot::UNDEF);
+            let end = base + nlocals;
+            let need = end.saturating_add(32);
+            if self.stack.capacity() < need {
+                self.stack.reserve(need.saturating_sub(self.stack.len()));
+            }
+            if self.stack.len() != end {
+                self.stack.resize(end, Slot::UNDEF);
             }
             let Some(mut spare) = self.spare_frames.pop() else {
                 unreachable!();
@@ -2260,9 +2265,13 @@ impl Vm {
                 self.stack.truncate(base + np);
             }
         }
-        let target_len = base + c.proto.nlocals as usize;
-        if self.stack.len() != target_len {
-            self.stack.resize(target_len, Slot::UNDEF);
+        let end = base + c.proto.nlocals as usize;
+        let need = end.saturating_add(32);
+        if self.stack.capacity() < need {
+            self.stack.reserve(need.saturating_sub(self.stack.len()));
+        }
+        if self.stack.len() != end {
+            self.stack.resize(end, Slot::UNDEF);
         }
         let hbase = self.handlers.len() as u32;
         let kind = if c.proto.is_async && !c.proto.is_generator {
@@ -3979,6 +3988,26 @@ impl Vm {
         true
     }
 
+    /// Out-of-line slow path for `Op::GetProp` and `Op::GetPropLocal` on an IC miss or non-object receiver.
+    /// Returns `Ok(true)` when a getter frame was pushed (dispatch must reload frame state).
+    #[inline(never)]
+    fn get_prop_slow(&mut self, fi: usize, pc: usize, os: Slot, a: Atom) -> Result<bool, Value> {
+        if os.is_str() {
+            self.atoms.bufs[os.payload() as usize].builder = false;
+        }
+        let o = os.get();
+        match self.op_read(&o, a)? {
+            Read::Value(v) => {
+                self.push(v);
+                Ok(false)
+            }
+            Read::Getter(g) => {
+                self.frames[fi].pc = pc;
+                self.enter_getter(g, o)
+            }
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or_default().get()
@@ -4541,15 +4570,36 @@ impl Vm {
                             self.stack[n - 1] = v;
                             continue;
                         }
-                        let o = self.pop();
-                        match tri!(self.op_read(&o, a)) {
-                            Read::Value(v) => self.push(v),
-                            Read::Getter(g) => {
-                                self.frames[fi].pc = pc;
-                                if tri!(self.enter_getter(g, o)) {
-                                    continue 'outer;
+                        let os = self.stack.pop().unwrap_or_default();
+                        if tri!(self.get_prop_slow(fi, pc, os, a)) {
+                            continue 'outer;
+                        }
+                    }
+                    Op::GetPropLocal(i, a) => {
+                        let os = self.stack[base + i as usize];
+                        if a == self.names.length {
+                            if let Some(id) = os.obj() {
+                                let o = &self.heap[id as usize];
+                                if let Kind::Array(items) = &o.kind
+                                    && o.flags & SPARSE == 0
+                                {
+                                    self.stack.push(Slot::index(items.len()));
+                                    continue;
                                 }
+                            } else if os.is_str() {
+                                self.stack
+                                    .push(Slot::index(self.atoms.sref(os.payload()).len16()));
+                                continue;
                             }
+                        }
+                        if let Some(id) = os.obj()
+                            && let Some(v) = self.ic_read(func, pc, id, a)
+                        {
+                            self.stack.push(v);
+                            continue;
+                        }
+                        if tri!(self.get_prop_slow(fi, pc, os, a)) {
+                            continue 'outer;
                         }
                     }
                     Op::GetPropW(a) => {
@@ -6885,6 +6935,11 @@ mod layout {
     #[test]
     fn kind_is_small() {
         assert_eq!(std::mem::size_of::<crate::object::Kind>(), 32);
+    }
+
+    #[test]
+    fn op_is_small() {
+        assert_eq!(std::mem::size_of::<crate::bytecode::Op>(), 12);
     }
 }
 
