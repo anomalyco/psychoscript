@@ -3617,7 +3617,7 @@ impl Vm {
     // ---------- the run loop ----------
 
     /// Whether a found own property of `o` named `key` is what [[Get]] reads, and a missing one means its prototype's.
-    #[inline(always)]
+    #[inline]
     fn ic_plain(&self, o: &Obj, key: Atom) -> bool {
         match &o.kind {
             Kind::Ordinary => true,
@@ -3633,7 +3633,7 @@ impl Vm {
     }
 
     /// A data property's value, unless it is an accessor, a pending stack or a built-in accessor's slot.
-    #[inline(always)]
+    #[inline]
     fn ic_data(p: &crate::object::Prop) -> Option<Slot> {
         let s = p.slot();
         (p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
@@ -3642,14 +3642,25 @@ impl Vm {
     }
 
     /// An instruction's read of a data property of `id` or of its prototype, through the site's hint.
-    #[inline(always)]
-    fn ic_read(&self, ic: &std::sync::atomic::AtomicU32, id: Id, key: Atom) -> Option<Slot> {
+    #[inline(never)]
+    fn ic_read(&mut self, func: &FuncProto, pc: usize, id: Id, key: Atom) -> Option<Slot> {
         use std::sync::atomic::Ordering::Relaxed;
-        let hint = ic.load(Relaxed) as usize;
         let o = &self.heap[id as usize];
+        if matches!(o.kind, Kind::Namespace(_)) && key != self.names.stack {
+            return Some(if key <= SYM_LAST {
+                Slot::UNDEF
+            } else {
+                Slot::pack(self.ns_ref(NsPath {
+                    parent: id,
+                    name: key,
+                }))
+            });
+        }
         if !self.ic_plain(o, key) {
             return None;
         }
+        let ic = &func.ic.0[pc - 1];
+        let hint = ic.load(Relaxed) as usize;
         if let Some(p) = o.props.items.get(hint)
             && p.key == key
         {
@@ -4173,7 +4184,7 @@ impl Vm {
                     Op::GetProp(a) => {
                         let n = self.stack.len();
                         if let Some(id) = self.stack[n - 1].obj()
-                            && let Some(v) = self.ic_read(&func.ic.0[pc - 1], id, a)
+                            && let Some(v) = self.ic_read(&func, pc, id, a)
                         {
                             self.stack[n - 1] = v;
                             continue;
@@ -4327,7 +4338,7 @@ impl Vm {
                     Op::GetMethod(a) => {
                         let n = self.stack.len();
                         if let Some(id) = self.stack[n - 1].obj()
-                            && let Some(f) = self.ic_read(&func.ic.0[pc - 1], id, a)
+                            && let Some(f) = self.ic_read(&func, pc, id, a)
                         {
                             let o = self.stack[n - 1];
                             self.stack[n - 1] = f;
