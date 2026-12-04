@@ -63,7 +63,7 @@ fn skip_static(source: &str, start: u32) -> u32 {
 }
 
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
-const ARENA_KEEP_BYTES: usize = 256 * 1024;
+const ARENA_KEEP_BYTES: usize = 2 * 1024 * 1024;
 
 fn compile_as(source: &str, atoms: &mut Strings, internal: bool, sync_module: bool) -> R<Program> {
     thread_local! {

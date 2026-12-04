@@ -600,6 +600,32 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     Ok(Value::Num(items.len() as f64))
 }
 
+/// Slow path for pushing a single value onto an array (`HostCtx::array_push`): enforces
+/// frozen/sealed/non-extensible checks, circularity checks, heap metering, and sparse push with
+/// exact `Array.prototype.push` semantics.
+#[cold]
+#[inline(never)]
+pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
+    check_mutable(vm, id, Some(1))?;
+    vm.reject_circular(id, &val, "Array.push result")?;
+    if vm.heap_meter.is_some() {
+        vm.charge_elements(1);
+    }
+    if is_sparse(vm, id) {
+        return push_sparse(vm, id, &[val]);
+    }
+    let items = array_items(vm, id)?;
+    if items.len() >= MAX_ARRAY_LEN {
+        return Err(vm.range_error("Invalid array length."));
+    }
+    if vm.heap.marking {
+        vm.gc_shade_value(val);
+    }
+    let items = array_items(vm, id)?;
+    items.push(val);
+    Ok(Value::Num(items.len() as f64))
+}
+
 /// `push` on a sparse array: each value is a far element, up to the largest length an array may have.
 fn push_sparse(vm: &mut Vm, id: Id, args: &[Value]) -> Res {
     let n = len(vm, id);
