@@ -2074,6 +2074,112 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
+    /// A plain local of the current function (`< 256`) being initialized by a declaration (`var`/`let`/`const`).
+    fn plain_local_init(&self, p: &BindingPattern) -> Option<u8> {
+        let BindingPattern::BindingIdentifier(id) = p else {
+            return None;
+        };
+        let s = id.symbol_id.get()?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth() {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => u8::try_from(l).ok(),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// A plain, initialized-for-sure local of the current function (`< 256`) for reading (including `const`).
+    fn plain_local_read(&self, e: &Expression) -> Option<u8> {
+        let Expression::Identifier(id) = e.without_parentheses() else {
+            return None;
+        };
+        let s = self.ident_symbol(id)?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth() || self.needs_check(info, id.span.start) {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => u8::try_from(l).ok(),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// A plain, writable, initialized-for-sure local of the current function (`< 256`).
+    fn plain_local_write(&self, id: &IdentifierReference) -> Option<u8> {
+        let s = self.ident_symbol(id)?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth()
+            || info.is_const
+            || self.readonly.contains(&s)
+            || self.needs_check(info, id.span.start)
+        {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => u8::try_from(l).ok(),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// Emits a register-destination superinstruction writing directly into plain local `dst`
+    /// (`AddLocal3`, `SubLocal3`, `MulLocal3`, `DivLocal3`, or `GetElemLocalTo`) when `rhs` matches.
+    fn try_emit_local_store(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
+        let rhs = rhs.without_parentheses();
+        match rhs {
+            Expression::BinaryExpression(b) => {
+                let Some(a) = self.plain_local_read(&b.left) else {
+                    return false;
+                };
+                let Some(c) = self.plain_local_read(&b.right) else {
+                    return false;
+                };
+                let op = match b.operator {
+                    BinaryOperator::Addition => Op::AddLocal3(dst, a, c),
+                    BinaryOperator::Subtraction => Op::SubLocal3(dst, a, c),
+                    BinaryOperator::Multiplication => Op::MulLocal3(dst, a, c),
+                    BinaryOperator::Division => Op::DivLocal3(dst, a, c),
+                    _ => return false,
+                };
+                self.emit_at(b.span.start, op);
+                true
+            }
+            Expression::ComputedMemberExpression(m) if !m.optional => {
+                let Some(arr) = self.plain_local_read(&m.object) else {
+                    return false;
+                };
+                let key = m.expression.without_parentheses();
+                let (idx, off) = if let Some(idx) = self.plain_local_read(key) {
+                    (idx, 0u8)
+                } else if let Expression::BinaryExpression(b) = key
+                    && b.operator == BinaryOperator::Addition
+                    && let Some(idx) = self.plain_local_read(&b.left)
+                    && let Expression::NumericLiteral(n) = b.right.without_parentheses()
+                    && n.value >= 1.0
+                    && n.value <= 255.0
+                    && n.value.fract() == 0.0
+                {
+                    (idx, n.value as u8)
+                } else {
+                    return false;
+                };
+                let saved = std::mem::replace(&mut self.pos, m.span.start);
+                self.emit_member(
+                    Op::GetElemLocalTo(dst, arr, idx, off),
+                    &m.object,
+                    Some(&m.expression),
+                );
+                self.pos = saved;
+                true
+            }
+            _ => false,
+        }
+    }
+
     // ---------- functions ----------
 
     fn compile_program(&mut self, program: &'a oxc_ast::ast::Program<'a>) -> R<()> {
@@ -2514,6 +2620,11 @@ impl<'a, 's> Compiler<'a, 's> {
             && a.operator == AssignmentOperator::Assign
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
         {
+            if let Some(dst) = self.plain_local_write(id)
+                && self.try_emit_local_store(dst, &a.right)
+            {
+                return Ok(());
+            }
             self.pos = a.span.start;
             self.expr_named(&a.right, Some(id.name.as_str()))?;
             return self.store_ident(id);
@@ -2649,6 +2760,11 @@ impl<'a, 's> Compiler<'a, 's> {
             self.pos = decl.span.start;
             match &decl.init {
                 Some(init) => {
+                    if let Some(dst) = self.plain_local_init(&decl.id)
+                        && self.try_emit_local_store(dst, init)
+                    {
+                        continue;
+                    }
                     self.expr_named(init, pattern_name(&decl.id))?;
                     self.bind_pattern(&decl.id, BindMode::Init)?;
                 }

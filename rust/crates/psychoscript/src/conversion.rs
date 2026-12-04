@@ -119,6 +119,10 @@ pub(crate) mod code {
     pub const INC_LOCAL: u8 = 33;
     /// `Vm::write_key` of key `a` on base `b`.
     pub const WRITE_KEY: u8 = 34;
+    /// Direct 3-register binary arithmetic into local `extra` (`extra2` is `arith_code`).
+    pub const ARITH_LOCAL: u8 = 35;
+    /// Direct destination-register element load into local `extra`: `a[b]` (`extra2 == 0`) or `a[b + extra2]`.
+    pub const GET_ELEM_LOCAL: u8 = 36;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -330,6 +334,24 @@ impl Vm {
         r
     }
 
+    /// Pushes a convert frame that invokes program getter `g` on `receiver` and stores its result
+    /// directly into caller local `dst` (for `Op::GetElemLocalTo`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn convert_getter_local(&mut self, g: Value, receiver: Value, dst: u8) -> Res {
+        let mut slots = [Value::Undef; ARGS];
+        slots[STAGE] = Value::Num(0.0);
+        slots[PHASE] = Value::Num(WAITING as f64);
+        slots[CODE] = Value::Num(code::GET_ELEM_LOCAL as f64);
+        slots[A] = receiver;
+        slots[B] = g;
+        slots[EXTRA] = Value::Num(dst as f64);
+        slots[LISTING] = Value::Bool(false);
+        let r = self.enter_native_with(NativeOp::Convert, OP, Value::Undef, Value::Undef, &slots);
+        self.entered = false;
+        r
+    }
+
     /// After a built-in asked for a conversion: pushes the convert frame that converts, then reruns it.
     #[cold]
     #[inline(never)]
@@ -438,6 +460,7 @@ impl Vm {
                 })
             }
             ARITH | JUMP_UNLESS => self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?,
+            ARITH_LOCAL => self.arith(ARITHS[extra2 as usize % ARITHS.len()], a, b)?,
             EQ | NE => {
                 self.loose_eq_operands(&a, &b)?;
                 Value::Bool(self.loose_eq(&a, &b)? == (code == EQ))
@@ -516,6 +539,17 @@ impl Vm {
                 let k = self.key_of(&b)?;
                 self.op_access = true;
                 let v = self.get(&a, k);
+                self.op_access = false;
+                v?
+            }
+            GET_ELEM_LOCAL => {
+                let k = if extra2 == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra2 as f64))?
+                };
+                self.op_access = true;
+                let v = self.get_elem(&a, &k);
                 self.op_access = false;
                 v?
             }
@@ -606,7 +640,17 @@ pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Ste
             NATIVE => convert_next(vm, fr),
             _ => begin(vm, fr),
         },
-        Input::Returned(r) if fr.index(vm, PHASE) == WAITING => Ok(Step::Done(r.get())),
+        Input::Returned(r) if fr.index(vm, PHASE) == WAITING => {
+            if sub == OP && fr.index(vm, CODE) as u8 == code::GET_ELEM_LOCAL {
+                let caller = vm.frames.len().saturating_sub(2);
+                let at = vm.frames[caller].base + fr.index(vm, EXTRA);
+                if let Some(s) = vm.stack.get_mut(at) {
+                    *s = r;
+                }
+                return Ok(Step::DoneEmpty);
+            }
+            Ok(Step::Done(r.get()))
+        }
         Input::Returned(r) if fr.index(vm, PHASE) == GETTING => {
             fr.set_index(vm, PHASE, CONVERTING);
             let f = r.get();
@@ -954,6 +998,10 @@ fn listed(vm: &mut Vm, fr: Frame, r: Value) -> Result<Step, Value> {
 
 /// Runs the operation with the answers so far.
 fn run_op(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
+    if fr.index(vm, PHASE) == WAITING {
+        let (a, g) = (fr.get(vm, A), fr.get(vm, B));
+        return fr.call_slots(vm, Slot::pack(g), Slot::pack(a), []);
+    }
     let answers = answers_of(vm, fr);
     if !answers.is_empty() {
         vm.start_replay(answers);
@@ -1001,7 +1049,7 @@ fn finish_op(
             }
             Ok(Step::DoneEmpty)
         }
-        code::ADD_LOCAL | code::INC_LOCAL => {
+        code::ADD_LOCAL | code::INC_LOCAL | code::ARITH_LOCAL | code::GET_ELEM_LOCAL => {
             let at = vm.frames[caller].base + extra as usize;
             if let Some(s) = vm.stack.get_mut(at) {
                 *s = Slot::pack(v);

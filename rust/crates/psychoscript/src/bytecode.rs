@@ -61,6 +61,9 @@ pub enum Op {
     GetProp(Atom),
     SetProp(Atom),
     GetElem,
+    /// Direct destination-register element load: `local[dst] = local[arr][local[idx]]` (`off == 0`)
+    /// or `local[dst] = local[arr][local[idx] + off]` (`off >= 1`).
+    GetElemLocalTo(u8, u8, u8, u8),
     SetElem,
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
     DestructProp(Atom),
@@ -169,6 +172,14 @@ pub enum Op {
     Template(u32),
     /// `local += pop()` in statement position, appending in place to a string only this local holds.
     AddLocal(u32),
+    /// Direct 3-register numeric arithmetic into a plain local: `local[dst] = local[a] + local[b]`.
+    AddLocal3(u8, u8, u8),
+    /// Direct 3-register numeric arithmetic into a plain local: `local[dst] = local[a] - local[b]`.
+    SubLocal3(u8, u8, u8),
+    /// Direct 3-register numeric arithmetic into a plain local: `local[dst] = local[a] * local[b]`.
+    MulLocal3(u8, u8, u8),
+    /// Direct 3-register numeric arithmetic into a plain local: `local[dst] = local[a] / local[b]`.
+    DivLocal3(u8, u8, u8),
     /// `local++` on a plain local in statement position.
     IncLocal(u32),
 
@@ -232,6 +243,8 @@ pub enum Op {
     IterCloseQuiet(u32),
     ForIn(u32),
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
@@ -432,6 +445,7 @@ pub(crate) fn rebase_op(
         | Op::Arguments
         | Op::Rest(_)
         | Op::GetElem
+        | Op::GetElemLocalTo(_, _, _, _)
         | Op::SetElem
         | Op::DestructElem
         | Op::WriteKey
@@ -491,6 +505,10 @@ pub(crate) fn rebase_op(
         | Op::ToStr
         | Op::Concat(_)
         | Op::AddLocal(_)
+        | Op::AddLocal3(_, _, _)
+        | Op::SubLocal3(_, _, _)
+        | Op::MulLocal3(_, _, _)
+        | Op::DivLocal3(_, _, _)
         | Op::IncLocal(_)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
