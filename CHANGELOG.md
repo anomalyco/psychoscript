@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The typed arrays: `Int8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+  `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array` and `BigUint64Array`, beside `Uint8Array`, with the
+  methods `Uint8Array` has (but the base64 and hex ones), as the Rust implementation has them. Views of any kind over
+  one buffer see each other's writes, also after a resume. A host function gets a copy of the same kind, and a host's
+  typed array comes in as one. `crypto.getRandomValues` takes any integer typed array, and `Buffer.copyBytesFrom` any
+  typed array. `ArrayBuffer.isView` is true for every kind.
+
 - `translate: { functions: "source" }`: a program function inside a host call's argument crosses as its text, the
   string `fn.toString()` gives, instead of failing the call or being left out. A host namespace's function is left
   out, and the run's result leaves functions out as under `"drop"`. Rust: `TranslateFunctions::Source`.
