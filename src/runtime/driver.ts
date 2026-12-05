@@ -88,8 +88,8 @@ export class Driver {
     public vm: Vm,
     /** The run's opaque context, given to every host call. */
     private readonly context: unknown,
-  ) {
-  }
+    private readonly drainJobs = false,
+  ) {}
 
   /**
    * Runs the VM until the program's body completes, then returns how it ended, `SUSPENDED` once the run was suspended
@@ -102,7 +102,7 @@ export class Driver {
       if (this.interrupted) throw new Interrupted()
       if (this.suspending) return SUSPENDED
       if (this.cancelled) return CANCELLED
-      const stop = this.vm.run()
+      const stop = this.vm.run(this.drainJobs)
       if (stop.kind === "slice") {
         this.checkpoint?.()
         await yieldToHost()

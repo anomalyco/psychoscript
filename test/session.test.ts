@@ -1,0 +1,381 @@
+import { expect, test } from "bun:test"
+import { Effect } from "effect"
+import { Host as EffectHost, Runtime as EffectRuntime } from "../src/effect/index.js"
+import { fromBytes, Host, Runtime, SnapshotError, StreamingResponse, toBytes } from "../src/index.js"
+
+const evalOk = async (session: Runtime.Session, code: string, options?: Runtime.ExecuteOptions) => {
+  const result = await session.eval(code, options)
+  if (!result.ok) throw new Error(result.error.message)
+  return result.value
+}
+
+test("top-level declarations persist across calls, including destructuring and block var", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(
+    session,
+    `
+    let [a] = [1]
+    const { b } = { b: 2 }
+    if (true) { var c = 3; let hidden = 9 }
+    function f() { return a + b + c }
+    class C { get n() { return f() } }
+  `,
+  )
+  expect(await evalOk(session, "return [a, b, c, f(), new C().n, typeof hidden]")).toEqual([
+    1,
+    2,
+    3,
+    6,
+    6,
+    "undefined",
+  ])
+  expect(await evalOk(session, "var c; c")).toBe(3)
+  expect(session.bindings().map(({ name, kind }) => [name, kind])).toEqual([
+    ["a", "let"],
+    ["b", "const"],
+    ["C", "class"],
+    ["f", "function"],
+    ["c", "var"],
+  ])
+})
+
+test("redeclarations share live boxes with earlier closures and reject kind mismatches", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(
+    session,
+    `
+    let n = 1; const k = 2; var v = 3
+    function f() { return 4 }
+    class C { value() { return 5 } }
+    const instance = new C()
+    const read = () => () => [n, k, v, f(), new C().value(), instance.value()]
+  `,
+  )
+  await evalOk(session, "n = 7; v = 9")
+  expect(await evalOk(session, "read()()")).toEqual([7, 2, 9, 4, 5, 5])
+  expect(
+    await evalOk(
+      session,
+      `
+    let n = n + 1; const k = 10; var v = 11
+    function f() { return 12 }
+    class C { value() { return 13 } }
+    read()()
+  `,
+    ),
+  ).toEqual([8, 10, 11, 12, 13, 5])
+  expect(await session.eval("k = 99")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
+  })
+  expect(await session.eval("let k = 99")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await session.eval("let n; let n")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await session.eval("   ")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await evalOk(session, "k")).toBe(10)
+})
+
+test("save and restore preserves values, closures, shadowing, shared identity, and outer compilation", async () => {
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session()
+  await evalOk(session, "let tax = 0.1; const shared = { count: 1 }; const alias = shared")
+  await evalOk(
+    session,
+    `
+    const makeMap = () => new Map([["a", 1]])
+    function total(price) { return Math.round(price * (1 + tax)) }
+    const readLater = () => later
+    const writeLater = () => { later = 9 }
+  `,
+  )
+  await evalOk(session, "tax = 0.2; shared.count = 42; let Map = class Fake {}; const later = 7")
+
+  const bytes = toBytes(session.save())
+  const restored = runtime.experimental.restore(bytes)
+
+  expect(
+    await evalOk(
+      restored,
+      "[total(100), shared === alias, alias.count, readLater(), makeMap() instanceof Map, new Map() instanceof Map]",
+    ),
+  ).toEqual([120, true, 42, 7, false, true])
+  expect(await restored.eval("writeLater()")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("ReferenceError") },
+  })
+
+  // Continuing after restore creates new unique cell ids and survives a second round-trip.
+  await evalOk(restored, "tax = 0.5; const fn2 = () => total(10)")
+  const restored2 = runtime.experimental.restore(restored.save())
+  expect(await evalOk(restored2, "fn2()")).toBe(15)
+})
+
+test("save prunes cell sources not referenced by live functions or error stacks", async () => {
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session()
+  await evalOk(session, "let x = 1; function getX() { return x }")
+  await evalOk(session, "x = 2")
+  await evalOk(session, "const data = [1, 2, 3]")
+  await evalOk(session, "const err = new Error('boom')")
+
+  const snap1 = session.save()
+  // Only cell-1 is retained; Error stacks are materialized strings so cell-4 doesn't need its source.
+  expect(snap1.header.sources.map((s) => s.id)).toEqual(["cell-1"])
+
+  // Overwriting the only function drops cell-1 and keeps only the new defining cell.
+  await evalOk(session, "function getX() { return 0 }")
+  const snap2 = session.save()
+  expect(snap2.header.sources.map((s) => s.id)).toEqual(["cell-5"])
+
+  const restored = runtime.experimental.restore(toBytes(snap2))
+  expect(await evalOk(restored, "[x, data.length, getX(), err.message]")).toEqual([2, 3, 0, "boom"])
+  // New cell id never collides with a previously saved cell id (cell-6 was the read above).
+  await evalOk(restored, "const after = () => x + 1")
+  const snap3 = restored.save()
+  expect(snap3.header.sources.map((s) => s.id)).toEqual(["cell-5", "cell-7"])
+})
+
+test("a throw keeps partial mutations and rolls back uninitialized declarations, across save/restore", async () => {
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session()
+  await evalOk(session, "let n = 1, escaped; const o = {}; const old = 8")
+  expect(
+    await session.eval(`
+    n = 2
+    o.n = 3
+    escaped = () => missing
+    let ready = 4, missing = (() => { throw "failed" })()
+    const skipped = 5
+    var hoisted = 6
+    function f() { return ready }
+  `),
+  ).toMatchObject({ ok: false, error: { message: expect.stringContaining("failed") } })
+
+  // Both hot and restored sessions keep partial mutations and adopt the orphan TDZ cell later.
+  const restored = runtime.experimental.restore(toBytes(session.save()))
+  for (const s of [session, restored]) {
+    expect(await evalOk(s, "[n, o.n, f(), hoisted, typeof missing, typeof skipped]")).toEqual([
+      2,
+      3,
+      4,
+      null,
+      "undefined",
+      "undefined",
+    ])
+    expect(await s.eval("const old = (() => { throw 'failed' })()")).toMatchObject({ ok: false })
+    expect(await evalOk(s, "old")).toBe(8)
+    expect(await s.eval("escaped()")).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining("ReferenceError") },
+    })
+    expect(await evalOk(s, "let missing = 9; escaped()")).toBe(9)
+  }
+})
+
+test("existing internal cycle ban is preserved inside sessions", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "const o = {}")
+  expect(await session.eval("o.self = o")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("circular") },
+  })
+})
+
+test("host globals are built once per session; saved refs, per-cell bindings, and runId work", async () => {
+  let builds = 0
+  const seenRunIds: Array<string> = []
+  const runtime = Runtime.make({
+    globals: (run) => {
+      builds++
+      return {
+        tag: "host-tag",
+        who: Host.fn(() => {
+          seenRunIds.push(run.id)
+          return run.id
+        }),
+      }
+    },
+  })
+  const session = runtime.experimental.session({ runId: "r0", bindings: { base: "session-base" } })
+  expect(builds).toBe(1)
+
+  // Save a reference to the host function; it stays wired to the live run context without rebuilding globals.
+  expect(
+    await evalOk(session, "const savedWho = who; [savedWho(), base, input, tag]", {
+      runId: "r1",
+      bindings: { input: "one", tag: "blocked-by-host" },
+    }),
+  ).toEqual(["r1", "session-base", "one", "host-tag"])
+  expect(builds).toBe(1)
+
+  // Per-cell bindings do not leak into the next call; session bindings persist across calls and restore.
+  expect(await evalOk(session, "[savedWho(), base, typeof input]", { runId: "r2" })).toEqual([
+    "r2",
+    "session-base",
+    "undefined",
+  ])
+  expect(builds).toBe(1)
+  expect(seenRunIds).toEqual(["r1", "r2"])
+
+  const restored = runtime.experimental.restore(toBytes(session.save()))
+  expect(builds).toBe(2)
+  expect(await evalOk(restored, "[savedWho(), base, typeof input]", { runId: "r3" })).toEqual([
+    "r3",
+    "session-base",
+    "undefined",
+  ])
+})
+
+test("per-cell bindings temporarily shadow session bindings without overwriting them", async () => {
+  const session = Runtime.make().experimental.session({ bindings: { x: "session" } })
+  expect(await evalOk(session, "x", { bindings: { x: "call" } })).toBe("call")
+  expect(await evalOk(session, "x")).toBe("session")
+})
+
+test("await, microtask drain, abort, interrupt of pending host work, and concurrency guard", async () => {
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<number>()
+  let leakedAborted = false
+  let danglingAborted = false
+  const runtime = Runtime.make({
+    globals: () => ({
+      double: Host.fn(async ([n]) => Number(n) * 2, { type: "async" }),
+      wait: Host.fn(
+        (_args, call) => {
+          started.resolve()
+          call.signal.addEventListener("abort", () => {
+            leakedAborted = true
+          })
+          return gate.promise
+        },
+        { type: "async" },
+      ),
+      hang: Host.fn(
+        (_args, call) => {
+          call.signal.addEventListener("abort", () => {
+            danglingAborted = true
+          })
+          return new Promise(() => {})
+        },
+        { type: "async" },
+      ),
+    }),
+  })
+  const session = runtime.experimental.session()
+  expect(await evalOk(session, "let n = await double(6); n")).toBe(12)
+  await evalOk(session, "Promise.resolve(3).then((v) => { n += v }); null")
+  expect(await evalOk(session, "n")).toBe(15)
+
+  // Concurrent eval and save while running are rejected.
+  const controller = new AbortController()
+  const pending = session.eval("n++; let never = await wait()", { signal: controller.signal })
+  await started.promise
+  await expect(session.eval("n = 0")).rejects.toThrow("A cell is already running")
+  expect(() => session.save()).toThrow(Runtime.SuspendError)
+
+  controller.abort("stop")
+  await expect(pending).rejects.toMatchObject({ name: "AbortError", cause: "stop" })
+  expect(leakedAborted).toBe(true)
+  gate.resolve(10)
+  expect(await evalOk(session, "[n, typeof never]")).toEqual([16, "undefined"])
+
+  // Unawaited host call is interrupted when a cell finishes; awaiting it later rejects with a catchable Error.
+  await evalOk(session, "const dangling = hang(); 1")
+  expect(danglingAborted).toBe(true)
+  const restored = runtime.experimental.restore(toBytes(session.save()))
+  for (const s of [session, restored]) {
+    expect(await s.eval("await dangling")).toMatchObject({
+      ok: false,
+      error: { message: expect.stringContaining("cancelled when the previous cell ended") },
+    })
+    expect(await evalOk(s, "try { await dangling } catch (e) { return e.message }")).toContain(
+      "cancelled when the previous cell ended",
+    )
+  }
+})
+
+test("unsaveable host values like StreamingResponse degrade cleanly across save/restore", async () => {
+  const runtime = Runtime.make({
+    globals: () => ({
+      stream: Host.fn(() => new StreamingResponse(new Response("hello"))),
+    }),
+  })
+  const session = runtime.experimental.session()
+  await evalOk(session, "const res = stream(); const status = res.status; null")
+  const restored = runtime.experimental.restore(toBytes(session.save()))
+  expect(await evalOk(restored, "status")).toBe(200)
+  expect(await restored.eval("await res.text()")).toMatchObject({ ok: false })
+})
+
+test("snapshot validation enforces strict hosts/build, maxBytes, and rejects cross-API snapshots", async () => {
+  const r1 = Runtime.make({ globals: () => ({ a: Host.fn(() => 1) }) })
+  const r2 = Runtime.make({ globals: () => ({ a: Host.fn(() => 1), b: Host.fn(() => 2) }) })
+  const session = r1.experimental.session()
+  await evalOk(session, "const x = 42")
+  const snap = session.save()
+
+  expect(() => session.save({ maxBytes: 10 })).toThrow(Runtime.SuspendError)
+  expect(() => r2.experimental.restore(snap)).toThrow(SnapshotError)
+
+  const tampered = fromBytes(toBytes(snap)) as { header: { build: string } }
+  tampered.header.build = "other-build"
+  expect(() => r1.experimental.restore(tampered as unknown as typeof snap)).toThrow(SnapshotError)
+
+  // Session snapshot cannot be passed to Runtime.resume().
+  await expect(r1.resume(snap).run()).rejects.toThrow(SnapshotError)
+
+  // Mid-run snapshot cannot be passed to runtime.experimental.restore().
+  const started = Promise.withResolvers<void>()
+  const rPark = Runtime.make({
+    globals: () => ({
+      park: Host.fn(
+        () => {
+          started.resolve()
+          return new Promise(() => {})
+        },
+        { type: "async", idempotent: true },
+      ),
+    }),
+  })
+  const prog = rPark.program("await park()")
+  const running = prog.run()
+  await started.promise
+  const suspended = await prog.suspend()
+  await running
+  expect(suspended.ok).toBe("suspended")
+  if (suspended.ok === "suspended") {
+    expect(() => rPark.experimental.restore(suspended.state)).toThrow(SnapshotError)
+  }
+})
+
+test("bindings() is shallow, bounded, and never invokes getters", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(
+    session,
+    `
+    let label = "hello"
+    const items = [1, 2]
+    const o = { get fail() { throw "getter ran" } }
+    const buf = new Uint8Array(12)
+    const large = "x".repeat(200)
+  `,
+  )
+  expect(session.bindings()).toEqual([
+    { name: "label", kind: "let", type: "string", sizeHint: 5, preview: '"hello"', cellId: "cell-1" },
+    { name: "items", kind: "const", type: "object", sizeHint: 2, preview: "[Array]", cellId: "cell-1" },
+    { name: "o", kind: "const", type: "object", sizeHint: 1, preview: "[Object]", cellId: "cell-1" },
+    { name: "buf", kind: "const", type: "object", sizeHint: 12, preview: "[Uint8Array]", cellId: "cell-1" },
+    { name: "large", kind: "const", type: "string", sizeHint: 200, preview: `"${"x".repeat(80)}"…`, cellId: "cell-1" },
+  ])
+})
+
+test("psychoscript/effect supports experimental.session and experimental.restore", async () => {
+  const runtime = EffectRuntime.make({
+    globals: () => ({ getNumber: EffectHost.fn(() => Effect.succeed(3), { type: "async" }) }),
+  })
+  const session = runtime.experimental.session()
+  expect(await Effect.runPromise(session.eval("const n = await getNumber(); n"))).toMatchObject({ ok: true, value: 3 })
+  const bytes = toBytes(await Effect.runPromise(session.save()))
+  const restored = await Effect.runPromise(runtime.experimental.restore(bytes))
+  expect(await Effect.runPromise(restored.eval("n * 4"))).toMatchObject({ ok: true, value: 12 })
+  expect(restored.bindings()).toHaveLength(1)
+})

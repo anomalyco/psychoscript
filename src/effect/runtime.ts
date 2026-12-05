@@ -19,10 +19,11 @@ import {
   type Suspended,
 } from "../runtime/execute.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
-import { SnapshotError } from "../snapshot/snapshot.js"
+import { CellSession, type SessionBinding, type SessionBindingKind } from "../runtime/session.js"
+import { type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
 
 export { Script, SuspendError }
-export type { Outcome, Result, Run, Suspended }
+export type { Outcome, Result, Run, SessionBinding, SessionBindingKind, Suspended }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
 
 /** A reusable confined runtime over host globals. */
@@ -44,6 +45,26 @@ export type Runtime<R = never> = {
    * when it can't be resumed here.
    */
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program<R, SnapshotError>
+  /** Experimental APIs that may change or be removed without compatibility guarantees. */
+  readonly experimental: {
+    /** Starts a persistent session whose top-level declarations survive across sequential `eval` calls. */
+    readonly session: (options?: ProgramOptions) => Session<R>
+    /**
+     * Restores a saved idle session into this runtime, which must be the same build with the same host globals.
+     * Fails with `SnapshotError` when the state can't be restored here.
+     */
+    readonly restore: (state: Snapshot | Uint8Array) => Effect.Effect<Session<R>, SnapshotError>
+  }
+}
+
+/** A persistent interpreter session whose cells run in the caller's fiber. Only one `eval` may run at a time. */
+export type Session<R = never> = {
+  /** Evaluates code against the session's persistent top-level bindings. */
+  readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, never, R>
+  /** Saves the idle session to a snapshot. Fails with `SuspendError` while a cell runs or over `options.maxBytes`. */
+  readonly save: (options?: SuspendOptions) => Effect.Effect<Snapshot, SuspendError>
+  /** Shallow summary of initialized top-level bindings. Never invokes getters or traverses nested values. */
+  readonly bindings: () => ReadonlyArray<SessionBinding>
 }
 
 /**
@@ -101,8 +122,34 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
     program,
     compile: compileProgram,
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,
+    experimental: {
+      session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),
+      restore: (state) =>
+        Effect.try({
+          try: () => wrapSession<R>(CellSession.restore<R>(setup, state)),
+          catch: (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
+        }),
+    },
   }
 }
+
+const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
+  eval: (code, programOptions) =>
+    Effect.flatMap(Effect.context<R>(), (services: Context.Context<R>) =>
+      fromPromise((signal) => session.runCell(code, { ...programOptions, signal, context: services })),
+    ) as Effect.Effect<Result, never, R>,
+  save: (suspendOptions) => {
+    checkMaxBytes(suspendOptions?.maxBytes)
+    return Effect.try({
+      try: () => session.save(suspendOptions),
+      catch: (error) =>
+        error instanceof SuspendError
+          ? error
+          : new SuspendError({ message: error instanceof Error ? error.message : String(error), running: [] }),
+    })
+  },
+  bindings: () => session.bindings(),
+})
 
 // The Effect API over a program's Promise one: `run` gives host calls the caller's services, and interrupting it
 // aborts the run.

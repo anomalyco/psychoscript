@@ -3,7 +3,7 @@ import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
+import { type Builtins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
 import {
   checkArrayLength,
   checkStringLength,
@@ -309,6 +309,8 @@ export class Vm {
   valueDepth = DEFAULT_VALUE_DEPTH
   /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
   markFunctions = false
+  /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
+  sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -346,7 +348,7 @@ export class Vm {
   }
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
-  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError): void {
+  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError, cells = EMPTY_CELLS): void {
     if (!warmed) warmupVm(this)
     this.ctx.sources.set(source.id, source)
     const codes = compiled ?? compileCodes(source)
@@ -359,7 +361,7 @@ export class Vm {
     const progCode = codes[0]!
     const frame = this.acquire(progCode)
     frame.fn = null
-    frame.cells = EMPTY_CELLS
+    frame.cells = cells
     frame.pc = 0
     frame.sp = progCode.locals
     frame.thisValue = undefined
@@ -371,12 +373,46 @@ export class Vm {
     this.frames.push(frame)
   }
 
+  /** Leaves the VM idle and ready for another session cell after its driver has stopped its host work. */
+  finishCell(): void {
+    const hosts = this.hosts
+    for (const call of [...hosts.queued, ...hosts.running.values()]) {
+      call.resolving?.reject(
+        createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
+      )
+    }
+    hosts.queued.length = 0
+    hosts.running.clear()
+    hosts.inbox.length = 0
+    hosts.blocked = undefined
+    hosts.input = undefined
+
+    const scheduler = this.scheduler
+    for (const [root, parked] of scheduler.parked) {
+      const reaction = parked.promise.reactions.find((item) => item.kind === "await" && item.frames[0] === root)
+      if (reaction !== undefined) scheduler.detach(parked.promise, reaction)
+    }
+    scheduler.parked.clear()
+    scheduler.queue.length = 0
+    scheduler.head = 0
+    scheduler.unhandled.clear()
+
+    this.frames.length = 0
+    this.pool.length = 0
+    this.depth = 0
+    this.redo = undefined
+    this.fuel = INITIAL_FUEL
+    this.sliceStart = -1
+    this.sliced = false
+    this.outcome = undefined
+  }
+
   /**
    * Runs until it has to stop (`Stop`), in this order: hand over queued host calls; a due slice; continue the job a
    * completed blocking call waits on; wait while the job on the stack is blocked; continue a sliced job before any
    * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
    */
-  run(): Stop {
+  run(drainJobs = false): Stop {
     if (this.sliceStart < 0) this.sliceStart = performance.now()
     if (this.tripEvery > 0) this.fuel = this.tripEvery
     const sched = this.scheduler
@@ -421,7 +457,9 @@ export class Vm {
         }
         continue
       }
-      if (this.outcome !== undefined) return { kind: "done", completion: this.outcome }
+      if (this.outcome !== undefined && (!drainJobs || (!sched.hasJobs && hosts.inbox.length === 0))) {
+        return { kind: "done", completion: this.outcome }
+      }
       const job = sched.dequeue()
       if (job !== undefined) {
         sched.beginJob(job)
@@ -1710,20 +1748,22 @@ export class Vm {
 
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
-    const binding = this.ctx.globalScope.get(name)
+    const global = this.ctx.globalScope.get(name)
     if (mode === 2) {
       frame.pc = pc
       frame.sp = sp - 1
-      if (binding === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
+      if (global === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
       throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
     }
-    if (binding === undefined) {
+    if (global !== undefined) return mode === 1 ? typeofValue(global.value) : global.value
+    const cell = this.sessionCells?.get(name)?.cell
+    if (cell === undefined || cell.v === HOLE) {
       if (mode === 1) return "undefined"
       frame.pc = pc
       frame.sp = sp
       throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
     }
-    return mode === 1 ? typeofValue(binding.value) : binding.value
+    return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
   }
 
   private execArgs(frame: Frame, kind: number, bx: number): unknown {

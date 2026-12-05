@@ -17,9 +17,11 @@ import {
   type Suspended,
 } from "./runtime/execute.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
+import { CellSession, type SessionBinding, type SessionBindingKind } from "./runtime/session.js"
+import type { Snapshot } from "./snapshot/snapshot.js"
 
 export { Script, SuspendError }
-export type { Outcome, Result, Run, Suspended }
+export type { Outcome, Result, Run, SessionBinding, SessionBindingKind, Suspended }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
 
 /** How one run is stopped: aborting `signal` makes it reject with an `AbortError`. */
@@ -52,6 +54,26 @@ export type Runtime = {
    * when it can't be resumed here.
    */
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program
+  /** Experimental APIs that may change or be removed without compatibility guarantees. */
+  readonly experimental: {
+    /** Starts a persistent session whose top-level declarations survive across sequential `eval` calls. */
+    readonly session: (options?: ProgramOptions) => Session
+    /**
+     * Restores a saved idle session into this runtime, which must be the same build with the same host globals.
+     * Throws a `SnapshotError` when the state can't be restored here.
+     */
+    readonly restore: (state: Snapshot | Uint8Array) => Session
+  }
+}
+
+/** A persistent interpreter session. Only one `eval` may run at a time. */
+export type Session = {
+  /** Evaluates code against the session's persistent top-level bindings. Rejects with `AbortError` on abort. */
+  readonly eval: (code: string, options?: ExecuteOptions) => Promise<Result>
+  /** Saves the idle session to a snapshot. Throws `SuspendError` while a cell runs or over `options.maxBytes`. */
+  readonly save: (options?: SuspendOptions) => Snapshot
+  /** Shallow summary of initialized top-level bindings. Never invokes getters or traverses nested values. */
+  readonly bindings: () => ReadonlyArray<SessionBinding>
 }
 
 /**
@@ -84,8 +106,18 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
     program: (code, programOptions) => wrap(start(code, programOptions)),
     compile: compileProgram,
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
+    experimental: {
+      session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),
+      restore: (state) => wrapSession(CellSession.restore(setup, state)),
+    },
   }
 }
+
+const wrapSession = (session: CellSession<never>): Session => ({
+  eval: (code, executeOptions) => aborting(session.runCell(code, executeOptions), executeOptions?.signal),
+  save: (suspendOptions) => session.save(suspendOptions),
+  bindings: () => session.bindings(),
+})
 
 const wrap = (program: ReturnType<typeof makeProgram<never>>): Program => ({
   run: (runOptions) => aborting(program.run({ signal: runOptions?.signal }), runOptions?.signal),
