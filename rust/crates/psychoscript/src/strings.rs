@@ -321,8 +321,14 @@ impl Strings {
             return self.push(Cow::Owned(text), ascii);
         }
         let id = self.push(Cow::Owned(text), false);
-        self.bufs[id as usize].aux = self.wtf.len() as u32;
-        self.wtf.push(units.into());
+        let w = if !self.gc.wtf_free.is_empty() {
+            self.reuse_wtf(units.into())
+        } else {
+            let w = self.wtf.len() as u32;
+            self.wtf.push(units.into());
+            w
+        };
+        self.bufs[id as usize].aux = w;
         id
     }
 
@@ -562,6 +568,10 @@ impl Strings {
         } else {
             std::mem::replace(&mut self.bufs[made as usize], StrBuf::empty())
         };
+        if let Some(w) = self.bufs[a as usize].wtf_index() {
+            self.wtf[w] = Box::default();
+            self.gc.wtf_free.push(w as u32);
+        }
         entry.builder = builder;
         self.bufs[a as usize] = entry;
     }
@@ -1049,6 +1059,27 @@ mod tests {
         );
         let wide = s.alloc_units(&[0xd800]);
         assert!(s.concat_num(wide, 1.0, false).is_none() && s.is_wtf(wide) && !s.is_wtf(b));
+    }
+
+    #[test]
+    fn alloc_units_empty_never_pushes_wtf_and_push_wtf_reuses_slots() {
+        let mut s = Strings::new();
+        let empty = s.alloc_units(&[]);
+        assert!(!s.is_wtf(empty) && s.wtf.is_empty());
+
+        let base = s.alloc_units(&[0xD800]);
+        let ch = s.alloc_static("x");
+        s.bufs[base as usize].builder = true;
+        for _ in 0..100 {
+            s.push_in_place(base, ch);
+        }
+        assert!(s.is_wtf(base));
+        assert_eq!(s.sref(base).len16(), 101);
+        assert!(
+            s.wtf.len() <= 2,
+            "expected push_wtf to reuse freed wtf slots, got len={}",
+            s.wtf.len()
+        );
     }
 
     #[test]

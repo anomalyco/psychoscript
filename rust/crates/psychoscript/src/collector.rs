@@ -121,6 +121,21 @@ const HEAP_CHUNK_MASK: usize = HEAP_CHUNK - 1;
 
 /// From this many slots on, a full arena moves to a new allocation instead of growing in place.
 const ARENA_MOVE_FROM: usize = 4096;
+/// Capacity floors below which post-spike shrinking is skipped (4× hysteresis above these).
+const ARENA_SHRINK_FLOOR: usize = 4096;
+const MAP_SHRINK_FLOOR: usize = 1024;
+/// Matches `Strings::new`'s initial interner map capacity (one 512-bucket table).
+const MAP_SHRINK_MIN: usize = 448;
+const GROW_SHRINK_FLOOR: usize = 64;
+
+/// Shrinks `v` toward `floor` when `cap > floor && len * 4 <= cap`, matching `marks.color` / `gc.free` in `Vm::gc_trim`.
+fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
+    let cap = v.capacity();
+    let len = v.len();
+    if cap > floor && len.saturating_mul(4) <= cap {
+        v.shrink_to(len.max(floor));
+    }
+}
 
 /// Makes room in a full arena (cells, strings) for more slots. A large one moves to a new allocation of twice the
 /// size rather than growing in place: macOS does not reuse a large block that `realloc` grew once it is freed, so a
@@ -685,6 +700,8 @@ pub struct StrGc {
     /// Retired short-string buffers: their surviving strings are copied out at the sweep.
     retired: Vec<bool>,
     pub(crate) grow_free: Vec<usize>,
+    /// Freed indices in `Strings::wtf`, whose entries hold an empty `Box<[u16]>`.
+    pub(crate) wtf_free: Vec<u32>,
 }
 
 impl StrGc {
@@ -701,6 +718,7 @@ impl StrGc {
             grow_live: Vec::new(),
             retired: Vec::new(),
             grow_free: Vec::new(),
+            wtf_free: Vec::new(),
         }
     }
 }
@@ -720,6 +738,15 @@ impl Strings {
         }
         self.grow[g] = s;
         g
+    }
+
+    /// `alloc_units` at the index of a cleared `wtf` slot.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reuse_wtf(&mut self, units: Box<[u16]>) -> u32 {
+        let w = self.gc.wtf_free.pop().unwrap_or_default();
+        self.wtf[w as usize] = units;
+        w
     }
 
     /// `push` past the limit: counts the debt, and gives a freed slot for a string whose text is in shared buffer
@@ -878,17 +905,138 @@ impl Strings {
         }
     }
 
-    /// Drops every shared buffer no live string points into, except the short strings' current one.
-    fn end_cycle(&mut self) {
+    /// Drops every shared buffer no live string points into, except the short strings' current one,
+    /// then trims trailing freed arena slots after a transient spike.
+    /// Returns `Some((old_bufs, new_bufs))` when `self.bufs` was truncated so `HeapMeter` stays accurate.
+    fn end_cycle(&mut self, base_bufs: usize, base_atoms: usize) -> Option<(usize, usize)> {
+        let mut live_grow = self.grow.len().saturating_sub(self.gc.grow_live.len());
         for g in 0..self.gc.grow_live.len() {
-            if self.gc.grow_live[g] || g == self.arena as usize || self.grow[g].capacity() == 0 {
+            if self.gc.grow_live[g] || g == self.arena as usize {
+                live_grow += 1;
+                continue;
+            }
+            if self.grow[g].capacity() == 0 {
                 continue;
             }
             self.grow[g] = String::new();
             self.gc.retired[g] = false;
             self.gc.grow_free.push(g);
         }
+        let truncated = self.trim_arenas(base_bufs, base_atoms, live_grow);
         self.gc.phase = Phase::Idle;
+        truncated
+    }
+
+    /// Truncates trailing freed slots and shrinks excess capacity after a spike without moving any live ID.
+    ///
+    /// Every arena is gated on 4× hysteresis above its conservative floor, so steady-state and small runs
+    /// skip tail scans, `retain`, and `shrink_to`. Runs only once at `Sweep -> Idle`; when triggered after
+    /// a spike collapse, `Vec::retain` performs a single linear pass over 4-byte IDs (~0.1 ms per 100k
+    /// slots), amortized behind the multi-step incremental sweep that freed those slots.
+    fn trim_arenas(
+        &mut self,
+        base_bufs: usize,
+        base_atoms: usize,
+        live_grow: usize,
+    ) -> Option<(usize, usize)> {
+        let mut truncated = None;
+        let old_bufs = self.bufs.len();
+        let live_bufs = old_bufs.saturating_sub(self.gc.free.len());
+        if self.bufs.capacity() > ARENA_SHRINK_FLOOR
+            && live_bufs.saturating_mul(4) <= self.bufs.capacity()
+        {
+            let mut new_bufs = old_bufs;
+            // Strings pushed during the cycle extend past `gc.color` and have `get(..) == None`, keeping them.
+            while new_bufs > base_bufs && self.gc.color.get(new_bufs - 1) == Some(&FREE) {
+                new_bufs -= 1;
+            }
+            if new_bufs < old_bufs {
+                self.bufs.truncate(new_bufs);
+                self.gc.color.truncate(new_bufs);
+                self.gc.free.retain(|&id| (id as usize) < new_bufs);
+                debug_assert_eq!(self.bufs.len() - self.gc.free.len(), live_bufs);
+                truncated = Some((old_bufs, new_bufs));
+            }
+            shrink_vec(&mut self.bufs, ARENA_SHRINK_FLOOR);
+        }
+        shrink_vec(&mut self.gc.color, ARENA_SHRINK_FLOOR);
+        shrink_vec(&mut self.gc.free, ARENA_SHRINK_FLOOR);
+
+        let old_atoms = self.atom_str.len();
+        let live_atoms = old_atoms.saturating_sub(self.gc.atom_free.len());
+        if self.atom_str.capacity() > ARENA_SHRINK_FLOOR
+            && live_atoms.saturating_mul(4) <= self.atom_str.capacity()
+        {
+            let mut new_atoms = old_atoms;
+            while new_atoms > base_atoms && self.atom_str[new_atoms - 1] == NO_ATOM {
+                new_atoms -= 1;
+            }
+            if new_atoms < old_atoms {
+                self.atom_str.truncate(new_atoms);
+                self.atom_index.truncate(new_atoms);
+                self.gc.atom_free.retain(|&a| (a as usize) < new_atoms);
+                debug_assert_eq!(self.atom_str.len() - self.gc.atom_free.len(), live_atoms);
+            }
+            shrink_vec(&mut self.atom_str, ARENA_SHRINK_FLOOR);
+            shrink_vec(&mut self.atom_index, ARENA_SHRINK_FLOOR);
+        }
+        shrink_vec(&mut self.gc.atom_free, ARENA_SHRINK_FLOOR);
+
+        let map_cap = self.map.capacity();
+        if map_cap > MAP_SHRINK_FLOOR && self.map.len().saturating_mul(4) <= map_cap {
+            self.map.shrink_to(self.map.len().max(MAP_SHRINK_MIN));
+        }
+
+        if self.grow.capacity() > GROW_SHRINK_FLOOR
+            && live_grow.saturating_mul(4) <= self.grow.capacity()
+        {
+            let old_grow = self.grow.len();
+            let mut new_grow = old_grow;
+            while new_grow > 0 {
+                let g = new_grow - 1;
+                // Require `grow_live.get(g) == Some(&false)` so newly allocated buffers (`g >= grow_live.len()`)
+                // and any live 0-capacity builder buffer are never truncated.
+                if self.gc.grow_live.get(g) == Some(&false)
+                    && g != self.arena as usize
+                    && self.grow[g].capacity() == 0
+                {
+                    new_grow = g;
+                } else {
+                    break;
+                }
+            }
+            if new_grow < old_grow {
+                self.grow.truncate(new_grow);
+                self.gc.grow_live.truncate(new_grow);
+                self.gc.retired.truncate(new_grow);
+                self.gc.grow_free.retain(|&g| g < new_grow);
+            }
+            shrink_vec(&mut self.grow, GROW_SHRINK_FLOOR);
+        }
+        shrink_vec(&mut self.gc.grow_live, GROW_SHRINK_FLOOR);
+        shrink_vec(&mut self.gc.retired, GROW_SHRINK_FLOOR);
+        shrink_vec(&mut self.gc.grow_free, GROW_SHRINK_FLOOR);
+
+        let old_wtf = self.wtf.len();
+        let live_wtf = old_wtf.saturating_sub(self.gc.wtf_free.len());
+        if self.wtf.capacity() > GROW_SHRINK_FLOOR
+            && live_wtf.saturating_mul(4) <= self.wtf.capacity()
+        {
+            let mut new_wtf = old_wtf;
+            // Every live carrier entry is non-empty (`alloc_units(&[])` returns ASCII without pushing to `wtf`).
+            while new_wtf > 0 && self.wtf[new_wtf - 1].is_empty() {
+                new_wtf -= 1;
+            }
+            if new_wtf < old_wtf {
+                self.wtf.truncate(new_wtf);
+                self.gc.wtf_free.retain(|&w| (w as usize) < new_wtf);
+                debug_assert_eq!(self.wtf.len() - self.gc.wtf_free.len(), live_wtf);
+            }
+            shrink_vec(&mut self.wtf, GROW_SHRINK_FLOOR);
+        }
+        shrink_vec(&mut self.gc.wtf_free, GROW_SHRINK_FLOOR);
+
+        truncated
     }
 
     /// Gives string `i` text of its own, out of its shared buffer.
@@ -903,6 +1051,7 @@ impl Strings {
     fn release(&mut self, i: usize) {
         if let Some(w) = self.bufs[i].wtf_index() {
             self.wtf[w] = Box::default();
+            self.gc.wtf_free.push(w as u32);
         }
         self.bufs[i] = StrBuf::empty();
     }
@@ -1392,6 +1541,35 @@ impl Vm {
         true
     }
 
+    /// Truncates trailing freed closure cells and shrinks excess capacity after a transient spike.
+    ///
+    /// Uses 4× hysteresis above `ARENA_SHRINK_FLOOR`, never truncating below `snapshot_base.cells`.
+    /// Runs only at `Sweep -> Idle`; `cell_free.retain` is a single linear pass over 4-byte IDs
+    /// amortized behind the multi-step sweep that freed the spike.
+    fn trim_cells(&mut self) {
+        let base = self.snapshot_base.cells;
+        let old_len = self.cells.len();
+        let live = old_len.saturating_sub(self.gc.cell_free.len());
+        if self.cells.capacity() > ARENA_SHRINK_FLOOR
+            && live.saturating_mul(4) <= self.cells.capacity()
+        {
+            let mut new_len = old_len;
+            // Cells pushed during the cycle extend past `cell_color` and have `get(..) == None`, keeping them.
+            while new_len > base && self.gc.cell_color.get(new_len - 1) == Some(&FREE) {
+                new_len -= 1;
+            }
+            if new_len < old_len {
+                self.cells.truncate(new_len);
+                self.gc.cell_color.truncate(new_len);
+                self.gc.cell_free.retain(|&id| (id as usize) < new_len);
+                debug_assert_eq!(self.cells.len() - self.gc.cell_free.len(), live);
+            }
+            shrink_vec(&mut self.cells, ARENA_SHRINK_FLOOR);
+        }
+        shrink_vec(&mut self.gc.cell_color, ARENA_SHRINK_FLOOR);
+        shrink_vec(&mut self.gc.cell_free, ARENA_SHRINK_FLOOR);
+    }
+
     /// Whether the objects in use and twice the room the next cycle leaves (`gc.trigger`) fit below the heap's last
     /// chunk: the heap is that much larger than the run needs, after a spike, which a normal cycle never leaves, so
     /// the trailing chunks can be freed rather than filled again.
@@ -1818,7 +1996,13 @@ impl Vm {
         if self.gc.trim.is_some() && !self.gc_trim(budget - work) {
             return reclaimed_locals;
         }
-        self.atoms.end_cycle();
+        let base = self.snapshot_base;
+        if let Some((old, new)) = self.atoms.end_cycle(base.bufs, base.atoms)
+            && let Some(m) = self.heap_meter.as_deref_mut()
+        {
+            m.on_strings_truncate(old, new);
+        }
+        self.trim_cells();
         self.gc.phase = Phase::Idle;
         self.gc.trigger = if stress() {
             0
@@ -2229,6 +2413,362 @@ mod tests {
         assert_eq!(vm.atoms.get(id3), "helloworld");
         assert_eq!(vm.atoms.get(n_id), "12345");
         assert_eq!(vm.atoms.bufs.len(), cap_target);
+    }
+
+    #[test]
+    fn trim_shrinks_cells_and_string_arenas_and_preserves_lower_holes() {
+        let mut vm = test_vm();
+        let base = vm.snapshot_base;
+
+        // 1. Closure cells: one unrooted low-index hole, one rooted low-index live cell, then 10k spike.
+        let hole_cell = vm.gc_new_cell() as u32;
+        let live_cell = vm.gc_new_cell() as u32;
+        vm.cells[live_cell as usize] = Slot::num(77.0);
+        vm.stack.push(Slot(live_cell as u64));
+        for _ in 0..10_000 {
+            vm.gc_new_cell();
+        }
+
+        // 2. Dynamic property atoms: one unrooted hole, one rooted live atom, then 10k spike.
+        let hole_atom = vm.atoms.intern("hole_dyn_atom");
+        let live_atom = vm.atoms.intern("live_dyn_atom");
+        vm.global_map.insert(live_atom, Value::Num(42.0));
+
+        // 3. Plain strings: one unrooted low-index hole, one rooted live string.
+        let hole_str = vm.atoms.alloc("hole_plain_str".to_owned());
+        let live_str = vm.atoms.alloc("live_plain_str".to_owned());
+        vm.push(Value::Str(live_str));
+
+        // 4. Lone-surrogate `wtf` strings: one unrooted hole (0), one rooted live (1).
+        let hole_wtf_str = vm.atoms.alloc_units(&[0xD800, 0x0061]);
+        let hole_wtf = vm.atoms.bufs[hole_wtf_str as usize].wtf_index().unwrap() as u32;
+        let live_wtf_str = vm.atoms.alloc_units(&[0xD83D, 0x0062]);
+        let live_wtf = vm.atoms.bufs[live_wtf_str as usize].wtf_index().unwrap() as u32;
+        vm.push(Value::Str(live_wtf_str));
+
+        // 5. Shared `grow` buffers: one unrooted hole, one rooted live, active `arena` after it.
+        let pad_a = vm.atoms.alloc("a".repeat(40));
+        let pad_b = vm.atoms.alloc("b".repeat(40));
+        let hole_grow_str = vm.atoms.concat(&[pad_a, pad_b]);
+        let hole_grow = vm.atoms.bufs[hole_grow_str as usize].grow as usize;
+        let live_grow_str = vm.atoms.concat(&[pad_b, pad_a]);
+        let live_grow = vm.atoms.bufs[live_grow_str as usize].grow as usize;
+        vm.push(Value::Str(live_grow_str));
+        let _short_arena_str = vm.atoms.alloc_str("short");
+        let active_arena = vm.atoms.arena as usize;
+        assert_ne!(active_arena, NO_GROW as usize);
+        assert!(active_arena > live_grow);
+
+        // Trailing spikes across all five arena families.
+        for i in 0..10_000 {
+            vm.atoms.intern(&format!("spike_atom_{i}"));
+        }
+        for i in 0..20_000 {
+            vm.atoms.alloc(format!("spike_str_{i}"));
+        }
+        for i in 0..2_000u16 {
+            vm.atoms.alloc_units(&[0xD800, 0x0041 + (i % 26)]);
+        }
+        for _ in 0..250 {
+            vm.atoms.concat(&[pad_a, pad_b]);
+        }
+
+        let peak_cells_cap = vm.cells.capacity();
+        let peak_bufs_cap = vm.atoms.bufs.capacity();
+        let peak_atoms_cap = vm.atoms.atom_str.capacity();
+        let peak_atom_index_cap = vm.atoms.atom_index.capacity();
+        let peak_map_cap = vm.atoms.map.capacity();
+        let peak_grow_cap = vm.atoms.grow.capacity();
+        let peak_wtf_cap = vm.atoms.wtf.capacity();
+        assert!(peak_cells_cap > ARENA_SHRINK_FLOOR);
+        assert!(peak_bufs_cap > ARENA_SHRINK_FLOOR);
+        assert!(peak_atoms_cap > ARENA_SHRINK_FLOOR);
+        assert!(peak_map_cap > MAP_SHRINK_FLOOR);
+        assert!(peak_grow_cap > GROW_SHRINK_FLOOR);
+        assert!(peak_wtf_cap > GROW_SHRINK_FLOOR);
+
+        collect_full(&mut vm);
+
+        // Cells shrank and preserved the single low-index hole.
+        assert_eq!(vm.cells.len(), live_cell as usize + 1);
+        assert_eq!(vm.gc.cell_color.len(), vm.cells.len());
+        assert_eq!(vm.gc.cell_free, [hole_cell]);
+        assert!(vm.cells.len() >= base.cells);
+        assert!(vm.cells.capacity() <= ARENA_SHRINK_FLOOR && vm.cells.capacity() < peak_cells_cap);
+        assert!(vm.gc.cell_color.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.gc.cell_free.capacity() <= ARENA_SHRINK_FLOOR);
+
+        // Strings shrank; color matches len and no free ID is out of bounds.
+        assert_eq!(vm.atoms.bufs.len(), live_grow_str as usize + 1);
+        assert_eq!(vm.atoms.gc.color.len(), vm.atoms.bufs.len());
+        assert!(vm.atoms.bufs.len() >= base.bufs);
+        assert!(
+            vm.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR
+                && vm.atoms.bufs.capacity() < peak_bufs_cap
+        );
+        assert!(vm.atoms.gc.color.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.free.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.free.contains(&hole_str));
+        assert!(
+            vm.atoms
+                .gc
+                .free
+                .iter()
+                .all(|&id| (id as usize) < vm.atoms.bufs.len())
+        );
+
+        // Atoms and interner map shrank; single low-index atom hole preserved.
+        assert_eq!(vm.atoms.atom_str.len(), live_atom as usize + 1);
+        assert_eq!(vm.atoms.atom_index.len(), vm.atoms.atom_str.len());
+        assert_eq!(vm.atoms.gc.atom_free, [hole_atom]);
+        assert!(vm.atoms.atom_str.len() >= base.atoms);
+        assert!(
+            vm.atoms.atom_str.capacity() <= ARENA_SHRINK_FLOOR
+                && vm.atoms.atom_str.capacity() < peak_atoms_cap
+        );
+        assert!(
+            vm.atoms.atom_index.capacity() <= ARENA_SHRINK_FLOOR
+                && vm.atoms.atom_index.capacity() < peak_atom_index_cap
+        );
+        assert!(vm.atoms.gc.atom_free.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(
+            vm.atoms.map.capacity() <= MAP_SHRINK_FLOOR && vm.atoms.map.capacity() < peak_map_cap
+        );
+
+        // Shared `grow` buffers shrank without truncating active `arena`.
+        assert_eq!(vm.atoms.grow.len(), active_arena + 1);
+        assert_eq!(vm.atoms.gc.grow_live.len(), vm.atoms.grow.len());
+        assert_eq!(vm.atoms.gc.retired.len(), vm.atoms.grow.len());
+        assert_eq!(vm.atoms.arena as usize, active_arena);
+        assert_eq!(vm.atoms.gc.grow_free, [hole_grow]);
+        assert!(
+            vm.atoms.grow.capacity() <= GROW_SHRINK_FLOOR
+                && vm.atoms.grow.capacity() < peak_grow_cap
+        );
+        assert!(vm.atoms.gc.grow_live.capacity() <= GROW_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.retired.capacity() <= GROW_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.grow_free.capacity() <= GROW_SHRINK_FLOOR);
+
+        // Lone-surrogate `wtf` table shrank and preserved its low-index hole.
+        assert_eq!(vm.atoms.wtf.len(), live_wtf as usize + 1);
+        assert_eq!(vm.atoms.gc.wtf_free, [hole_wtf]);
+        assert!(
+            vm.atoms.wtf.capacity() <= GROW_SHRINK_FLOOR && vm.atoms.wtf.capacity() < peak_wtf_cap
+        );
+        assert!(vm.atoms.gc.wtf_free.capacity() <= GROW_SHRINK_FLOOR);
+
+        // All live values survived untouched.
+        assert!(matches!(
+            vm.cells[live_cell as usize].get(),
+            Value::Num(n) if n == 77.0
+        ));
+        assert_eq!(vm.atoms.text(live_atom), "live_dyn_atom");
+        assert_eq!(vm.atoms.lookup("live_dyn_atom"), Some(live_atom));
+        assert_eq!(vm.atoms.lookup("hole_dyn_atom"), None);
+        assert_eq!(vm.atoms.get(live_str), "live_plain_str");
+        assert_eq!(vm.atoms.sref(live_wtf_str).utf16(), [0xD83D, 0x0062]);
+        assert_eq!(
+            vm.atoms.get(live_grow_str),
+            format!("{}{}", "b".repeat(40), "a".repeat(40))
+        );
+
+        // Low-index holes are reused on the next allocation of each kind.
+        assert_eq!(vm.gc_new_cell() as u32, hole_cell);
+        assert_eq!(vm.atoms.intern("reused_dyn_atom"), hole_atom);
+        let reused_wtf_str = vm.atoms.alloc_units(&[0xDC00, 0x007A]);
+        assert_eq!(
+            vm.atoms.bufs[reused_wtf_str as usize].wtf_index(),
+            Some(hole_wtf as usize)
+        );
+        let p1 = vm.atoms.alloc("x".repeat(40));
+        let p2 = vm.atoms.alloc("y".repeat(40));
+        let reused_grow_str = vm.atoms.concat(&[p1, p2]);
+        assert_eq!(
+            vm.atoms.bufs[reused_grow_str as usize].grow as usize,
+            hole_grow
+        );
+        // Drain remaining low-index string holes and confirm `hole_str` is reused before growing.
+        let mut reused_strs = Vec::new();
+        while !vm.atoms.gc.free.is_empty() {
+            reused_strs.push(vm.atoms.alloc("fill".to_owned()));
+        }
+        assert!(
+            reused_strs.contains(&hole_str)
+                || reused_wtf_str == hole_str
+                || p1 == hole_str
+                || p2 == hole_str
+                || reused_grow_str == hole_str
+                || vm.atoms.atom_str(hole_atom) == hole_str
+        );
+
+        // Subsequent allocations past the shrink floors grow cleanly.
+        for i in 0..(ARENA_SHRINK_FLOOR + 32) {
+            vm.gc_new_cell();
+            vm.atoms.alloc(format!("regrow_{i}"));
+            vm.atoms.intern(&format!("regrow_k_{i}"));
+        }
+        for _ in 0..(GROW_SHRINK_FLOOR + 8) {
+            vm.atoms.alloc_units(&[0xD800]);
+            vm.atoms.concat(&[p1, p2]);
+        }
+        assert!(vm.cells.len() > ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.bufs.len() > ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_str.len() > ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.grow.len() > GROW_SHRINK_FLOOR);
+        assert!(vm.atoms.wtf.len() > GROW_SHRINK_FLOOR);
+
+        // Pop the 4 rooted stack items (`live_grow_str`, `live_wtf_str`, `live_str`, `live_cell`).
+        for _ in 0..4 {
+            vm.stack.pop();
+        }
+    }
+
+    #[test]
+    fn trim_preserves_snapshot_base_and_round_trips_snapshot() {
+        let (mut vm, hash) = program_vm();
+        let base = vm.snapshot_base;
+
+        let live_cell = vm.gc_new_cell() as u32;
+        vm.cells[live_cell as usize] = Slot::num(123.5);
+        vm.stack.push(Slot(live_cell as u64));
+        let live_atom = vm.atoms.intern("kept_after_shrink");
+        vm.global_map.insert(live_atom, Value::Num(7.0));
+        let live_str = vm.atoms.alloc("kept_str".to_owned());
+        vm.push(Value::Str(live_str));
+        let live_wtf = vm.atoms.alloc_units(&[0xD800, 0x004B]);
+        vm.push(Value::Str(live_wtf));
+        let pa = vm.atoms.alloc("p".repeat(40));
+        let pb = vm.atoms.alloc("q".repeat(40));
+        let live_grow = vm.atoms.concat(&[pa, pb]);
+        vm.push(Value::Str(live_grow));
+
+        for i in 0..10_000 {
+            vm.gc_new_cell();
+            vm.atoms.intern(&format!("tmp_a_{i}"));
+        }
+        for i in 0..20_000 {
+            vm.atoms.alloc(format!("tmp_s_{i}"));
+        }
+        for _ in 0..2_000 {
+            vm.atoms.alloc_units(&[0xDC00]);
+        }
+        for _ in 0..200 {
+            vm.atoms.concat(&[pa, pb]);
+        }
+
+        collect_full(&mut vm);
+        assert!(vm.cells.len() >= base.cells && vm.cells.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.bufs.len() >= base.bufs && vm.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(
+            vm.atoms.atom_str.len() >= base.atoms
+                && vm.atoms.atom_str.capacity() <= ARENA_SHRINK_FLOOR
+        );
+        assert!(vm.atoms.map.capacity() <= MAP_SHRINK_FLOOR);
+        assert!(vm.atoms.grow.capacity() <= GROW_SHRINK_FLOOR);
+        assert!(vm.atoms.wtf.capacity() <= GROW_SHRINK_FLOOR);
+
+        let Ok(saved) = crate::snapshot::capture(
+            &vm,
+            &crate::snapshot::Capture {
+                code: CODE,
+                active: std::time::Duration::ZERO,
+                carried: Default::default(),
+            },
+        ) else {
+            panic!("capture after shrink");
+        };
+        let bytes = crate::snapshot::to_bytes(&saved);
+        let decoded = crate::snapshot::from_bytes(&bytes).expect("decode snapshot");
+        let (mut resumed, _) = program_vm();
+        crate::snapshot::restore(&mut resumed, &decoded, &hash).expect("restore snapshot");
+
+        assert_eq!(resumed.cells.len(), vm.cells.len());
+        assert_eq!(resumed.atoms.bufs.len(), vm.atoms.bufs.len());
+        assert_eq!(resumed.atoms.atom_str.len(), vm.atoms.atom_str.len());
+        assert!(matches!(
+            resumed.cells[live_cell as usize].get(),
+            Value::Num(n) if n == 123.5
+        ));
+        assert_eq!(resumed.atoms.lookup("kept_after_shrink"), Some(live_atom));
+        assert!(matches!(
+            resumed.global_map.get(&live_atom),
+            Some(Value::Num(n)) if *n == 7.0
+        ));
+        assert_eq!(resumed.atoms.get(live_str), "kept_str");
+        assert_eq!(resumed.atoms.sref(live_wtf).utf16(), [0xD800, 0x004B]);
+        assert_eq!(
+            resumed.atoms.get(live_grow),
+            format!("{}{}", "p".repeat(40), "q".repeat(40))
+        );
+
+        // Full GC on the restored VM leaves live entries intact and never drops below snapshot_base.
+        collect_full(&mut resumed);
+        assert!(resumed.cells.len() >= base.cells);
+        assert!(resumed.atoms.bufs.len() >= base.bufs);
+        assert!(resumed.atoms.atom_str.len() >= base.atoms);
+        assert_eq!(resumed.atoms.sref(live_wtf).utf16(), [0xD800, 0x004B]);
+
+        // Unroot everything, spike past `ARENA_SHRINK_FLOOR` once more, and confirm truncation stops at `snapshot_base`.
+        vm.global_map.remove(&live_atom);
+        for _ in 0..4 {
+            vm.stack.pop();
+        }
+        for i in 0..10_000 {
+            vm.gc_new_cell();
+            vm.atoms.intern(&format!("tmp_b_{i}"));
+            vm.atoms.alloc(format!("tmp_t_{i}"));
+        }
+        collect_full(&mut vm);
+        assert_eq!(vm.cells.len(), base.cells);
+        assert_eq!(vm.atoms.bufs.len(), base.bufs);
+        assert_eq!(vm.atoms.atom_str.len(), base.atoms);
+    }
+
+    #[test]
+    fn heap_meter_stays_accurate_after_string_arena_truncate() {
+        let limits = Limits {
+            max_heap_bytes: Some(64 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+        let base_bufs = vm.snapshot_base.bufs;
+
+        // Repeated transient string spikes followed by full GC + truncation stay under the heap cap.
+        for _ in 0..3 {
+            for i in 0..20_000 {
+                vm.atoms.alloc(format!("transient_string_{i}"));
+            }
+            assert!(vm.atoms.bufs.capacity() > ARENA_SHRINK_FLOOR);
+            collect_full(&mut vm);
+            assert_eq!(vm.atoms.bufs.len(), base_bufs);
+            assert!(vm.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR);
+            vm.heap_point(0);
+            assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
+        }
+
+        // After truncation resets `HeapMeter::strings`, allocating 5,000 live strings (80 KiB of string slot debt,
+        // > 64 KiB cap) trips `MemoryLimitExceeded` even though `bufs.len()` stays well below the 20,000 spike peak.
+        let mut items = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            let s = vm.atoms.alloc(format!("live_str_{i:05}"));
+            items.push(Value::Str(s));
+        }
+        assert!(vm.atoms.bufs.len() < base_bufs + 20_000);
+        let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
+        vm.push(Value::Obj(holder));
+        vm.heap_point(0);
+        assert!(
+            matches!(
+                vm.fatal,
+                Some((crate::DiagnosticKind::MemoryLimitExceeded, _))
+            ),
+            "expected MemoryLimitExceeded after live string growth post-truncation, got {:?}",
+            vm.fatal
+        );
+        vm.pop();
     }
 
     #[test]

@@ -83,6 +83,13 @@ impl HeapMeter {
         self.debt += old_len.saturating_sub(self.objects) as u64 * OBJECT_BYTES;
         self.objects = new_len;
     }
+
+    /// Charges any uncharged string growth up to `old_len` and resets the high-water mark after the collector frees
+    /// slots at the string arena's end.
+    pub(crate) fn on_strings_truncate(&mut self, old_len: usize, new_len: usize) {
+        self.debt += old_len.saturating_sub(self.strings) as u64 * STRING_BYTES;
+        self.strings = new_len;
+    }
 }
 
 impl Vm {
