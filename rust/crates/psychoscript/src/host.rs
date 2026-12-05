@@ -1324,6 +1324,9 @@ fn copy_lends(vm: &mut Vm) {
 
 /// Moves each buffer's bytes into its handle, for a call the program waits for: no copy is made.
 fn lend(vm: &mut Vm) {
+    if !vm.lends.is_empty() {
+        vm.heap_sweep_abort();
+    }
     for (store, h) in &vm.lends {
         if let Some(data) = vm.heap.bytes_of(*store) {
             *h.lock() = std::mem::take(data);
@@ -1339,6 +1342,7 @@ fn take_back(vm: &mut Vm) {
         if let Some(slot) = vm.heap.bytes_of(*store) {
             *slot = data;
         }
+        vm.heap.mark_sweep_dirty(*store);
     }
     vm.lends = lends;
 }

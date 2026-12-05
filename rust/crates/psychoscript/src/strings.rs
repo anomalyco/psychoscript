@@ -84,6 +84,16 @@ impl StrBuf {
         self.aux = NO_WTF;
         self.len = 0;
     }
+
+    /// Length of this entry's text in UTF-8 (or carrier) bytes, `>= len16()`.
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        if self.grow == NO_GROW {
+            self.s.len()
+        } else {
+            self.len as usize
+        }
+    }
 }
 
 /// Starts an escape in a carrier text. U+10FFFF is a noncharacter, so real text almost never holds one.
@@ -203,6 +213,8 @@ pub struct Strings {
     pub(crate) grow: Vec<String>,
     /// The `grow` buffer short strings are appended to, so making one allocates nothing of its own.
     pub(crate) arena: u32,
+    /// True while the active GC cycle tracks a conservative heap-meter upper bound (fits in padding after `arena`).
+    pub(crate) track_sweep: bool,
     pub(crate) wtf: Vec<Box<[u16]>>,
     pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
     pub(crate) atom_str: Vec<StrId>,
@@ -238,6 +250,7 @@ impl Strings {
             bufs: Vec::with_capacity(448),
             grow: Vec::new(),
             arena: NO_GROW,
+            track_sweep: false,
             wtf: Vec::new(),
             map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
             atom_str: Vec::with_capacity(320),
@@ -286,6 +299,7 @@ impl Strings {
             bufs: roomy(&image.bufs, 64),
             grow: image.grow.clone(),
             arena: image.arena,
+            track_sweep: false,
             wtf: image.wtf.clone(),
             map: image.map.clone(),
             atom_str: roomy(&image.atom_str, 32),
@@ -336,6 +350,9 @@ impl Strings {
     pub fn alloc_static(&mut self, s: &'static str) -> StrId {
         // Built-in names, interned once each, skip a collector's path (`push_entry`): a string pushed at the end
         // with text of its own needs no colour, and setting up a run makes over a thousand.
+        if self.track_sweep {
+            self.note_sweep_static(s.len());
+        }
         self.bufs.push(StrBuf {
             s: Cow::Borrowed(s),
             ascii: s.is_ascii(),
@@ -360,11 +377,23 @@ impl Strings {
 
     #[inline]
     fn push_entry(&mut self, entry: StrBuf) -> StrId {
-        if self.bufs.len() >= self.gc_limit
-            && let Some(id) = self.push_slow(entry.grow)
-        {
-            // A freed slot holds `StrBuf::empty()`, which owns nothing: see `Heap::put`.
-            std::mem::forget(std::mem::replace(&mut self.bufs[id as usize], entry));
+        if self.bufs.len() >= self.gc_limit {
+            if let Some(id) = self.push_slow(entry.grow) {
+                // A freed slot holds `StrBuf::empty()`, which owns nothing: see `Heap::put`.
+                std::mem::forget(std::mem::replace(&mut self.bufs[id as usize], entry));
+                if self.track_sweep {
+                    self.note_sweep_str(id);
+                }
+                return id;
+            }
+            if self.bufs.len() == self.bufs.capacity() {
+                crate::collector::grow_arena(&mut self.bufs);
+            }
+            let id = self.bufs.len() as StrId;
+            self.bufs.push(entry);
+            if self.track_sweep {
+                self.note_sweep_str(id);
+            }
             return id;
         }
         if self.bufs.len() == self.bufs.capacity() {
@@ -455,13 +484,9 @@ impl Strings {
     }
 
     /// The length of `id`'s text in bytes, `get(id).len()` without slicing it.
+    #[inline]
     pub(crate) fn byte_len(&self, id: StrId) -> usize {
-        let b = &self.bufs[id as usize];
-        if b.grow == NO_GROW {
-            b.s.len()
-        } else {
-            b.len as usize
-        }
+        self.bufs[id as usize].byte_len()
     }
 
     pub fn concat(&mut self, parts: &[StrId]) -> StrId {
@@ -510,6 +535,9 @@ impl Strings {
     pub fn push_in_place(&mut self, a: StrId, b: StrId) {
         let ascii = self.bufs[b as usize].ascii;
         if !(ascii && self.bufs[a as usize].ascii) && (self.is_wtf(a) || self.is_wtf(b)) {
+            if self.track_sweep {
+                self.note_sweep_grow(a, b);
+            }
             return self.push_wtf(a, b);
         }
         let ab = &self.bufs[a as usize];
@@ -524,6 +552,9 @@ impl Strings {
             return self.push_in_place(a, b);
         }
         if ab.grow == NO_GROW {
+            if self.track_sweep {
+                self.note_sweep_grow(a, b);
+            }
             let mut s = std::mem::take(&mut self.bufs[a as usize].s);
             s.to_mut().push_str(self.get(b));
             let entry = &mut self.bufs[a as usize];
@@ -540,6 +571,9 @@ impl Strings {
             entry.grow = g as u32;
             entry.aux = 0;
             return self.push_in_place(a, b);
+        }
+        if self.track_sweep {
+            self.note_sweep_grow(a, b);
         }
         let mut buf = std::mem::take(&mut self.grow[g]);
         self.append_to(&mut buf, g, b);

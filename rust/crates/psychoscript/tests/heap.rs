@@ -782,3 +782,272 @@ fn small_bigints_and_large_bigint_heap_bytes_across_snapshot_round_trip() {
     assert_eq!(resumed, throughout);
     assert_eq!(direct, throughout);
 }
+
+#[test]
+fn live_session_transient_churn_skips_stw_heap_measures() {
+    use std::sync::Mutex;
+
+    use psychoscript::{ProgramOptions, Run, Val};
+
+    let run_slot: Arc<Mutex<Option<Run>>> = Arc::new(Mutex::new(None));
+    let capture = run_slot.clone();
+    let rt = Runtime::make()
+        .limits(Limits {
+            max_heap_bytes: Some(8 * 1024 * 1024),
+            ..Limits::default()
+        })
+        .globals(move |run| {
+            *capture.lock().unwrap() = Some(run.clone());
+            Vec::<(&str, HostFunction)>::new()
+        });
+
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    let run = run_slot.lock().unwrap().clone().expect("run");
+    let render = session
+        .enter(|ctx| {
+            let f = ctx
+                .eval_module(
+                    r#"
+                    const kept = [];
+                    for (let i = 0; i < 2000; i++) {
+                        kept.push({ id: i, label: "kept-" + i });
+                    }
+                    return function frame(n) {
+                        const tmp = [];
+                        for (let i = 0; i < 200; i++) {
+                            tmp.push({
+                                id: "item-" + n + "-" + i,
+                                body: "transient-ui-payload-text-" + i + "-" + n,
+                                box: { x: i, y: n, w: 100, h: 20 },
+                            });
+                        }
+                        return tmp.length + kept.length;
+                    };
+                    "#,
+                    "ui.js",
+                )
+                .unwrap();
+            ctx.root(f).unwrap()
+        })
+        .unwrap();
+
+    let baseline = run.heap_bytes();
+    // 400 frames * ~100+ KiB ~= 40+ MiB cumulative churn under an 8 MiB limit.
+    for n in 0..400 {
+        session
+            .enter(|ctx| {
+                let f = ctx.get_root(render).unwrap();
+                ctx.call(f, Val::undefined(), &[Val::num(n as f64)])
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    if std::env::var_os("PSYCHOSCRIPT_GC_STRESS").as_deref() != Some("1".as_ref()) {
+        assert_eq!(
+            run.heap_bytes(),
+            baseline,
+            "Run::heap_bytes() should remain unchanged (no STW heap_measure walks and no approximate overwrites)"
+        );
+    }
+    assert!(session.heap_bytes() < 2 * 1024 * 1024);
+}
+
+#[test]
+fn live_session_still_trips_memory_limit_across_all_growth_vectors() {
+    use psychoscript::{ProgramOptions, Val};
+
+    let limit = 2 * 1024 * 1024;
+    let open_after_churn = || {
+        let rt = capped(limit);
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+        // First churn garbage across several GC cycles so sweep refresh actively fires and free lists are populated.
+        let churn = session
+            .enter(|ctx| {
+                let f = ctx
+                    .eval_module(
+                        r#"
+                        return function warm(r) {
+                            const dead = [];
+                            for (let i = 0; i < 400; i++) {
+                                dead.push({ k: "w-" + r + "-" + i, v: "s".repeat(64) });
+                            }
+                            return dead.length;
+                        };
+                        "#,
+                        "warm.js",
+                    )
+                    .unwrap();
+                ctx.root(f).unwrap()
+            })
+            .unwrap();
+        for r in 0..40 {
+            session
+                .enter(|ctx| {
+                    let f = ctx.get_root(churn).unwrap();
+                    ctx.call(f, Val::undefined(), &[Val::num(r as f64)])
+                        .unwrap();
+                })
+                .unwrap();
+        }
+        session
+    };
+
+    let cases: [(&str, &str); 11] = [
+        (
+            "objects",
+            "const a = []; for (let i = 0; i < 60_000; i++) a.push({ x: i, y: i }); return a.length;",
+        ),
+        ("arrays", "return new Array(200_000).fill(1);"),
+        (
+            "fresh_strings",
+            "const a = []; for (let i = 0; i < 1_000; i++) a.push('x'.repeat(2_000) + i); return a.length;",
+        ),
+        (
+            "reused_string_slots",
+            "for (let r = 0; r < 10; r++) { const d = []; for (let i = 0; i < 10_000; i++) d.push('d' + r + '_' + i); } \
+             const live = []; for (let i = 0; i < 80_000; i++) live.push('k' + i); return live.length;",
+        ),
+        (
+            "dynamic_atoms",
+            "const o = {}; const p = 'k'.repeat(2_000); for (let i = 0; i < 1_000; i++) o[p + i] = i; return o;",
+        ),
+        (
+            "map",
+            "const m = new Map(); for (let i = 0; i < 100_000; i++) m.set(i, i); return m.size;",
+        ),
+        (
+            "set",
+            "const s = new Set(); for (let i = 0; i < 100_000; i++) s.add(i); return s.size;",
+        ),
+        (
+            "weak_map_live_keys",
+            "const wm = new WeakMap(); const ks = []; for (let i = 0; i < 40_000; i++) { const k = {}; ks.push(k); wm.set(k, i); } return ks.length;",
+        ),
+        ("uint8_array", "return new Uint8Array(3 * 1024 * 1024);"),
+        (
+            "bigint",
+            "const a = []; const base = 1n << 1_000_000n; for (let i = 0; i < 30; i++) a.push(base + BigInt(i)); return a;",
+        ),
+        (
+            "shared_concat_slices",
+            "const a = []; let s = 'x'.repeat(4_000); for (let i = 0; i < 20_000; i++) { s = s + 'a'; a.push(s); } return a;",
+        ),
+    ];
+
+    for (name, body) in cases {
+        let mut session = open_after_churn();
+        let err = session
+            .enter(|ctx| {
+                if let Ok(v) = ctx.eval_module(body, name) {
+                    let _ = ctx.set_global("KEEP", v);
+                }
+            })
+            .expect_err(&format!("{name} should exceed memory limit"));
+        assert_eq!(
+            err.kind,
+            DiagnosticKind::MemoryLimitExceeded,
+            "{name}: got {err:?}"
+        );
+    }
+
+    // HostCtx::set with many properties.
+    {
+        let mut session = open_after_churn();
+        let err = session
+            .enter(|ctx| {
+                let obj = ctx.object();
+                ctx.set_global("HOST_OBJ", obj).unwrap();
+                for i in 0..80_000 {
+                    let key = format!("hp_{i}");
+                    if ctx.set(obj, &key, Val::num(i as f64)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect_err("HostCtx::set many props should exceed memory limit");
+        assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+    }
+
+    // HostCtx::set with a single huge newly interned dynamic key.
+    {
+        let mut session = open_after_churn();
+        let huge_key = "h".repeat(1_500_000); // 3 MB UTF-16 > 2 MiB limit
+        let err = session
+            .enter(|ctx| {
+                let obj = ctx.object();
+                ctx.set_global("HOST_HUGE", obj).unwrap();
+                let _ = ctx.set(obj, &huge_key, Val::num(1.0));
+            })
+            .expect_err("HostCtx::set huge key should exceed memory limit");
+        assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+    }
+
+    // HostCtx::array_push growth past limit.
+    {
+        let mut session = open_after_churn();
+        let err = session
+            .enter(|ctx| {
+                let arr = ctx.array(&[]);
+                ctx.set_global("HOST_ARR", arr).unwrap();
+                for i in 0..200_000 {
+                    if ctx.array_push(arr, Val::num(i as f64)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect_err("HostCtx::array_push should exceed memory limit");
+        assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+    }
+}
+
+#[test]
+fn runtime_measure_heap_stays_exact_with_heap_limit() {
+    let rt = capped(8 * 1024 * 1024).measure_heap(true).globals(|run| {
+        let run = run.clone();
+        [
+            (
+                "pause",
+                HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+            ),
+            (
+                "heap",
+                HostFunction::new(move |_, _| {
+                    run.heap_bytes()
+                        .map_or(HostValue::Null, |b| HostValue::Number(b as f64))
+                }),
+            ),
+        ]
+    });
+    let out = rt
+        .execute(
+            r#"
+            const kept = new Array(2000).fill(1);
+            await pause();
+            const h1 = heap();
+            function churn() {
+                for (let r = 0; r < 40; r++) {
+                    const dead = [];
+                    for (let i = 0; i < 400; i++) dead.push({ k: "g-" + r + "-" + i });
+                }
+            }
+            churn();
+            await pause();
+            const h2 = heap();
+            return [h1, h2, kept.length];
+            "#,
+        )
+        .json()
+        .unwrap();
+    let h1 = out[0].as_u64().expect("h1 exact reading");
+    let h2 = out[1].as_u64().expect("h2 exact reading");
+    assert!(h1 > 30_000, "h1={h1}");
+    assert_eq!(
+        h2, h1,
+        "garbage churn should not change exact Run::heap_bytes (h1={h1}, h2={h2})"
+    );
+    assert_eq!(out[2], json!(2000));
+}
