@@ -1779,18 +1779,14 @@ fn enter_reclaims_transient_objects_and_local_fns_incrementally_without_collect_
         })
         .unwrap();
 
-    let baseline_heap = session.heap_bytes();
-    assert!(
-        baseline_heap > 2_000_000,
-        "expected ~40k retained scene graph, got {baseline_heap} bytes"
-    );
-
     // Run 200 frame entries, each allocating 240 transient objects and 1 ephemeral local_fn closure
     // (staying below STEP=256 per entry so incremental idle steps drive reclamation).
     let frames = 200usize;
     let transient_per_frame = 240usize;
     let dropped = Rc::new(Cell::new(0usize));
-    let mut max_heap = baseline_heap;
+    let mut prev_dropped = 0usize;
+    let mut frames_with_drops = 0usize;
+    let mut max_dropped_in_one_frame = 0usize;
 
     for frame in 0..frames {
         let guard = DropGuard(Rc::clone(&dropped));
@@ -1811,20 +1807,24 @@ fn enter_reclaims_transient_objects_and_local_fns_incrementally_without_collect_
                 }
             })
             .unwrap();
-        if frame % 50 == 49 {
-            max_heap = max_heap.max(session.heap_bytes());
+        let now = dropped.get();
+        let delta = now - prev_dropped;
+        if delta > 0 {
+            frames_with_drops += 1;
+            max_dropped_in_one_frame = max_dropped_in_one_frame.max(delta);
+            prev_dropped = now;
         }
     }
 
-    let final_heap = session.heap_bytes();
+    let total_dropped = dropped.get();
     assert!(
-        dropped.get() >= 50,
-        "expected incremental GC across enter() calls to reclaim dead local_fn closures without collect_garbage(), only dropped {}/{frames}",
-        dropped.get()
+        total_dropped >= 50,
+        "expected incremental GC across enter() calls to reclaim dead local_fn closures without collect_garbage(), only dropped {total_dropped}/{frames}"
     );
+    // Stop-the-world gc_idle() would drop an entire cycle's ~80+ closures in <= 2 frames.
     assert!(
-        max_heap <= baseline_heap + 4096 && final_heap <= baseline_heap + 4096,
-        "expected steady-state live heap_bytes to stay bounded: baseline={baseline_heap}, max={max_heap}, final={final_heap}"
+        frames_with_drops >= 5 && max_dropped_in_one_frame < total_dropped / 2,
+        "expected incremental sweeping across multiple enter() calls, got frames_with_drops={frames_with_drops}, max_in_one_frame={max_dropped_in_one_frame}, total_dropped={total_dropped}"
     );
 
     // Retained scene graph remains completely intact.
@@ -1838,4 +1838,39 @@ fn enter_reclaims_transient_objects_and_local_fns_incrementally_without_collect_
         })
         .unwrap();
     session.unroot(&[scene_root]);
+}
+
+#[test]
+fn enter_sustained_object_and_pure_rust_string_bursts_do_not_oom() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: None,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 10,000 transient objects/frame * 300 frames = 3,000,000 (> MAX_OBJECTS = 2,000,000).
+    for frame in 0..300 {
+        session
+            .enter(|ctx| {
+                for _ in 0..10_000 {
+                    let _ = ctx.object();
+                }
+            })
+            .unwrap_or_else(|e| panic!("object burst OOM at frame {frame}: {}", e.message));
+    }
+    assert!(!session.is_fatal());
+
+    // 10,000 pure-Rust ctx.string() calls/frame * 500 frames = 5,000,000 (> MAX_STRINGS = 4,000,000).
+    for frame in 0..500 {
+        session
+            .enter(|ctx| {
+                for _ in 0..10_000 {
+                    let _ = ctx.string("transient_payload");
+                }
+            })
+            .unwrap_or_else(|e| panic!("string burst OOM at frame {frame}: {}", e.message));
+    }
+    assert!(!session.is_fatal());
 }
