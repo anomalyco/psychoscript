@@ -401,7 +401,7 @@ fn base_bytes(vm: &Vm) -> u64 {
     let mut bytes = 0u64;
     let str_base = vm.snapshot_base.bufs.min(vm.atoms.bufs.len());
     for i in 0..str_base {
-        bytes = bytes.saturating_add(STRING_BYTES + 2 * vm.atoms.sref(i as StrId).len16() as u64);
+        bytes = bytes.saturating_add(STRING_BYTES + 2 * vm.atoms.byte_len(i as StrId) as u64);
     }
     let obj_base = vm.snapshot_base.heap.min(vm.heap.len());
     for i in 0..obj_base {
