@@ -398,7 +398,10 @@ fn transient_arena_spike_survives_gc_and_snapshot_round_trip() {
             },
             release() {
                 hold = null;
-                return 0;
+                // Allocate past `live + live / 2` (below `IDLE_MAX`) so `gc_idle` collects the dropped spike.
+                let last = "";
+                for (let i = 0; i < 45000; i++) last = "n" + i;
+                return last.length;
             },
             check() {
                 const fresh = "\uDC00_" + "ok";
@@ -424,11 +427,20 @@ fn transient_arena_spike_survives_gc_and_snapshot_round_trip() {
         s.call(name, &[] as &[Data]).result.unwrap().to_json()
     };
     assert_eq!(call(&mut session, "spike"), serde_json::json!(5));
-    assert_eq!(call(&mut session, "release"), serde_json::json!(0));
-    // Trigger another release call so idle GC runs cleanly after the spike drops.
-    assert_eq!(call(&mut session, "release"), serde_json::json!(0));
+    let peak_snap_bytes = to_bytes(&session.save().unwrap()).len();
+    assert_eq!(call(&mut session, "release"), serde_json::json!(6));
 
     let bytes = to_bytes(&session.save().unwrap());
+    // Trailing freed strings, atoms, and cells were truncated rather than serialized as empty slots.
+    // Under `PSYCHOSCRIPT_GC_STRESS=1`, `gc_idle` skips the full cycle drain so only incremental steps run.
+    let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
+    let min_factor = if stress { 2 } else { 4 };
+    assert!(
+        bytes.len() * min_factor < peak_snap_bytes,
+        "expected post-spike snapshot ({}) to shrink at least {min_factor}x below peak ({})",
+        bytes.len(),
+        peak_snap_bytes
+    );
     let restored_state = from_bytes(&bytes).unwrap();
     let mut restored = rt.restore_session(&restored_state).unwrap();
 

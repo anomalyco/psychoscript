@@ -127,15 +127,225 @@ const MAP_SHRINK_FLOOR: usize = 1024;
 /// Matches `Strings::new`'s initial interner map capacity (one 512-bucket table).
 const MAP_SHRINK_MIN: usize = 448;
 const GROW_SHRINK_FLOOR: usize = 64;
+/// Total vectors/maps visited by `AuxTrim::Shrink`.
+const AUX_SHRINK_COUNT: u8 = 16;
 
-/// Shrinks `v` toward `floor` when `cap > floor && len * 4 <= cap`, matching `marks.color` / `gc.free` in `Vm::gc_trim`.
-fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
+#[inline]
+fn should_shrink_vec<T>(v: &Vec<T>, floor: usize) -> bool {
     let cap = v.capacity();
+    cap > floor && v.len().saturating_mul(4) <= cap
+}
+
+#[inline]
+fn should_trim_tail(
+    cap: usize,
+    len: usize,
+    live: usize,
+    floor: usize,
+    base: usize,
+    last_free: bool,
+) -> bool {
+    cap > floor && live.saturating_mul(4) <= cap && len > base && last_free
+}
+
+/// Shrinks `v` toward `floor` under 4× hysteresis, performing at most one `shrink_to` per GC step.
+/// Always makes progress when `work == 0 && !*shrunk`, even for tiny budgets.
+fn try_shrink_vec<T>(
+    v: &mut Vec<T>,
+    floor: usize,
+    work: &mut usize,
+    budget: usize,
+    shrunk: &mut bool,
+) -> bool {
+    if !should_shrink_vec(v, floor) {
+        return true;
+    }
     let len = v.len();
-    if cap > floor && len.saturating_mul(4) <= cap {
-        v.shrink_to(len.max(floor));
+    if *shrunk || (*work > 0 && work.saturating_add(len) >= budget) {
+        return false;
+    }
+    v.shrink_to(len.max(floor));
+    *work = work.saturating_add(len.max(1));
+    *shrunk = true;
+    true
+}
+
+/// Shrinks `Strings::map` under 4× hysteresis, sharing the single-shrink-per-step budget.
+fn try_shrink_map(
+    map: &mut rustc_hash::FxHashMap<Cow<'static, str>, Atom>,
+    work: &mut usize,
+    budget: usize,
+    shrunk: &mut bool,
+) -> bool {
+    let cap = map.capacity();
+    let len = map.len();
+    if cap <= MAP_SHRINK_FLOOR || len.saturating_mul(4) > cap {
+        return true;
+    }
+    if *shrunk || (*work > 0 && work.saturating_add(cap) >= budget) {
+        return false;
+    }
+    map.shrink_to(len.max(MAP_SHRINK_MIN));
+    *work = work.saturating_add(cap.max(1));
+    *shrunk = true;
+    true
+}
+
+trait SlotId: Copy {
+    fn to_usize(self) -> usize;
+    fn from_usize(i: usize) -> Self;
+}
+
+impl SlotId for u32 {
+    #[inline(always)]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline(always)]
+    fn from_usize(i: usize) -> Self {
+        i as u32
     }
 }
+
+impl SlotId for usize {
+    #[inline(always)]
+    fn to_usize(self) -> usize {
+        self
+    }
+
+    #[inline(always)]
+    fn from_usize(i: usize) -> Self {
+        i
+    }
+}
+
+/// Incremental, resumable tail scan and free-list rebuild for a flat arena (`Strings` / `Vm::cells`),
+/// matching `Trim` for `Heap`: every free slot resides in exactly one of `old[front..back]`, the
+/// rebuilt `free` list, or the trailing run `lo..hi`. Live IDs never move.
+#[derive(Clone)]
+struct ListTrim<T> {
+    old: Vec<T>,
+    front: usize,
+    back: usize,
+    lo: usize,
+    hi: usize,
+    scanning: bool,
+    free: usize,
+}
+
+impl<T: SlotId> ListTrim<T> {
+    fn start(free_list: &mut Vec<T>, arena_len: usize) -> Self {
+        let old = std::mem::take(free_list);
+        let n = old.len();
+        Self {
+            old,
+            front: 0,
+            back: n,
+            lo: arena_len,
+            hi: arena_len,
+            scanning: true,
+            free: n,
+        }
+    }
+
+    /// Hands out a free slot while trimming runs: `old` from the front, then the rebuilt `free`,
+    /// then the bottom of `lo..hi` (stopping the downward scan).
+    fn take(&mut self, free: &mut Vec<T>, is_free: impl Fn(usize) -> bool) -> Option<T> {
+        while self.front < self.back {
+            let id = self.old[self.front];
+            self.front += 1;
+            let idx = id.to_usize();
+            if idx < self.lo && is_free(idx) {
+                self.free = self.free.saturating_sub(1);
+                return Some(id);
+            }
+        }
+        let id = match free.pop() {
+            Some(id) => id,
+            None if self.lo < self.hi => {
+                self.scanning = false;
+                let idx = self.lo;
+                self.lo += 1;
+                T::from_usize(idx)
+            }
+            None => return None,
+        };
+        self.free = self.free.saturating_sub(1);
+        Some(id)
+    }
+
+    /// Advances tail scanning and `old` draining within `budget`. Returns `true` when both finish
+    /// (and, if the arena grew past `hi`, any un-truncated `lo..hi` slots have been moved back into
+    /// `free`), leaving at most a contiguous free tail `lo..hi` with `hi == arena_len` to truncate.
+    fn advance(
+        &mut self,
+        free: &mut Vec<T>,
+        floor: usize,
+        arena_len: usize,
+        work: &mut usize,
+        budget: usize,
+        is_free: impl Fn(usize) -> bool,
+    ) -> bool {
+        if self.hi != arena_len {
+            self.scanning = false;
+        }
+        while self.scanning && *work < budget {
+            if self.lo > floor && is_free(self.lo - 1) {
+                self.lo -= 1;
+                *work += 1;
+            } else {
+                self.scanning = false;
+            }
+        }
+        if !self.scanning {
+            while self.back > self.front && *work < budget {
+                self.back -= 1;
+                let id = self.old[self.back];
+                let idx = id.to_usize();
+                if idx < self.lo && is_free(idx) {
+                    free.push(id);
+                    *work += MOVE_WORK;
+                }
+                *work += 1;
+            }
+            if self.back == self.front && self.old.capacity() > 0 {
+                self.old = Vec::new();
+            }
+        }
+        // If the arena grew past `hi` (e.g. `alloc_static` in `making_builtins`) while a tail run
+        // `lo..hi` remained, return those slots to `free` incrementally instead of losing them.
+        if self.hi != arena_len {
+            debug_assert!(self.hi == self.lo || self.hi <= arena_len);
+            while self.hi > self.lo && *work < budget {
+                self.hi -= 1;
+                if is_free(self.hi) {
+                    free.push(T::from_usize(self.hi));
+                    *work += MOVE_WORK;
+                }
+                *work += 1;
+            }
+            return !self.scanning && self.back == self.front && self.hi == self.lo;
+        }
+        !self.scanning && self.back == self.front
+    }
+}
+
+/// Explicit state machine for budgeted post-sweep cleanup of `Strings` and `Vm::cells`
+/// (`Vm::gc_aux_trim`). Stored inside boxed `StrGc` so `Vm` and `Strings` keep their exact layout.
+#[derive(Clone)]
+enum AuxTrim {
+    DropGrow { at: usize, live: usize },
+    Grow(ListTrim<usize>),
+    Bufs(ListTrim<StrId>),
+    Atoms(ListTrim<Atom>),
+    Cells(ListTrim<u32>),
+    Wtf(ListTrim<u32>),
+    Shrink(u8),
+}
+
+/// Temporarily paused string free-slot reuse while `Vm::making_builtins` installs lazy built-ins.
+pub(crate) struct PausedStrFree(Option<Vec<StrId>>, Option<Box<AuxTrim>>);
 
 /// Makes room in a full arena (cells, strings) for more slots. A large one moves to a new allocation of twice the
 /// size rather than growing in place: macOS does not reuse a large block that `realloc` grew once it is freed, so a
@@ -634,11 +844,6 @@ impl Gc {
         self.trim.as_ref().map_or(self.free.len(), |t| t.free)
     }
 
-    #[cfg(feature = "gc-stats")]
-    pub(crate) fn free_counts(&self) -> (usize, usize) {
-        (self.free_len(), self.cell_free.len())
-    }
-
     /// Records the freed slots allocations reuse from now on, until `made` returns them; the record in progress, if
     /// any, waits meanwhile.
     pub(crate) fn record_made(&mut self) -> Option<Vec<Id>> {
@@ -663,6 +868,19 @@ impl Gc {
 /// threshold: a short run allocates none. Until then it reads as an idle collector's.
 #[derive(Clone, Default)]
 pub struct LazyStrGc(Option<Box<StrGc>>);
+
+impl LazyStrGc {
+    /// Whether the boxed collector state has already been allocated for this `Strings`.
+    #[inline(always)]
+    pub(crate) fn is_init(&self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self) -> Option<&mut StrGc> {
+        self.0.as_deref_mut()
+    }
+}
 
 static IDLE: StrGc = StrGc::new();
 
@@ -702,6 +920,8 @@ pub struct StrGc {
     pub(crate) grow_free: Vec<usize>,
     /// Freed indices in `Strings::wtf`, whose entries hold an empty `Box<[u16]>`.
     pub(crate) wtf_free: Vec<u32>,
+    /// Active post-sweep arena trim state machine (`Vm::gc_aux_trim`).
+    aux_trim: Option<Box<AuxTrim>>,
 }
 
 impl StrGc {
@@ -719,17 +939,85 @@ impl StrGc {
             retired: Vec::new(),
             grow_free: Vec::new(),
             wtf_free: Vec::new(),
+            aux_trim: None,
         }
     }
 }
 
 impl Strings {
+    /// Free string slots across `StrGc::free` and any active `AuxTrim::Bufs`.
+    #[inline(always)]
+    pub(crate) fn bufs_free_len(&self) -> usize {
+        match self.gc.aux_trim.as_deref() {
+            Some(AuxTrim::Bufs(t)) => t.free,
+            _ => self.gc.free.len(),
+        }
+    }
+
+    /// Free atom slots across `StrGc::atom_free` and any active `AuxTrim::Atoms`.
+    #[cfg(feature = "gc-stats")]
+    #[inline(always)]
+    pub(crate) fn atom_free_len(&self) -> usize {
+        match self.gc.aux_trim.as_deref() {
+            Some(AuxTrim::Atoms(t)) => t.free,
+            _ => self.gc.atom_free.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_free_grow(&self) -> bool {
+        !self.gc.grow_free.is_empty()
+            || matches!(self.gc.aux_trim.as_deref(), Some(AuxTrim::Grow(_)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_free_wtf(&self) -> bool {
+        !self.gc.wtf_free.is_empty() || matches!(self.gc.aux_trim.as_deref(), Some(AuxTrim::Wtf(_)))
+    }
+
+    /// Temporarily pauses freed string reuse so `Vm::making_builtins` appends built-in strings at the end.
+    pub(crate) fn pause_free(&mut self) -> PausedStrFree {
+        let Some(gc) = self.gc.get_mut() else {
+            return PausedStrFree(None, None);
+        };
+        let free = (!gc.free.is_empty()).then(|| std::mem::take(&mut gc.free));
+        let trim = matches!(gc.aux_trim.as_deref(), Some(AuxTrim::Bufs(_)))
+            .then(|| gc.aux_trim.take())
+            .flatten();
+        PausedStrFree(free, trim)
+    }
+
+    pub(crate) fn resume_free(&mut self, PausedStrFree(free, trim): PausedStrFree) {
+        if let Some(free) = free {
+            debug_assert!(self.gc.free.is_empty());
+            self.gc.free = free;
+        }
+        if let Some(trim) = trim {
+            debug_assert!(self.gc.aux_trim.is_none());
+            self.gc.aux_trim = Some(trim);
+        }
+    }
+
     /// `new_grow` at the index of a dropped buffer, which the current cycle must keep.
     #[cold]
     #[inline(never)]
     pub(crate) fn reuse_grow(&mut self, s: String) -> usize {
+        let arena = self.arena as usize;
+        let grow = &self.grow;
         let gc = &mut *self.gc;
-        let g = gc.grow_free.pop().unwrap_or_default();
+        let popped = match gc.aux_trim.as_deref_mut() {
+            Some(AuxTrim::Grow(t)) => {
+                let grow_live = &gc.grow_live;
+                t.take(&mut gc.grow_free, |g| {
+                    grow_live.get(g) == Some(&false) && g != arena && grow[g].capacity() == 0
+                })
+            }
+            _ => gc.grow_free.pop(),
+        };
+        let Some(g) = popped else {
+            self.grow.push(s);
+            return self.grow.len() - 1;
+        };
         if let Some(l) = gc.grow_live.get_mut(g) {
             *l = true;
         }
@@ -744,9 +1032,34 @@ impl Strings {
     #[cold]
     #[inline(never)]
     pub(crate) fn reuse_wtf(&mut self, units: Box<[u16]>) -> u32 {
-        let w = self.gc.wtf_free.pop().unwrap_or_default();
+        let wtf = &self.wtf;
+        let gc = &mut *self.gc;
+        let popped = match gc.aux_trim.as_deref_mut() {
+            Some(AuxTrim::Wtf(t)) => t.take(&mut gc.wtf_free, |i| wtf[i].is_empty()),
+            _ => gc.wtf_free.pop(),
+        };
+        let Some(w) = popped else {
+            let w = self.wtf.len() as u32;
+            self.wtf.push(units);
+            return w;
+        };
         self.wtf[w as usize] = units;
         w
+    }
+
+    /// Clears an overwritten builder's `wtf` slot without eagerly initializing `LazyStrGc` on short runs.
+    /// Once `StrGc` is already initialized or `wtf` reaches `GROW_SHRINK_FLOOR`, queues the slot for reuse.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn release_wtf_builder(&mut self, w: usize) {
+        self.wtf[w] = Box::default();
+        if self.gc.is_init() || self.wtf.len() >= GROW_SHRINK_FLOOR {
+            let gc = &mut *self.gc;
+            gc.wtf_free.push(w as u32);
+            if let Some(AuxTrim::Wtf(t)) = gc.aux_trim.as_deref_mut() {
+                t.free += 1;
+            }
+        }
     }
 
     /// `push` past the limit: counts the debt, and gives a freed slot for a string whose text is in shared buffer
@@ -754,7 +1067,7 @@ impl Strings {
     #[cold]
     #[inline(never)]
     pub(crate) fn push_slow(&mut self, grow: u32) -> Option<StrId> {
-        let gc = &mut self.gc;
+        let gc = &mut *self.gc;
         gc.debt += 1;
         gc.wanted = true;
         if gc.phase != Phase::Idle
@@ -762,7 +1075,13 @@ impl Strings {
         {
             *l = true;
         }
-        let id = gc.free.pop()?;
+        let id = match gc.aux_trim.as_deref_mut() {
+            Some(AuxTrim::Bufs(t)) => {
+                let color = &gc.color;
+                t.take(&mut gc.free, |i| color.get(i) == Some(&FREE))
+            }
+            _ => gc.free.pop(),
+        }?;
         gc.color[id as usize] = reused_color(gc.phase, id as usize, gc.sweep.0, BLACK);
         Some(id)
     }
@@ -838,7 +1157,15 @@ impl Strings {
     #[inline(never)]
     pub(crate) fn insert_atom_slow(&mut self, s: Cow<'static, str>, id: StrId) -> Atom {
         let index = crate::value::index_of_key(&s).unwrap_or(u32::MAX);
-        let a = match self.gc.atom_free.pop() {
+        let popped = {
+            let atom_str = &self.atom_str;
+            let gc = &mut *self.gc;
+            match gc.aux_trim.as_deref_mut() {
+                Some(AuxTrim::Atoms(t)) => t.take(&mut gc.atom_free, |i| atom_str[i] == NO_ATOM),
+                _ => gc.atom_free.pop(),
+            }
+        };
+        let a = match popped {
             Some(a) => {
                 self.atom_str[a as usize] = id;
                 self.atom_index[a as usize] = index;
@@ -905,138 +1232,17 @@ impl Strings {
         }
     }
 
-    /// Drops every shared buffer no live string points into, except the short strings' current one,
-    /// then trims trailing freed arena slots after a transient spike.
-    /// Returns `Some((old_bufs, new_bufs))` when `self.bufs` was truncated so `HeapMeter` stays accurate.
-    fn end_cycle(&mut self, base_bufs: usize, base_atoms: usize) -> Option<(usize, usize)> {
-        let mut live_grow = self.grow.len().saturating_sub(self.gc.grow_live.len());
+    /// Fast path when `grow_live.len() <= GROW_SHRINK_FLOOR` and no arena meets its shrink floor:
+    /// drops unreferenced shared buffers inline without allocating `Box<AuxTrim>`.
+    fn drop_dead_grow_inline(&mut self) {
         for g in 0..self.gc.grow_live.len() {
-            if self.gc.grow_live[g] || g == self.arena as usize {
-                live_grow += 1;
-                continue;
-            }
-            if self.grow[g].capacity() == 0 {
+            if self.gc.grow_live[g] || g == self.arena as usize || self.grow[g].capacity() == 0 {
                 continue;
             }
             self.grow[g] = String::new();
             self.gc.retired[g] = false;
             self.gc.grow_free.push(g);
         }
-        let truncated = self.trim_arenas(base_bufs, base_atoms, live_grow);
-        self.gc.phase = Phase::Idle;
-        truncated
-    }
-
-    /// Truncates trailing freed slots and shrinks excess capacity after a spike without moving any live ID.
-    ///
-    /// Every arena is gated on 4× hysteresis above its conservative floor, so steady-state and small runs
-    /// skip tail scans, `retain`, and `shrink_to`. Runs only once at `Sweep -> Idle`; when triggered after
-    /// a spike collapse, `Vec::retain` performs a single linear pass over 4-byte IDs (~0.1 ms per 100k
-    /// slots), amortized behind the multi-step incremental sweep that freed those slots.
-    fn trim_arenas(
-        &mut self,
-        base_bufs: usize,
-        base_atoms: usize,
-        live_grow: usize,
-    ) -> Option<(usize, usize)> {
-        let mut truncated = None;
-        let old_bufs = self.bufs.len();
-        let live_bufs = old_bufs.saturating_sub(self.gc.free.len());
-        if self.bufs.capacity() > ARENA_SHRINK_FLOOR
-            && live_bufs.saturating_mul(4) <= self.bufs.capacity()
-        {
-            let mut new_bufs = old_bufs;
-            // Strings pushed during the cycle extend past `gc.color` and have `get(..) == None`, keeping them.
-            while new_bufs > base_bufs && self.gc.color.get(new_bufs - 1) == Some(&FREE) {
-                new_bufs -= 1;
-            }
-            if new_bufs < old_bufs {
-                self.bufs.truncate(new_bufs);
-                self.gc.color.truncate(new_bufs);
-                self.gc.free.retain(|&id| (id as usize) < new_bufs);
-                debug_assert_eq!(self.bufs.len() - self.gc.free.len(), live_bufs);
-                truncated = Some((old_bufs, new_bufs));
-            }
-            shrink_vec(&mut self.bufs, ARENA_SHRINK_FLOOR);
-        }
-        shrink_vec(&mut self.gc.color, ARENA_SHRINK_FLOOR);
-        shrink_vec(&mut self.gc.free, ARENA_SHRINK_FLOOR);
-
-        let old_atoms = self.atom_str.len();
-        let live_atoms = old_atoms.saturating_sub(self.gc.atom_free.len());
-        if self.atom_str.capacity() > ARENA_SHRINK_FLOOR
-            && live_atoms.saturating_mul(4) <= self.atom_str.capacity()
-        {
-            let mut new_atoms = old_atoms;
-            while new_atoms > base_atoms && self.atom_str[new_atoms - 1] == NO_ATOM {
-                new_atoms -= 1;
-            }
-            if new_atoms < old_atoms {
-                self.atom_str.truncate(new_atoms);
-                self.atom_index.truncate(new_atoms);
-                self.gc.atom_free.retain(|&a| (a as usize) < new_atoms);
-                debug_assert_eq!(self.atom_str.len() - self.gc.atom_free.len(), live_atoms);
-            }
-            shrink_vec(&mut self.atom_str, ARENA_SHRINK_FLOOR);
-            shrink_vec(&mut self.atom_index, ARENA_SHRINK_FLOOR);
-        }
-        shrink_vec(&mut self.gc.atom_free, ARENA_SHRINK_FLOOR);
-
-        let map_cap = self.map.capacity();
-        if map_cap > MAP_SHRINK_FLOOR && self.map.len().saturating_mul(4) <= map_cap {
-            self.map.shrink_to(self.map.len().max(MAP_SHRINK_MIN));
-        }
-
-        if self.grow.capacity() > GROW_SHRINK_FLOOR
-            && live_grow.saturating_mul(4) <= self.grow.capacity()
-        {
-            let old_grow = self.grow.len();
-            let mut new_grow = old_grow;
-            while new_grow > 0 {
-                let g = new_grow - 1;
-                // Require `grow_live.get(g) == Some(&false)` so newly allocated buffers (`g >= grow_live.len()`)
-                // and any live 0-capacity builder buffer are never truncated.
-                if self.gc.grow_live.get(g) == Some(&false)
-                    && g != self.arena as usize
-                    && self.grow[g].capacity() == 0
-                {
-                    new_grow = g;
-                } else {
-                    break;
-                }
-            }
-            if new_grow < old_grow {
-                self.grow.truncate(new_grow);
-                self.gc.grow_live.truncate(new_grow);
-                self.gc.retired.truncate(new_grow);
-                self.gc.grow_free.retain(|&g| g < new_grow);
-            }
-            shrink_vec(&mut self.grow, GROW_SHRINK_FLOOR);
-        }
-        shrink_vec(&mut self.gc.grow_live, GROW_SHRINK_FLOOR);
-        shrink_vec(&mut self.gc.retired, GROW_SHRINK_FLOOR);
-        shrink_vec(&mut self.gc.grow_free, GROW_SHRINK_FLOOR);
-
-        let old_wtf = self.wtf.len();
-        let live_wtf = old_wtf.saturating_sub(self.gc.wtf_free.len());
-        if self.wtf.capacity() > GROW_SHRINK_FLOOR
-            && live_wtf.saturating_mul(4) <= self.wtf.capacity()
-        {
-            let mut new_wtf = old_wtf;
-            // Every live carrier entry is non-empty (`alloc_units(&[])` returns ASCII without pushing to `wtf`).
-            while new_wtf > 0 && self.wtf[new_wtf - 1].is_empty() {
-                new_wtf -= 1;
-            }
-            if new_wtf < old_wtf {
-                self.wtf.truncate(new_wtf);
-                self.gc.wtf_free.retain(|&w| (w as usize) < new_wtf);
-                debug_assert_eq!(self.wtf.len() - self.gc.wtf_free.len(), live_wtf);
-            }
-            shrink_vec(&mut self.wtf, GROW_SHRINK_FLOOR);
-        }
-        shrink_vec(&mut self.gc.wtf_free, GROW_SHRINK_FLOOR);
-
-        truncated
     }
 
     /// Gives string `i` text of its own, out of its shared buffer.
@@ -1374,7 +1580,19 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn gc_new_cell(&mut self) -> u64 {
         self.gc.debt += 1;
-        let c = match self.gc.cell_free.pop() {
+        let popped = match self
+            .atoms
+            .gc
+            .get_mut()
+            .and_then(|g| g.aux_trim.as_deref_mut())
+        {
+            Some(AuxTrim::Cells(t)) => {
+                let color = &self.gc.cell_color;
+                t.take(&mut self.gc.cell_free, |i| color.get(i) == Some(&FREE))
+            }
+            _ => self.gc.cell_free.pop(),
+        };
+        let c = match popped {
             Some(c) => {
                 self.cells[c as usize] = Slot::UNINIT;
                 let color = reused_color(self.gc.phase, c as usize, self.gc.cell_sweep.0, BLACK);
@@ -1465,44 +1683,57 @@ impl Vm {
         }
     }
 
+    /// Free closure-cell slots across `Gc::cell_free` and any active `AuxTrim::Cells`.
+    #[inline(always)]
+    fn cell_free_len(&self) -> usize {
+        match self.atoms.gc.aux_trim.as_deref() {
+            Some(AuxTrim::Cells(t)) => t.free,
+            _ => self.gc.cell_free.len(),
+        }
+    }
+
+    #[cfg(feature = "gc-stats")]
+    pub(crate) fn gc_free_counts(&self) -> (usize, usize) {
+        (self.gc.free_len(), self.cell_free_len())
+    }
+
     /// Slots in use: every object, cell and string not on a free list.
     fn gc_used(&self) -> usize {
-        self.heap.len() - self.gc.free_len() + self.cells.len() - self.gc.cell_free.len()
+        self.heap.len() - self.gc.free_len() + self.cells.len() - self.cell_free_len()
             + self.atoms.bufs.len()
-            - self.atoms.gc.free.len()
+            - self.atoms.bufs_free_len()
     }
 
     /// A step of the cycle's last stage after a spike (`Trim`), within `budget`; whether the stage is done. It looks
     /// for the run of free slots at the heap's end first, then rebuilds the free list from the sweep's, and frees
     /// the run's chunks as it goes, `TRIM_CHUNKS` at most a step.
-    fn gc_trim(&mut self, budget: usize) -> bool {
+    fn gc_trim(&mut self, work: &mut usize, budget: usize) -> bool {
         let floor = self.snapshot_base.heap.max(self.heap.base.get().len());
         let Gc { trim, free, .. } = &mut self.gc;
         let t = trim.as_deref_mut().expect("a trim in progress");
         let color = &self.heap.marks.color;
-        let mut work = 0;
         if t.hi != self.heap.len() {
             t.scanning = false;
         }
-        while t.scanning && work < budget {
+        while t.scanning && *work < budget {
             if t.lo > floor && color[t.lo - 1] == FREE {
                 t.lo -= 1;
-                work += 1;
+                *work += 1;
             } else {
                 t.scanning = false;
             }
         }
         if !t.scanning {
             // Room for what this step can move at once, rather than growing the list a little at a time.
-            free.reserve((budget / (1 + MOVE_WORK)).min(t.back - t.front));
-            while t.back > t.front && work < budget {
+            free.reserve((budget.saturating_sub(*work) / (1 + MOVE_WORK)).min(t.back - t.front));
+            while t.back > t.front && *work < budget {
                 t.back -= 1;
                 let id = t.old[t.back];
                 if (id as usize) < t.lo && color[id as usize] == FREE {
                     free.push(id);
-                    work += MOVE_WORK;
+                    *work += MOVE_WORK;
                 }
-                work += 1;
+                *work += 1;
             }
             // What was moved goes back to the system as it goes, not all at once at the end.
             t.old.truncate(t.back);
@@ -1541,33 +1772,473 @@ impl Vm {
         true
     }
 
-    /// Truncates trailing freed closure cells and shrinks excess capacity after a transient spike.
-    ///
-    /// Uses 4× hysteresis above `ARENA_SHRINK_FLOOR`, never truncating below `snapshot_base.cells`.
-    /// Runs only at `Sweep -> Idle`; `cell_free.retain` is a single linear pass over 4-byte IDs
-    /// amortized behind the multi-step sweep that freed the spike.
-    fn trim_cells(&mut self) {
-        let base = self.snapshot_base.cells;
-        let old_len = self.cells.len();
-        let live = old_len.saturating_sub(self.gc.cell_free.len());
-        if self.cells.capacity() > ARENA_SHRINK_FLOOR
-            && live.saturating_mul(4) <= self.cells.capacity()
+    /// Whether `self.atoms` or `self.cells` needs budgeted `AuxTrim` work at the end of a sweep.
+    fn needs_aux_trim(&self) -> bool {
+        let base = self.snapshot_base;
+        let a = &self.atoms;
+        let gc = &*a.gc;
+        if gc.grow_live.len() > GROW_SHRINK_FLOOR
+            || a.grow.capacity() > GROW_SHRINK_FLOOR
+            || should_shrink_vec(&gc.grow_live, GROW_SHRINK_FLOOR)
+            || should_shrink_vec(&gc.retired, GROW_SHRINK_FLOOR)
+            || should_shrink_vec(&gc.grow_free, GROW_SHRINK_FLOOR)
         {
-            let mut new_len = old_len;
-            // Cells pushed during the cycle extend past `cell_color` and have `get(..) == None`, keeping them.
-            while new_len > base && self.gc.cell_color.get(new_len - 1) == Some(&FREE) {
-                new_len -= 1;
-            }
-            if new_len < old_len {
-                self.cells.truncate(new_len);
-                self.gc.cell_color.truncate(new_len);
-                self.gc.cell_free.retain(|&id| (id as usize) < new_len);
-                debug_assert_eq!(self.cells.len() - self.gc.cell_free.len(), live);
-            }
-            shrink_vec(&mut self.cells, ARENA_SHRINK_FLOOR);
+            return true;
         }
-        shrink_vec(&mut self.gc.cell_color, ARENA_SHRINK_FLOOR);
-        shrink_vec(&mut self.gc.cell_free, ARENA_SHRINK_FLOOR);
+        let bufs_len = a.bufs.len();
+        let live_bufs = bufs_len.saturating_sub(gc.free.len());
+        if should_trim_tail(
+            a.bufs.capacity(),
+            bufs_len,
+            live_bufs,
+            ARENA_SHRINK_FLOOR,
+            base.bufs,
+            bufs_len > 0 && gc.color.get(bufs_len - 1) == Some(&FREE),
+        ) || should_shrink_vec(&a.bufs, ARENA_SHRINK_FLOOR)
+            || should_shrink_vec(&gc.color, ARENA_SHRINK_FLOOR)
+            || should_shrink_vec(&gc.free, ARENA_SHRINK_FLOOR)
+        {
+            return true;
+        }
+        let atoms_len = a.atom_str.len();
+        let live_atoms = atoms_len.saturating_sub(gc.atom_free.len());
+        if should_trim_tail(
+            a.atom_str.capacity(),
+            atoms_len,
+            live_atoms,
+            ARENA_SHRINK_FLOOR,
+            base.atoms,
+            atoms_len > 0 && a.atom_str[atoms_len - 1] == NO_ATOM,
+        ) || should_shrink_vec(&a.atom_str, ARENA_SHRINK_FLOOR)
+            || should_shrink_vec(&a.atom_index, ARENA_SHRINK_FLOOR)
+            || should_shrink_vec(&gc.atom_free, ARENA_SHRINK_FLOOR)
+        {
+            return true;
+        }
+        let map_cap = a.map.capacity();
+        if map_cap > MAP_SHRINK_FLOOR && a.map.len().saturating_mul(4) <= map_cap {
+            return true;
+        }
+        let wtf_len = a.wtf.len();
+        let live_wtf = wtf_len.saturating_sub(gc.wtf_free.len());
+        if should_trim_tail(
+            a.wtf.capacity(),
+            wtf_len,
+            live_wtf,
+            GROW_SHRINK_FLOOR,
+            0,
+            a.wtf.last().is_some_and(|u| u.is_empty()),
+        ) || should_shrink_vec(&a.wtf, GROW_SHRINK_FLOOR)
+            || should_shrink_vec(&gc.wtf_free, GROW_SHRINK_FLOOR)
+        {
+            return true;
+        }
+        let cells_len = self.cells.len();
+        let live_cells = cells_len.saturating_sub(self.gc.cell_free.len());
+        should_trim_tail(
+            self.cells.capacity(),
+            cells_len,
+            live_cells,
+            ARENA_SHRINK_FLOOR,
+            base.cells,
+            cells_len > 0 && self.gc.cell_color.get(cells_len - 1) == Some(&FREE),
+        ) || should_shrink_vec(&self.cells, ARENA_SHRINK_FLOOR)
+            || should_shrink_vec(&self.gc.cell_color, ARENA_SHRINK_FLOOR)
+            || should_shrink_vec(&self.gc.cell_free, ARENA_SHRINK_FLOOR)
+    }
+
+    /// Selects the next active `AuxTrim` stage starting at `from` (`0=Bufs, 1=Atoms, 2=Cells, 3=Wtf`).
+    fn next_aux_stage(&mut self, from: u8) -> AuxTrim {
+        let base = self.snapshot_base;
+        if from == 0 {
+            let a = &mut self.atoms;
+            let len = a.bufs.len();
+            let live = len.saturating_sub(a.gc.free.len());
+            if should_trim_tail(
+                a.bufs.capacity(),
+                len,
+                live,
+                ARENA_SHRINK_FLOOR,
+                base.bufs,
+                len > 0 && a.gc.color.get(len - 1) == Some(&FREE),
+            ) {
+                return AuxTrim::Bufs(ListTrim::start(&mut a.gc.free, len));
+            }
+        }
+        if from <= 1 {
+            let a = &mut self.atoms;
+            let len = a.atom_str.len();
+            let live = len.saturating_sub(a.gc.atom_free.len());
+            if should_trim_tail(
+                a.atom_str.capacity(),
+                len,
+                live,
+                ARENA_SHRINK_FLOOR,
+                base.atoms,
+                len > 0 && a.atom_str[len - 1] == NO_ATOM,
+            ) {
+                return AuxTrim::Atoms(ListTrim::start(&mut a.gc.atom_free, len));
+            }
+        }
+        if from <= 2 {
+            let len = self.cells.len();
+            let live = len.saturating_sub(self.gc.cell_free.len());
+            if should_trim_tail(
+                self.cells.capacity(),
+                len,
+                live,
+                ARENA_SHRINK_FLOOR,
+                base.cells,
+                len > 0 && self.gc.cell_color.get(len - 1) == Some(&FREE),
+            ) {
+                return AuxTrim::Cells(ListTrim::start(&mut self.gc.cell_free, len));
+            }
+        }
+        if from <= 3 {
+            let a = &mut self.atoms;
+            let len = a.wtf.len();
+            let live = len.saturating_sub(a.gc.wtf_free.len());
+            if should_trim_tail(
+                a.wtf.capacity(),
+                len,
+                live,
+                GROW_SHRINK_FLOOR,
+                0,
+                a.wtf.last().is_some_and(|u| u.is_empty()),
+            ) {
+                return AuxTrim::Wtf(ListTrim::start(&mut a.gc.wtf_free, len));
+            }
+        }
+        AuxTrim::Shrink(0)
+    }
+
+    /// Runs a bounded step of post-sweep cleanup for `Strings` and `Vm::cells` (`DropGrow -> Grow ->
+    /// Bufs -> Atoms -> Cells -> Wtf -> Shrink`). On normal cycles below the 4× hysteresis floors,
+    /// drops the `<= 64` dead `grow` buffers inline without allocating `Box<AuxTrim>`.
+    fn gc_aux_trim(&mut self, work: &mut usize, budget: usize) -> bool {
+        let mut state = match self.atoms.gc.aux_trim.take() {
+            Some(s) => s,
+            None => {
+                if !self.needs_aux_trim() {
+                    self.atoms.drop_dead_grow_inline();
+                    return true;
+                }
+                let live = self
+                    .atoms
+                    .grow
+                    .len()
+                    .saturating_sub(self.atoms.gc.grow_live.len());
+                Box::new(AuxTrim::DropGrow { at: 0, live })
+            }
+        };
+        if *work >= budget {
+            self.atoms.gc.aux_trim = Some(state);
+            return false;
+        }
+        let base = self.snapshot_base;
+        let mut shrunk = false;
+        loop {
+            match &mut *state {
+                AuxTrim::DropGrow { at, live } => {
+                    let a = &mut self.atoms;
+                    let arena = a.arena as usize;
+                    let gc = &mut *a.gc;
+                    while *at < gc.grow_live.len() && *work < budget {
+                        let g = *at;
+                        *at += 1;
+                        if gc.grow_live[g] || g == arena {
+                            *live += 1;
+                            *work += 1;
+                        } else if a.grow[g].capacity() == 0 {
+                            *work += 1;
+                        } else {
+                            a.grow[g] = String::new();
+                            gc.retired[g] = false;
+                            gc.grow_free.push(g);
+                            *work += 1 + FREE_WORK;
+                        }
+                    }
+                    if *at < gc.grow_live.len() {
+                        break;
+                    }
+                    let live_grow = *live;
+                    let len = a.grow.len();
+                    let last_free = len > 0
+                        && gc.grow_live.get(len - 1) == Some(&false)
+                        && (len - 1) != arena
+                        && a.grow[len - 1].capacity() == 0;
+                    *state = if should_trim_tail(
+                        a.grow.capacity(),
+                        len,
+                        live_grow,
+                        GROW_SHRINK_FLOOR,
+                        0,
+                        last_free,
+                    ) {
+                        AuxTrim::Grow(ListTrim::start(&mut gc.grow_free, len))
+                    } else {
+                        self.next_aux_stage(0)
+                    };
+                }
+                AuxTrim::Grow(t) => {
+                    let a = &mut self.atoms;
+                    let arena = a.arena as usize;
+                    let grow = &a.grow;
+                    let gc = &mut *a.gc;
+                    let grow_live = &gc.grow_live;
+                    // Require `grow_live.get(g) == Some(&false)` so newly allocated buffers and any
+                    // live 0-capacity builder buffer are never truncated.
+                    let done = t.advance(&mut gc.grow_free, 0, grow.len(), work, budget, |g| {
+                        grow_live.get(g) == Some(&false) && g != arena && grow[g].capacity() == 0
+                    });
+                    if !done {
+                        break;
+                    }
+                    if t.hi == a.grow.len() && t.lo < t.hi {
+                        let n = (t.hi - t.lo).min(budget.saturating_sub(*work).max(1));
+                        let to = t.hi - n;
+                        a.grow.drain(to..).for_each(std::mem::forget);
+                        gc.grow_live.truncate(to);
+                        gc.retired.truncate(to);
+                        t.hi = to;
+                        t.free = t.free.saturating_sub(n);
+                        *work += n;
+                        if t.lo < t.hi {
+                            break;
+                        }
+                    }
+                    *state = self.next_aux_stage(0);
+                }
+                AuxTrim::Bufs(t) => {
+                    let a = &mut self.atoms;
+                    let len = a.bufs.len();
+                    let gc = &mut *a.gc;
+                    let color = &gc.color;
+                    // Strings pushed during the cycle extend past `gc.color` (`get(..) == None`), keeping them.
+                    let done = t.advance(&mut gc.free, base.bufs, len, work, budget, |i| {
+                        color.get(i) == Some(&FREE)
+                    });
+                    if !done {
+                        break;
+                    }
+                    if t.hi == a.bufs.len() && t.lo < t.hi {
+                        let n = (t.hi - t.lo).min(budget.saturating_sub(*work).max(1));
+                        let old_hi = t.hi;
+                        let to = old_hi - n;
+                        a.bufs.drain(to..).for_each(std::mem::forget);
+                        gc.color.truncate(to);
+                        t.hi = to;
+                        t.free -= n;
+                        *work += n;
+                        if let Some(m) = self.heap_meter.as_deref_mut() {
+                            m.on_strings_truncate(old_hi, to);
+                        }
+                        if t.lo < t.hi {
+                            break;
+                        }
+                    }
+                    debug_assert_eq!(gc.free.len(), t.free);
+                    *state = self.next_aux_stage(1);
+                }
+                AuxTrim::Atoms(t) => {
+                    let a = &mut self.atoms;
+                    let atom_str = &a.atom_str;
+                    let gc = &mut *a.gc;
+                    let done = t.advance(
+                        &mut gc.atom_free,
+                        base.atoms,
+                        atom_str.len(),
+                        work,
+                        budget,
+                        |i| atom_str[i] == NO_ATOM,
+                    );
+                    if !done {
+                        break;
+                    }
+                    if t.hi == a.atom_str.len() && t.lo < t.hi {
+                        let gone = t.hi - t.lo;
+                        a.atom_str.truncate(t.lo);
+                        a.atom_index.truncate(t.lo);
+                        t.hi = t.lo;
+                        t.free -= gone;
+                    }
+                    debug_assert_eq!(gc.atom_free.len(), t.free);
+                    *state = self.next_aux_stage(2);
+                }
+                AuxTrim::Cells(t) => {
+                    let color = &self.gc.cell_color;
+                    // Cells pushed during the cycle extend past `cell_color` (`get(..) == None`), keeping them.
+                    let done = t.advance(
+                        &mut self.gc.cell_free,
+                        base.cells,
+                        self.cells.len(),
+                        work,
+                        budget,
+                        |i| color.get(i) == Some(&FREE),
+                    );
+                    if !done {
+                        break;
+                    }
+                    if t.hi == self.cells.len() && t.lo < t.hi {
+                        let gone = t.hi - t.lo;
+                        self.cells.truncate(t.lo);
+                        self.gc.cell_color.truncate(t.lo);
+                        t.hi = t.lo;
+                        t.free -= gone;
+                    }
+                    debug_assert_eq!(self.gc.cell_free.len(), t.free);
+                    *state = self.next_aux_stage(3);
+                }
+                AuxTrim::Wtf(t) => {
+                    let a = &mut self.atoms;
+                    let wtf = &a.wtf;
+                    let gc = &mut *a.gc;
+                    // Every live carrier entry is non-empty (`alloc_units(&[])` returns ASCII without pushing).
+                    let done = t.advance(&mut gc.wtf_free, 0, wtf.len(), work, budget, |i| {
+                        wtf[i].is_empty()
+                    });
+                    if !done {
+                        break;
+                    }
+                    if t.hi == a.wtf.len() && t.lo < t.hi {
+                        let n = (t.hi - t.lo).min(budget.saturating_sub(*work).max(1));
+                        let to = t.hi - n;
+                        a.wtf.drain(to..).for_each(std::mem::forget);
+                        t.hi = to;
+                        t.free = t.free.saturating_sub(n);
+                        *work += n;
+                        if t.lo < t.hi {
+                            break;
+                        }
+                    }
+                    *state = AuxTrim::Shrink(0);
+                }
+                AuxTrim::Shrink(k) => {
+                    while *k < AUX_SHRINK_COUNT {
+                        let ok = match *k {
+                            0 => try_shrink_vec(
+                                &mut self.atoms.bufs,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            1 => try_shrink_vec(
+                                &mut self.atoms.gc.color,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            2 => try_shrink_vec(
+                                &mut self.atoms.gc.free,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            3 => try_shrink_vec(
+                                &mut self.atoms.atom_str,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            4 => try_shrink_vec(
+                                &mut self.atoms.atom_index,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            5 => try_shrink_vec(
+                                &mut self.atoms.gc.atom_free,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            6 => try_shrink_map(&mut self.atoms.map, work, budget, &mut shrunk),
+                            7 => try_shrink_vec(
+                                &mut self.atoms.grow,
+                                GROW_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            8 => try_shrink_vec(
+                                &mut self.atoms.gc.grow_live,
+                                GROW_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            9 => try_shrink_vec(
+                                &mut self.atoms.gc.retired,
+                                GROW_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            10 => try_shrink_vec(
+                                &mut self.atoms.gc.grow_free,
+                                GROW_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            11 => try_shrink_vec(
+                                &mut self.atoms.wtf,
+                                GROW_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            12 => try_shrink_vec(
+                                &mut self.atoms.gc.wtf_free,
+                                GROW_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            13 => try_shrink_vec(
+                                &mut self.cells,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            14 => try_shrink_vec(
+                                &mut self.gc.cell_color,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            15 => try_shrink_vec(
+                                &mut self.gc.cell_free,
+                                ARENA_SHRINK_FLOOR,
+                                work,
+                                budget,
+                                &mut shrunk,
+                            ),
+                            _ => true,
+                        };
+                        if !ok {
+                            self.atoms.gc.aux_trim = Some(state);
+                            return false;
+                        }
+                        *k += 1;
+                    }
+                    return true;
+                }
+            }
+            if *work >= budget {
+                break;
+            }
+        }
+        self.atoms.gc.aux_trim = Some(state);
+        false
     }
 
     /// Whether the objects in use and twice the room the next cycle leaves (`gc.trigger`) fit below the heap's last
@@ -1884,7 +2555,7 @@ impl Vm {
         #[cfg(feature = "gc-stats")]
         self.publish_stats();
         let mut work = 0;
-        let free = self.gc.free_len() + self.gc.cell_free.len() + self.atoms.gc.free.len();
+        let free = self.gc.free_len() + self.cell_free_len() + self.atoms.bufs_free_len();
         // Atoms go first, while their strings' texts are still there to find them by.
         let (mut at, end) = self.atoms.gc.atom_sweep;
         while at < end && work < budget {
@@ -1977,11 +2648,11 @@ impl Vm {
             self.atoms.gc.sweep.0 = at;
         }
         self.gc.live -=
-            self.gc.free_len() + self.gc.cell_free.len() + self.atoms.gc.free.len() - free;
+            self.gc.free_len() + self.cell_free_len() + self.atoms.bufs_free_len() - free;
         if work >= budget {
             return reclaimed_locals;
         }
-        if self.gc.trim.is_none() && self.gc_sparse() {
+        if self.gc.trim.is_none() && self.atoms.gc.aux_trim.is_none() && self.gc_sparse() {
             let old = std::mem::take(&mut self.gc.free);
             self.gc.trim = Some(Box::new(Trim {
                 front: 0,
@@ -1993,16 +2664,13 @@ impl Vm {
                 old,
             }));
         }
-        if self.gc.trim.is_some() && !self.gc_trim(budget - work) {
+        if self.gc.trim.is_some() && !self.gc_trim(&mut work, budget) {
             return reclaimed_locals;
         }
-        let base = self.snapshot_base;
-        if let Some((old, new)) = self.atoms.end_cycle(base.bufs, base.atoms)
-            && let Some(m) = self.heap_meter.as_deref_mut()
-        {
-            m.on_strings_truncate(old, new);
+        if !self.gc_aux_trim(&mut work, budget) {
+            return reclaimed_locals;
         }
-        self.trim_cells();
+        self.atoms.gc.phase = Phase::Idle;
         self.gc.phase = Phase::Idle;
         self.gc.trigger = if stress() {
             0
@@ -2572,6 +3240,16 @@ mod tests {
             format!("{}{}", "b".repeat(40), "a".repeat(40))
         );
 
+        assert!(vm.atoms.gc.aux_trim.is_none());
+
+        // Snapshot exact set of retained low-index string holes (including `hole_str`) and confirm
+        // every one is reused without growing `bufs` before any new tail slot is pushed.
+        let expected_str_holes: std::collections::HashSet<StrId> =
+            vm.atoms.gc.free.iter().copied().collect();
+        assert_eq!(expected_str_holes.len(), vm.atoms.gc.free.len());
+        assert!(expected_str_holes.contains(&hole_str));
+        let trimmed_bufs_len = vm.atoms.bufs.len();
+
         // Low-index holes are reused on the next allocation of each kind.
         assert_eq!(vm.gc_new_cell() as u32, hole_cell);
         assert_eq!(vm.atoms.intern("reused_dyn_atom"), hole_atom);
@@ -2587,18 +3265,20 @@ mod tests {
             vm.atoms.bufs[reused_grow_str as usize].grow as usize,
             hole_grow
         );
-        // Drain remaining low-index string holes and confirm `hole_str` is reused before growing.
-        let mut reused_strs = Vec::new();
+        let mut reused_strs = std::collections::HashSet::from([
+            vm.atoms.atom_str(hole_atom),
+            reused_wtf_str,
+            p1,
+            p2,
+            reused_grow_str,
+        ]);
         while !vm.atoms.gc.free.is_empty() {
-            reused_strs.push(vm.atoms.alloc("fill".to_owned()));
+            assert!(reused_strs.insert(vm.atoms.alloc("fill".to_owned())));
         }
-        assert!(
-            reused_strs.contains(&hole_str)
-                || reused_wtf_str == hole_str
-                || p1 == hole_str
-                || p2 == hole_str
-                || reused_grow_str == hole_str
-                || vm.atoms.atom_str(hole_atom) == hole_str
+        assert!(expected_str_holes.is_subset(&reused_strs));
+        assert_eq!(
+            vm.atoms.bufs.len(),
+            trimmed_bufs_len + (reused_strs.len() - expected_str_holes.len())
         );
 
         // Subsequent allocations past the shrink floors grow cleanly.
@@ -2749,8 +3429,11 @@ mod tests {
             assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
         }
 
-        // After truncation resets `HeapMeter::strings`, allocating 5,000 live strings (80 KiB of string slot debt,
-        // > 64 KiB cap) trips `MemoryLimitExceeded` even though `bufs.len()` stays well below the 20,000 spike peak.
+        // After truncation resets `HeapMeter::strings = base_bufs`, allocating 5,000 live strings adds
+        // 5,000 * STRING_BYTES (16) = 80,000 B of pacing debt (+ 64 B for the holder object), exceeding the
+        // 65,536 B (64 KiB) cap so `heap_point(0)` runs `heap_measure()` and trips `MemoryLimitExceeded`
+        // even though `bufs.len()` stays well below the 20,000-string spike high-water mark (without
+        // `on_strings_truncate`, string debt would be 0 and total debt 64 B < 65,536 B, skipping measurement).
         let mut items = Vec::with_capacity(5_000);
         for i in 0..5_000 {
             let s = vm.atoms.alloc(format!("live_str_{i:05}"));
@@ -2769,6 +3452,343 @@ mod tests {
             vm.fatal
         );
         vm.pop();
+    }
+
+    #[test]
+    fn aux_trim_takes_multiple_steps_and_caps_shrink_per_step() {
+        let mut vm = test_vm();
+        let base = vm.snapshot_base;
+
+        for i in 0..80_000 {
+            vm.atoms.alloc(format!("s_{i}"));
+        }
+        for i in 0..10_000 {
+            vm.atoms.intern(&format!("a_{i}"));
+            vm.gc_new_cell();
+        }
+        for _ in 0..2_000 {
+            vm.atoms.alloc_units(&[0xD800]);
+        }
+
+        // Advance to `AuxTrim` using normal `MAX_WORK` steps.
+        while vm.atoms.gc.aux_trim.is_none() {
+            step(&mut vm, MAX_WORK);
+            assert!(vm.gc.phase != Phase::Idle, "expected AuxTrim to activate");
+        }
+
+        let mut aux_steps = 0usize;
+        let caps = |vm: &Vm| {
+            [
+                vm.atoms.bufs.capacity(),
+                vm.atoms.gc.color.capacity(),
+                vm.atoms.gc.free.capacity(),
+                vm.atoms.atom_str.capacity(),
+                vm.atoms.atom_index.capacity(),
+                vm.atoms.gc.atom_free.capacity(),
+                vm.atoms.map.capacity(),
+                vm.atoms.grow.capacity(),
+                vm.atoms.gc.grow_live.capacity(),
+                vm.atoms.gc.retired.capacity(),
+                vm.atoms.gc.grow_free.capacity(),
+                vm.atoms.wtf.capacity(),
+                vm.atoms.gc.wtf_free.capacity(),
+                vm.cells.capacity(),
+                vm.gc.cell_color.capacity(),
+                vm.gc.cell_free.capacity(),
+            ]
+        };
+        while vm.gc.phase != Phase::Idle {
+            let in_shrink = matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Shrink(_)));
+            let before = caps(&vm);
+            step(&mut vm, MAX_WORK);
+            aux_steps += 1;
+            if in_shrink {
+                let after = caps(&vm);
+                let drops = before
+                    .iter()
+                    .zip(after.iter())
+                    .filter(|(b, a)| a < b)
+                    .count();
+                assert!(
+                    drops <= 1,
+                    "expected at most 1 shrink_to per GC step, saw {drops}"
+                );
+            }
+        }
+        assert!(
+            aux_steps >= 6,
+            "expected multi-step budgeted AuxTrim, got {aux_steps}"
+        );
+        assert!(vm.atoms.gc.aux_trim.is_none());
+        assert_eq!(vm.atoms.bufs.len(), base.bufs);
+        assert_eq!(vm.atoms.atom_str.len(), base.atoms);
+        assert_eq!(vm.cells.len(), base.cells);
+        assert_eq!(vm.atoms.wtf.len(), 0);
+        assert!(vm.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_str.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.map.capacity() <= MAP_SHRINK_FLOOR);
+        assert!(vm.cells.capacity() <= ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.wtf.capacity() <= GROW_SHRINK_FLOOR);
+    }
+
+    #[test]
+    fn aux_trim_handles_interleaved_allocs_and_lazy_builtins() {
+        let mut vm = test_vm();
+
+        // Root one live item + leave one low-index hole of each kind.
+        let _hole_cell = vm.gc_new_cell();
+        let live_cell = vm.gc_new_cell() as u32;
+        vm.cells[live_cell as usize] = Slot::num(55.0);
+        vm.stack.push(Slot(live_cell as u64));
+
+        let _hole_atom = vm.atoms.intern("h_atom");
+        let live_atom = vm.atoms.intern("l_atom");
+        vm.global_map.insert(live_atom, Value::Num(11.0));
+
+        let _hole_str = vm.atoms.alloc("h_str".to_owned());
+        let live_str = vm.atoms.alloc("l_str".to_owned());
+        vm.push(Value::Str(live_str));
+
+        let _hole_wtf = vm.atoms.alloc_units(&[0xD800, 0x0031]);
+        let live_wtf = vm.atoms.alloc_units(&[0xD83D, 0x0032]);
+        vm.push(Value::Str(live_wtf));
+
+        let pa = vm.atoms.alloc("m".repeat(40));
+        let pb = vm.atoms.alloc("n".repeat(40));
+        vm.push(Value::Str(pa));
+        vm.push(Value::Str(pb));
+        let _hole_grow = vm.atoms.concat(&[pa, pb]);
+        let live_grow = vm.atoms.concat(&[pb, pa]);
+        vm.push(Value::Str(live_grow));
+
+        for i in 0..20_000 {
+            vm.atoms.alloc(format!("sp_s_{i}"));
+        }
+        for i in 0..10_000 {
+            vm.atoms.intern(&format!("sp_a_{i}"));
+            vm.gc_new_cell();
+        }
+        for i in 0..2_000u16 {
+            vm.atoms.alloc_units(&[0xD800, 0x0041 + (i % 26)]);
+        }
+        for _ in 0..200 {
+            vm.atoms.concat(&[pa, pb]);
+        }
+
+        while vm.atoms.gc.aux_trim.is_none() {
+            step(&mut vm, MAX_WORK);
+        }
+
+        let mut made_strs =
+            std::collections::HashSet::from([live_str, live_wtf, pa, pb, live_grow]);
+        let mut made_atoms = std::collections::HashSet::from([live_atom]);
+        let mut made_cells = std::collections::HashSet::from([live_cell]);
+        let mut made_wtfs = std::collections::HashSet::from([vm.atoms.bufs[live_wtf as usize]
+            .wtf_index()
+            .unwrap()]);
+        let mut injected_builtin = false;
+        let mut round = 0usize;
+
+        while vm.atoms.gc.aux_trim.is_some() {
+            if !injected_builtin
+                && matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Bufs(_)))
+            {
+                // Exercises `pause_free`/`resume_free` and `hi != arena_len` free-tail recovery.
+                vm.making_builtins(|vm| {
+                    let s = vm.atoms.alloc_static("lazy_mid_trim_builtin");
+                    vm.push(Value::Str(s));
+                });
+                injected_builtin = true;
+            }
+            let s = vm.atoms.alloc(format!("mid_s_{round}"));
+            assert!(made_strs.insert(s), "string slot {s} given out twice");
+            vm.push(Value::Str(s));
+
+            let a = vm.atoms.intern(&format!("mid_a_{round}"));
+            assert!(made_atoms.insert(a), "atom slot {a} given out twice");
+            vm.global_map.insert(a, Value::Num(round as f64));
+
+            let c = vm.gc_new_cell() as u32;
+            assert!(made_cells.insert(c), "cell slot {c} given out twice");
+            vm.cells[c as usize] = Slot::num(round as f64);
+            vm.stack.push(Slot(c as u64));
+
+            let w_str = vm
+                .atoms
+                .alloc_units(&[0xDC00, 0x0030 + (round as u16 % 10)]);
+            assert!(
+                made_strs.insert(w_str),
+                "wtf string slot {w_str} reused twice"
+            );
+            let w_idx = vm.atoms.bufs[w_str as usize].wtf_index().unwrap();
+            assert!(made_wtfs.insert(w_idx), "wtf slot {w_idx} given out twice");
+            vm.push(Value::Str(w_str));
+
+            let g_str = vm.atoms.concat(&[pa, pb]);
+            assert!(
+                made_strs.insert(g_str),
+                "grow string slot {g_str} reused twice"
+            );
+            vm.push(Value::Str(g_str));
+
+            let _ = vm.gc_used();
+            step(&mut vm, 4096);
+            round += 1;
+        }
+        assert!(
+            round >= 2,
+            "expected multiple interleaved steps, got {round}"
+        );
+        assert!(injected_builtin, "expected to observe AuxTrim::Bufs stage");
+        assert!(vm.gc.phase == Phase::Idle);
+
+        // No free list contains out-of-bounds or duplicate IDs.
+        let check_unique = |ids: &[u32], len: usize, name: &str| {
+            let mut seen = std::collections::HashSet::with_capacity(ids.len());
+            for &id in ids {
+                assert!((id as usize) < len, "{name}: OOB id {id} >= {len}");
+                assert!(seen.insert(id), "{name}: duplicate id {id}");
+            }
+        };
+        check_unique(&vm.atoms.gc.free, vm.atoms.bufs.len(), "str_free");
+        check_unique(&vm.atoms.gc.atom_free, vm.atoms.atom_str.len(), "atom_free");
+        check_unique(&vm.gc.cell_free, vm.cells.len(), "cell_free");
+        check_unique(&vm.atoms.gc.wtf_free, vm.atoms.wtf.len(), "wtf_free");
+        let mut grow_seen = std::collections::HashSet::new();
+        for &g in &vm.atoms.gc.grow_free {
+            assert!(g < vm.atoms.grow.len(), "grow_free: OOB {g}");
+            assert!(grow_seen.insert(g), "grow_free: duplicate {g}");
+        }
+
+        // Original live values remain intact.
+        assert!(matches!(
+            vm.cells[live_cell as usize].get(),
+            Value::Num(n) if n == 55.0
+        ));
+        assert_eq!(vm.atoms.text(live_atom), "l_atom");
+        assert_eq!(vm.atoms.get(live_str), "l_str");
+        assert_eq!(vm.atoms.sref(live_wtf).utf16(), [0xD83D, 0x0032]);
+        assert_eq!(
+            vm.atoms.get(live_grow),
+            format!("{}{}", "n".repeat(40), "m".repeat(40))
+        );
+    }
+
+    #[test]
+    fn a_run_saved_while_aux_trim_runs_resumes() {
+        #[derive(Clone, Copy, Debug)]
+        enum AuxStop {
+            Bufs,
+            Atoms,
+            Cells,
+            Shrink,
+        }
+        for stop in [
+            AuxStop::Bufs,
+            AuxStop::Atoms,
+            AuxStop::Cells,
+            AuxStop::Shrink,
+        ] {
+            let (mut vm, hash) = program_vm();
+            let live_cell = vm.gc_new_cell() as u32;
+            vm.cells[live_cell as usize] = Slot::num(314.0);
+            vm.stack.push(Slot(live_cell as u64));
+            let live_atom = vm.atoms.intern("mid_trim_atom");
+            vm.global_map.insert(live_atom, Value::Num(9.0));
+            let live_str = vm.atoms.alloc("mid_trim_str".to_owned());
+            vm.push(Value::Str(live_str));
+            let live_wtf = vm.atoms.alloc_units(&[0xD800, 0x005A]);
+            vm.push(Value::Str(live_wtf));
+            let pa = vm.atoms.alloc("r".repeat(40));
+            let pb = vm.atoms.alloc("s".repeat(40));
+            let live_grow = vm.atoms.concat(&[pa, pb]);
+            vm.push(Value::Str(live_grow));
+
+            for i in 0..20_000 {
+                vm.atoms.alloc(format!("mt_s_{i}"));
+            }
+            for i in 0..10_000 {
+                vm.atoms.intern(&format!("mt_a_{i}"));
+                vm.gc_new_cell();
+            }
+            for _ in 0..2_000 {
+                vm.atoms.alloc_units(&[0xDC00]);
+            }
+            for _ in 0..200 {
+                vm.atoms.concat(&[pa, pb]);
+            }
+
+            let matches_stop = |vm: &Vm| {
+                matches!(
+                    (stop, vm.atoms.gc.aux_trim.as_deref()),
+                    (AuxStop::Bufs, Some(AuxTrim::Bufs(_)))
+                        | (AuxStop::Atoms, Some(AuxTrim::Atoms(_)))
+                        | (AuxStop::Cells, Some(AuxTrim::Cells(_)))
+                        | (AuxStop::Shrink, Some(AuxTrim::Shrink(_)))
+                )
+            };
+            let mut steps = 0usize;
+            while !matches_stop(&vm) {
+                let b = if vm.atoms.gc.aux_trim.is_some() {
+                    1024
+                } else {
+                    MAX_WORK
+                };
+                step(&mut vm, b);
+                steps += 1;
+                assert!(
+                    steps < 10_000 && (steps == 1 || vm.gc.phase != Phase::Idle),
+                    "{stop:?} not reached"
+                );
+            }
+
+            let Ok(saved) = crate::snapshot::capture(
+                &vm,
+                &crate::snapshot::Capture {
+                    code: CODE,
+                    active: std::time::Duration::ZERO,
+                    carried: Default::default(),
+                },
+            ) else {
+                panic!("{stop:?}: capture failed");
+            };
+            let state =
+                crate::snapshot::from_bytes(&crate::snapshot::to_bytes(&saved)).expect("decodes");
+            let (mut resumed, _) = program_vm();
+            crate::snapshot::restore(&mut resumed, &state, &hash).expect("restores");
+            assert!(resumed.atoms.gc.aux_trim.is_none());
+
+            let check_live = |v: &Vm| {
+                assert!(matches!(
+                    v.cells[live_cell as usize].get(),
+                    Value::Num(n) if n == 314.0
+                ));
+                assert_eq!(v.atoms.lookup("mid_trim_atom"), Some(live_atom));
+                assert!(matches!(
+                    v.global_map.get(&live_atom),
+                    Some(Value::Num(n)) if *n == 9.0
+                ));
+                assert_eq!(v.atoms.get(live_str), "mid_trim_str");
+                assert_eq!(v.atoms.sref(live_wtf).utf16(), [0xD800, 0x005A]);
+                assert_eq!(
+                    v.atoms.get(live_grow),
+                    format!("{}{}", "r".repeat(40), "s".repeat(40))
+                );
+            };
+            check_live(&resumed);
+            collect_full(&mut resumed);
+            check_live(&resumed);
+            assert!(resumed.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR);
+            assert!(resumed.atoms.atom_str.capacity() <= ARENA_SHRINK_FLOOR);
+            assert!(resumed.atoms.map.capacity() <= MAP_SHRINK_FLOOR);
+            assert!(resumed.cells.capacity() <= ARENA_SHRINK_FLOOR);
+
+            // Original VM also completes its interrupted `AuxTrim` cleanly.
+            finish_cycle(&mut vm);
+            check_live(&vm);
+            assert!(vm.atoms.gc.aux_trim.is_none());
+            assert!(vm.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR);
+        }
     }
 
     #[test]
