@@ -1456,6 +1456,29 @@ impl Vm {
         }
     }
 
+    /// Advances collection by one bounded incremental step at the end of a high-frequency host
+    /// entry (`LiveSession::enter`), using the same `IDLE_MAX` / `IDLE_ROOM` bounds as
+    /// [`Self::gc_idle`] without blocking for an entire cycle.
+    pub(crate) fn gc_idle_step(&mut self) {
+        if self.gc_busy() || stress() {
+            return;
+        }
+        let used = self.gc_used();
+        if used > IDLE_MAX {
+            return;
+        }
+        if self.gc.phase == Phase::Idle && used < self.gc.live + IDLE_ROOM.max(self.gc.live / 2) {
+            return;
+        }
+        self.gc.requested = false;
+        self.gc.debt = self.gc.debt.max(STEP);
+        self.gc_step();
+        if !self.gc.requested && self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
+    }
+
     /// Whether `v` refers to a heap object or string that is already freed or doomed to be swept
     /// by the current GC cycle (white in `SweepWeak`, or white ahead of the sweep cursor in
     /// `Sweep`). Live slots behind the sweep cursor (already reset to `WHITE`) or allocated past
@@ -2499,5 +2522,79 @@ mod tests {
                 "{stop:?}: after the resumed run's cycle"
             );
         }
+    }
+
+    #[test]
+    fn gc_idle_step_is_bounded_reclaims_dead_slots_and_clears_suspend() {
+        let mut vm = test_vm();
+
+        // Retain 60,000 live objects and establish an exact `gc.live` baseline.
+        let live_count = 60_000usize;
+        let dead_count = 60_000usize;
+        let mut keep = Vec::with_capacity(live_count);
+        for _ in 0..live_count {
+            keep.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
+        vm.push(Value::Obj(holder));
+        collect_full(&mut vm);
+        let expected_live = vm.gc_used();
+
+        // Add 60,000 dead slots (~120k total, <= IDLE_MAX and >= live + max(IDLE_ROOM, live / 2)).
+        for _ in 0..dead_count {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.gc_used() <= IDLE_MAX);
+
+        if stress() {
+            // `gc_idle_step` is a no-op under stress mode (paced by `gc_point` instead).
+            let phase = vm.gc.phase;
+            let used = vm.gc_used();
+            vm.gc_idle_step();
+            assert!(vm.gc.phase == phase);
+            assert_eq!(vm.gc_used(), used);
+            vm.pop();
+            return;
+        }
+
+        assert!(vm.gc.phase == Phase::Idle);
+        // Simulate a collector-owned suspend request and verify `gc_idle_step` clears it cleanly.
+        vm.gc_request();
+        assert!(vm.gc.owns_suspend && vm.suspend_wanted);
+
+        vm.gc_idle_step();
+        assert!(
+            vm.gc.phase != Phase::Idle,
+            "single gc_idle_step should advance incrementally instead of finishing the whole cycle"
+        );
+        assert!(!vm.gc.requested);
+        assert!(!vm.gc.owns_suspend);
+        assert!(!vm.suspend_wanted);
+
+        // An externally owned `suspend_wanted` flag must remain untouched across `gc_idle_step`.
+        vm.suspend_wanted = true;
+        let mut steps = 1usize;
+        while vm.gc.phase != Phase::Idle {
+            vm.gc_idle_step();
+            steps += 1;
+            assert!(steps < 1_000, "gc_idle_step did not converge to Idle");
+        }
+        assert!(
+            steps >= 3,
+            "expected multi-step incremental idle cycle, got {steps}"
+        );
+        assert_eq!(
+            vm.gc_used(),
+            expected_live,
+            "expected all {dead_count} dead slots to be reclaimed"
+        );
+        assert!(!vm.gc.requested);
+        assert!(!vm.gc.owns_suspend);
+        assert!(
+            vm.suspend_wanted,
+            "external suspend_wanted must be preserved"
+        );
+        vm.suspend_wanted = false;
+        vm.pop();
     }
 }

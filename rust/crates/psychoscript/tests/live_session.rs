@@ -1758,3 +1758,84 @@ fn host_ctx_freeze_rejects_typed_array_and_namespace_and_sparse_push_checks_faul
         })
         .unwrap();
 }
+
+#[test]
+fn enter_reclaims_transient_objects_and_local_fns_incrementally_without_collect_garbage() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // Retain a ~40k-object scene graph via a Root without calling collect_garbage().
+    let scene_len = 40_000usize;
+    let scene_root = session
+        .enter(|ctx| {
+            let mut items = Vec::with_capacity(scene_len);
+            for _ in 0..scene_len {
+                items.push(ctx.object());
+            }
+            let arr = ctx.array(&items);
+            ctx.root(arr).unwrap()
+        })
+        .unwrap();
+
+    let baseline_heap = session.heap_bytes();
+    assert!(
+        baseline_heap > 2_000_000,
+        "expected ~40k retained scene graph, got {baseline_heap} bytes"
+    );
+
+    // Run 200 frame entries, each allocating 240 transient objects and 1 ephemeral local_fn closure
+    // (staying below STEP=256 per entry so incremental idle steps drive reclamation).
+    let frames = 200usize;
+    let transient_per_frame = 240usize;
+    let dropped = Rc::new(Cell::new(0usize));
+    let mut max_heap = baseline_heap;
+
+    for frame in 0..frames {
+        let guard = DropGuard(Rc::clone(&dropped));
+        session
+            .enter(|ctx| {
+                let cb = ctx
+                    .local_fn("frameTransient", move |_, args| {
+                        let _keep = &guard;
+                        Ok(args.get(0))
+                    })
+                    .unwrap();
+                let res = ctx
+                    .call(cb, Val::undefined(), &[Val::num(frame as f64)])
+                    .unwrap();
+                assert_eq!(res.as_f64(), Some(frame as f64));
+                for _ in 0..transient_per_frame {
+                    let _ = ctx.object();
+                }
+            })
+            .unwrap();
+        if frame % 50 == 49 {
+            max_heap = max_heap.max(session.heap_bytes());
+        }
+    }
+
+    let final_heap = session.heap_bytes();
+    assert!(
+        dropped.get() >= 50,
+        "expected incremental GC across enter() calls to reclaim dead local_fn closures without collect_garbage(), only dropped {}/{frames}",
+        dropped.get()
+    );
+    assert!(
+        max_heap <= baseline_heap + 4096 && final_heap <= baseline_heap + 4096,
+        "expected steady-state live heap_bytes to stay bounded: baseline={baseline_heap}, max={max_heap}, final={final_heap}"
+    );
+
+    // Retained scene graph remains completely intact.
+    session
+        .enter(|ctx| {
+            let arr = ctx.get_root(scene_root).expect("scene root must stay live");
+            assert_eq!(
+                ctx.get(arr, "length").unwrap().as_f64(),
+                Some(scene_len as f64)
+            );
+        })
+        .unwrap();
+    session.unroot(&[scene_root]);
+}

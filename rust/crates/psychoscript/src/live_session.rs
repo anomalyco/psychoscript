@@ -459,13 +459,15 @@ impl LiveSession {
     /// Runs `f` directly inside the live VM with no `'static` bound and no JS wrapper overhead.
     ///
     /// Resets per-entry limits (`timeout_ms`, `Clock::ThreadCpu`, `slice_ms`, native stack base),
-    /// runs `f(&mut ctx)`, drains ready microtasks/jobs, runs pending/idle GC and heap-limit
-    /// accounting when not fatal, and returns `Ok(r)` or `Err(diag)` if a fatal limit/error
-    /// occurred (which also sticks for all subsequent entries).
+    /// runs `f(&mut ctx)`, drains ready microtasks/jobs, runs at most one bounded incremental GC
+    /// step and heap-limit accounting when not fatal, and returns `Ok(r)` or `Err(diag)` if a
+    /// fatal limit/error occurred (which also sticks for all subsequent entries).
     ///
     /// Garbage collection does not run while `f(&mut ctx)` executes (so unrooted [`Val`] locals
-    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry); collection runs
-    /// immediately after `f` returns. In long-lived render loops, call [`LiveSession::take_logs`]
+    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry); at most one
+    /// bounded incremental step runs immediately after `f` returns. Call
+    /// [`LiveSession::collect_garbage`] when entering a rest period where a full collection cycle
+    /// is desired. In long-lived render loops, call [`LiveSession::take_logs`]
     /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
     /// promises do not accumulate.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
@@ -522,8 +524,9 @@ impl LiveSession {
         if guard.0.fatal.is_none() {
             if guard.0.gc_pending() {
                 guard.0.gc_point();
+            } else {
+                guard.0.gc_idle_step();
             }
-            guard.0.gc_idle();
             guard.0.heap_enter_end();
         }
         #[cfg(feature = "gc-stats")]
