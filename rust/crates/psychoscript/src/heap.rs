@@ -55,6 +55,17 @@ pub(crate) struct HeapMeter {
     /// Objects and strings in the arenas as of the last look, whose growth is charged.
     objects: usize,
     strings: usize,
+    /// Tracking an upper bound on live bytes during the active GC cycle (`limit.is_some() && !waits`).
+    pub(crate) sweep_active: bool,
+    /// Running conservative upper bound accumulated by the active GC cycle's sweep.
+    pub(crate) sweep_bytes: u64,
+    /// Lazily cached upper bound for permanent slots below `snapshot_base` (all base strings plus any
+    /// large `BigInt` literals loaded before `snapshot_base.heap`).
+    base_bytes: Option<u64>,
+    #[cfg(test)]
+    measure_count: u64,
+    #[cfg(test)]
+    last_sweep_upper: Option<u64>,
 }
 
 impl HeapMeter {
@@ -98,6 +109,13 @@ impl Vm {
                 live: if restored { None } else { Some(0) },
                 objects: self.heap.len(),
                 strings: self.atoms.bufs.len(),
+                sweep_active: false,
+                sweep_bytes: 0,
+                base_bytes: None,
+                #[cfg(test)]
+                measure_count: 0,
+                #[cfg(test)]
+                last_sweep_upper: None,
             })
         });
     }
@@ -147,17 +165,128 @@ impl Vm {
         self.charge_heap(now.saturating_sub(before) as u64 * PROPERTY_BYTES);
     }
 
-    /// Charges what the arenas grew by, and `fuel` units of the reference's fuel.
+    /// Charges what the arenas grew by (including reused string slots), and `fuel` units of the reference's fuel.
     fn heap_charge(&mut self, fuel: u64) {
-        let (objects, strings) = (self.heap.len(), self.atoms.bufs.len());
+        if self.heap_meter.is_none() {
+            return;
+        }
+        let (objects, strings, reused) = (
+            self.heap.len(),
+            self.atoms.bufs.len(),
+            self.atoms.take_reused(),
+        );
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
         m.debt += objects.saturating_sub(m.objects) as u64 * OBJECT_BYTES
-            + strings.saturating_sub(m.strings) as u64 * STRING_BYTES
+            + (strings.saturating_sub(m.strings) + reused) as u64 * STRING_BYTES
             + fuel * FUEL_BYTES;
         m.objects = objects;
         m.strings = strings;
+    }
+
+    /// Starts conservative live-byte tracking for the GC cycle beginning now, when a heap limit is active without
+    /// wait-point reporting (`Runtime::measure_heap`), no typed-array buffers are lent out, a baseline reading
+    /// exists, and the permanent `snapshot_base` upper bound itself fits below `limit`. Returns whether active.
+    pub(crate) fn heap_sweep_start(&mut self) -> bool {
+        let (limit, live, waits) = match self.heap_meter.as_deref() {
+            Some(m) => match (m.limit, m.live) {
+                (Some(limit), Some(live)) => (limit, live, m.waits),
+                _ => return false,
+            },
+            None => return false,
+        };
+        if waits || !self.lends.is_empty() {
+            if let Some(m) = self.heap_meter.as_deref_mut() {
+                m.sweep_active = false;
+            }
+            return false;
+        }
+        // Only pay sweep-byte inspection once debt reaches two-thirds of the measurement threshold; cycles well
+        // below the threshold skip reading live `Obj`/`StrBuf` headers and enabling the sweep write barrier.
+        self.heap_charge(0);
+        let threshold = limit.saturating_sub(live).max(limit / 16);
+        let Some(m) = self.heap_meter.as_deref() else {
+            return false;
+        };
+        if m.debt < threshold.saturating_mul(2) / 3 {
+            if let Some(m) = self.heap_meter.as_deref_mut() {
+                m.sweep_active = false;
+            }
+            return false;
+        }
+        let base = match m.base_bytes {
+            Some(b) => b,
+            None => {
+                let b = base_bytes(self);
+                if let Some(m) = self.heap_meter.as_deref_mut() {
+                    m.base_bytes = Some(b);
+                }
+                b
+            }
+        };
+        let Some(m) = self.heap_meter.as_deref_mut() else {
+            return false;
+        };
+        if base >= limit {
+            m.sweep_active = false;
+            return false;
+        }
+        m.sweep_active = true;
+        m.sweep_bytes = base;
+        true
+    }
+
+    /// Cancels in-progress sweep upper-bound tracking and disables sweep-phase write barriers.
+    pub(crate) fn heap_sweep_abort(&mut self) {
+        if let Some(m) = self.heap_meter.as_deref_mut()
+            && m.sweep_active
+        {
+            m.sweep_active = false;
+            self.heap.barrier_on = self.heap.marking;
+            self.atoms.stop_sweep_tracking();
+        }
+    }
+
+    /// Finishes sweep upper-bound tracking at the end of a GC cycle. Because every live object and string at this
+    /// instant was either accounted for during the sweep, tracked as dirty/reused/tail-allocated during the cycle,
+    /// or bounded by `base_bytes`, `upper >= measure(self)`. Commits `live = Some(upper)` and `debt = 0` only when
+    /// strictly below `limit`; never updates `Run::heap_bytes`, which reports exact `measure` readings only.
+    pub(crate) fn heap_sweep_finish(&mut self, extra_str_bytes: u64) {
+        let upper = {
+            let Some(m) = self.heap_meter.as_deref_mut() else {
+                return;
+            };
+            if !m.sweep_active {
+                return;
+            }
+            m.sweep_active = false;
+            let upper = m.sweep_bytes.saturating_add(extra_str_bytes);
+            #[cfg(test)]
+            {
+                m.last_sweep_upper = Some(upper);
+            }
+            upper
+        };
+        // Sync arena high-water marks and drain reused string slots so pre-cycle allocations are not billed twice.
+        self.heap_charge(0);
+        if let Some(m) = self.heap_meter.as_deref_mut()
+            && m.live.is_some()
+            && m.limit.is_some_and(|limit| upper < limit)
+        {
+            m.live = Some(upper);
+            m.debt = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_measure_count(&self) -> u64 {
+        self.heap_meter.as_deref().map_or(0, |m| m.measure_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_last_sweep_upper(&self) -> Option<u64> {
+        self.heap_meter.as_deref().and_then(|m| m.last_sweep_upper)
     }
 
     /// A safe point after `fuel` units of the reference's fuel: measures the heap when that is due.
@@ -243,9 +372,15 @@ impl Vm {
     fn heap_measure(&mut self) {
         let bytes = measure(self);
         self.host.run.set_heap_bytes(bytes);
+        // Cancel any in-flight sweep upper bound so it cannot overwrite this fresher exact measurement.
+        self.heap_sweep_abort();
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
+        #[cfg(test)]
+        {
+            m.measure_count += 1;
+        }
         m.live = Some(bytes);
         m.debt = 0;
         let Some(limit) = m.limit else {
@@ -257,6 +392,43 @@ impl Vm {
         let message = format!("Execution exceeded its memory limit of {limit} bytes.");
         self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
         self.stop_soon();
+    }
+}
+
+/// Upper bound on what `measure` can ever charge for permanent slots below `snapshot_base`: all strings in
+/// `0..snapshot_base.bufs` plus any large `BigInt` literals loaded before `snapshot_base.heap`.
+fn base_bytes(vm: &Vm) -> u64 {
+    let mut bytes = 0u64;
+    let str_base = vm.snapshot_base.bufs.min(vm.atoms.bufs.len());
+    for i in 0..str_base {
+        bytes = bytes.saturating_add(STRING_BYTES + 2 * vm.atoms.sref(i as StrId).len16() as u64);
+    }
+    let obj_base = vm.snapshot_base.heap.min(vm.heap.len());
+    for i in 0..obj_base {
+        if let Kind::BigInt(n) = &vm.heap[i].kind {
+            bytes = bytes.saturating_add(bigint_bytes(n));
+        }
+    }
+    bytes
+}
+
+/// O(1) upper bound on what `measure` charges for a single live object `o` at `id >= snapshot_base.heap`.
+#[inline]
+pub(crate) fn live_obj_upper_bytes(vm: &Vm, o: &Obj) -> u64 {
+    match &o.kind {
+        Kind::BigInt(n) => bigint_bytes(n),
+        Kind::Storage(data) => data.len() as u64,
+        Kind::Accessor(_) => 0,
+        Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
+        Kind::Array(items) | Kind::Arguments(items) => {
+            OBJECT_BYTES
+                + PROPERTY_BYTES * o.props.len() as u64
+                + ELEMENT_BYTES * items.len() as u64
+        }
+        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
+            OBJECT_BYTES + PROPERTY_BYTES * o.props.len() as u64 + ENTRY_BYTES * m.live as u64
+        }
+        _ => OBJECT_BYTES + PROPERTY_BYTES * o.props.len() as u64,
     }
 }
 

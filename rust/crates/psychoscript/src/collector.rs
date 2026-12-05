@@ -59,6 +59,8 @@ const WHITE: u8 = 0;
 const GREY: u8 = 1;
 const BLACK: u8 = 2;
 const FREE: u8 = 3;
+/// Live object allocated, reused, or mutated behind/past the sweep cursor while heap-meter sweep tracking is active.
+const DIRTY: u8 = 4;
 
 /// Slots in use (objects, cells and strings) at which the first cycle starts while the program computes. A short
 /// program, which most are, stays below it and never collects: it ends first, and its whole heap goes at once.
@@ -160,6 +162,9 @@ pub struct Heap {
     /// The run has made a `WeakMap` or `WeakSet`: marking looks for the tables it reaches and the keys values wait for,
     /// and a run with none pays nothing for them.
     pub(crate) weak: bool,
+    /// True while `IndexMut` must invoke `barrier`: during marking (SATB barrier) or during a heap-metered sweep
+    /// (records mutated/new `WHITE` objects in `marks.grey` as `DIRTY`). Occupies existing padding after `weak`.
+    pub(crate) barrier_on: bool,
     marks: Marks,
 }
 
@@ -230,6 +235,7 @@ impl Heap {
             len: 0,
             marking: false,
             weak: false,
+            barrier_on: false,
             marks: Marks::default(),
         }
     }
@@ -423,11 +429,29 @@ impl Heap {
         self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained
     }
 
-    /// Traces object `i` as it is, before a write, unless it is black already.
+    /// Records storage object `id` as dirty during a heap-metered sweep after its backing `Vec<u8>` length changed
+    /// through `bytes_of` (bypassing `IndexMut`).
+    #[inline]
+    pub(crate) fn mark_sweep_dirty(&mut self, id: Id) {
+        if self.barrier_on && !self.marking {
+            self.barrier(id as usize);
+        }
+    }
+
+    /// Traces object `i` as it is, before a write, unless it is black already. During a heap-metered sweep
+    /// (`!self.marking`), records already-swept or newly pushed `WHITE` slots as `DIRTY` in `marks.grey` so their
+    /// post-mutation size is folded into `HeapMeter::sweep_bytes` before the cycle ends.
     #[cold]
     #[inline(never)]
     fn barrier(&mut self, i: usize) {
         let m = &mut self.marks;
+        if !self.marking {
+            if m.color.get(i) == Some(&WHITE) {
+                m.color[i] = DIRTY;
+                m.grey.push(i as Id);
+            }
+            return;
+        }
         if !matches!(m.color.get(i), Some(&WHITE | &GREY)) {
             return;
         }
@@ -509,7 +533,7 @@ impl Index<usize> for Heap {
 impl IndexMut<usize> for Heap {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn index_mut(&mut self, i: usize) -> &mut Obj {
-        if self.marking {
+        if self.barrier_on {
             self.barrier(i);
         }
         self.slot_mut(i)
@@ -685,6 +709,10 @@ pub struct StrGc {
     /// Retired short-string buffers: their surviving strings are copied out at the sweep.
     retired: Vec<bool>,
     pub(crate) grow_free: Vec<usize>,
+    /// Freed string slots reused since the last `heap_charge`.
+    reused: usize,
+    /// Upper-bound bytes for strings allocated or grown outside `sweep_str`'s pending range during the active cycle.
+    sweep_str_bytes: u64,
 }
 
 impl StrGc {
@@ -701,6 +729,8 @@ impl StrGc {
             grow_live: Vec::new(),
             retired: Vec::new(),
             grow_free: Vec::new(),
+            reused: 0,
+            sweep_str_bytes: 0,
         }
     }
 }
@@ -722,6 +752,66 @@ impl Strings {
         g
     }
 
+    /// Drains the count of reused string slots without allocating `LazyStrGc` when zero.
+    #[inline]
+    pub(crate) fn take_reused(&mut self) -> usize {
+        if self.gc.reused == 0 {
+            return 0;
+        }
+        std::mem::take(&mut self.gc.reused)
+    }
+
+    /// Disables sweep upper-bound tracking without allocating `LazyStrGc` when already off.
+    pub(crate) fn stop_sweep_tracking(&mut self) {
+        if self.track_sweep {
+            self.track_sweep = false;
+            self.gc.sweep_str_bytes = 0;
+        }
+    }
+
+    /// Whether `sweep_str` will not visit string slot `id` during the remainder of the active cycle.
+    #[inline]
+    fn sweep_unvisited(&self, id: StrId) -> bool {
+        let i = id as usize;
+        match self.gc.phase {
+            Phase::Idle => false,
+            Phase::Mark => i >= self.gc.color.len(),
+            Phase::Sweep => i < self.gc.sweep.0 || i >= self.gc.sweep.1,
+        }
+    }
+
+    /// Accounts for a static string pushed past `color.len()` while sweep tracking is active.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_sweep_static(&mut self, byte_len: usize) {
+        if self.gc.phase != Phase::Idle {
+            self.gc.sweep_str_bytes = self
+                .gc
+                .sweep_str_bytes
+                .saturating_add(crate::heap::STRING_BYTES + 2 * byte_len as u64);
+        }
+    }
+
+    /// Accounts for a newly allocated or reused string `id` when `sweep_str` will not visit it this cycle.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_sweep_str(&mut self, id: StrId) {
+        if self.sweep_unvisited(id) {
+            let bytes = crate::heap::STRING_BYTES + 2 * self.byte_len(id) as u64;
+            self.gc.sweep_str_bytes = self.gc.sweep_str_bytes.saturating_add(bytes);
+        }
+    }
+
+    /// Accounts for in-place builder growth of string `a` by `b` when `sweep_str` will not visit `a` again this cycle.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_sweep_grow(&mut self, a: StrId, b: StrId) {
+        if self.sweep_unvisited(a) {
+            let added = 2 * self.byte_len(b) as u64;
+            self.gc.sweep_str_bytes = self.gc.sweep_str_bytes.saturating_add(added);
+        }
+    }
+
     /// `push` past the limit: counts the debt, and gives a freed slot for a string whose text is in shared buffer
     /// `grow`, coloured for the cycle in progress, or `None` to push it at the end.
     #[cold]
@@ -736,6 +826,7 @@ impl Strings {
             *l = true;
         }
         let id = gc.free.pop()?;
+        gc.reused += 1;
         gc.color[id as usize] = reused_color(gc.phase, id as usize, gc.sweep.0, BLACK);
         Some(id)
     }
@@ -771,8 +862,10 @@ impl Strings {
     /// Starts a cycle: colours for what was made since the last one, and a fresh short-string buffer once it is large.
     /// The fresh runtime's strings, below `base`, are never swept, so their buffers stay.
     fn start_cycle(&mut self, base: usize) {
+        self.track_sweep = false;
         let gc = &mut self.gc;
         gc.phase = Phase::Mark;
+        gc.sweep_str_bytes = 0;
         self.gc_limit = 0;
         gc.color.resize(self.bufs.len(), WHITE);
         gc.grow_live.clear();
@@ -878,8 +971,9 @@ impl Strings {
         }
     }
 
-    /// Drops every shared buffer no live string points into, except the short strings' current one.
-    fn end_cycle(&mut self) {
+    /// Drops every shared buffer no live string points into, except the short strings' current one, returning any
+    /// unvisited string upper-bound bytes accumulated during the cycle.
+    fn end_cycle(&mut self) -> u64 {
         for g in 0..self.gc.grow_live.len() {
             if self.gc.grow_live[g] || g == self.arena as usize || self.grow[g].capacity() == 0 {
                 continue;
@@ -889,6 +983,12 @@ impl Strings {
             self.gc.grow_free.push(g);
         }
         self.gc.phase = Phase::Idle;
+        if self.track_sweep {
+            self.track_sweep = false;
+            std::mem::take(&mut self.gc.sweep_str_bytes)
+        } else {
+            0
+        }
     }
 
     /// Gives string `i` text of its own, out of its shared buffer.
@@ -1172,8 +1272,13 @@ impl Vm {
         };
         match id {
             Some(id) => {
-                self.heap.marks.color[id as usize] =
-                    reused_color(phase, id as usize, self.gc.obj_sweep.0, BLACK);
+                let color = reused_color(phase, id as usize, self.gc.obj_sweep.0, BLACK);
+                if phase == Phase::Sweep && self.heap.barrier_on && color == WHITE {
+                    self.heap.marks.color[id as usize] = DIRTY;
+                    self.heap.marks.grey.push(id);
+                } else {
+                    self.heap.marks.color[id as usize] = color;
+                }
                 if let Some(made) = &mut self.gc.made {
                     made.push(id);
                 }
@@ -1188,6 +1293,11 @@ impl Vm {
                 // Past the sweep's end, so the sweep never sees it.
                 match phase {
                     Phase::Mark => self.heap.marks.color.push(BLACK),
+                    Phase::Sweep if self.heap.barrier_on => {
+                        let new_id = self.heap.len() as Id;
+                        self.heap.marks.color.push(DIRTY);
+                        self.heap.marks.grey.push(new_id);
+                    }
                     Phase::Sweep => self.heap.marks.color.push(WHITE),
                     Phase::Idle => {}
                 }
@@ -1612,7 +1722,11 @@ impl Vm {
         self.heap.marks.color.resize(self.heap.len(), WHITE);
         self.gc.cell_color.resize(self.cells.len(), WHITE);
         self.atoms.start_cycle(self.snapshot_base.bufs);
+        if self.heap_sweep_start() {
+            self.atoms.track_sweep = true;
+        }
         self.heap.marking = true;
+        self.heap.barrier_on = true;
         let base = self.snapshot_base.heap.min(self.heap.len());
         for id in 0..base {
             self.heap.marks.color[id] = GREY;
@@ -1628,6 +1742,7 @@ impl Vm {
         // `SweepWeak` follows, in the same phase, if marking reached weak tables. The values still parked wait for keys
         // marking did not reach: their entries go then. Each list holds plain values, so dropping it is a free.
         self.heap.marking = false;
+        self.heap.barrier_on = false;
         let Some(w) = self.gc.weak.as_deref_mut() else {
             return self.start_sweep();
         };
@@ -1657,6 +1772,7 @@ impl Vm {
         self.gc.cell_sweep = (base.cells, self.gc.cell_color.len());
         self.atoms.gc.sweep = (base.bufs, self.atoms.gc.color.len());
         self.atoms.gc.atom_sweep = (base.atoms, self.atoms.atom_str.len());
+        self.heap.barrier_on = self.heap_meter.as_deref().is_some_and(|m| m.sweep_active);
     }
 
     /// Runs `f` with the colours taken out of the VM, then puts them back.
@@ -1717,6 +1833,11 @@ impl Vm {
         let (mut at, end) = self.gc.obj_sweep;
         let freed_objs = self.gc.free.len();
         let mut reclaimed_locals: Vec<(u64, u32, u32)> = Vec::new();
+        let mut obj_sweep_bytes = self
+            .heap_meter
+            .as_deref()
+            .filter(|m| m.sweep_active)
+            .map(|m| m.sweep_bytes);
         while at < end && work < budget {
             work += 1;
             match self.heap.marks.color[at] {
@@ -1766,12 +1887,31 @@ impl Vm {
                     self.gc.free.push(at as Id);
                     work += FREE_WORK;
                 }
-                BLACK => self.heap.marks.color[at] = WHITE,
+                BLACK => {
+                    self.heap.marks.color[at] = WHITE;
+                    if let Some(sb) = obj_sweep_bytes.as_mut() {
+                        *sb = sb.saturating_add(crate::heap::live_obj_upper_bytes(
+                            self,
+                            &self.heap[at],
+                        ));
+                    }
+                }
                 _ => {}
             }
             at += 1;
         }
         self.gc.obj_sweep.0 = at;
+        if let Some(sb) = obj_sweep_bytes {
+            let exceeded = if let Some(m) = self.heap_meter.as_deref_mut() {
+                m.sweep_bytes = sb;
+                m.limit.is_some_and(|limit| sb >= limit)
+            } else {
+                false
+            };
+            if exceeded {
+                self.heap_sweep_abort();
+            }
+        }
         if self.gc.free.len() > freed_objs && !self.lazy_builtins.is_empty() {
             let color = &self.heap.marks.color;
             self.lazy_builtins
@@ -1793,10 +1933,33 @@ impl Vm {
         }
         self.gc.cell_sweep.0 = at;
         let (mut at, end) = self.atoms.gc.sweep;
+        let mut str_sweep_bytes = self
+            .heap_meter
+            .as_deref()
+            .filter(|m| m.sweep_active)
+            .map(|m| m.sweep_bytes);
         while at < end && work < budget {
+            if let Some(sb) = str_sweep_bytes.as_mut()
+                && self.atoms.gc.color[at] == BLACK
+            {
+                *sb = sb.saturating_add(
+                    crate::heap::STRING_BYTES + 2 * self.atoms.byte_len(at as StrId) as u64,
+                );
+            }
             work += self.atoms.sweep_str(at);
             at += 1;
             self.atoms.gc.sweep.0 = at;
+        }
+        if let Some(sb) = str_sweep_bytes {
+            let exceeded = if let Some(m) = self.heap_meter.as_deref_mut() {
+                m.sweep_bytes = sb;
+                m.limit.is_some_and(|limit| sb >= limit)
+            } else {
+                false
+            };
+            if exceeded {
+                self.heap_sweep_abort();
+            }
         }
         self.gc.live -=
             self.gc.free_len() + self.gc.cell_free.len() + self.atoms.gc.free.len() - free;
@@ -1815,10 +1978,50 @@ impl Vm {
                 old,
             }));
         }
-        if self.gc.trim.is_some() && !self.gc_trim(budget - work) {
+        let trimmed = self.gc.trim.is_some();
+        if trimmed && !self.gc_trim(budget - work) {
             return reclaimed_locals;
         }
-        self.atoms.end_cycle();
+        if !self.heap.marks.grey.is_empty() {
+            let started_fresh = work == 0 && !trimmed;
+            let active = self.heap_meter.as_deref().is_some_and(|m| m.sweep_active);
+            let base_heap = self.snapshot_base.heap;
+            let mut dirty_bytes = 0u64;
+            while work < budget
+                && let Some(id) = self.heap.marks.grey.pop()
+            {
+                let i = id as usize;
+                if let Some(c) = self.heap.marks.color.get_mut(i)
+                    && *c == DIRTY
+                {
+                    *c = WHITE;
+                    if active && i >= base_heap {
+                        dirty_bytes = dirty_bytes
+                            .saturating_add(crate::heap::live_obj_upper_bytes(self, &self.heap[i]));
+                    }
+                }
+                work += 1;
+            }
+            if dirty_bytes > 0
+                && let Some(m) = self.heap_meter.as_deref_mut()
+            {
+                m.sweep_bytes = m.sweep_bytes.saturating_add(dirty_bytes);
+            }
+            if !self.heap.marks.grey.is_empty() {
+                // If a full dedicated step could not drain `marks.grey`, stop recording new DIRTY objects so
+                // draining strictly terminates in bounded steps even under adversarial mutation rates.
+                if started_fresh {
+                    self.heap_sweep_abort();
+                    self.heap.barrier_on = false;
+                }
+                return reclaimed_locals;
+            }
+        }
+        self.heap.barrier_on = false;
+        let extra_str_bytes = self.atoms.end_cycle();
+        self.heap_sweep_finish(extra_str_bytes);
+        debug_assert!(self.heap.marks.grey.is_empty());
+        debug_assert!(!self.heap.barrier_on);
         self.gc.phase = Phase::Idle;
         self.gc.trigger = if stress() {
             0
@@ -2499,5 +2702,535 @@ mod tests {
                 "{stop:?}: after the resumed run's cycle"
             );
         }
+    }
+
+    #[test]
+    fn heap_sweep_refresh_avoids_stw_measure_during_churn() {
+        let rt = crate::Runtime::make().limits(Limits {
+            max_heap_bytes: Some(8 * 1024 * 1024),
+            ..Limits::default()
+        });
+        let mut session = rt
+            .live_session("undefined;", &crate::ProgramOptions::new())
+            .expect("live session");
+        let churn_fn = session
+            .enter(|ctx| {
+                let f = ctx
+                    .eval_module(
+                        r#"
+                        const kept = [];
+                        for (let i = 0; i < 2000; i++) {
+                            kept.push({ id: i, text: "kept-item-" + i });
+                        }
+                        return function churn(round) {
+                            const tmp = [];
+                            for (let i = 0; i < 200; i++) {
+                                tmp.push({
+                                    k: "r-" + round + "-" + i,
+                                    v: "payload-string-data-for-churn-" + i + "-" + round,
+                                    nested: { a: i, b: round },
+                                });
+                            }
+                            return tmp.length + kept.length;
+                        };
+                        "#,
+                        "churn.js",
+                    )
+                    .expect("eval_module");
+                ctx.root(f).expect("root")
+            })
+            .expect("setup");
+
+        let measures_after_setup = session.enter(|ctx| ctx.vm().heap_measure_count()).unwrap();
+        // ~400 rounds * ~110 KiB ~= ~44 MiB cumulative transient churn under an 8 MiB limit.
+        for round in 0..400 {
+            session
+                .enter(|ctx| {
+                    let f = ctx.get_root(churn_fn).unwrap();
+                    ctx.call(f, crate::Val::undefined(), &[crate::Val::num(round as f64)])
+                        .expect("churn frame");
+                })
+                .expect("enter frame");
+        }
+        let (measures_after_frames, last_upper, exact) = session
+            .enter(|ctx| {
+                let vm = ctx.vm();
+                (
+                    vm.heap_measure_count(),
+                    vm.heap_last_sweep_upper(),
+                    crate::heap::measure(vm),
+                )
+            })
+            .unwrap();
+        // Under GC_STRESS tiny budgets, dirty-drain may intentionally abort a sweep; under normal mode, 0 walks fire.
+        if !stress() {
+            assert_eq!(
+                measures_after_frames - measures_after_setup,
+                0,
+                "expected 0 STW heap_measure() walks during 44 MiB transient churn"
+            );
+            let upper = last_upper.expect("expected sweep refresh to run");
+            assert!(upper >= exact, "upper ({upper}) < exact ({exact})");
+        }
+    }
+
+    #[test]
+    fn heap_sweep_refresh_avoids_stw_measure_during_incremental_loop() {
+        // Drive a single non-yielding program loop with `Program::poll_once` so `resumable_run` is enabled and
+        // incremental GC (`gc_point`) interleaves continuously with mutator allocations.
+        // 16 MiB cap ensures an incremental GC cycle (triggered every FLOOR = 64K slots) finishes before
+        // single-cycle debt alone reaches the cap; 1,000 rounds churn ~90+ MiB of transient objects and strings
+        // (would trigger 5+ mid-loop STW heap_measure() walks without sweep refresh).
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = paused.clone();
+        let rt = crate::Runtime::make()
+            .limits(Limits {
+                max_heap_bytes: Some(16 * 1024 * 1024),
+                ..Limits::default()
+            })
+            .globals(move |_| {
+                let flag = flag.clone();
+                [(
+                    "hold",
+                    crate::HostFunction::new_async(move |_, _| {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        async {
+                            std::future::pending::<Result<crate::HostValue, crate::HostValue>>()
+                                .await
+                        }
+                    })
+                    .idempotent(),
+                )]
+            });
+        let code = r#"
+            const kept = [];
+            for (let i = 0; i < 2000; i++) {
+                kept.push({ id: i, text: "kept-" + i });
+            }
+            let acc = 0;
+            for (let r = 0; r < 1000; r++) {
+                const tmp = [];
+                for (let i = 0; i < 200; i++) {
+                    tmp.push({
+                        k: "r-" + r + "-" + i,
+                        v: "payload-string-data-for-churn-" + i + "-" + r,
+                    });
+                }
+                acc += tmp.length;
+            }
+            await hold();
+            return acc + kept.length;
+        "#;
+        let mut program = rt.program(code, &crate::ProgramOptions::new());
+        while !paused.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(program.poll_once(), "program ended before hold()");
+        }
+        let vm = program.vm();
+        assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
+        if !stress() {
+            assert_eq!(
+                vm.heap_measure_count(),
+                0,
+                "expected 0 mid-loop STW heap_measure() walks during single 1000-round incremental loop"
+            );
+            let upper = vm
+                .heap_last_sweep_upper()
+                .expect("expected incremental sweep refresh");
+            let exact = crate::heap::measure(vm);
+            assert!(upper >= exact, "upper ({upper}) < exact ({exact})");
+        }
+    }
+
+    #[test]
+    fn heap_sweep_upper_bound_dominates_exact_measure_across_diverse_heaps() {
+        let zeros = "0".repeat(4096);
+        let init = format!(
+            r#"
+            const litBig = 0x1{zeros}n;
+            const dynBig = (1n << 512n) + 7n;
+            const smallBig = 42n;
+            const medBig = (1n << 127n) - 1n;
+
+            function makeArgs() {{ return arguments; }}
+            const argsObj = makeArgs(1, "two", {{ three: 3 }}, [4, 5]);
+
+            function fnWithProps(a, b) {{ return a + b + Number(smallBig); }}
+            fnWithProps.extra1 = "hello";
+            fnWithProps.extra2 = [10, 20, 30];
+
+            const err = new Error("boom");
+            err.code = 500;
+            err.detail = "extra-prop";
+
+            const dense = [1, 2, 3, "ascii", "café", "日本語テスト", "🚀🎉"];
+            const sparse = [];
+            sparse[1_000_000] = "far";
+            sparse.tag = "sparse-tag";
+
+            const map = new Map();
+            const set = new Set();
+            const wm = new WeakMap();
+            const ws = new WeakSet();
+            const liveKeys = [];
+            for (let i = 0; i < 64; i++) {{
+                map.set("mk-" + i, {{ v: i }});
+                set.add("sv-" + i);
+                const k = {{ id: i }};
+                liveKeys.push(k);
+                wm.set(k, "wv-" + i);
+                ws.add(k);
+                // Dead keys to be purged by SweepWeak.
+                wm.set({{ dead: i }}, "dead-val-" + i);
+                ws.add({{ dead: i }});
+            }}
+
+            const ab = new ArrayBuffer(4096);
+            const u8 = new Uint8Array(ab);
+            const u16 = new Uint16Array(ab);
+            u8[0] = 7;
+
+            const lone = String.fromCharCode(0xD800, 0x0061, 0xDC00);
+            let built = "" + "seed-";
+            for (let i = 0; i < 32; i++) built += "part-" + i + ";";
+
+            const dynObj = {{}};
+            for (let i = 0; i < 64; i++) dynObj["dyn_key_" + i] = i;
+
+            // Initialize lazy built-ins.
+            const re = /abc+/gi;
+            const url = new URL("https://example.com/path?a=1&b=2");
+            const date = new Date(1_700_000_000_000);
+
+            const ROOT = {{
+                litBig, dynBig, smallBig, medBig, argsObj, fnWithProps, err,
+                dense, sparse, map, set, wm, ws, liveKeys, ab, u8, u16,
+                lone, built, dynObj, re, url, date,
+            }};
+            // Also produce garbage slots for free-list reuse.
+            for (let i = 0; i < 2000; i++) {{
+                const g = {{ x: i, s: "garbage-slot-" + i }};
+            }}
+            return ROOT;
+            "#
+        );
+
+        let rt = crate::Runtime::make().limits(Limits {
+            max_heap_bytes: Some(64 * 1024 * 1024),
+            ..Limits::default()
+        });
+        // Include a large BigInt literal in the session's initial program so it sits below `snapshot_base.heap`.
+        let base_init = format!("const BASE_LIT = 0x1{zeros}n; return BASE_LIT;");
+        let mut session = rt
+            .live_session(&base_init, &crate::ProgramOptions::new())
+            .expect("live session");
+        let _keep_root = session
+            .enter(|ctx| {
+                let r = ctx.eval_module(&init, "diverse.js").expect("eval_module");
+                assert_ne!(ctx.type_of(r), "undefined");
+                ctx.root(r).expect("root ROOT")
+            })
+            .unwrap();
+
+        // 1. Full non-interleaved cycle: assert upper >= exact measure.
+        session
+            .enter(|ctx| {
+                let vm = ctx.vm_mut();
+                // Low-debt cycle skips tracking completely.
+                vm.gc_collect_full();
+                assert!(vm.heap_last_sweep_upper().is_none());
+                // Seed debt past threshold / 4 so this cycle activates sweep tracking.
+                vm.heap_meter.as_deref_mut().unwrap().debt = 48 * 1024 * 1024;
+                vm.gc_collect_full();
+                let upper = vm
+                    .heap_last_sweep_upper()
+                    .expect("expected sweep upper bound after full cycle");
+                let exact = crate::heap::measure(vm);
+                assert!(
+                    upper >= exact,
+                    "full sweep upper bound undercounted: upper={upper} < exact={exact}"
+                );
+                assert!(vm.heap.marks.grey.is_empty());
+                assert!(!vm.heap.barrier_on);
+                assert!(
+                    !vm.heap.marks.color.contains(&DIRTY),
+                    "DIRTY color leaked after full cycle"
+                );
+            })
+            .unwrap();
+
+        // 2. Adversarial incremental cycle: mutate objects & strings across Mark and Sweep phases.
+        session
+            .enter(|ctx| {
+                let vm = ctx.vm_mut();
+                let holder = vm.new_object();
+                let holder_arr = vm.new_array(Vec::new());
+                let k_arr = vm.atoms.intern("arr");
+                vm.define(holder, k_arr, holder_arr);
+                let builder_str = vm.atoms.alloc("init-builder-".to_owned());
+                vm.atoms.bufs[builder_str as usize].builder = true;
+                let k_b = vm.atoms.intern("b");
+                vm.define(holder, k_b, Value::Str(builder_str));
+                let sb_a = vm.atoms.alloc("s".repeat(2048));
+                let sb_b = vm.atoms.alloc("!".to_owned());
+                let shared_base = vm.concat_strs(&[sb_a, sb_b]);
+                let k_s = vm.atoms.intern("shared");
+                vm.define(holder, k_s, shared_base);
+                let store_id = vm.alloc(Obj::new(None, Kind::Storage(vec![1u8; 256])));
+                let k_st = vm.atoms.intern("store");
+                vm.define(holder, k_st, Value::Obj(store_id));
+                let root_key = vm.atoms.intern("ADV_HOLDER");
+                vm.global_map.insert(root_key, Value::Obj(holder));
+
+                // Free some object & string slots first so Sweep can reuse slots behind sweep cursors.
+                for i in 0..200 {
+                    let _ = vm.new_object();
+                    let _ = vm.atoms.alloc(format!("dead-str-{i}"));
+                }
+                vm.gc_collect_full();
+
+                // Start a tracked cycle and step incrementally while performing every tricky mutation.
+                vm.heap_meter.as_deref_mut().unwrap().debt = 48 * 1024 * 1024;
+                vm.gc_start_for_test();
+                assert!(vm.heap_meter.as_deref().unwrap().sweep_active);
+                let mut mutated_mark = false;
+                let mut mutated_sweep_obj = false;
+                let mut mutated_sweep_str = false;
+                let chunk = vm.atoms.alloc("Z".repeat(4096));
+                let wtf_chunk = vm.atoms.alloc_units(&[0xD83D, 0x0041]);
+                let tail_builder = vm.atoms.alloc("tail-".to_owned());
+                vm.atoms.bufs[tail_builder as usize].builder = true;
+                let k_tb = vm.atoms.intern("tb");
+                vm.define(holder, k_tb, Value::Str(tail_builder));
+                let mut prev_shared = shared_base;
+
+                let mut steps = 0usize;
+                loop {
+                    steps += 1;
+                    assert!(steps < 50_000, "incremental sweep failed to terminate");
+                    if vm.gc.phase == Phase::Mark && !mutated_mark {
+                        mutated_mark = true;
+                        // Tail string pushed during Mark via in-place shared-buffer concat, alloc_num, concat_num,
+                        // alloc_units, intern, and builder push_in_place on a tail string.
+                        let Value::Str(ps) = prev_shared else {
+                            unreachable!()
+                        };
+                        let one = vm.atoms.alloc("a".to_owned());
+                        for _ in 0..8 {
+                            prev_shared = vm.concat_strs(&[ps, one]);
+                            if let Value::Obj(aid) = holder_arr
+                                && let Kind::Array(items) = &mut vm.heap[aid as usize].kind
+                            {
+                                items.push(prev_shared);
+                            }
+                        }
+                        let num_s = vm.atoms.alloc_num(123456.789);
+                        let cnum_s = vm.atoms.concat_num(one, 98765.0, false).unwrap();
+                        let unit_s = vm.atoms.alloc_units(&[0xD800; 512]);
+                        let big_atom = vm.atoms.intern(&"K".repeat(3000));
+                        vm.define(holder, big_atom, Value::Str(num_s));
+                        let k1 = vm.atoms.intern("cnum");
+                        let k2 = vm.atoms.intern("units");
+                        vm.define(holder, k1, Value::Str(cnum_s));
+                        vm.define(holder, k2, Value::Str(unit_s));
+                        vm.atoms.push_in_place(tail_builder, chunk);
+                    }
+                    if vm.gc.phase == Phase::Sweep
+                        && !mutated_sweep_obj
+                        && (holder as usize) < vm.gc.obj_sweep.0
+                    {
+                        mutated_sweep_obj = true;
+                        // Mutate already-swept WHITE object by adding uncharged properties & array elements.
+                        for j in 0..32 {
+                            let k = vm.atoms.intern(&format!("sweep_prop_{j}"));
+                            vm.define(holder, k, Value::Num(j as f64));
+                        }
+                        if let Value::Obj(aid) = holder_arr {
+                            // Push newly allocated objects (reusing slots behind obj_sweep.0 and/or pushing tail).
+                            for j in 0..64 {
+                                let o = vm.alloc(Obj::new(
+                                    None,
+                                    Kind::Arguments(vec![Value::Num(j as f64); 16]),
+                                ));
+                                if let Kind::Array(items) = &mut vm.heap[aid as usize].kind {
+                                    items.push(Value::Obj(o));
+                                }
+                            }
+                        }
+                        // Extend Kind::Storage via bytes_of + mark_sweep_dirty.
+                        if let Some(buf) = vm.heap.bytes_of(store_id) {
+                            buf.extend_from_slice(&[9u8; 8192]);
+                        }
+                        vm.heap.mark_sweep_dirty(store_id);
+                    }
+                    if vm.gc.phase == Phase::Sweep
+                        && !mutated_sweep_str
+                        && (builder_str as usize) < vm.atoms.gc.sweep.0
+                    {
+                        mutated_sweep_str = true;
+                        // Grow an already-swept builder string in place (ASCII then WTF-16).
+                        vm.atoms.push_in_place(builder_str, chunk);
+                        vm.atoms.push_in_place(builder_str, wtf_chunk);
+                        // Reuse freed string slots behind atoms.gc.sweep.0 & push past sweep.1.
+                        if let Value::Obj(aid) = holder_arr {
+                            for j in 0..64 {
+                                let s = vm
+                                    .atoms
+                                    .alloc(format!("reused-during-sweep-{j}-{}", "x".repeat(256)));
+                                if let Kind::Array(items) = &mut vm.heap[aid as usize].kind {
+                                    items.push(Value::Str(s));
+                                }
+                            }
+                        }
+                    }
+                    if vm.gc_step_one_for_test() {
+                        break;
+                    }
+                }
+                assert!(mutated_mark);
+                assert!(vm.heap.marks.grey.is_empty());
+                assert!(!vm.heap.barrier_on);
+                assert!(
+                    !vm.heap.marks.color.contains(&DIRTY),
+                    "DIRTY color leaked after incremental cycle"
+                );
+                // If dirty drain completed without hitting the stress anti-livelock abort, upper MUST >= exact.
+                if let Some(upper) = vm.heap_last_sweep_upper() {
+                    let exact = crate::heap::measure(vm);
+                    assert!(
+                        upper >= exact,
+                        "incremental sweep upper bound undercounted: upper={upper} < exact={exact}"
+                    );
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn reused_string_slots_charge_heap_meter_debt() {
+        let limits = Limits {
+            max_heap_bytes: Some(64 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+
+        // Allocate 2,000 dead empty strings, then collect so their slots sit on `atoms.gc.free`.
+        for _ in 0..2_000 {
+            let _ = vm.atoms.alloc(String::new());
+        }
+        collect_full(&mut vm);
+        let free_before = vm.atoms.gc.free.len();
+        assert!(free_before >= 2_000, "free_before={free_before}");
+        let bufs_before = vm.atoms.bufs.len();
+        vm.heap_point(0);
+        let debt_before = vm.heap_meter.as_deref().unwrap().debt;
+
+        // Reuse 1,000 freed string slots with empty strings (`2 * s.len() == 0`); `bufs.len()` does not grow.
+        for _ in 0..1_000 {
+            let _ = vm.atoms.alloc(String::new());
+        }
+        assert_eq!(vm.atoms.bufs.len(), bufs_before);
+        vm.heap_point(0);
+        let debt_after = vm.heap_meter.as_deref().unwrap().debt;
+        assert_eq!(
+            debt_after - debt_before,
+            1_000 * crate::heap::STRING_BYTES,
+            "reused string slots must charge STRING_BYTES each"
+        );
+    }
+
+    #[test]
+    fn heap_sweep_abort_mid_sweep_leaves_zero_dirty_colors() {
+        let limits = Limits {
+            max_heap_bytes: Some(8 * 1024 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+
+        let kept = vm.new_object();
+        vm.push(Value::Obj(kept));
+        for _ in 0..4_000 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+
+        vm.heap_meter.as_deref_mut().unwrap().debt = 6 * 1024 * 1024;
+        vm.gc_start_for_test();
+        assert!(vm.heap_meter.as_deref().unwrap().sweep_active);
+        while !(vm.gc.phase == Phase::Sweep && (kept as usize) < vm.gc.obj_sweep.0) {
+            assert!(!vm.gc_step_one_for_test());
+        }
+        // Mutate `kept` behind obj_sweep.0 -> turns DIRTY in marks.grey.
+        let k = vm.atoms.intern("dirty_key");
+        vm.define(kept, k, Value::Num(1.0));
+        assert_eq!(vm.heap.marks.color[kept as usize], DIRTY);
+        assert!(!vm.heap.marks.grey.is_empty());
+
+        // Abort mid-sweep via an exact heap_measure (simulating debt hitting threshold mid-sweep).
+        vm.heap_meter.as_deref_mut().unwrap().debt = 8 * 1024 * 1024;
+        vm.heap_point(0);
+        assert!(!vm.heap_meter.as_deref().unwrap().sweep_active);
+        assert!(!vm.heap.barrier_on);
+
+        // Finish the sweep; every DIRTY slot must be reset back to WHITE and grey emptied.
+        while !vm.gc_step_one_for_test() {}
+        assert!(vm.heap.marks.grey.is_empty());
+        assert!(!vm.heap.barrier_on);
+        assert!(!vm.heap.marks.color.contains(&DIRTY));
+        assert_eq!(vm.heap_measure_count(), 1);
+        vm.pop();
+    }
+
+    #[test]
+    fn heap_sweep_dirty_drain_terminates_without_livelock() {
+        let limits = Limits {
+            max_heap_bytes: Some(64 * 1024 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+
+        let mut objs = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let id = vm.new_object();
+            objs.push(Value::Obj(id));
+        }
+        let arr = vm.new_array(objs.clone());
+        vm.push(arr);
+
+        vm.heap_meter.as_deref_mut().unwrap().debt = 48 * 1024 * 1024;
+        vm.gc_start_for_test();
+        assert!(vm.heap_meter.as_deref().unwrap().sweep_active);
+        let k = vm.atoms.intern("x");
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            assert!(
+                steps < 10_000,
+                "sweep livelocked while draining dirty objects"
+            );
+            if vm.gc.phase == Phase::Sweep {
+                for &v in &objs {
+                    if let Value::Obj(id) = v
+                        && (id as usize) < vm.gc.obj_sweep.0
+                    {
+                        vm.define(id, k, Value::Num(steps as f64));
+                    }
+                }
+            }
+            if vm.gc_step_one_for_test() {
+                break;
+            }
+        }
+        assert!(vm.heap.marks.grey.is_empty());
+        assert!(!vm.heap.barrier_on);
+        assert!(!vm.heap.marks.color.contains(&DIRTY));
+        vm.pop();
     }
 }
