@@ -116,14 +116,10 @@ impl Vm {
         let outer = self.gc.record_made();
         // Its strings go at the end, as built-in names do, so they are the ones past `str_len`: freed slots wait.
         let str_len = self.atoms.bufs.len();
-        let str_free =
-            (!self.atoms.gc.free.is_empty()).then(|| std::mem::take(&mut self.atoms.gc.free));
+        let str_free = self.atoms.pause_free();
         setup(self);
-        if let Some(free) = str_free {
-            // Only a collection step frees strings, and steps run only at safe points, never inside setup.
-            debug_assert!(self.atoms.gc.free.is_empty());
-            self.atoms.gc.free = free;
-        }
+        // Only a collection step frees strings, and steps run only at safe points, never inside setup.
+        self.atoms.resume_free(str_free);
         let made = self.gc.made(outer);
         self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
