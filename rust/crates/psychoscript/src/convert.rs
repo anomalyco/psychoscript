@@ -1145,6 +1145,8 @@ fn flush(vm: &mut Vm, fr: crate::native::Frame, out: &mut String) {
     if let Some(b) = vm.heap.bytes_of(buf) {
         b.extend_from_slice(out.as_bytes());
     }
+    vm.heap.mark_sweep_dirty(buf);
+    vm.charge_heap(out.len() as u64);
     out.clear();
 }
 
