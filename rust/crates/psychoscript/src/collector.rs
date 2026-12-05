@@ -560,6 +560,8 @@ pub struct Gc {
     requested: bool,
     /// The collector set `suspend_wanted` to reach a safe point; nobody else wants the run to stop.
     owns_suspend: bool,
+    /// `Trim` already ran to completion during the current sweep phase (at most once per cycle).
+    trimmed: bool,
     obj_sweep: (usize, usize),
     cell_sweep: (usize, usize),
     /// The cycle's last stage after a spike, while it runs (`Vm::gc_trim`).
@@ -630,6 +632,7 @@ impl Gc {
             debt: 0,
             requested: false,
             owns_suspend: false,
+            trimmed: false,
             obj_sweep: (0, 0),
             cell_sweep: (0, 0),
             trim: None,
@@ -826,7 +829,7 @@ impl Strings {
             *l = true;
         }
         let id = gc.free.pop()?;
-        gc.reused += 1;
+        gc.reused = gc.reused.saturating_add(1);
         gc.color[id as usize] = reused_color(gc.phase, id as usize, gc.sweep.0, BLACK);
         Some(id)
     }
@@ -1436,19 +1439,24 @@ impl Vm {
     /// A step of the cycle's last stage after a spike (`Trim`), within `budget`; whether the stage is done. It looks
     /// for the run of free slots at the heap's end first, then rebuilds the free list from the sweep's, and frees
     /// the run's chunks as it goes, `TRIM_CHUNKS` at most a step.
-    fn gc_trim(&mut self, budget: usize) -> bool {
+    fn gc_trim(&mut self, budget: usize, work: &mut usize) -> bool {
         let floor = self.snapshot_base.heap.max(self.heap.base.get().len());
-        let Gc { trim, free, .. } = &mut self.gc;
+        let Gc {
+            trim,
+            free,
+            trimmed,
+            ..
+        } = &mut self.gc;
         let t = trim.as_deref_mut().expect("a trim in progress");
         let color = &self.heap.marks.color;
-        let mut work = 0;
+        let mut spent = 0;
         if t.hi != self.heap.len() {
             t.scanning = false;
         }
-        while t.scanning && work < budget {
+        while t.scanning && spent < budget {
             if t.lo > floor && color[t.lo - 1] == FREE {
                 t.lo -= 1;
-                work += 1;
+                spent += 1;
             } else {
                 t.scanning = false;
             }
@@ -1456,19 +1464,20 @@ impl Vm {
         if !t.scanning {
             // Room for what this step can move at once, rather than growing the list a little at a time.
             free.reserve((budget / (1 + MOVE_WORK)).min(t.back - t.front));
-            while t.back > t.front && work < budget {
+            while t.back > t.front && spent < budget {
                 t.back -= 1;
                 let id = t.old[t.back];
                 if (id as usize) < t.lo && color[id as usize] == FREE {
                     free.push(id);
-                    work += MOVE_WORK;
+                    spent += MOVE_WORK;
                 }
-                work += 1;
+                spent += 1;
             }
             // What was moved goes back to the system as it goes, not all at once at the end.
             t.old.truncate(t.back);
             t.old.shrink_to(t.back);
         }
+        *work += spent;
         let mut chunks = 0;
         while t.hi == self.heap.len() && chunks < TRIM_CHUNKS {
             // A chunk at a time, and the part of the last one left only once the run is whole.
@@ -1492,6 +1501,7 @@ impl Vm {
             return false;
         }
         *trim = None;
+        *trimmed = true;
         let color = &mut self.heap.marks.color;
         if color.capacity() > HEAP_CHUNK && color.len() * 4 <= color.capacity() {
             color.shrink_to(color.len().max(HEAP_CHUNK));
@@ -1766,6 +1776,7 @@ impl Vm {
         self.gc.weak = None;
         self.gc.live = self.gc_used();
         self.gc.phase = Phase::Sweep;
+        self.gc.trimmed = false;
         self.atoms.gc.phase = Phase::Sweep;
         let base = self.snapshot_base;
         self.gc.obj_sweep = (base.heap, self.heap.len());
@@ -1966,7 +1977,7 @@ impl Vm {
         if work >= budget {
             return reclaimed_locals;
         }
-        if self.gc.trim.is_none() && self.gc_sparse() {
+        if !self.gc.trimmed && self.gc.trim.is_none() && self.gc_sparse() {
             let old = std::mem::take(&mut self.gc.free);
             self.gc.trim = Some(Box::new(Trim {
                 front: 0,
@@ -1979,7 +1990,7 @@ impl Vm {
             }));
         }
         let trimmed = self.gc.trim.is_some();
-        if trimmed && !self.gc_trim(budget - work) {
+        if trimmed && !self.gc_trim(budget - work, &mut work) {
             return reclaimed_locals;
         }
         if !self.heap.marks.grey.is_empty() {
@@ -2002,10 +2013,16 @@ impl Vm {
                 }
                 work += 1;
             }
-            if dirty_bytes > 0
-                && let Some(m) = self.heap_meter.as_deref_mut()
-            {
-                m.sweep_bytes = m.sweep_bytes.saturating_add(dirty_bytes);
+            if dirty_bytes > 0 {
+                let exceeded = if let Some(m) = self.heap_meter.as_deref_mut() {
+                    m.sweep_bytes = m.sweep_bytes.saturating_add(dirty_bytes);
+                    m.limit.is_some_and(|limit| m.sweep_bytes >= limit)
+                } else {
+                    false
+                };
+                if exceeded {
+                    self.heap_sweep_abort();
+                }
             }
             if !self.heap.marks.grey.is_empty() {
                 // If a full dedicated step could not drain `marks.grey`, stop recording new DIRTY objects so
@@ -3228,6 +3245,114 @@ mod tests {
                 break;
             }
         }
+        assert!(vm.heap.marks.grey.is_empty());
+        assert!(!vm.heap.barrier_on);
+        assert!(!vm.heap.marks.color.contains(&DIRTY));
+        vm.pop();
+    }
+
+    #[test]
+    fn heap_sweep_trim_runs_once_with_pinned_high_object_and_dirty_overflow() {
+        let limits = Limits {
+            max_heap_bytes: Some(512 * 1024 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+
+        // Allocate enough dead slots that `gc_sparse()` remains true even after allocating `dirty_count` objects,
+        // then pin one live object in the very last chunk so `gc_trim` cannot drop trailing chunks.
+        let spike = SPIKE + HEAP_CHUNK * 20;
+        for _ in 0..spike {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let pinned = vm.new_object();
+        vm.push(Value::Obj(pinned));
+        let chunks_before = vm.heap.chunk_count();
+        assert!(chunks_before >= 58);
+
+        vm.heap_meter.as_deref_mut().unwrap().debt = 400 * 1024 * 1024;
+        vm.gc_start_for_test();
+        assert!(vm.heap_meter.as_deref().unwrap().sweep_active);
+
+        // Advance with bounded `MAX_WORK`-sized steps (even under `GC_STRESS`) until `Trim` begins.
+        let mut trim_starts = 0usize;
+        let mut was_trimming = false;
+        while !vm.gc.trimmed && vm.gc.trim.is_none() {
+            vm.gc.debt = MAX_WORK / MUL;
+            vm.gc_step();
+            assert!(vm.gc.phase != Phase::Idle, "expected Trim before Idle");
+            if vm.gc.trim.is_some() && !was_trimming {
+                trim_starts += 1;
+            }
+            was_trimming = vm.gc.trim.is_some();
+        }
+        assert_eq!(trim_starts, 1);
+
+        // Reuse over two `gc_step_one_for_test()` budgets of freed slots during `Trim`, so even after the step
+        // that finishes `gc_trim` spends any leftover budget draining `marks.grey`, `> step_budget` `DIRTY` entries
+        // remain while `gc_sparse()` stays `true`.
+        let step_budget = if stress() { MUL } else { STEP * MUL };
+        let dirty_count = step_budget * 2 + 128;
+        for _ in 0..dirty_count {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.heap.marks.grey.len() > step_budget * 2);
+
+        // Advance `Trim` quickly until near completion, then finish with `step_budget` steps so the final `Trim`
+        // step cannot drain more than `step_budget` entries from `marks.grey`.
+        while vm
+            .gc
+            .trim
+            .as_deref()
+            .is_some_and(|t| t.back.saturating_sub(t.front) > MAX_WORK / (1 + MOVE_WORK) * 2)
+        {
+            vm.gc.debt = MAX_WORK / MUL;
+            vm.gc_step();
+        }
+        while vm.gc.trim.is_some() {
+            assert!(!vm.gc_step_one_for_test());
+        }
+        assert!(vm.gc.trimmed);
+        assert!(
+            vm.gc_sparse(),
+            "expected sparse heap with pinned tail object"
+        );
+        assert_eq!(vm.heap.chunk_count(), chunks_before);
+        assert!(vm.gc.phase == Phase::Sweep);
+        assert!(vm.heap.marks.grey.len() > step_budget);
+
+        // Next fresh drain step sees `started_fresh == true`, overflows `step_budget`, calls `heap_sweep_abort()`,
+        // and does NOT restart `Trim`.
+        let k = vm.atoms.intern("touch");
+        assert!(!vm.gc_step_one_for_test());
+        assert!(
+            vm.gc.trim.is_none(),
+            "Trim must not restart in the same cycle"
+        );
+        assert!(
+            !vm.heap_meter.as_deref().unwrap().sweep_active,
+            "expected heap_sweep_abort() on fresh dirty-drain overflow"
+        );
+        assert!(!vm.heap.barrier_on);
+
+        // Finish draining remaining DIRTY entries in bounded steps, verifying mutating `pinned` does not re-dirty.
+        let mut drain_steps = 0usize;
+        loop {
+            drain_steps += 1;
+            assert!(drain_steps < 1_000, "dirty drain failed to terminate");
+            vm.define(pinned, k, Value::Num(drain_steps as f64));
+            assert!(
+                vm.gc.trim.is_none(),
+                "Trim must never restart after finishing"
+            );
+            if vm.gc_step_one_for_test() {
+                break;
+            }
+        }
+        assert_eq!(trim_starts, 1);
         assert!(vm.heap.marks.grey.is_empty());
         assert!(!vm.heap.barrier_on);
         assert!(!vm.heap.marks.color.contains(&DIRTY));
