@@ -361,3 +361,78 @@ fn transient_string_churn_reuses_slots_and_stays_bounded() {
     // 400,000+ transient strings allocated; collection keeps live strings far below total allocations.
     assert!(peak > 0 && peak < 100_000, "peak live strings was {peak}");
 }
+
+/// End-to-end post-spike reclamation + snapshot round-trip covering transient strings, dynamic
+/// property atoms, closure cells, lone-surrogate (`wtf`) strings, and long `grow` buffers.
+#[test]
+fn transient_arena_spike_survives_gc_and_snapshot_round_trip() {
+    use psychoscript::{Data, Limits, ProgramOptions, from_bytes, to_bytes};
+
+    let code = r#"
+        let counter = 10;
+        const inc = () => ++counter;
+        const kept = {};
+        kept["kept_" + "atom"] = 42;
+        const keptStr = "kept_" + "string";
+        const keptWtf = "\uD800_" + "kept";
+        const pad = "g".repeat(96);
+        const keptGrow = pad + "_kept_" + pad;
+        let hold = null;
+        return {
+            spike() {
+                const strs = [];
+                for (let i = 0; i < 20000; i++) strs.push("tmp_str_" + i);
+                const obj = {};
+                for (let i = 0; i < 10000; i++) obj["tmp_key_" + i] = i;
+                const fns = [];
+                for (let i = 0; i < 10000; i++) {
+                    let v = i;
+                    fns.push(() => v);
+                }
+                const wtfs = [];
+                for (let i = 0; i < 2000; i++) wtfs.push("\uD800_" + i);
+                const grows = [];
+                for (let i = 0; i < 250; i++) grows.push(pad + "_" + i + "_end");
+                hold = [strs, obj, fns, wtfs, grows];
+                return hold.length;
+            },
+            release() {
+                hold = null;
+                return 0;
+            },
+            check() {
+                const fresh = "\uDC00_" + "ok";
+                return [
+                    inc(),
+                    kept.kept_atom,
+                    keptStr,
+                    keptWtf.charCodeAt(0),
+                    keptWtf.length,
+                    keptGrow.length,
+                    fresh.charCodeAt(0),
+                ];
+            },
+        };
+    "#;
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(30_000),
+        ..Limits::default()
+    });
+    let (mut session, started) = rt.session(code, &ProgramOptions::new());
+    started.result.unwrap();
+    let call = |s: &mut psychoscript::Session, name: &str| {
+        s.call(name, &[] as &[Data]).result.unwrap().to_json()
+    };
+    assert_eq!(call(&mut session, "spike"), serde_json::json!(5));
+    assert_eq!(call(&mut session, "release"), serde_json::json!(0));
+    // Trigger another release call so idle GC runs cleanly after the spike drops.
+    assert_eq!(call(&mut session, "release"), serde_json::json!(0));
+
+    let bytes = to_bytes(&session.save().unwrap());
+    let restored_state = from_bytes(&bytes).unwrap();
+    let mut restored = rt.restore_session(&restored_state).unwrap();
+
+    let expected = serde_json::json!([11, 42, "kept_string", 0xD800, 6, 198, 0xDC00]);
+    assert_eq!(call(&mut session, "check"), expected);
+    assert_eq!(call(&mut restored, "check"), expected);
+}
