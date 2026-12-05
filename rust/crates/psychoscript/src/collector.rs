@@ -1055,10 +1055,15 @@ impl Strings {
         self.wtf[w] = Box::default();
         if self.gc.is_init() || self.wtf.len() >= GROW_SHRINK_FLOOR {
             let gc = &mut *self.gc;
-            gc.wtf_free.push(w as u32);
             if let Some(AuxTrim::Wtf(t)) = gc.aux_trim.as_deref_mut() {
+                // Live builder slots never lie inside the already-scanned free tail `lo..hi`.
+                debug_assert!(w < t.lo || w >= t.hi);
+                // Stop downward tail scanning before queueing `w` so `advance()` cannot also
+                // absorb `w` into `lo..hi` and truncate it while `w` remains in `wtf_free`.
+                t.scanning = false;
                 t.free += 1;
             }
+            gc.wtf_free.push(w as u32);
         }
     }
 
@@ -1997,7 +2002,7 @@ impl Vm {
                     if t.hi == a.grow.len() && t.lo < t.hi {
                         let n = (t.hi - t.lo).min(budget.saturating_sub(*work).max(1));
                         let to = t.hi - n;
-                        a.grow.drain(to..).for_each(std::mem::forget);
+                        a.grow.truncate(to);
                         gc.grow_live.truncate(to);
                         gc.retired.truncate(to);
                         t.hi = to;
@@ -2025,7 +2030,7 @@ impl Vm {
                         let n = (t.hi - t.lo).min(budget.saturating_sub(*work).max(1));
                         let old_hi = t.hi;
                         let to = old_hi - n;
-                        a.bufs.drain(to..).for_each(std::mem::forget);
+                        a.bufs.truncate(to);
                         gc.color.truncate(to);
                         t.hi = to;
                         t.free -= n;
@@ -2103,7 +2108,7 @@ impl Vm {
                     if t.hi == a.wtf.len() && t.lo < t.hi {
                         let n = (t.hi - t.lo).min(budget.saturating_sub(*work).max(1));
                         let to = t.hi - n;
-                        a.wtf.drain(to..).for_each(std::mem::forget);
+                        a.wtf.truncate(to);
                         t.hi = to;
                         t.free = t.free.saturating_sub(n);
                         *work += n;
@@ -3788,6 +3793,139 @@ mod tests {
             check_live(&vm);
             assert!(vm.atoms.gc.aux_trim.is_none());
             assert!(vm.atoms.bufs.capacity() <= ARENA_SHRINK_FLOOR);
+        }
+    }
+
+    #[test]
+    fn push_wtf_mid_aux_trim_wtf_scan_never_duplicates_or_dangles() {
+        // Case A: Builder sits at slot 1 directly below a 2,000-slot dead tail (2..2002); joining
+        // surrogates (`\uD800` + `\uDC00`) frees slot 1 mid-scan without popping another `wtf` slot.
+        // Without clearing `t.scanning`, `advance()` would absorb slot 1 into `lo..hi`, truncate
+        // `wtf` to 1, and leave `1` dangling in `wtf_free`.
+        {
+            let mut vm = test_vm();
+            let low = vm.atoms.alloc_units(&[0xDC00]);
+            vm.push(Value::Str(low));
+            let b = vm.atoms.alloc_units(&[0xD800]);
+            vm.atoms.bufs[b as usize].builder = true;
+            vm.push(Value::Str(b));
+            for i in 0..2_000u16 {
+                vm.atoms.alloc_units(&[0xD800, 0x0041 + (i % 26)]);
+            }
+            // Wait until `AuxTrim::Wtf` is actively scanning downward (`scanning == true`).
+            while !matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Wtf(t)) if t.scanning) {
+                let b_work = if vm.gc.phase == Phase::Sweep {
+                    512
+                } else {
+                    MAX_WORK
+                };
+                step(&mut vm, b_work);
+                assert!(vm.gc.phase != Phase::Idle, "expected AuxTrim::Wtf scanning");
+            }
+            // Advance partway through the tail scan so `lo < hi` and `scanning` is still true.
+            step(&mut vm, 500);
+            assert!(
+                matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Wtf(t)) if t.scanning && t.lo < t.hi)
+            );
+            // Release `b`'s slot (0) while `t.scanning` is true (surrogates join into U+10000).
+            vm.atoms.push_in_place(b, low);
+            assert!(!vm.atoms.is_wtf(b));
+            assert_eq!(vm.atoms.get(b), "\u{10000}");
+            assert!(matches!(
+                vm.atoms.gc.aux_trim.as_deref(),
+                Some(AuxTrim::Wtf(t)) if !t.scanning
+            ));
+            while vm.gc.phase != Phase::Idle {
+                step(&mut vm, 500);
+            }
+            let mut seen = std::collections::HashSet::new();
+            for &w in &vm.atoms.gc.wtf_free {
+                assert!(
+                    (w as usize) < vm.atoms.wtf.len(),
+                    "dangling wtf_free slot {w} >= len {}",
+                    vm.atoms.wtf.len()
+                );
+                assert!(seen.insert(w), "duplicate wtf_free slot {w}");
+            }
+            // Subsequent allocations and in-place appends reuse freed slots cleanly without panic.
+            let next = vm.atoms.alloc_units(&[0xD83D, 0x0078]);
+            assert_eq!(vm.atoms.sref(next).utf16(), [0xD83D, 0x0078]);
+            vm.atoms.bufs[next as usize].builder = true;
+            let ch = vm.atoms.alloc_static("!");
+            vm.atoms.push_in_place(next, ch);
+            assert_eq!(vm.atoms.sref(next).utf16(), [0xD83D, 0x0078, 0x0021]);
+            assert_eq!(vm.atoms.get(b), "\u{10000}");
+            vm.pop();
+            vm.pop();
+        }
+
+        // Case B: Builder sits directly below the dead tail and performs repeated `push_in_place`
+        // appends mid-`AuxTrim::Wtf` (first releasing its slot while scanning, then popping from
+        // `wtf_free` on subsequent appends).
+        {
+            let mut vm = test_vm();
+            let live_b = vm.atoms.alloc_units(&[0xD800, 0x0061]);
+            vm.atoms.bufs[live_b as usize].builder = true;
+            vm.push(Value::Str(live_b));
+            let ch = vm.atoms.alloc_static("z");
+            vm.push(Value::Str(ch));
+            for i in 0..2_000u16 {
+                vm.atoms.alloc_units(&[0xDC00, 0x0041 + (i % 26)]);
+            }
+            while !matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Wtf(t)) if t.scanning) {
+                let b_work = if vm.gc.phase == Phase::Sweep {
+                    512
+                } else {
+                    MAX_WORK
+                };
+                step(&mut vm, b_work);
+                assert!(vm.gc.phase != Phase::Idle, "expected AuxTrim::Wtf scanning");
+            }
+            step(&mut vm, 500);
+            assert!(
+                matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Wtf(t)) if t.scanning && t.lo < t.hi)
+            );
+            // First append frees slot 0 (stopping downward scan); follow-up appends also pop from `wtf_free`.
+            vm.atoms.push_in_place(live_b, ch);
+            while matches!(vm.atoms.gc.aux_trim.as_deref(), Some(AuxTrim::Wtf(_))) {
+                vm.atoms.push_in_place(live_b, ch);
+                step(&mut vm, 500);
+            }
+            let expected_len16 = vm.atoms.sref(live_b).len16();
+            while vm.gc.phase != Phase::Idle {
+                step(&mut vm, 500);
+            }
+            let units = vm.atoms.sref(live_b).utf16();
+            assert_eq!(units.len(), expected_len16);
+            assert_eq!(&units[..2], &[0xD800, 0x0061]);
+            assert!(units[2..].iter().all(|&u| u == b'z' as u16));
+
+            let mut seen = std::collections::HashSet::new();
+            for &w in &vm.atoms.gc.wtf_free {
+                assert!(
+                    (w as usize) < vm.atoms.wtf.len(),
+                    "dangling wtf_free slot {w} >= len {}",
+                    vm.atoms.wtf.len()
+                );
+                assert!(seen.insert(w), "duplicate wtf_free slot {w}");
+                assert!(vm.atoms.wtf[w as usize].is_empty());
+            }
+            let live_idx = vm.atoms.bufs[live_b as usize].wtf_index().unwrap() as u32;
+            assert!(
+                !seen.contains(&live_idx),
+                "live builder wtf slot on free list"
+            );
+
+            // Drain `wtf_free` via `alloc_units` and ensure `live_b` is untouched.
+            let holes = vm.atoms.gc.wtf_free.len();
+            for _ in 0..holes.saturating_add(4) {
+                let s = vm.atoms.alloc_units(&[0xD801, 0x0030]);
+                assert_eq!(vm.atoms.sref(s).utf16(), [0xD801, 0x0030]);
+            }
+            vm.atoms.push_in_place(live_b, ch);
+            assert_eq!(vm.atoms.sref(live_b).len16(), expected_len16 + 1);
+            vm.pop();
+            vm.pop();
         }
     }
 
