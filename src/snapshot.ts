@@ -7,7 +7,8 @@ import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError } 
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
 import { Code, hashOf } from "./code.js"
-import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
+import { COMPILER_VERSION, compileCell, compileSource } from "./compiler/compile.js"
+import type { CellBindingKind } from "./compiler/scope.js"
 import { HostCalls } from "./host.js"
 import { Resolving } from "./scheduler.js"
 import { getInternalPrelude } from "./prelude/internal.js"
@@ -25,6 +26,19 @@ import { CustomIter, Frame, Mode, Vm, VmInternalFn } from "./vm.js"
 // - **The VM's internal callables** (`$` intrinsics, internal helpers) are named, never copied.
 // - New VM state must be listed in the `Vm` spec: an unknown own field is a codec gap, so nothing is silently dropped.
 
+export type SavedCellBinding = {
+  readonly kind: CellBindingKind
+  readonly cell: Cell
+  readonly cellId: string
+}
+
+export type SavedCellSource = {
+  readonly id: string
+  readonly code: string
+  readonly textHash: string
+  readonly outer: ReadonlyArray<readonly [string, CellBindingKind]>
+}
+
 export type CaptureOptions = {
   readonly limits?: Header["limits"]
   /** Active milliseconds used so far, across every resume. */
@@ -33,12 +47,24 @@ export type CaptureOptions = {
   readonly metadata?: Json
   /** Throw on the first value with no data form, instead of reporting it in `lost`. */
   readonly strict: boolean
+  /** Extra roots and cell source metadata for an idle session snapshot. */
+  readonly session?: {
+    readonly bindings: Map<string, SavedCellBinding>
+    readonly orphans: Map<string, Map<CellBindingKind, Cell>>
+    readonly sources: ReadonlyMap<string, SavedCellSource>
+    readonly nextSource: number
+  }
 }
 
 export type RestoreOptions = {
-  /** Parses a saved program source (cached by text). */
-  readonly parse: (code: string) => Source
+  /** Parses a saved program source (cached by text for single-run snapshots). */
+  readonly parse: (code: string, id: string) => Source
   readonly interruption: () => Interruption
+  /** Target maps filled in place when restoring an idle session snapshot. */
+  readonly session?: {
+    readonly bindings: Map<string, SavedCellBinding>
+    readonly orphans: Map<string, Map<CellBindingKind, Cell>>
+  }
 }
 
 let specs: ReadonlyArray<ClassSpec> | undefined
@@ -51,7 +77,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells"],
       reset: restoreStack,
     },
     {
@@ -161,17 +187,29 @@ export const captureVm = (
   const lost: Array<string> = []
   const names = ctx.intrinsics
   const programs = [...ctx.sources.values()]
+  const session = options.session
   const sources = sourcesOf(vm)
-  const anchors = new Map(anchorsOf(vm))
+  const anchors = new Map<object, string>(anchorsOf(vm))
+  if (session !== undefined) {
+    anchors.set(session.bindings, "session.bindings")
+    anchors.set(session.orphans, "session.orphans")
+  }
+  const usedSources = session === undefined ? undefined : new Set<string>()
   const internals = new Map<unknown, string>()
   for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
-  const encoded = encode([vm, ctx, ctx.globalScope, ...names.changed()], {
+  const roots =
+    session === undefined
+      ? [vm, ctx, ctx.globalScope, ...names.changed()]
+      : [vm, ctx, ctx.globalScope, session.bindings, session.orphans, ...names.changed()]
+  const encoded = encode(roots, {
     nameOf: (value) => names.nameOf(value),
     unchanged,
     anchorOf: (value) => anchors.get(value),
     nodeId: (node) => {
       const id = nodeId(node)
-      return id !== undefined && sources.get(id.source)?.nodes[id.index] === node ? [id.source, id.index] : undefined
+      if (id === undefined || sources.get(id.source)?.nodes[id.index] !== node) return undefined
+      usedSources?.add(id.source)
+      return [id.source, id.index]
     },
     lost,
     strict: options.strict,
@@ -182,24 +220,39 @@ export const captureVm = (
       if (typeof value === "symbol" || value instanceof Obj) return undefined
       const internal = internals.get(value)
       if (internal !== undefined) return ["intrinsic", internal]
-      return codeRef(vm, value)
+      const ref = codeRef(vm, value)
+      if (ref !== undefined && usedSources !== undefined) usedSources.add((value as Code).source.id)
+      return ref
     },
   })
+  const headerSources =
+    session === undefined
+      ? programs.map((source) => ({
+          id: source.id,
+          code: source.code,
+          hash: hash(source.code),
+          bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+        }))
+      : [...session.sources.values()]
+          .filter((source) => usedSources!.has(source.id))
+          .map((source) => ({
+            id: source.id,
+            code: source.code,
+            hash: source.textHash,
+            bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+            outer: source.outer,
+          }))
   const snapshot: Snapshot = {
     format: FORMAT,
     header: {
       build: buildId(),
       hosts: hostsId(ctx),
       runId: vm.hosts.runId,
-      sources: programs.map((source) => ({
-        id: source.id,
-        code: source.code,
-        hash: hash(source.code),
-        bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
-      })),
+      sources: headerSources,
       limits: options.limits ?? { timeoutMs: null, maxOutputBytes: null },
       budget: { activeMs: options.activeMs ?? 0 },
       metadata: options.metadata ?? null,
+      ...(session === undefined ? {} : { session: { nextSource: session.nextSource } }),
     },
     roots: encoded.roots,
     records: encoded.records,
@@ -224,13 +277,23 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   if (header.hosts !== hostsId(ctx)) {
     throw new SnapshotError("This state was saved by a runtime with other host globals; resume it with the same ones.")
   }
+  const session = options.session
+  if (session === undefined && header.session !== undefined) {
+    throw new SnapshotError("This state is a session snapshot; restore it with runtime.experimental.restore().")
+  }
+  if (session !== undefined && header.session === undefined) {
+    throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
+  }
   for (const source of header.sources) {
     if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
-    const parsed = options.parse(source.code)
+    const parsed = options.parse(source.code, source.id)
     if (parsed.id !== source.id || vm.sourceCodes.has(source.id)) {
       throw new SnapshotError(`Source ${source.id} is not a program source.`)
     }
-    const codes = compileSource(parsed)
+    const codes =
+      session === undefined
+        ? compileSource(parsed)
+        : compileCell(parsed, new Map(source.outer!.map(([name, kind]) => [name, { kind }]))).codes
     if (codes[0]!.source.hash !== source.bytecode) {
       throw new SnapshotError(`Source ${source.id} compiles to other bytecode in this build, so it can't resume.`)
     }
@@ -238,7 +301,11 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     vm.sourceCodes.set(source.id, codes)
   }
   const sources = sourcesOf(vm)
-  const anchors = new Map(anchorsOf(vm).map(([object, name]) => [name, object]))
+  const anchors = new Map<string, object>(anchorsOf(vm).map(([object, name]) => [name, object]))
+  if (session !== undefined) {
+    anchors.set("session.bindings", session.bindings)
+    anchors.set("session.orphans", session.orphans)
+  }
   decode(snapshot, {
     named: (name) => ctx.intrinsics.valueOf(name),
     anchor: (name) => anchors.get(name),
@@ -259,7 +326,54 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       return undefined
     },
   })
+  if (session !== undefined) {
+    if (
+      vm.frames.length > 0 ||
+      vm.depth !== 0 ||
+      vm.sliced ||
+      vm.outcome !== undefined ||
+      vm.scheduler.hasJobs ||
+      vm.scheduler.parked.size > 0 ||
+      vm.hosts.running.size > 0 ||
+      vm.hosts.queued.length > 0 ||
+      vm.hosts.inbox.length > 0 ||
+      vm.hosts.blocked !== undefined ||
+      vm.hosts.input !== undefined
+    ) {
+      invalid("session snapshot is not idle.")
+    }
+    checkSessionMaps(session.bindings, session.orphans)
+  }
   return snapshot
+}
+
+const BINDING_KINDS = new Set<string>(["var", "let", "const", "function", "class"])
+
+const checkSessionMaps = (
+  bindings: Map<string, SavedCellBinding>,
+  orphans: Map<string, Map<CellBindingKind, Cell>>,
+): void => {
+  for (const [name, entry] of bindings) {
+    if (
+      typeof name !== "string" ||
+      typeof entry !== "object" ||
+      entry === null ||
+      !BINDING_KINDS.has(entry.kind) ||
+      !(entry.cell instanceof Cell) ||
+      entry.cell.v === HOLE ||
+      typeof entry.cellId !== "string"
+    ) {
+      invalid("invalid session binding entry.")
+    }
+  }
+  for (const [name, kinds] of orphans) {
+    if (typeof name !== "string" || !(kinds instanceof Map)) invalid("invalid session orphan entry.")
+    for (const [kind, cell] of kinds) {
+      if (!BINDING_KINDS.has(kind) || !(cell instanceof Cell) || cell.v !== HOLE) {
+        invalid("invalid session orphan cell.")
+      }
+    }
+  }
 }
 
 // --- Helpers ---
