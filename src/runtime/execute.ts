@@ -276,7 +276,9 @@ export const resumeProgram = <R>(
         },
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
-      const fresh = instantiate(resumed, run)
+      // Built-ins an earlier run left as made, as for a new run. The restore writes the run's changes to them, marking
+      // each, and a resumed run never hands them on (see `Running.execute`).
+      const fresh = acquire(resumed, run)
       const snapshot = restoreInto(state, fresh.vm)
       for (const call of fresh.vm.calls()) {
         if (call.status !== "started") continue

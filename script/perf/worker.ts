@@ -2,7 +2,7 @@
 // Usage: bun script/perf/worker.ts '<json Job>'   (on Node: the bundled copy the runner builds, with the same argument)
 // Prints one JSON line (Report) to stdout, and `=====MEASURE` to stderr where timing starts, so OSR exit logs can be split.
 import { createHash } from "node:crypto"
-import type { Host, Runtime } from "../../src/index.js"
+import type { Host, Json, Runtime } from "../../src/index.js"
 import type { Snapshot } from "../../src/snapshot/snapshot.js"
 import type { Vm } from "../../src/vm.js"
 import { agentGlobals, agents } from "./corpus/agents.js"
@@ -91,9 +91,9 @@ const snapshotRows = Array.from({ length: 2000 }, (_, i) => ({
   meta: { score: (i * 7919) % 1000 },
 }))
 
-const captureSnapshot = async (rt: Runtime.Runtime, code: string) => {
+const captureSnapshot = async (rt: Runtime.Runtime, code: string, bindings: Readonly<Record<string, Json>> = { rows: snapshotRows }) => {
   snapshotFinished = false
-  const program = rt.program(code, { bindings: { rows: snapshotRows } })
+  const program = rt.program(code, { bindings })
   const running = program.run()
   const suspended = await program.suspend()
   if (suspended.ok !== "suspended") throw new Error("snapshot target did not suspend")
@@ -162,12 +162,34 @@ const timeSnapshotResume = async (rt: Runtime.Runtime, code: string, settle: num
   }
 }
 
+// A short run saved at its first safe point and resumed to its end, as a host resumes a run that waited on the host.
+// Hosts run other programs between resumes, so one untimed run before each resume leaves built-ins to start from.
+const timeResume = async (rt: Runtime.Runtime, code: string, settle: number): Promise<TargetReport> => {
+  const { bytes, records } = await captureSnapshot(rt, code, {})
+  snapshotFinished = true
+  const restore = async () => {
+    await run(rt, "return 1")
+    const start = performance.now()
+    const result = await rt.resume(bytes).run()
+    if (result.ok !== true) throw new Error("resumed run failed: " + JSON.stringify(result).slice(0, 500))
+    return { result, ms: performance.now() - start }
+  }
+  for (let i = 0; i < settle; i++) await restore()
+  const ms: Array<number> = []
+  const g0 = { ...guest }
+  for (let i = 0; i < job.iters; i++) ms.push((await restore()).ms)
+  const counters = guestCounters(g0)
+  const last = await restore()
+  return { ms, median: median(ms), result: hash(JSON.stringify(last.result)), bytes: bytes.byteLength, records, ...jit(), ...counters }
+}
+
 const timeTarget = async (rt: Runtime.Runtime, name: string, settle: number): Promise<TargetReport> => {
   const code = targets[name]
   if (code === undefined) throw new Error("unknown target " + name)
   console.error("=====CASE " + name)
   if (name === "snapshot") return timeSnapshot(snapshotRuntime(), code, settle)
   if (name === "snapshotResume") return timeSnapshotResume(snapshotRuntime(), code, settle)
+  if (name === "resume") return timeResume(snapshotRuntime(), code, settle)
   let last: unknown
   for (let i = 0; i < settle; i++) last = await run(rt, code)
   const ms: Array<number> = []
@@ -213,14 +235,14 @@ const report = await (async () => {
   if (job.cell === "cold") {
     const name = job.targets[0]!
     const s = performance.now()
-    if (name === "snapshot" || name === "snapshotResume") {
+    if (name === "snapshot" || name === "snapshotResume" || name === "resume") {
       const rt = snapshotRuntime()
       const make = performance.now() - s
       const result =
         name === "snapshot"
           ? await snapshotCycle(rt, targets[name]!)
           : await (async () => {
-              const { bytes } = await captureSnapshot(rt, targets[name]!)
+              const { bytes } = await captureSnapshot(rt, targets[name]!, name === "resume" ? {} : undefined)
               snapshotFinished = true
               return rt.resume(bytes).run()
             })()

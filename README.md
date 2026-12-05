@@ -125,7 +125,8 @@ The aborted call to `fetchNumber(2)` runs again on resume with the same `call.ke
 `idempotent` (a predicate could decide that from the arguments, per call). Without that, `suspend()` rejects with a
 `SuspendError` while the call is in progress, and the run goes on. A snapshot records the build that wrote it (package
 version plus a hash of the opcodes, prelude, codecs and built-ins); resuming it in another build, or from malformed
-bytes, rejects with a `SnapshotError`.
+bytes, rejects with a `SnapshotError`. A resumed run starts from built-ins an earlier run left as made, as a new run does
+(see [Reusing built-ins](#reusing-built-ins)), and keeps them to itself after.
 `suspend({ maxBytes })` caps the snapshot size.
 
 ## Host functions

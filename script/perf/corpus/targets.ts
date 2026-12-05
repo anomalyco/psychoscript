@@ -200,6 +200,10 @@ return [queens(9), subset(0, 301, [])]`,
   // The worker supplies `rows` as a binding and suspends at the loop's first safe point.
   snapshot: snapshotCode,
   snapshotResume: snapshotCode,
+  // A short agent-style run, saved before its first host call and resumed to its end.
+  resume: `let at = 0
+while (!snapshotDone()) at++
+${agents[0]!}`,
   agent: agents[0]!,
   empty: "return 1",
 }

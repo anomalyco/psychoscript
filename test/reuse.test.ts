@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Host } from "../src/host-function.js"
+import { SnapshotError } from "../src/snapshot/snapshot.js"
 import { Runtime } from "../src/runtime.js"
 import { compileProgram, finishExecution, makeProgram, resumeProgram, reuseRule, type Setup, startProgram } from "../src/runtime/execute.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
@@ -228,10 +229,9 @@ describe("a run that can't vouch for its built-ins keeps them", () => {
     expect(await rt.run(probe)).toEqual(expected)
   })
 
-  test("a suspended run and its resume, which starts from a new runtime", async () => {
+  test("a suspended run and its resume", async () => {
     const rt = runtime()
     await rt.run("return 1")
-    const idle = rt.idle()[0]
     const program = makeProgram(() => startProgram(rt.setup, "let n = 0; for (let i = 0; i < 1e7; i++) n++; return n"))
     const running = program.run()
     await Bun.sleep(1)
@@ -244,16 +244,70 @@ describe("a run that can't vouch for its built-ins keeps them", () => {
     const resumed = await makeProgram(() => resumeProgram(rt.setup, suspended.state)).run()
     expect(resumed).toMatchObject({ ok: true, value: 1e7 })
     expect(rt.idle()).toEqual([])
-    expect(idle).toBeDefined()
     expect(await rt.run(probe)).toEqual(expected)
-    // A run that suspends on handed-on built-ins resumes like any other.
-    const again = makeProgram(() => startProgram(rt.setup, "Object.prototype.mine = 2; let n = 0; for (let i = 0; i < 1e7; i++) n++; return n + ({}).mine"))
-    const pending = again.run()
+  })
+})
+
+describe("a resumed run starts from idle built-ins, and keeps them", () => {
+  const loop = "let n = 0; for (let i = 0; i < 1e7; i++) n++"
+  // Saves a run of `code` at its loop, then leaves one clean runtime idle for the resume to take.
+  const saved = async (rt: ReturnType<typeof runtime>, code: string) => {
+    const program = makeProgram(() => startProgram(rt.setup, code))
+    const running = program.run()
     await Bun.sleep(1)
-    const saved = await again.suspend(undefined)
-    await pending
-    if (saved.ok !== "suspended") throw new Error("expected a suspended run")
-    expect(await makeProgram(() => resumeProgram(rt.setup, saved.state)).run()).toMatchObject({ ok: true, value: 1e7 + 2 })
+    const suspended = await program.suspend(undefined)
+    await running
+    if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
+    await rt.run("return 1")
+    expect(rt.idle().length).toBe(1)
+    return { state: suspended.state, idle: rt.idle()[0]! }
+  }
+  const resume = (rt: ReturnType<typeof runtime>, state: unknown) => makeProgram(() => resumeProgram(rt.setup, state)).run()
+
+  test("a run that changed nothing resumes on them, and they are not handed on after", async () => {
+    const rt = runtime()
+    const { state, idle } = await saved(rt, `${loop}; return n`)
+    expect(await resume(rt, state)).toMatchObject({ ok: true, value: 1e7 })
+    // Still as made: restoring a run that changed nothing changes none of them.
+    expect(rt.idle()).toEqual([])
+    expect(idle.clean).toBe(true)
+    expect(await rt.run(probe)).toEqual(expected)
+  })
+
+  test("built-ins the run changed before the suspend are changed on them again, and dropped after", async () => {
+    const rt = runtime()
+    const { state, idle } = await saved(
+      rt,
+      `Object.prototype.mine = 2; Array.prototype.extra = 1; Math.max = () => 0; Object.freeze(JSON); ${loop}
+      return [n + ({}).mine, [].extra, Math.max(1, 2), Object.isFrozen(JSON)]`,
+    )
+    expect(await resume(rt, state)).toMatchObject({ ok: true, value: [1e7 + 2, 1, 0, true] })
+    expect(rt.idle()).toEqual([])
+    expect(idle.clean).toBe(false)
+    expect(await rt.run(probe)).toEqual(expected)
+    expect(await rt.run(probe)).toEqual(expected)
+  })
+
+  test("built-ins a resumed run changes are dropped", async () => {
+    const rt = runtime()
+    const { state, idle } = await saved(rt, `${loop}; Object.prototype.late = 1; Array.prototype.push(1); return [n, ({}).late, Array.prototype.length]`)
+    expect(await resume(rt, state)).toMatchObject({ ok: true, value: [1e7, 1, 1] })
+    expect(rt.idle()).toEqual([])
+    // In round-trip mode the loop's slices continue the run in a restored runtime, which makes the change instead.
+    if (process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(idle.clean).toBe(false)
+    expect(await rt.run(probe)).toEqual(expected)
+    expect(await rt.run(probe)).toEqual(expected)
+  })
+
+  test("a resume that can't be restored drops them", async () => {
+    const rt = runtime()
+    const { state } = await saved(rt, `${loop}; return n`)
+    const other = runtime({ globals: () => ({ ...globals(), extra: Host.fn(() => 1) }) })
+    await other.run("return 1")
+    expect(other.idle().length).toBe(1)
+    await expect(resume(other, state)).rejects.toThrow(SnapshotError)
+    expect(other.idle()).toEqual([])
+    expect(await other.run(probe)).toEqual(expected)
     expect(await rt.run(probe)).toEqual(expected)
   })
 })

@@ -5,6 +5,8 @@
 - `translate: { functions: "source" }`: a program function inside a host call's argument crosses as its text, the
   string `fn.toString()` gives, instead of failing the call or being left out. A host namespace's function is left
   out, and the run's result leaves functions out as under `"drop"`. Rust: `TranslateFunctions::Source`.
+- `runtime.resume` starts the run from built-ins an earlier run left as made, as a new run does, instead of making
+  them again (about 0.12 ms of resuming a short run). A resumed run still keeps them to itself after.
 
 - `String(fn)`, `` `${fn}` `` and the other conversions of a function to a string give the same text as `fn.toString()`,
   as in JavaScript, instead of `"[object Function]"`: `[fn].join()`, `new Error(fn).message` and `o[fn]`'s key

@@ -29,7 +29,9 @@ plain arrays, and recursive backtracking (9 queens, a subset sum).
 
 `snapshot` and `snapshotResume` time snapshots of a 2,000-row object graph (about 8k records, 737 KB): `snapshot` is a
 full suspend, `toBytes`, resume and suspend again cycle; `snapshotResume` resumes the same bytes to completion, so it
-times `fromBytes` and graph restore alone. They also report the snapshot's size in bytes and records.
+times `fromBytes` and graph restore alone. They also report the snapshot's size in bytes and records. `resume` resumes
+a short agent-style run (a few KB) to its end, after an untimed `return 1` on the same runtime, as a host resumes runs
+between others.
 
 ## Running
 
