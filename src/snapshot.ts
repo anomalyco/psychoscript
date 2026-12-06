@@ -385,6 +385,11 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     }
     const unloadedCount = checkSessionMaps(session.bindings, session.orphans)
     if (decodedUnloadedRefs !== unloadedCount) invalid("unexpected unloaded cell reference outside session bindings.")
+    rejectSessionCellsInFrameRegs(
+      [...session.bindings.values()].map((b) => b.cell.v),
+      session.bindings,
+      session.orphans,
+    )
     if (unloadedCount > 0 && !session.hasStore) {
       throw new SnapshotError("This session has unloaded bindings; pass a store to runtime.experimental.restore().")
     }
@@ -394,6 +399,31 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
 }
 
 const BINDING_KINDS = new Set<string>(["var", "let", "const", "function", "class"])
+
+const rejectSessionCellsInFrameRegs = (
+  roots: ReadonlyArray<unknown>,
+  bindings: ReadonlyMap<string, SavedCellBinding>,
+  orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
+): void => {
+  const topCells = new Set<object>()
+  for (const entry of bindings.values()) topCells.add(entry.cell)
+  for (const map of orphans.values()) for (const cell of map.values()) topCells.add(cell)
+  if (topCells.size === 0) return
+  walkGraph(roots, {
+    specs: vmSpecs(),
+    enter: (item) => {
+      if (typeof item === "symbol" || topCells.has(item)) return false
+      if (item instanceof Frame) {
+        for (const reg of item.regs) {
+          if (typeof reg === "object" && reg !== null && topCells.has(reg)) {
+            invalid("session cell cannot appear inside a frame register.")
+          }
+        }
+      }
+      return true
+    },
+  })
+}
 
 const checkSessionMaps = (
   bindings: Map<string, SavedCellBinding>,
@@ -494,14 +524,17 @@ export const planUnload = (
   const specs = vmSpecs()
   const changedBuiltins = new Set<object>(names.changed())
   const anchorObjects = new Set<object>(anchorsOf(vm).map(([object]) => object))
+  const sources = sourcesOf(vm)
 
   const isStopped = (item: object | symbol, allowChangedRoot: boolean): boolean => {
     if (typeof item === "symbol") return item === HOLE
-    if (topCells.has(item)) return true
+    if (item === EMPTY_CELLS || topCells.has(item)) return true
     if (item instanceof UnloadedCell || item instanceof Code) return true
     if (item instanceof Obj && names.nameOf(item) !== undefined) {
       return !(allowChangedRoot && changedBuiltins.has(item))
     }
+    const node = nodeId(item as Parameters<typeof nodeId>[0])
+    if (node !== undefined && sources.get(node.source)?.nodes[node.index] === item) return true
     return false
   }
 
@@ -636,7 +669,7 @@ export const captureIsland = (
     readonly orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>
     readonly sources: ReadonlyMap<string, SavedCellSource>
   },
-): Uint8Array => {
+): Uint8Array | undefined => {
   if (vm.intrinsics.size === 0) vm.initIntrinsics()
   const ctx = vm.ctx
   const names = ctx.intrinsics
@@ -681,6 +714,7 @@ export const captureIsland = (
       return ref
     },
   })
+  if (lost.length > 0) return undefined
   const headerSources = [...options.sources.values()]
     .filter((source) => usedSources.has(source.id))
     .map((source) => ({
@@ -851,6 +885,7 @@ export const restoreIsland = (
   for (const v of values) {
     if (v === HOLE || v instanceof Cell || v instanceof UnloadedCell) return invalid("invalid island root value.")
   }
+  rejectSessionCellsInFrameRegs(values, options.bindings, options.orphans)
   for (const entry of staged) {
     ctx.sources.set(entry.id, entry.parsed)
     vm.sourceCodes.set(entry.id, entry.codes)

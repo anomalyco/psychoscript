@@ -270,16 +270,21 @@ export class CellSession<R = never> {
     this.busy = true
     try {
       const requested = names ?? [...this.bindingsMap.keys()]
-      const { islands, skipped } = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, requested)
+      const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, requested)
+      const skipped = [...plan.skipped]
       const unloaded: Array<string> = []
       const keys: Array<string> = []
-      for (const island of islands) {
+      for (const island of plan.islands) {
         const bytes = captureIsland(this.ctx.vm, {
           island,
           bindings: this.bindingsMap,
           orphans: this.orphans,
           sources: this.sources,
         })
+        if (bytes === undefined) {
+          skipped.push(...island)
+          continue
+        }
         const putResult = this.store.put(bytes)
         const key = putResult instanceof Promise ? await putResult : putResult
         if (typeof key !== "string" || key.length === 0) {

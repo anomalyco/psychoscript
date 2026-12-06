@@ -722,3 +722,24 @@ test("unloaded closure over an orphan TDZ cell still works after the cell is lat
   await evalOk(session, "let laterInit = 777")
   expect(await evalOk(session, "escaped()")).toBe(777)
 })
+test("zero-capture functions unload as separate islands without pinning each other via EMPTY_CELLS", async () => {
+  const { store } = makeMemoryStore(0)
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "const f1 = () => 1; const f2 = () => 2; const hot = () => 3")
+  const out = await session.unload(["f1", "f2"])
+  expect(out.skipped).toEqual([])
+  expect([...out.unloaded].sort()).toEqual(["f1", "f2"])
+  expect(out.keys).toHaveLength(2)
+  expect(await evalOk(session, "f1() + f2() + hot()")).toBe(6)
+})
+
+test("corrupted store blob rejects with SnapshotError instead of leaking into guest try/catch", async () => {
+  const store: Runtime.SessionStore = {
+    put: () => "bad-key",
+    get: () => new TextEncoder().encode("not-valid-json{"),
+  }
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "const secret = 123")
+  await session.unload(["secret"])
+  await expect(session.eval("try { return secret } catch (e) { return e.message }")).rejects.toThrow(SnapshotError)
+})

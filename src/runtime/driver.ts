@@ -12,6 +12,7 @@ import {
   type Settled,
 } from "./contract.js"
 import type { UnloadedCell } from "../opcodes.js"
+import { SnapshotError } from "../snapshot/snapshot.js"
 import type { HostCall } from "../scheduler.js"
 import { locate } from "./errors.js"
 import { HostFailure, PendingThrow } from "./model.js"
@@ -125,7 +126,7 @@ export class Driver {
             if (this.interrupted || this.suspending || this.cancelled) continue
           }
         } catch (error) {
-          if (error instanceof Interrupted) throw error
+          if (error instanceof Interrupted || error instanceof SnapshotError) throw error
           if (this.interrupted || this.suspending || this.cancelled) continue
           this.vm.unwind(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
         }
