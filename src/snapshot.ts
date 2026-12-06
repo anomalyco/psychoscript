@@ -36,7 +36,7 @@ export type BindingSummary = {
 }
 
 export type SavedCellBinding = {
-  readonly kind: CellBindingKind
+  kind: CellBindingKind
   readonly cell: Cell
   readonly cellId: string
   lastCell: number

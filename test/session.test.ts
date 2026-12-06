@@ -68,10 +68,23 @@ test("redeclarations share live boxes with earlier closures and reject kind mism
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
   })
-  expect(await session.eval("let k = 99")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await session.eval("var k = 99")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await session.eval("function k() {}")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   expect(await session.eval("let n; let n")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await session.eval("let z = 1; const z = 2")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   expect(await session.eval("   ")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
-  expect(await evalOk(session, "k")).toBe(10)
+  // const <-> let redeclaration is allowed across cells and shares the same live cell with earlier closures.
+  expect(await session.eval("let k = (() => { throw 'boom' })()")).toMatchObject({ ok: false })
+  expect(await session.eval("k = 50")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
+  })
+  expect(await evalOk(session, "let k = 99; k = 100; [k, read()()[1]]")).toEqual([100, 100])
+  expect(await evalOk(session, "const k = 10; k")).toBe(10)
+  expect(await session.eval("k = 11")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
+  })
 })
 
 test("save and restore preserves values, closures, shadowing, shared identity, and outer compilation", async () => {
@@ -107,6 +120,10 @@ test("save and restore preserves values, closures, shadowing, shared identity, a
   await evalOk(restored, "tax = 0.5; const fn2 = () => total(10)")
   const restored2 = runtime.experimental.restore(restored.save())
   expect(await evalOk(restored2, "fn2()")).toBe(15)
+  await evalOk(restored2, "const tax = 1; const fConst = () => tax")
+  await evalOk(restored2, "let tax = 2; tax = 3")
+  const restored3 = runtime.experimental.restore(toBytes(restored2.save()))
+  expect(await evalOk(restored3, "[fConst(), (tax = 4, fConst())]")).toEqual([3, 4])
 })
 
 test("save prunes cell sources not referenced by live functions or error stacks", async () => {
@@ -521,9 +538,9 @@ test("shared objects, ArrayBuffers, and private closure state unload as one isla
   expect(await evalOk(restored, "shared === alias && (shared.n = 9, alias.n === 9)")).toBe(true)
   expect(await evalOk(restored, "view2.getUint8(0) === 42 && (view1[1] = 7, view2.getUint8(1) === 7)")).toBe(true)
   expect(await evalOk(restored, "setS(55); getS()")).toBe(55)
-  // Overwriting one member of an unloaded shared island faults its sibling safely.
+  // Overwriting one member of an unloaded shared island faults its sibling safely (even switching const -> let).
   await restored.unload(["shared", "alias"])
-  await evalOk(restored, "const alias = 0")
+  await evalOk(restored, "let alias = 0")
   expect(await evalOk(restored, "shared.n")).toBe(9)
   expect(gets.length).toBeGreaterThanOrEqual(4)
 })

@@ -175,6 +175,7 @@ export class CellSession<R = never> {
     const token = ++this.runToken
     const ctx = this.ctx
     const added = new Map<string, SavedCellBinding>()
+    const rekinded: Array<{ readonly binding: SavedCellBinding; readonly prevKind: CellBindingKind; readonly prevValue: unknown }> = []
     const savedBindings: Array<readonly [string, Binding | undefined]> = []
     let currentCell = this.nextSource
     try {
@@ -201,7 +202,14 @@ export class CellSession<R = never> {
           try {
             const compiled = compileCell(parsed.source, this.bindingsMap)
             for (const [name, kind] of compiled.declarations) {
-              if (this.bindingsMap.has(name)) continue
+              const existing = this.bindingsMap.get(name)
+              if (existing !== undefined) {
+                if (existing.kind !== kind && (existing.kind === "let" || existing.kind === "const")) {
+                  rekinded.push({ binding: existing, prevKind: existing.kind, prevValue: existing.cell.v })
+                  existing.kind = kind
+                }
+                continue
+              }
               const orphan = this.orphans.get(name)?.get(kind)
               added.set(name, {
                 kind,
@@ -230,7 +238,13 @@ export class CellSession<R = never> {
         true,
         onFault,
       )
-      return await finishExecution(running.run(options))
+      const result = await finishExecution(running.run(options))
+      if (!result.ok) {
+        for (const item of rekinded) {
+          if (item.binding.cell.v === item.prevValue) item.binding.kind = item.prevKind
+        }
+      }
+      return result
     } finally {
       for (const [name, binding] of added) {
         if (this.bindingsMap.get(name) !== binding) continue

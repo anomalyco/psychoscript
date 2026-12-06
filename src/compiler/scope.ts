@@ -250,7 +250,13 @@ export const analyzeScopes = (source: Source, internal = false, outerBindings?: 
           if (decl.kind === "import" || decl.kind === "this") continue
           const prior = outerBindings.get(decl.name)?.kind
           const hoisted = decl.kind === "var" || decl.kind === "function"
-          if (prior !== undefined && prior !== decl.kind && !(hoisted && (prior === "var" || prior === "function"))) {
+          const lexical = decl.kind === "let" || decl.kind === "const"
+          const compatible =
+            prior === undefined ||
+            prior === decl.kind ||
+            (hoisted && (prior === "var" || prior === "function")) ||
+            (lexical && (prior === "let" || prior === "const"))
+          if (!compatible) {
             throw new PendingThrow(
               "SyntaxError",
               `Identifier '${decl.name}' has already been declared.`,

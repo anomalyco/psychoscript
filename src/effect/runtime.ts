@@ -82,7 +82,7 @@ export type Runtime<R = never> = {
 /** A persistent interpreter session whose cells run in the caller's fiber. Only one `eval` or `unload` may run at a time. */
 export type Session<R = never> = {
   /** Evaluates code against the session's persistent top-level bindings. */
-  readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, never, R>
+  readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, SnapshotError, R>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Effect.Effect<UnloadResult, SuspendError>
   /** Saves the idle session to a snapshot. Fails with `SuspendError` while busy or over `options.maxBytes`. */
@@ -161,7 +161,7 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
   eval: (code, programOptions) =>
     Effect.flatMap(Effect.context<R>(), (services: Context.Context<R>) =>
       fromPromise((signal) => session.runCell(code, { ...programOptions, signal, context: services })),
-    ) as Effect.Effect<Result, never, R>,
+    ) as Effect.Effect<Result, SnapshotError, R>,
   unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
