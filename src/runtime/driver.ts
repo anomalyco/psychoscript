@@ -11,6 +11,7 @@ import {
   type Reported,
   type Settled,
 } from "./contract.js"
+import type { UnloadedCell } from "../opcodes.js"
 import type { HostCall } from "../scheduler.js"
 import { locate } from "./errors.js"
 import { HostFailure, PendingThrow } from "./model.js"
@@ -89,6 +90,7 @@ export class Driver {
     /** The run's opaque context, given to every host call. */
     private readonly context: unknown,
     private readonly drainJobs = false,
+    private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
   ) {}
 
   /**
@@ -103,6 +105,32 @@ export class Driver {
       if (this.suspending) return SUSPENDED
       if (this.cancelled) return CANCELLED
       const stop = this.vm.run(this.drainJobs)
+      if (stop.kind === "fault") {
+        this.checkpoint?.()
+        if (this.suspending) continue
+        if (this.onFault === undefined) {
+          return abrupt(new PendingThrow("Error", "Unloaded session binding cannot be read without a store."))
+        }
+        try {
+          const loading = this.onFault(stop.unloaded)
+          if (loading instanceof Promise) {
+            await new Promise<void>((resolve, reject) => {
+              this.wake = () => {
+                if (this.interrupted || this.suspending || this.cancelled) resolve()
+              }
+              loading.then(resolve, reject)
+            }).finally(() => {
+              this.wake = undefined
+            })
+            if (this.interrupted || this.suspending || this.cancelled) continue
+          }
+        } catch (error) {
+          if (error instanceof Interrupted) throw error
+          if (this.interrupted || this.suspending || this.cancelled) continue
+          this.vm.unwind(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
+        }
+        continue
+      }
       if (stop.kind === "slice") {
         this.checkpoint?.()
         await yieldToHost()

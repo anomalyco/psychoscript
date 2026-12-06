@@ -19,11 +19,30 @@ import {
   type Suspended,
 } from "../runtime/execute.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
-import { CellSession, type SessionBinding, type SessionBindingKind } from "../runtime/session.js"
+import {
+  CellSession,
+  type RestoreSessionOptions,
+  type SessionBinding,
+  type SessionBindingKind,
+  type SessionOptions,
+  type SessionStore,
+  type UnloadResult,
+} from "../runtime/session.js"
 import { type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
 
 export { Script, SuspendError }
-export type { Outcome, Result, Run, SessionBinding, SessionBindingKind, Suspended }
+export type {
+  Outcome,
+  RestoreSessionOptions,
+  Result,
+  Run,
+  SessionBinding,
+  SessionBindingKind,
+  SessionOptions,
+  SessionStore,
+  Suspended,
+  UnloadResult,
+}
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
 
 /** A reusable confined runtime over host globals. */
@@ -48,22 +67,27 @@ export type Runtime<R = never> = {
   /** Experimental APIs that may change or be removed without compatibility guarantees. */
   readonly experimental: {
     /** Starts a persistent session whose top-level declarations survive across sequential `eval` calls. */
-    readonly session: (options?: ProgramOptions) => Session<R>
+    readonly session: (options?: SessionOptions) => Session<R>
     /**
      * Restores a saved idle session into this runtime, which must be the same build with the same host globals.
-     * Fails with `SnapshotError` when the state can't be restored here.
+     * Fails with `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings).
      */
-    readonly restore: (state: Snapshot | Uint8Array) => Effect.Effect<Session<R>, SnapshotError>
+    readonly restore: (
+      state: Snapshot | Uint8Array,
+      options?: RestoreSessionOptions,
+    ) => Effect.Effect<Session<R>, SnapshotError>
   }
 }
 
-/** A persistent interpreter session whose cells run in the caller's fiber. Only one `eval` may run at a time. */
+/** A persistent interpreter session whose cells run in the caller's fiber. Only one `eval` or `unload` may run at a time. */
 export type Session<R = never> = {
   /** Evaluates code against the session's persistent top-level bindings. */
   readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, never, R>
-  /** Saves the idle session to a snapshot. Fails with `SuspendError` while a cell runs or over `options.maxBytes`. */
+  /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
+  readonly unload: (names?: ReadonlyArray<string>) => Effect.Effect<UnloadResult, SuspendError>
+  /** Saves the idle session to a snapshot. Fails with `SuspendError` while busy or over `options.maxBytes`. */
   readonly save: (options?: SuspendOptions) => Effect.Effect<Snapshot, SuspendError>
-  /** Shallow summary of initialized top-level bindings. Never invokes getters or traverses nested values. */
+  /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
   readonly bindings: () => ReadonlyArray<SessionBinding>
 }
 
@@ -124,9 +148,9 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,
     experimental: {
       session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),
-      restore: (state) =>
+      restore: (state, restoreOptions) =>
         Effect.try({
-          try: () => wrapSession<R>(CellSession.restore<R>(setup, state)),
+          try: () => wrapSession<R>(CellSession.restore<R>(setup, state, restoreOptions)),
           catch: (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
         }),
     },
@@ -138,6 +162,7 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
     Effect.flatMap(Effect.context<R>(), (services: Context.Context<R>) =>
       fromPromise((signal) => session.runCell(code, { ...programOptions, signal, context: services })),
     ) as Effect.Effect<Result, never, R>,
+  unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return Effect.try({

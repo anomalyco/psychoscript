@@ -1,5 +1,6 @@
 import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
+import type { UnloadedCell } from "../opcodes.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
@@ -415,6 +416,7 @@ export class Running<R> {
     private readonly prepare: () => readonly [Interpreter<R>, Run] | Result,
     private readonly resuming = false,
     private readonly cell = false,
+    private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
   ) {}
 
   /** Makes the run's runtime and driver, then runs the program until it ends or is suspended. */
@@ -441,7 +443,7 @@ export class Running<R> {
     const [ctx, run] = prepared as readonly [Interpreter<R>, Run]
     this.ctx = ctx
     this.run_ = run
-    this.driver = new Driver(ctx.vm, options?.context, this.cell)
+    this.driver = new Driver(ctx.vm, options?.context, this.cell, this.onFault)
     if (roundTrip && !this.cell) this.driver.checkpoint = () => this.trip()
     this.startedAt = Date.now()
     return this.execute(options?.signal)

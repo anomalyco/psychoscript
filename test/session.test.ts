@@ -360,11 +360,11 @@ test("bindings() is shallow, bounded, and never invokes getters", async () => {
   `,
   )
   expect(session.bindings()).toEqual([
-    { name: "label", kind: "let", type: "string", sizeHint: 5, preview: '"hello"', cellId: "cell-1" },
-    { name: "items", kind: "const", type: "object", sizeHint: 2, preview: "[Array]", cellId: "cell-1" },
-    { name: "o", kind: "const", type: "object", sizeHint: 1, preview: "[Object]", cellId: "cell-1" },
-    { name: "buf", kind: "const", type: "object", sizeHint: 12, preview: "[Uint8Array]", cellId: "cell-1" },
-    { name: "large", kind: "const", type: "string", sizeHint: 200, preview: `"${"x".repeat(80)}"…`, cellId: "cell-1" },
+    { name: "label", kind: "let", type: "string", sizeHint: 5, preview: '"hello"', cellId: "cell-1", lastCell: 1, loaded: true },
+    { name: "items", kind: "const", type: "object", sizeHint: 2, preview: "[Array]", cellId: "cell-1", lastCell: 1, loaded: true },
+    { name: "o", kind: "const", type: "object", sizeHint: 1, preview: "[Object]", cellId: "cell-1", lastCell: 1, loaded: true },
+    { name: "buf", kind: "const", type: "object", sizeHint: 12, preview: "[Uint8Array]", cellId: "cell-1", lastCell: 1, loaded: true },
+    { name: "large", kind: "const", type: "string", sizeHint: 200, preview: `"${"x".repeat(80)}"…`, cellId: "cell-1", lastCell: 1, loaded: true },
   ])
 })
 
@@ -378,4 +378,347 @@ test("psychoscript/effect supports experimental.session and experimental.restore
   const restored = await Effect.runPromise(runtime.experimental.restore(bytes))
   expect(await Effect.runPromise(restored.eval("n * 4"))).toMatchObject({ ok: true, value: 12 })
   expect(restored.bindings()).toHaveLength(1)
+})
+const makeMemoryStore = (delayMs = 0) => {
+  const blobs = new Map<string, Uint8Array>()
+  const gets: Array<string> = []
+  let seq = 0
+  const store: Runtime.SessionStore = {
+    put(bytes) {
+      const key = `blob_${++seq}`
+      const copy = new Uint8Array(bytes)
+      if (delayMs === 0) {
+        blobs.set(key, copy)
+        return key
+      }
+      return new Promise((resolve) =>
+        setTimeout(() => {
+          blobs.set(key, copy)
+          resolve(key)
+        }, delayMs),
+      )
+    },
+    get(key) {
+      gets.push(key)
+      const data = blobs.get(key)
+      if (data === undefined) throw new Error(`missing blob ${key}`)
+      if (delayMs === 0) return data
+      return new Promise((resolve) => setTimeout(() => resolve(data), delayMs))
+    },
+  }
+  return { store, blobs, gets }
+}
+
+test("sync store unloads cold bindings, preserves summaries, and faults lazily on demand", async () => {
+  const { store, gets } = makeMemoryStore(0)
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session({ store })
+
+  await evalOk(session, "const huge = 'ERR\\n'.repeat(5000); const countErr = () => huge.split('ERR').length - 1")
+  await evalOk(session, "const untouched = { value: 99 }")
+  await evalOk(session, "let overwriteMe = 'old-big-value'")
+  await evalOk(session, "const keepMe = 7")
+
+  // Unload huge, untouched, and overwriteMe while keeping countErr and keepMe hot.
+  const res = await session.unload(["huge", "untouched", "overwriteMe"])
+  expect([...res.unloaded].sort()).toEqual(["huge", "overwriteMe", "untouched"])
+  expect(res.skipped).toEqual([])
+  expect(gets).toEqual([])
+
+  // bindings() keeps cached summaries without reading the store.
+  const hugeInfo = session.bindings().find((b) => b.name === "huge")!
+  expect(hugeInfo).toMatchObject({ loaded: false, type: "string", sizeHint: 20000, storeKey: expect.any(String) })
+  expect(gets).toEqual([])
+
+  // Untaken conditional branch never faults `untouched`.
+  expect(await evalOk(session, "if (false) untouched.value; keepMe")).toBe(7)
+  expect(gets).toEqual([])
+
+  // Assigning to a solo unloaded binding overwrites without reading disk.
+  expect(await evalOk(session, "overwriteMe = 'fresh'; overwriteMe")).toBe("fresh")
+  expect(gets).toEqual([])
+
+  // Assigning to an unloaded const rejects without reading disk.
+  expect(await session.eval("untouched = 1")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'untouched'") },
+  })
+  expect(gets).toEqual([])
+
+  // Hot closure over unloaded `huge` faults `huge` back in seamlessly.
+  expect(await evalOk(session, "countErr()")).toBe(5000)
+  expect(gets).toHaveLength(1)
+  expect(session.bindings().find((b) => b.name === "huge")?.loaded).toBe(true)
+  expect(session.bindings().find((b) => b.name === "untouched")?.loaded).toBe(false)
+})
+
+test("async store faults without blocking the event loop and supports cold lazy restore", async () => {
+  const { store, gets } = makeMemoryStore(25)
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session({ store })
+
+  await evalOk(session, "const a = { items: [1, 2, 3] }; const helper = (x) => a.items.length + x")
+  await evalOk(session, "const cold = 'never-read'.repeat(1000)")
+  await session.unload()
+
+  // Root snapshot stays near empty-session baseline (~5.4 KB) instead of holding the 10 KB unloaded string.
+  const rootBytes = toBytes(session.save())
+  expect(rootBytes.byteLength).toBeLessThan(8000)
+
+  // Restoring without a store fails loudly.
+  expect(() => runtime.experimental.restore(rootBytes)).toThrow(SnapshotError)
+
+  const restored = runtime.experimental.restore(rootBytes, { store })
+  expect(gets).toEqual([])
+
+  // While async store.get is pending (25ms x 2 blobs: `helper` then `a`), event-loop timers keep firing.
+  let ticks = 0
+  const interval = setInterval(() => {
+    ticks++
+  }, 5)
+  try {
+    expect(await evalOk(restored, "helper(10)")).toBe(13)
+  } finally {
+    clearInterval(interval)
+  }
+  expect(ticks).toBeGreaterThanOrEqual(2)
+  // `cold` was never touched, so only `helper` and `a` were read.
+  expect(gets).toHaveLength(2)
+  expect(restored.bindings().find((b) => b.name === "cold")?.loaded).toBe(false)
+})
+
+test("shared objects, ArrayBuffers, and private closure state unload as one island and respect pinned roots", async () => {
+  const { store, gets } = makeMemoryStore(0)
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session({ store })
+
+  await evalOk(
+    session,
+    `
+    const shared = { n: 1 }; const alias = shared
+    const ab = new ArrayBuffer(8); const view1 = new Uint8Array(ab); const view2 = new DataView(ab)
+    view1[0] = 42
+    const pair = (() => { let s = 10; return [() => s, (v) => { s = v }] })()
+    const getS = pair[0]; const setS = pair[1]
+    const hotObj = { id: 1 }; const linkedToHot = { ref: hotObj }
+    const protoObj = { tag: "p" }; Object.prototype.sharedTag = protoObj
+    const linkedToProto = { p: protoObj }
+    const standalone = { ok: true }
+  `,
+  )
+
+  // Asking to unload `shared` without `alias` skips `shared` because `alias` stays hot.
+  const partial = await session.unload(["shared", "linkedToHot", "linkedToProto", "standalone"])
+  expect(partial.unloaded).toEqual(["standalone"])
+  expect([...partial.skipped].sort()).toEqual(["linkedToHot", "linkedToProto", "shared"])
+
+  // Unloading both members of each shared group writes one blob per island.
+  const both = await session.unload(["shared", "alias", "view1", "view2", "ab", "pair", "getS", "setS"])
+  expect(both.skipped).toEqual([])
+  expect(both.keys).toHaveLength(3)
+
+  const restored = runtime.experimental.restore(toBytes(session.save()), { store })
+  expect(await evalOk(restored, "shared === alias && (shared.n = 9, alias.n === 9)")).toBe(true)
+  expect(await evalOk(restored, "view2.getUint8(0) === 42 && (view1[1] = 7, view2.getUint8(1) === 7)")).toBe(true)
+  expect(await evalOk(restored, "setS(55); getS()")).toBe(55)
+  // Overwriting one member of an unloaded shared island faults its sibling safely.
+  await restored.unload(["shared", "alias"])
+  await evalOk(restored, "const alias = 0")
+  expect(await evalOk(restored, "shared.n")).toBe(9)
+  expect(gets.length).toBeGreaterThanOrEqual(4)
+})
+
+test("late-declared global reads fault unloaded variables cleanly", async () => {
+  const { store } = makeMemoryStore(5)
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "const readLate = () => lateVal; const typeLate = () => typeof lateVal")
+  await evalOk(session, "const lateVal = 'hello-late'")
+  await session.unload(["lateVal"])
+  expect(await evalOk(session, "typeLate()")).toBe("string")
+  await session.unload(["lateVal"])
+  expect(await evalOk(session, "readLate()")).toBe("hello-late")
+})
+
+test("aborting during an async fault leaves the unloaded cell intact for the next call", async () => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const blobs = new Map<string, Uint8Array>()
+  let count = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `k_${++count}`
+      blobs.set(k, new Uint8Array(bytes))
+      return k
+    },
+    get: async (key) => {
+      started.resolve()
+      await release.promise
+      return blobs.get(key)!
+    },
+  }
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "const x = 123")
+  await session.unload(["x"])
+
+  const controller = new AbortController()
+  const p = session.eval("x + 1", { signal: controller.signal })
+  await started.promise
+  controller.abort("cancelled")
+  await expect(p).rejects.toMatchObject({ name: "AbortError", cause: "cancelled" })
+  release.resolve()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // Cell is still cleanly unloaded and loads properly on the next call.
+  expect(session.bindings().find((b) => b.name === "x")?.loaded).toBe(false)
+  expect(await evalOk(session, "x + 1")).toBe(124)
+})
+
+test("fork/revert snapshots safely share immutable store blobs across independent mutations", async () => {
+  const { store } = makeMemoryStore(0)
+  const runtime = Runtime.make()
+  const s = runtime.experimental.session({ store })
+  await evalOk(s, "const arr = [1, 2, 3]")
+  await s.unload(["arr"])
+  const checkpoint = toBytes(s.save())
+
+  // Fork A mutates `arr`; Fork B still sees the original `[1, 2, 3]`.
+  const forkA = runtime.experimental.restore(checkpoint, { store })
+  const forkB = runtime.experimental.restore(checkpoint, { store })
+  await evalOk(forkA, "arr.push(99)")
+  await forkA.unload(["arr"])
+  expect(await evalOk(forkA, "arr")).toEqual([1, 2, 3, 99])
+  expect(await evalOk(forkB, "arr")).toEqual([1, 2, 3])
+})
+
+test("psychoscript/effect supports unload and async store restore", async () => {
+  const { store } = makeMemoryStore(5)
+  const runtime = EffectRuntime.make()
+  const session = runtime.experimental.session({ store })
+  await Effect.runPromise(session.eval("const data = [10, 20, 30]"))
+  const unloaded = await Effect.runPromise(session.unload())
+  expect(unloaded.unloaded).toEqual(["data"])
+  const bytes = toBytes(await Effect.runPromise(session.save()))
+  const restored = await Effect.runPromise(runtime.experimental.restore(bytes, { store }))
+  expect(await Effect.runPromise(restored.eval("data[1]"))).toMatchObject({ ok: true, value: 20 })
+})
+
+test("unload throws SuspendError when no store is configured", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "const x = 1")
+  await expect(session.unload()).rejects.toThrow(Runtime.SuspendError)
+})
+test("sync abort inside host call does not livelock a synchronous store fault", async () => {
+  const { store, gets } = makeMemoryStore(0)
+  const controller = new AbortController()
+  const runtime = Runtime.make({
+    globals: () => ({
+      triggerAbort: Host.fn(() => {
+        controller.abort("sync-stop")
+        return 1
+      }),
+    }),
+  })
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "const x = 42")
+  await session.unload(["x"])
+  await expect(session.eval("triggerAbort(); x", { signal: controller.signal })).rejects.toMatchObject({
+    name: "AbortError",
+    cause: "sync-stop",
+  })
+  expect(gets).toEqual([])
+  expect(session.bindings().find((b) => b.name === "x")?.loaded).toBe(false)
+})
+
+test("concurrent host completion does not trigger duplicate async store.get calls", async () => {
+  const gate = Promise.withResolvers<void>()
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  let getCalls = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `k${++seq}`
+      blobs.set(k, new Uint8Array(bytes))
+      return k
+    },
+    get: async (key) => {
+      getCalls++
+      await gate.promise
+      return blobs.get(key)!
+    },
+  }
+  const hostDone = Promise.withResolvers<number>()
+  const runtime = Runtime.make({
+    globals: () => ({
+      fast: Host.fn(() => hostDone.promise, { type: "async" }),
+    }),
+  })
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "const x = { n: 10 }")
+  await session.unload(["x"])
+
+  const p = session.eval("const h = fast(); const v = x.n; v + (await h)")
+  await new Promise((r) => setTimeout(r, 10))
+  // Settle concurrent host call while store.get is still blocked.
+  hostDone.resolve(5)
+  await new Promise((r) => setTimeout(r, 10))
+  gate.resolve()
+  expect(await p).toMatchObject({ ok: true, value: 15 })
+  expect(getCalls).toBe(1)
+})
+
+test("late store.get after timeoutMs does not mutate idle session state", async () => {
+  const gate = Promise.withResolvers<void>()
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `k${++seq}`
+      blobs.set(k, new Uint8Array(bytes))
+      return k
+    },
+    get: async (key) => {
+      await gate.promise
+      return blobs.get(key)!
+    },
+  }
+  const runtime = Runtime.make({ limits: { timeoutMs: 25 } })
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "const x = 99")
+  await session.unload(["x"])
+
+  expect(await session.eval("x")).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+  gate.resolve()
+  await new Promise((r) => setTimeout(r, 10))
+  expect(session.bindings().find((b) => b.name === "x")?.loaded).toBe(false)
+  expect(await evalOk(session, "x")).toBe(99)
+})
+
+test("unload skips Promise resolvers and live unsaveable host handles cleanly", async () => {
+  const { store } = makeMemoryStore(0)
+  const runtime = Runtime.make({
+    globals: () => ({
+      stream: Host.fn(() => new StreamingResponse(new Response("ok"))),
+    }),
+  })
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "let resolveP; const p = new Promise((r) => { resolveP = r }); const res = stream(); const ok = 'yes'; null")
+  const out = await session.unload(["resolveP", "res", "ok"])
+  expect(out.unloaded).toEqual(["ok"])
+  expect([...out.skipped].sort()).toEqual(["res", "resolveP"])
+  // Live stream handle was not degraded to LostNative while staying resident.
+  expect(await evalOk(session, "await res.text()")).toBe("ok")
+  // Resolver still works in memory.
+  expect(await evalOk(session, "resolveP(7); await p")).toBe(7)
+})
+
+test("unloaded closure over an orphan TDZ cell still works after the cell is later initialized", async () => {
+  const { store } = makeMemoryStore(0)
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "let escaped")
+  await session.eval("escaped = () => laterInit; let laterInit = (() => { throw 'boom' })()")
+  const out = await session.unload(["escaped"])
+  expect(out.unloaded).toEqual(["escaped"])
+  // Promote orphan to live binding while `escaped` is unloaded.
+  await evalOk(session, "let laterInit = 777")
+  expect(await evalOk(session, "escaped()")).toBe(777)
 })

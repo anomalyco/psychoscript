@@ -150,6 +150,7 @@ import {
   type RegExpSite,
   type TemplateSite,
   UnaryOp,
+  UnloadedCell,
 } from "./opcodes.js"
 import { ClassInfo, hidden } from "./runtime/objects.js"
 
@@ -239,6 +240,8 @@ const encloses = (frame: Frame, site: AstNode | undefined, node: AstNode): boole
 
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
+// Note: 2 is returned inline for host blocking (called === 2 / made === 2 / getter).
+const EXEC_FAULT = 3
 
 const allocRegs = (size: number): Array<unknown> => {
   const regs: Array<unknown> = []
@@ -311,6 +314,10 @@ export class Vm {
   markFunctions = false
   /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
   sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
+  /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
+  unloadedCount = 0
+  /** Pending cell fault when `exec()` paused before an upvalue op. */
+  fault: UnloadedCell | undefined = undefined
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -334,7 +341,8 @@ export class Vm {
     }
   }
 
-  private initIntrinsics(): void {
+  /** @internal Populates the intrinsic map used by snapshot encoding/decoding. */
+  initIntrinsics(): void {
     registerVmIntrinsics(this.intrinsics, this)
     registerAsyncIntrinsics(this.intrinsics, this)
     registerGeneratorIntrinsics(this.intrinsics, this)
@@ -401,6 +409,7 @@ export class Vm {
     this.pool.length = 0
     this.depth = 0
     this.redo = undefined
+    this.fault = undefined
     this.fuel = INITIAL_FUEL
     this.sliceStart = -1
     this.sliced = false
@@ -445,9 +454,15 @@ export class Vm {
         try {
           signal = this.exec()
         } catch (error) {
+          if (error instanceof UnloadedCell) return { kind: "fault", unloaded: error }
           if (error instanceof NotYetImplemented) throw error
           this.unwind(error)
           continue
+        }
+        if (signal === EXEC_FAULT) {
+          const unloaded = this.fault!
+          this.fault = undefined
+          return { kind: "fault", unloaded }
         }
         if (signal === EXEC_FUEL) {
           this.fuel = this.tripEvery || INITIAL_FUEL
@@ -792,6 +807,12 @@ export class Vm {
             const idx = w >>> 16
             const v = cells[idx]!.v
             if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp)
+            if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
+              frame.pc = pc
+              frame.sp = sp
+              this.fault = v
+              return EXEC_FAULT
+            }
             regs[sp++] = v
             pc++
             continue
@@ -804,6 +825,9 @@ export class Vm {
             const cell = cells[idx]!
             if (kind !== 1 && (cell.v === hole || kind === 2)) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
+            }
+            if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
+              return EXEC_FAULT
             }
             cell.v = v
             pc++
@@ -1737,6 +1761,17 @@ export class Vm {
     throw referenceError(`Cannot access '${name}' before initialization.`, frame.code.siteAt(pc))
   }
 
+  private faultOnPut(frame: Frame, unloaded: UnloadedCell, pc: number, sp: number): boolean {
+    if (unloaded.names.length > 1) {
+      frame.pc = pc
+      frame.sp = sp + 1
+      this.fault = unloaded
+      return true
+    }
+    this.unloadedCount--
+    return false
+  }
+
   private failPut(frame: Frame, name: string, current: unknown, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
@@ -1762,6 +1797,11 @@ export class Vm {
       frame.pc = pc
       frame.sp = sp
       throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
+    }
+    if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
+      frame.pc = instructionStart(fcode.code, pc)
+      frame.sp = sp
+      throw cell.v
     }
     return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
   }
@@ -3421,6 +3461,14 @@ export class Vm {
         if (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) {
           this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
         }
+        if (op === Op.PUT_UPVAL && this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
+          if (cell.v.names.length > 1) {
+            frame.pc = instructionStart(fcode.code, pc)
+            frame.sp = sp + 1
+            throw cell.v
+          }
+          this.unloadedCount--
+        }
         cell.v = v
         return pc + 1
       }
@@ -3436,6 +3484,11 @@ export class Vm {
       case Op.GET_UPVAL: {
         const v = cells[bx]!.v
         if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp)
+        if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
+          frame.pc = instructionStart(fcode.code, pc)
+          frame.sp = sp
+          throw v
+        }
         regs[sp++] = v
         frame.sp = sp
         return pc + 1
