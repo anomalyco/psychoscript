@@ -3205,12 +3205,22 @@ fn results_and_host_values_keep_the_programs_key_order() {
         keys(&result("return { b: Promise.resolve(1), a: 2 }")),
         ["b", "a"]
     );
-    assert_eq!(
-        keys(&result(
-            "const e = new Error('m'); e.z = 1; e.a = 2; return e"
-        )),
-        ["name", "message", "z", "a"]
+    let err = result("const e = new Error('m'); e.name = 'Custom'; e.z = 1; e.a = 2; return e");
+    assert_eq!(keys(&err), ["name", "message", "z", "a"]);
+    assert_eq!(err.get("name"), Some(&Data::from("Custom")));
+    let dup = Data::Object(vec![("a".into(), Data::Null), ("a".into(), Data::Null)]);
+    assert_ne!(dup, json!({ "a": null, "b": 1 }));
+    let big_dup = Data::Object(
+        (0..16)
+            .map(|i| (format!("k{i}").into(), Data::Null))
+            .chain([("k0".into(), Data::Null)])
+            .collect(),
     );
+    let mut big_map = serde_json::Map::new();
+    for i in 0..17 {
+        big_map.insert(format!("k{i}"), serde_json::Value::Null);
+    }
+    assert_ne!(big_dup, serde_json::Value::Object(big_map));
     let (rt, seen) = echo();
     let back = run(&rt, "return Object.keys(echo({ b: 1, a: 2 }))")
         .result

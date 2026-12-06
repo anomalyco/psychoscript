@@ -287,8 +287,9 @@ impl FastWalk {
 
     /// An object's own enumerable data, an error's name and message first.
     fn fields(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Data>>, Value> {
+        let is_error = matches!(vm.heap[id as usize].kind, Kind::Error(_));
         let mut entries = Vec::new();
-        if matches!(vm.heap[id as usize].kind, Kind::Error(_)) {
+        if is_error {
             for k in [vm.names.name, vm.names.message] {
                 entries.push((k, vm.get_obj(id, k)));
             }
@@ -303,10 +304,16 @@ impl FastWalk {
             let name = HostString::from_run_text(name);
             match self.visit(vm, &v, depth + 1) {
                 // An error's own name or message, after the two read first, keeps their place.
-                Ok(Some(Some(j))) => match out.iter_mut().find(|(n, _)| *n == name) {
-                    Some(field) => field.1 = j,
-                    None => out.push((name, j)),
-                },
+                Ok(Some(Some(j))) => {
+                    if is_error
+                        && (k == vm.names.name || k == vm.names.message)
+                        && let Some(field) = out.iter_mut().take(2).find(|(n, _)| *n == name)
+                    {
+                        field.1 = j;
+                    } else {
+                        out.push((name, j));
+                    }
+                }
                 Ok(Some(None)) => {}
                 Ok(None) => return Ok(None),
                 Err(e) => return Err(e),

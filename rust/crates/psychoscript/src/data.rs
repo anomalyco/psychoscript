@@ -156,9 +156,26 @@ impl PartialEq<Json> for Data {
             }
             #[cfg(not(feature = "preserve-order"))]
             (Data::Object(a), Json::Object(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .all(|(k, v)| k.as_str().and_then(|k| b.get(k)).is_some_and(|j| v == j))
+                if a.len() != b.len() {
+                    return false;
+                }
+                if a.len() <= 16 {
+                    a.iter().enumerate().all(|(i, (k, v))| {
+                        k.as_str().and_then(|s| b.get(s)).is_some_and(|j| v == j)
+                            && a[..i].iter().all(|(prev, _)| prev != k)
+                    })
+                } else {
+                    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                        a.len(),
+                        Default::default(),
+                    );
+                    a.iter().all(|(k, v)| {
+                        k.as_str()
+                            .filter(|s| seen.insert(*s))
+                            .and_then(|s| b.get(s))
+                            .is_some_and(|j| v == j)
+                    })
+                }
             }
             _ => false,
         }
