@@ -424,30 +424,39 @@ impl Bytes {
         if i >= self.len {
             return None;
         }
-        let tail = storage(vm, self.store).get(self.start..)?;
+        let buf = storage(vm, self.store);
         match self.elem {
-            Elem::U8 | Elem::U8C => tail.get(i).map(|&b| b as f64),
-            Elem::U32 => tail
+            Elem::U8 | Elem::U8C => self
+                .start
+                .checked_add(i)
+                .and_then(|at| buf.get(at))
+                .map(|&b| b as f64),
+            Elem::U32 => buf
+                .get(self.start..)?
                 .as_chunks::<4>()
                 .0
                 .get(i)
                 .map(|&b| u32::from_le_bytes(b) as f64),
-            Elem::I32 => tail
+            Elem::I32 => buf
+                .get(self.start..)?
                 .as_chunks::<4>()
                 .0
                 .get(i)
                 .map(|&b| i32::from_le_bytes(b) as f64),
-            Elem::F32 => tail
+            Elem::F32 => buf
+                .get(self.start..)?
                 .as_chunks::<4>()
                 .0
                 .get(i)
                 .map(|&b| f32::from_le_bytes(b) as f64),
-            Elem::F64 => tail
+            Elem::F64 => buf
+                .get(self.start..)?
                 .as_chunks::<8>()
                 .0
                 .get(i)
                 .map(|&b| f64::from_le_bytes(b)),
             elem => {
+                let tail = buf.get(self.start..)?;
                 let size = elem.size();
                 let at = i.checked_mul(size)?;
                 let end = at.checked_add(size)?;
@@ -462,45 +471,56 @@ impl Bytes {
         if i >= self.len {
             return;
         }
-        let Some(tail) = storage_mut(vm, self.store).get_mut(self.start..) else {
-            return;
-        };
+        let buf = storage_mut(vm, self.store);
         match self.elem {
             Elem::U8 => {
-                if let Some(slot) = tail.get_mut(i) {
+                if let Some(at) = self.start.checked_add(i)
+                    && let Some(slot) = buf.get_mut(at)
+                {
                     *slot = to_u8(n);
                 }
             }
             Elem::U8C => {
-                if let Some(slot) = tail.get_mut(i) {
+                if let Some(at) = self.start.checked_add(i)
+                    && let Some(slot) = buf.get_mut(at)
+                {
                     *slot = to_u8_clamped(n);
                 }
             }
             Elem::U32 => {
-                if let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i)
+                {
                     *slot = to_u32(n).to_le_bytes();
                 }
             }
             Elem::I32 => {
-                if let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i)
+                {
                     *slot = to_i32(n).to_le_bytes();
                 }
             }
             Elem::F32 => {
-                if let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i)
+                {
                     let f = if n.is_nan() { f32::NAN } else { n as f32 };
                     *slot = f.to_le_bytes();
                 }
             }
             Elem::F64 => {
-                if let Some(slot) = tail.as_chunks_mut::<8>().0.get_mut(i) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<8>().0.get_mut(i)
+                {
                     let f = if n.is_nan() { f64::NAN } else { n };
                     *slot = f.to_le_bytes();
                 }
             }
             elem => {
                 let size = elem.size();
-                if let Some(at) = i.checked_mul(size)
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(at) = i.checked_mul(size)
                     && let Some(end) = at.checked_add(size)
                     && let Some(b) = tail.get_mut(at..end)
                 {

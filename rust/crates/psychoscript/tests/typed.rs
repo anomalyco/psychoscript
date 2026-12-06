@@ -1246,6 +1246,20 @@ fn local_store_typed_array_loads_stores_subarrays_oob_nan_and_neg_zero() {
             return [add, sub, mul, div, addI, subI, subImm, mulI, divI, strAdd, objSubImm, objAdd];
         }
 
+        // Non-canonical negative f32 NaN payloads written via aliasing Uint32Array must still
+        // canonicalize to NaN (never collide with negative-qNaN Slot tags) on LocalStore loads.
+        const rawNanBuf = new ArrayBuffer(8);
+        const rawNanU32 = new Uint32Array(rawNanBuf);
+        const rawNanF32 = new Float32Array(rawNanBuf);
+        rawNanU32[0] = 0xffff_ffff;
+        rawNanU32[1] = 0xffc0_0000;
+        const ni = 0;
+        const negNan0 = rawNanF32[ni];
+        const negNan1 = rawNanF32[ni + 1];
+        if (typeof negNan0 !== "number" || !Number.isNaN(negNan0) || typeof negNan1 !== "number" || !Number.isNaN(negNan1)) {
+            throw new Error("non-canonical f32 NaN was not canonicalized");
+        }
+
         return [
             checkFloats(Float32Array),
             checkFloats(Float64Array),
