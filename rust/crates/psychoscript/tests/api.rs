@@ -3176,3 +3176,55 @@ fn a_cycle_is_refused_however_the_value_got_inside_its_container() {
     );
     assert_eq!(outcome.result.unwrap(), json!([]));
 }
+
+/// An object's keys, in the order the data has them.
+fn keys(d: &Data) -> Vec<String> {
+    match d {
+        Data::Object(fields) => fields
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn results_and_host_values_keep_the_programs_key_order() {
+    // Every way a result crosses (the flat fast path, the fast walk, the walk a promise needs, an error), and a host
+    // call's arguments, keep insertion order with or without `preserve-order`.
+    let rt = Runtime::make();
+    let result = |code: &str| run(&rt, code).result.unwrap();
+    assert_eq!(keys(&result("return { b: 1, a: 2 }")), ["b", "a"]);
+    let nested = result("return { z: { y: 1, x: 2 }, m: [], c: 1, b: 2, a: 3 }");
+    assert_eq!(keys(&nested), ["z", "m", "c", "b", "a"]);
+    let Data::Object(fields) = &nested else {
+        unreachable!()
+    };
+    assert_eq!(keys(&fields[0].1), ["y", "x"]);
+    assert_eq!(
+        keys(&result("return { b: Promise.resolve(1), a: 2 }")),
+        ["b", "a"]
+    );
+    assert_eq!(
+        keys(&result(
+            "const e = new Error('m'); e.z = 1; e.a = 2; return e"
+        )),
+        ["name", "message", "z", "a"]
+    );
+    let (rt, seen) = echo();
+    let back = run(&rt, "return Object.keys(echo({ b: 1, a: 2 }))")
+        .result
+        .unwrap();
+    assert_eq!(back, json!(["b", "a"]));
+    let seen = seen.lock().unwrap()[0].clone();
+    let HostValue::Object(fields) = seen else {
+        panic!("{seen:?}")
+    };
+    assert_eq!(
+        fields
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        ["b", "a"]
+    );
+}
