@@ -25,6 +25,7 @@ import {
   instantiate,
   type Outcome,
   parseProgram,
+  resolveRunServices,
   type Result,
   type RunOptions,
   type Setup,
@@ -181,9 +182,12 @@ export class CellSession<R = never> {
   }
 
   static create<R>(setup: Setup<R>, options?: SessionOptions): CellSession<R> {
+    const resolved = resolveRunServices(setup, options)
     const run = { id: options?.runId ?? crypto.randomUUID(), metadata: null as Json }
     const hostNames = new Set<string>()
-    return new CellSession(setup, run, instantiate(setup, run, options?.bindings, true, hostNames), hostNames, options?.store)
+    const ctx = instantiate(resolved.setup, run, options?.bindings, true, hostNames)
+    if (resolved.rngState !== undefined) ctx.vm.rngState = resolved.rngState
+    return new CellSession(resolved.setup, run, ctx, hostNames, options?.store)
   }
 
   private static openSnapshot<R>(

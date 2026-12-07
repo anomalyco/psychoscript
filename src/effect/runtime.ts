@@ -151,14 +151,22 @@ type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] exten
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime<Services<G>> => {
   type R = Services<G>
   const setup = { ...makeSetup<R>(options), adapt }
+  const start = (code: string | Script, programOptions?: ProgramOptions) =>
+    makeProgram(() =>
+      startProgram(setup, code, programOptions?.bindings, programOptions?.runId, {
+        clock: programOptions?.clock,
+        random: programOptions?.random,
+        randomSeed: programOptions?.randomSeed,
+      }),
+    )
   const program = (code: string | Script, programOptions?: ProgramOptions): Program<R> =>
-    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
+    wrap(start(code, programOptions))
   return {
     execute: (code, programOptions) =>
       Effect.flatMap(Effect.context<R>(), (services) =>
         fromPromise((signal) =>
           finishExecution(
-            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
+            start(code, programOptions).run({
               signal,
               context: services,
             }),

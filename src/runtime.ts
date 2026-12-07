@@ -139,7 +139,13 @@ export type Program = {
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime => {
   const setup = makeSetup<never>(options)
   const start = (code: string | Script, programOptions?: ProgramOptions) =>
-    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
+    makeProgram(() =>
+      startProgram(setup, code, programOptions?.bindings, programOptions?.runId, {
+        clock: programOptions?.clock,
+        random: programOptions?.random,
+        randomSeed: programOptions?.randomSeed,
+      }),
+    )
   return {
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),

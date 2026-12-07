@@ -398,11 +398,26 @@ Unsupported syntax fails before the program runs, with a hint.
 
 ## Determinism
 
-Runs are deterministic except for built-ins that read the host engine: `Math.random()`, `Date.now()` and `new Date()`
-with no arguments, and `crypto.randomUUID()`/`crypto.getRandomValues()`. There is no option to seed them. A host
-that needs reproducible runs can shadow them, since globals replace built-ins of the same name (for example a `Math`
-global whose `random` is a seeded `Host.fn`); the replacement is the whole object, so it must provide every member
-the program uses.
+By default, `Date` (`Date.now()`, `new Date()`, `Date()`), `console.time`, `Math.random()`, and
+`crypto.randomUUID()`/`crypto.getRandomValues()` read the host engine. For reproducible runs, pass host-provided
+services on `Runtime.make({ clock, random })` (runtime defaults) or per-run on
+`runtime.execute(code, { clock, random, randomSeed })` and `runtime.program(code, { clock, random, randomSeed })`
+(per-run options win over runtime defaults):
+
+- **`clock` (`ClockService`, `{ nowMs(): number }`):** what `Date.now()`, `new Date()`, `Date()`, and
+  `console.time`/`timeLog`/`timeEnd` read. Built-in implementations: `LiveClock` (default, reads `Date.now()`),
+  `new FixedClock(ms)` (always returns `ms`), and `new TestClock(startMs)` (mutable handle with `set(ms)` and
+  `adjust(deltaMs)` to step time across calls or awaits).
+- **`random` (`RandomService`, `{ next(): number }`):** what `Math.random()` reads instead of the default
+  generator.
+- **`randomSeed` (`number | bigint`):** seeds `Math.random()` with a SplitMix64 + xorshift64 generator (matching
+  the Rust implementation bit-for-bit for the same seed), overriding any runtime-level `random` service. Its PRNG state
+  is saved across `suspend()` -> `toBytes()` -> `fromBytes()` -> `resume()` (and session save/restore) so resumed
+  runs continue the same sequence unless the restoring runtime sets `random`.
+
+`clock` and `random` are host configuration and are not saved in snapshots; a resumed run reads the restoring
+runtime's `clock` and `random`. `crypto.randomUUID()` and `crypto.getRandomValues()` continue to read the host
+system's random bytes.
 
 ## test262
 

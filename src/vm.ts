@@ -98,6 +98,7 @@ import {
 } from "./runtime/signals.js"
 import { Source, sourceOf } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
+import { type ClockService, nextRandom, type RandomService, timeClip } from "./services.js"
 import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
@@ -320,6 +321,12 @@ export class Vm {
   valueDepth = DEFAULT_VALUE_DEPTH
   /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
   markFunctions = false
+  /** Host clock service (`Runtime.make({ clock })` or per-run `clock`), not saved with the run. */
+  clock: ClockService | undefined = undefined
+  /** Host random service (`Runtime.make({ random })` or per-run `random`), not saved with the run. */
+  random: RandomService | undefined = undefined
+  /** Seeded xorshift64 state for `Math.random()` when `randomSeed` is set; saved with the run. */
+  rngState: bigint | undefined = undefined
   /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
   sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
@@ -347,6 +354,22 @@ export class Vm {
         ;(val as { cells: ReadonlyArray<Cell> }).cells = EMPTY_CELLS
       }
     }
+  }
+
+  /** Current time in epoch milliseconds (TimeClipped) from this run's clock service, or `Date.now()`. */
+  nowMs(): number {
+    return timeClip(this.clock === undefined ? Date.now() : this.clock.nowMs())
+  }
+
+  /** Next `Math.random()` sample in `[0, 1)` from this run's random service, seeded generator, or `Math.random()`. */
+  nextRandom(): number {
+    if (this.random !== undefined) return this.random.next()
+    if (this.rngState !== undefined) {
+      const [next, value] = nextRandom(this.rngState)
+      this.rngState = next
+      return value
+    }
+    return Math.random()
   }
 
   /** @internal Populates the intrinsic map used by snapshot encoding/decoding. */
