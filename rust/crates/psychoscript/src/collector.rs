@@ -121,7 +121,8 @@ const HEAP_CHUNK_MASK: usize = HEAP_CHUNK - 1;
 
 /// From this many slots on, a full arena moves to a new allocation instead of growing in place.
 const ARENA_MOVE_FROM: usize = 4096;
-/// Capacity floors below which post-spike shrinking is skipped (4× hysteresis above these).
+/// Capacity floors below which post-spike shrinking is skipped (`AuxTrim` uses 4× hysteresis; `Vm::gc_sparse` uses
+/// `live + 2 * max(live, ARENA_SHRINK_FLOOR) <= (chunks - 1) * HEAP_CHUNK`).
 const ARENA_SHRINK_FLOOR: usize = 4096;
 const MAP_SHRINK_FLOOR: usize = 1024;
 /// Matches `Strings::new`'s initial interner map capacity (one 512-bucket table).
@@ -2264,16 +2265,34 @@ impl Vm {
         false
     }
 
-    /// Whether live objects in `heap.chunks` plus twice the hysteresis headroom (`max(live, ARENA_SHRINK_FLOOR)`) fit
-    /// below the heap's last chunk: matches the 4,096-slot shrink floor used by `AuxTrim` for `cells` and `strings`,
-    /// avoiding a 34-chunk (~10.6 MiB on 64-bit) floor from `FLOOR` while preventing steady-state shrink/grow thrash.
+    /// Whether live objects in `heap.chunks` plus `2 * max(live, ARENA_SHRINK_FLOOR)` fit below the heap's last chunk,
+    /// and a `Trim` pass can actually make progress: either the final slot above `floor` is free (truncatable tail)
+    /// or `gc.free` is still ascending (not yet rebuilt lowest-slot-last).
+    ///
+    /// Note: compute cycles start around `FLOOR` (64k slots), so ordinary cycles above this threshold trim by design,
+    /// matching the 4,096-slot shrink floor `AuxTrim` applies to `cells` and `strings`. The `last_free || ascending_free`
+    /// guard keeps a persistently pinned tail object from running redundant `Trim` passes that would reverse `gc.free`
+    /// back into ascending order on every even cycle.
     fn gc_sparse(&self) -> bool {
         let chunks = self.heap.chunks.len();
         let base = self.heap.base.get().len();
-        let live = (self.heap.len() - self.gc.free_len()).saturating_sub(base);
-        chunks > 1
-            && live.saturating_add(live.max(ARENA_SHRINK_FLOOR).saturating_mul(2))
-                <= (chunks - 1) * HEAP_CHUNK
+        let live = self
+            .heap
+            .len()
+            .saturating_sub(self.gc.free_len())
+            .saturating_sub(base);
+        if chunks <= 1
+            || live.saturating_add(live.max(ARENA_SHRINK_FLOOR).saturating_mul(2))
+                > chunks.saturating_sub(1).saturating_mul(HEAP_CHUNK)
+        {
+            return false;
+        }
+        let floor = self.snapshot_base.heap.max(base);
+        let last_free = self.heap.len() > floor
+            && self.heap.marks.color.get(self.heap.len() - 1) == Some(&FREE);
+        let ascending_free =
+            matches!((self.gc.free.first(), self.gc.free.last()), (Some(&a), Some(&b)) if a < b);
+        last_free || ascending_free
     }
 
     /// Whether a conversion replay or native JSON walk currently holds unrooted values in Rust locals.
@@ -3121,27 +3140,54 @@ mod tests {
     #[test]
     fn moderate_spike_pinned_tail_rebuilds_free_list_lowest_first_and_reclaims_on_unpin() {
         let mut vm = test_vm();
+        let base = vm.heap.base.get().len();
+        let chunk_of = |id: Id| (id as usize - base) / HEAP_CHUNK;
         for _ in 0..(HEAP_CHUNK * 12) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
         let tail = vm.alloc(Obj::new(None, Kind::Ordinary));
         let peak_chunks = vm.heap.chunk_count();
         assert!((12..34).contains(&peak_chunks));
+        assert_eq!(chunk_of(tail), 12);
         vm.push(Value::Obj(tail));
 
-        // Even with a tail root pinned after a moderate burst, `gc_sparse()` rebuilds `free` lowest-slot-last.
+        // Cycle 1: even with a tail root pinned after a moderate burst, `gc_sparse()` rebuilds `free` descending.
         collect_full(&mut vm);
         assert_eq!(vm.heap.len(), tail as usize + 1);
         assert_eq!(vm.heap.chunk_count(), peak_chunks);
         assert!(vm.gc.free.is_sorted_by(|a, b| a > b));
+        assert!(!vm.gc_sparse());
 
-        // A new root allocated after the burst lands in chunk 0 instead of re-pinning the tail chunk.
+        // Cycle 2 (0 allocs): pinned-tail guard skips redundant `Trim` so `free` does not flip back to ascending.
+        collect_full(&mut vm);
+        assert!(!vm.gc_sparse());
+        assert!(vm.gc.free.is_sorted_by(|a, b| a > b));
+        let after_idle = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert_eq!(chunk_of(after_idle), 0);
+
+        // Cycle 3 (moderate churn within chunk 0): `gc_sparse()` stays false and the next root still lands in chunk 0.
+        for _ in 0..512 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert!(!vm.gc_sparse());
         let new_root = vm.alloc(Obj::new(None, Kind::Ordinary));
-        assert!((new_root as usize) < HEAP_CHUNK);
-        vm.pop();
+        assert_eq!(chunk_of(new_root), 0);
         vm.push(Value::Obj(new_root));
 
-        // Once `tail` is unpinned, the next cycle reclaims all trailing dead chunks.
+        // Cycle 4 (moderate churn < 2 * HEAP_CHUNK): `gc_sparse()` stays false and allocations stay low, not chunk 12.
+        for _ in 0..(HEAP_CHUNK + 128) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert!(!vm.gc_sparse());
+        let after_churn = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert!(chunk_of(after_churn) < 2);
+
+        // Once `tail` is unpinned (keeping only `new_root` in chunk 0), the next cycle reclaims all trailing chunks.
+        vm.pop(); // new_root
+        vm.pop(); // tail
+        vm.push(Value::Obj(new_root));
         collect_full(&mut vm);
         assert_eq!(vm.heap.len(), new_root as usize + 1);
         assert_eq!(vm.heap.chunk_count(), 1);
