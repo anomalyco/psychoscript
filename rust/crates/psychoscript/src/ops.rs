@@ -46,6 +46,12 @@ impl Vm {
                     return crate::builtins::accessor_read(self, *id, key);
                 }
                 if matches!(v, Value::Undef)
+                    && let Kind::HostItems(hooks) = &self.heap[*id as usize].kind
+                {
+                    let get = hooks[0];
+                    return self.host_item_get(*id, get, key);
+                }
+                if matches!(v, Value::Undef)
                     && matches!(self.heap[*id as usize].kind, Kind::Promise(_))
                     && !self.has_key(*id, key)
                 {
@@ -242,6 +248,36 @@ impl Vm {
                 None => return Value::Undef,
             }
         }
+    }
+
+    /// A host-items object's key that neither it nor its prototypes have: the host's read (`Kind::HostItems`). A
+    /// symbol is never the host's.
+    #[cold]
+    #[inline(never)]
+    fn host_item_get(&mut self, id: Id, get: Value, key: Atom) -> Res {
+        if key <= SYM_LAST || self.has_key(id, key) || !self.is_callable(&get) {
+            return Ok(Value::Undef);
+        }
+        let k = Value::Str(self.atoms.atom_str(key));
+        self.call(&get, Value::Obj(id), &[k])
+    }
+
+    /// A host-items object's write of a key that neither it nor its prototypes have, when the host takes writes;
+    /// `None` for an ordinary write.
+    #[cold]
+    #[inline(never)]
+    fn host_item_set(
+        &mut self,
+        id: Id,
+        set: Value,
+        key: Atom,
+        val: Value,
+    ) -> Option<Result<(), Value>> {
+        if key <= SYM_LAST || !self.is_callable(&set) || self.has_key(id, key) {
+            return None;
+        }
+        let k = Value::Str(self.atoms.atom_str(key));
+        Some(self.call(&set, Value::Obj(id), &[k, val]).map(drop))
     }
 
     /// The accessor property `key` a primitive's wrapper prototype chain has first, if any.
@@ -833,6 +869,11 @@ impl Vm {
     pub fn set_obj(&mut self, id: Id, key: Atom, val: Value) -> Result<(), Value> {
         if matches!(self.heap[id as usize].kind, Kind::Promise(_)) && !self.has_key(id, key) {
             return Err(self.unawaited());
+        }
+        if let Kind::HostItems(hooks) = &self.heap[id as usize].kind
+            && let Some(r) = self.host_item_set(id, hooks[1], key, val)
+        {
+            return r;
         }
         self.heap.mark_contained(val);
         let flags = self.heap[id as usize].flags;

@@ -213,7 +213,7 @@ fn to_data_inner(
                     }
                     Data::Object(map)
                 }
-                Kind::Ordinary | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     let mut map = Vec::new();
                     for (k, val) in vm.own_entries(id) {
                         if vm.atoms.text(k) == "__proto__" {
@@ -713,7 +713,7 @@ fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Vec<(Atom, Value
             );
             e
         }
-        Kind::Ordinary | Kind::Arguments(_) => vm.own_entries(id),
+        Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => vm.own_entries(id),
         _ => Vec::new(),
     };
     match allow {
@@ -1887,7 +1887,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                     let s = vm.class_shown(id);
                     out.push_str(&s);
                 }
-                Kind::Ordinary | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     // An instance of a class shows its class's name first.
                     if let Some(name) = vm.instance_class_name(id) {
                         out.push_str(&name);
