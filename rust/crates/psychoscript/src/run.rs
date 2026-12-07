@@ -387,6 +387,12 @@ pub fn start(
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
+    vm.clock = options.clock.clone().or_else(|| setup.clock.clone());
+    match &options.random {
+        Some(crate::services::Random::Seed(seed)) => vm.rng = crate::services::seeded(*seed),
+        Some(crate::services::Random::Service(random)) => vm.random = Some(random.clone()),
+        None => vm.random = setup.random.clone(),
+    }
     vm.load(program);
     Ok(Box::new(Running::new(vm, code)))
 }
@@ -431,6 +437,8 @@ pub fn start_for_resume(
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
+    vm.clock = setup.clock.clone();
+    vm.random = setup.random.clone();
     vm.load(program);
     Ok(Resumed {
         running: Box::new(Running::new(vm, code)),

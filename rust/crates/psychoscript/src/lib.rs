@@ -42,6 +42,7 @@ mod promise;
 mod reach;
 mod run;
 mod runtime;
+mod services;
 mod session;
 mod snapshot;
 mod stack;
@@ -76,6 +77,7 @@ pub use runtime::{
     Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
 };
 pub use serde_json::Value as Json;
+pub use services::{ClockService, FixedClock, LiveClock, RandomService, TestClock};
 pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
