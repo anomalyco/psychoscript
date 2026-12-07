@@ -460,7 +460,11 @@ export class CellSession<R = never> {
         if (cell !== undefined) this.run.id = cell.runId
         return cell?.context
       },
-      canLaunch: (tag) => (tag === undefined ? true : (this.active.get(tag)?.attached ?? false)),
+      canLaunch: (tag) => {
+        if (tag === undefined) return true
+        const cell = this.active.get(tag)
+        return cell !== undefined && cell.attached && !cell.done
+      },
       onCellDone: (tag, completion) => {
         const cell = this.active.get(tag)
         if (cell !== undefined) void this.settleCell(cell, { kind: "done", completion }, false)
@@ -608,6 +612,8 @@ export class CellSession<R = never> {
       this.idleLogs.length = 0
       this.ctx.logs = this.idleLogs
       this.run.id = this.baseRunId
+    } else if (this.hasLiveCells()) {
+      this.driver?.poke()
     }
   }
 
@@ -626,6 +632,12 @@ export class CellSession<R = never> {
     if (this.suspended) {
       throw new SuspendError({
         message: "This session was already suspended; resume its snapshot with runtime.experimental.resume().",
+        running: [],
+      })
+    }
+    if (this.stoppingCount > 0) {
+      throw new SuspendError({
+        message: "The session can't be suspended while a finished cell is still stopping its host work.",
         running: [],
       })
     }
@@ -659,14 +671,14 @@ export class CellSession<R = never> {
     }
     this.suspended = true
     this.faultEpoch++
-    const driver = this.driver
-    driver?.detach()
-    if (driver !== undefined) await driver.interrupt()
     for (const cell of live) {
       this.clearCellHooks(cell)
       cell.done = true
-      cell.settled.resolve(saved)
     }
+    const driver = this.driver
+    driver?.detach()
+    if (driver !== undefined) await driver.interrupt()
+    for (const cell of live) cell.settled.resolve(saved)
     this.active.clear()
     return saved
   }
