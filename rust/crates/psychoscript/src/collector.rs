@@ -82,7 +82,7 @@ const MUL: usize = 128;
 const MAX_WORK: usize = 64 * 1024;
 /// What freeing a slot's contents, or giving a string text of its own, costs on top: a call to the allocator.
 const FREE_WORK: usize = 16;
-/// The most heap chunks a step frees after a spike (`Trim`), each a call to the allocator for 256 KiB.
+/// The most heap chunks a step frees after a spike (`Trim`), each a call to the allocator for 320 KiB on 64-bit.
 const TRIM_CHUNKS: usize = 2;
 /// What moving a slot to the rebuilt free list costs (`Trim`): the list is new memory, which the system has to map.
 const MOVE_WORK: usize = 4;
@@ -114,7 +114,7 @@ fn stress() -> bool {
     *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1"))
 }
 
-/// Objects to a chunk of the heap: 4,096 of them are 256 KiB.
+/// Objects to a chunk of the heap: 4,096 of them are 320 KiB (80 B per `Obj` on 64-bit).
 const HEAP_CHUNK_BITS: u32 = 12;
 const HEAP_CHUNK: usize = 1 << HEAP_CHUNK_BITS;
 const HEAP_CHUNK_MASK: usize = HEAP_CHUNK - 1;
@@ -582,7 +582,7 @@ impl Heap {
         std::mem::forget(std::mem::replace(self.slot_mut(i), o));
     }
 
-    /// Number of backing chunks currently allocated by this heap (each chunk past the first is 256 KiB).
+    /// Number of backing chunks currently allocated by this heap (each full chunk past the first is 320 KiB on 64-bit).
     #[cfg(test)]
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -2264,14 +2264,16 @@ impl Vm {
         false
     }
 
-    /// Whether the objects in use and twice the room the next cycle leaves (`gc.trigger`) fit below the heap's last
-    /// chunk: the heap is that much larger than the run needs, after a spike, which a normal cycle never leaves, so
-    /// the trailing chunks can be freed rather than filled again.
+    /// Whether live objects in `heap.chunks` plus twice the hysteresis headroom (`max(live, ARENA_SHRINK_FLOOR)`) fit
+    /// below the heap's last chunk: matches the 4,096-slot shrink floor used by `AuxTrim` for `cells` and `strings`,
+    /// avoiding a 34-chunk (~10.6 MiB on 64-bit) floor from `FLOOR` while preventing steady-state shrink/grow thrash.
     fn gc_sparse(&self) -> bool {
         let chunks = self.heap.chunks.len();
+        let base = self.heap.base.get().len();
+        let live = (self.heap.len() - self.gc.free_len()).saturating_sub(base);
         chunks > 1
-            && self.heap.len() - self.gc.free_len() + 2 * self.gc.live.max(FLOOR)
-                <= self.heap.base.get().len() + (chunks - 1) * HEAP_CHUNK
+            && live.saturating_add(live.max(ARENA_SHRINK_FLOOR).saturating_mul(2))
+                <= (chunks - 1) * HEAP_CHUNK
     }
 
     /// Whether a conversion replay or native JSON walk currently holds unrooted values in Rust locals.
@@ -2871,7 +2873,7 @@ mod tests {
             assert!(!step_once(&mut vm));
         }
 
-        // Transient spike spanning multiple 256 KiB chunks, with nothing rooted.
+        // Transient spike spanning multiple 320 KiB chunks, with nothing rooted.
         for _ in 0..(SPIKE + 128) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
@@ -2983,6 +2985,165 @@ mod tests {
         vm.push(Value::Obj(low));
         collect_full(&mut vm);
         assert_eq!(vm.heap.len(), low as usize + 1);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        vm.pop();
+    }
+
+    #[test]
+    fn moderate_spike_below_old_floor_reclaims_trailing_chunks_with_hysteresis() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<Obj>(), 80);
+            assert_eq!(HEAP_CHUNK * std::mem::size_of::<Obj>(), 320 * 1024);
+        }
+
+        let mut vm = test_vm();
+        let base_len = vm.heap.len();
+        assert_eq!(vm.heap.chunk_count(), 1);
+
+        // 1. Burst 3.75 MiB of transient objects (12 full chunks on 64-bit, well below the old 34-chunk `FLOOR` gate).
+        for _ in 0..(HEAP_CHUNK * 12) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let peak_chunks = vm.heap.chunk_count();
+        assert!(
+            (12..34).contains(&peak_chunks),
+            "expected moderate burst below old 34-chunk floor, got {peak_chunks}"
+        );
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        assert_eq!(vm.heap.len(), base_len);
+        assert!(vm.gc.free.is_empty());
+        assert!(vm.heap.marks.color.capacity() <= HEAP_CHUNK);
+        assert!(vm.gc.free.capacity() <= HEAP_CHUNK);
+
+        // 2. Small steady load staying within 2x `ARENA_SHRINK_FLOOR` headroom does not thrash:
+        //    - With 0 live objects in chunks, 2 chunks stays untrimmed (8,192 > 4,096) and 3 trims to 1 (8,192 <= 8,192).
+        //    - With 1 live object in chunk 0, 3 chunks stays untrimmed (8,193 > 8,192) and 4 trims to 1.
+        while vm.heap.chunk_count() < 2 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.chunk_count(), 2);
+
+        while vm.heap.chunk_count() < 3 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.chunk_count(), 1);
+
+        let anchor = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.push(Value::Obj(anchor));
+        while vm.heap.chunk_count() < 3 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        for _ in 0..3 {
+            collect_full(&mut vm);
+            assert_eq!(
+                vm.heap.chunk_count(),
+                3,
+                "3-chunk steady heap with a live chunk object must not trim below 2x floor headroom"
+            );
+            for _ in 0..HEAP_CHUNK {
+                vm.alloc(Obj::new(None, Kind::Ordinary));
+            }
+            assert_eq!(vm.heap.chunk_count(), 3);
+        }
+        while vm.heap.chunk_count() < 4 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        vm.pop();
+        collect_full(&mut vm);
+
+        // 3. Object chunk trimming is independent of live string count (`gc.live`).
+        let mut strs = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            strs.push(Value::Str(vm.atoms.alloc(format!("live_str_{i}"))));
+        }
+        let str_holder = vm.alloc(Obj::new(None, Kind::Array(strs)));
+        vm.push(Value::Obj(str_holder));
+        for _ in 0..(HEAP_CHUNK * 4) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.heap.chunk_count() >= 5);
+        collect_full(&mut vm);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            1,
+            "live strings must not block empty object chunk reclamation"
+        );
+        vm.pop();
+        collect_full(&mut vm);
+
+        // 4. Multi-chunk steady live set (~4,352 objs = 2 chunks): 4 chunks stays put (3 * 4,352 = 13,056 > 12,288),
+        // while a 5-chunk spike (13,056 <= 16,384) shrinks back down to 2 chunks.
+        let chunk_base = base_len.saturating_sub(vm.heap.base.get().len());
+        let target_live = HEAP_CHUNK + 256;
+        let user_live = target_live.saturating_sub(chunk_base + 1);
+        let mut keep = Vec::with_capacity(user_live);
+        for _ in 0..user_live {
+            keep.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
+        vm.push(Value::Obj(holder));
+        assert_eq!(vm.heap.chunk_count(), 2);
+
+        while vm.heap.chunk_count() < 4 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            4,
+            "4-chunk heap for 2-chunk live set must stay untrimmed by 2x hysteresis"
+        );
+
+        while vm.heap.chunk_count() < 5 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        collect_full(&mut vm);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            2,
+            "5-chunk spike over 2-chunk live set should trim trailing empty chunks back to 2"
+        );
+        vm.pop();
+        collect_full(&mut vm);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            2,
+            "2-chunk heap stays within 2x floor headroom after unrooting"
+        );
+    }
+
+    #[test]
+    fn moderate_spike_pinned_tail_rebuilds_free_list_lowest_first_and_reclaims_on_unpin() {
+        let mut vm = test_vm();
+        for _ in 0..(HEAP_CHUNK * 12) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let tail = vm.alloc(Obj::new(None, Kind::Ordinary));
+        let peak_chunks = vm.heap.chunk_count();
+        assert!((12..34).contains(&peak_chunks));
+        vm.push(Value::Obj(tail));
+
+        // Even with a tail root pinned after a moderate burst, `gc_sparse()` rebuilds `free` lowest-slot-last.
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), tail as usize + 1);
+        assert_eq!(vm.heap.chunk_count(), peak_chunks);
+        assert!(vm.gc.free.is_sorted_by(|a, b| a > b));
+
+        // A new root allocated after the burst lands in chunk 0 instead of re-pinning the tail chunk.
+        let new_root = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert!((new_root as usize) < HEAP_CHUNK);
+        vm.pop();
+        vm.push(Value::Obj(new_root));
+
+        // Once `tail` is unpinned, the next cycle reclaims all trailing dead chunks.
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), new_root as usize + 1);
         assert_eq!(vm.heap.chunk_count(), 1);
         vm.pop();
     }
