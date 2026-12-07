@@ -16,7 +16,7 @@ Rules and verification gates for `rust/`. Complements the repository root `AGENT
 - **No workarounds:** fix root causes cleanly.
 - **Correctness first, then performance.**
 - **Fixes in their own PR:** any agent-observable language behavior fix goes in **both** `src/` (TS) and `rust/` in one dedicated PR. Code Mode (`src/`) must never degrade — any TS change Code Mode could observe must be opt-in.
-- **TS/Rust alignment:** port only observable language behavior (ECMA-262 semantics, error messages/stacks, limits), never TS internals or platform quirks. Rust keeps its own typed-array design (always on, shared `Storage`, zero-copy lend to sync hosts) and Rust-only embedder APIs (`Session`, `LiveSession`, `CompiledModule`, `HostFunction::direct`/`HostCtx`, `Limits::{max_heap_bytes, max_source_bytes, clock, slice_ms}`, `Runtime::{locale, offload, measure_heap}`).
+- **TS/Rust alignment:** port only observable language behavior (ECMA-262 semantics, error messages/stacks, limits), never TS internals or platform quirks. Rust keeps its own typed-array design (always on, shared `Storage`, zero-copy lend to sync hosts) and Rust-only embedder APIs (`Session`, `LiveSession`, `CompiledModule`, `HostFunction::direct`/`HostCtx`, `Limits::{max_heap_bytes, max_source_bytes, clock, slice_ms}`, `Runtime::{locale, offload, measure_heap, clock, random}`, `ProgramOptions::{clock, random, random_seed}`).
 - **PR hygiene:** squash-merge into `dev`; keep PR descriptions short and include the empirical Pre-PR verification matrix from root `AGENTS.md`. Any `.github/` change requires `@thdxr`.
 
 ## Durability & Portability

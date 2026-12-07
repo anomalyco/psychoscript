@@ -1841,6 +1841,9 @@ fn hypot(xs: &[f64]) -> f64 {
 }
 
 fn m_random(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
+    if let Some(random) = &vm.random {
+        return Ok(Value::Num(random.next_f64()));
+    }
     let mut x = vm.rng;
     x ^= x << 13;
     x ^= x >> 7;

@@ -352,6 +352,11 @@ pub struct Vm {
     pub(crate) program: Option<(u32, u32)>,
     /// The host's locale provider (`Runtime::locale`), not saved with the run.
     pub(crate) locale: Option<std::sync::Arc<dyn crate::locale::LocaleProvider>>,
+    /// The host's clock (`Runtime::clock`, `ProgramOptions::clock`), not saved with the run; `None` is the system's.
+    pub(crate) clock: Option<std::sync::Arc<dyn crate::ClockService>>,
+    /// What `Math.random()` reads instead of `rng` (`Runtime::random`, `ProgramOptions::random`), not saved with the
+    /// run.
+    pub(crate) random: Option<std::sync::Arc<dyn crate::RandomService>>,
     /// Set while a built-in called from bytecode or a convert frame's rerun runs: a conversion that calls the
     /// program is then restarted instead of made inline (see `conversion.rs`).
     pub(crate) convert_ok: bool,
@@ -545,6 +550,8 @@ impl Vm {
             code: std::sync::Arc::from(""),
             program: None,
             locale: None,
+            clock: None,
+            random: None,
             convert_ok: false,
             convert_req: None,
             replay: VecDeque::new(),

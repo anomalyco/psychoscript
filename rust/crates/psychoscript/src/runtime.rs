@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use crate::data::Kept;
 use crate::host::RunId;
 use crate::{
-    Code, Compiled, CompiledModule, Data, Diagnostic, HostString, HostValue, Interrupted, Json,
-    Limits, Program, Snapshot, SnapshotError, from_bytes,
+    ClockService, Code, Compiled, CompiledModule, Data, Diagnostic, HostString, HostValue,
+    Interrupted, Json, Limits, Program, RandomService, Snapshot, SnapshotError, from_bytes,
 };
 
 /// How a run ended: its value or failure, with what it logged and its metadata.
@@ -185,6 +185,8 @@ pub enum TranslatePromises {
 pub struct ProgramOptions {
     pub(crate) bindings: Vec<(HostString, Data)>,
     pub(crate) run_id: Option<String>,
+    pub(crate) clock: Option<Arc<dyn ClockService>>,
+    pub(crate) random: Option<crate::services::Random>,
 }
 
 impl ProgramOptions {
@@ -211,6 +213,30 @@ impl ProgramOptions {
         self.run_id = Some(run_id.into());
         self
     }
+
+    /// What this run's `Date` and `console.time` read the time from, instead of the runtime's
+    /// ([`Runtime::clock`]): a [`FixedClock`](crate::FixedClock) or [`TestClock`](crate::TestClock) makes a run's
+    /// times repeat exactly. A resumed run reads the runtime's.
+    pub fn clock(mut self, clock: impl ClockService + 'static) -> Self {
+        self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    /// Seeds this run's `Math.random()`, so runs with the same seed get the same numbers. The generator's state is
+    /// saved with the run, so a resumed run goes on with the same sequence, unless the runtime sets
+    /// [`Runtime::random`], which a resumed run reads. Replaces [`ProgramOptions::random`] and the runtime's
+    /// [`Runtime::random`] for this run. `crypto` still reads the system's random bytes.
+    pub fn random_seed(mut self, seed: u64) -> Self {
+        self.random = Some(crate::services::Random::Seed(seed));
+        self
+    }
+
+    /// What this run's `Math.random()` reads, instead of the runtime's ([`Runtime::random`]) or its own generator.
+    /// A resumed run reads the runtime's.
+    pub fn random(mut self, random: impl RandomService + 'static) -> Self {
+        self.random = Some(crate::services::Random::Service(Arc::new(random)));
+        self
+    }
 }
 
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
@@ -224,6 +250,8 @@ pub(crate) struct Setup {
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
+    pub clock: Option<Arc<dyn ClockService>>,
+    pub random: Option<Arc<dyn RandomService>>,
     pub measure_heap: bool,
     pub offload: bool,
 }
@@ -237,6 +265,8 @@ impl Default for Setup {
             translate: Translate::default(),
             program_lines: None,
             locale: None,
+            clock: None,
+            random: None,
             measure_heap: false,
             offload: true,
         }
@@ -370,6 +400,22 @@ impl Runtime {
     /// [`FallbackLocale`](crate::locale::FallbackLocale)); see [`LocaleProvider`](crate::locale::LocaleProvider).
     pub fn locale(mut self, provider: impl crate::locale::LocaleProvider + 'static) -> Self {
         Arc::make_mut(&mut self.setup).locale = Some(Arc::new(provider));
+        self
+    }
+
+    /// What every run's `Date` and `console.time` read the time from, resumed runs included, instead of the system
+    /// clock ([`LiveClock`](crate::LiveClock)); [`ProgramOptions::clock`] sets one run's. Host configuration, not
+    /// saved with a run.
+    pub fn clock(mut self, clock: impl ClockService + 'static) -> Self {
+        Arc::make_mut(&mut self.setup).clock = Some(Arc::new(clock));
+        self
+    }
+
+    /// What every run's `Math.random()` reads, resumed runs included, instead of the run's own generator;
+    /// [`ProgramOptions::random`] and [`ProgramOptions::random_seed`] set one run's. Host configuration, not saved
+    /// with a run.
+    pub fn random(mut self, random: impl RandomService + 'static) -> Self {
+        Arc::make_mut(&mut self.setup).random = Some(Arc::new(random));
         self
     }
 

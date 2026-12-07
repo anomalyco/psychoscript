@@ -164,11 +164,14 @@ fn utc(t: f64) -> f64 {
     t - offset_at(guess).0
 }
 
-pub(crate) fn now() -> f64 {
-    crate::time::SystemTime::now()
-        .duration_since(crate::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0)
+/// The run's current time (`Runtime::clock`), the system's by default.
+pub(crate) fn now(vm: &Vm) -> f64 {
+    use crate::ClockService;
+    let ms = match &vm.clock {
+        Some(clock) => clock.now_ms(),
+        None => crate::LiveClock.now_ms(),
+    };
+    time_clip(ms as f64)
 }
 
 // ---------- formatting ----------
@@ -763,12 +766,12 @@ fn from_components(n: &[f64]) -> f64 {
 
 fn date_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     if !matches!(this, Value::Uninit) {
-        let s = iso_string(now());
+        let s = display(now(vm));
         return Ok(vm.string_val(s));
     }
     let mut c = Conversions::default();
     let t = match args.len() {
-        0 => now(),
+        0 => now(vm),
         1 => {
             if let Some(t) = time_of(vm, &args[0]) {
                 t
@@ -790,8 +793,8 @@ fn date_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     c.finish(vm, r)
 }
 
-fn date_now(_vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
-    Ok(Value::Num(now()))
+fn date_now(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
+    Ok(Value::Num(now(vm)))
 }
 
 fn date_parse(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
