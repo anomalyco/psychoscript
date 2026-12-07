@@ -131,9 +131,27 @@ const GROW_SHRINK_FLOOR: usize = 64;
 const AUX_SHRINK_COUNT: u8 = 16;
 
 #[inline]
+fn shrink_vec_target(len: usize, floor: usize) -> usize {
+    len.saturating_mul(2).max(floor)
+}
+
+#[inline]
 fn should_shrink_vec<T>(v: &Vec<T>, floor: usize) -> bool {
     let cap = v.capacity();
-    cap > floor && v.len().saturating_mul(4) <= cap
+    let len = v.len();
+    cap > shrink_vec_target(len, floor) && len.saturating_mul(4) <= cap
+}
+
+#[inline]
+fn shrink_map_target(len: usize) -> usize {
+    len.saturating_mul(2).max(MAP_SHRINK_MIN)
+}
+
+#[inline]
+fn should_shrink_map(map: &rustc_hash::FxHashMap<Cow<'static, str>, Atom>) -> bool {
+    let cap = map.capacity();
+    let len = map.len();
+    cap > MAP_SHRINK_FLOOR && cap > shrink_map_target(len) && len.saturating_mul(4) <= cap
 }
 
 #[inline]
@@ -148,8 +166,8 @@ fn should_trim_tail(
     cap > floor && live.saturating_mul(4) <= cap && len > base && last_free
 }
 
-/// Shrinks `v` toward `floor` under 4× hysteresis, performing at most one `shrink_to` per GC step.
-/// Always makes progress when `work == 0 && !*shrunk`, even for tiny budgets.
+/// Shrinks `v` toward `max(2 * len, floor)` under 4× hysteresis, performing at most one
+/// `shrink_to` per GC step. Always makes progress when `work == 0 && !*shrunk`, even for tiny budgets.
 fn try_shrink_vec<T>(
     v: &mut Vec<T>,
     floor: usize,
@@ -164,28 +182,29 @@ fn try_shrink_vec<T>(
     if *shrunk || (*work > 0 && work.saturating_add(len) >= budget) {
         return false;
     }
-    v.shrink_to(len.max(floor));
+    v.shrink_to(shrink_vec_target(len, floor));
     *work = work.saturating_add(len.max(1));
     *shrunk = true;
     true
 }
 
-/// Shrinks `Strings::map` under 4× hysteresis, sharing the single-shrink-per-step budget.
+/// Shrinks `Strings::map` toward `max(2 * len, MAP_SHRINK_MIN)` under 4× hysteresis, sharing the
+/// single-shrink-per-step budget.
 fn try_shrink_map(
     map: &mut rustc_hash::FxHashMap<Cow<'static, str>, Atom>,
     work: &mut usize,
     budget: usize,
     shrunk: &mut bool,
 ) -> bool {
-    let cap = map.capacity();
-    let len = map.len();
-    if cap <= MAP_SHRINK_FLOOR || len.saturating_mul(4) > cap {
+    if !should_shrink_map(map) {
         return true;
     }
+    let cap = map.capacity();
+    let len = map.len();
     if *shrunk || (*work > 0 && work.saturating_add(cap) >= budget) {
         return false;
     }
-    map.shrink_to(len.max(MAP_SHRINK_MIN));
+    map.shrink_to(shrink_map_target(len));
     *work = work.saturating_add(cap.max(1));
     *shrunk = true;
     true
@@ -1820,8 +1839,7 @@ impl Vm {
         {
             return true;
         }
-        let map_cap = a.map.capacity();
-        if map_cap > MAP_SHRINK_FLOOR && a.map.len().saturating_mul(4) <= map_cap {
+        if should_shrink_map(&a.map) {
             return true;
         }
         let wtf_len = a.wtf.len();
@@ -3617,6 +3635,83 @@ mod tests {
         assert!(vm.atoms.map.capacity() <= MAP_SHRINK_FLOOR);
         assert!(vm.cells.capacity() <= ARENA_SHRINK_FLOOR);
         assert!(vm.atoms.wtf.capacity() <= GROW_SHRINK_FLOOR);
+    }
+
+    #[test]
+    fn shrink_leaves_two_x_headroom_above_floor_without_thrashing() {
+        // Vec: len > floor shrinks from >= 4x to 2x without immediate reallocation or re-triggering.
+        let mut v: Vec<u32> = Vec::with_capacity(20_000);
+        v.resize(5_000, 0);
+        assert!(should_shrink_vec(&v, ARENA_SHRINK_FLOOR));
+        let (mut work, mut shrunk) = (0, false);
+        assert!(try_shrink_vec(
+            &mut v,
+            ARENA_SHRINK_FLOOR,
+            &mut work,
+            MAX_WORK,
+            &mut shrunk
+        ));
+        assert!(shrunk);
+        let vec_cap = v.capacity();
+        assert!((10_000..20_000).contains(&vec_cap));
+        assert!(!should_shrink_vec(&v, ARENA_SHRINK_FLOOR));
+        v.extend(0..5_000);
+        assert_eq!(v.capacity(), vec_cap);
+
+        // Map: len above MAP_SHRINK_MIN shrinks to >= 2x without immediate rehash or re-triggering.
+        let mut map: rustc_hash::FxHashMap<Cow<'static, str>, Atom> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(5_000, Default::default());
+        for i in 0..1_200u32 {
+            map.insert(Cow::Owned(format!("k_{i}")), i);
+        }
+        let map_cap_before = map.capacity();
+        assert!(should_shrink_map(&map));
+        let (mut work, mut shrunk) = (0, false);
+        assert!(try_shrink_map(&mut map, &mut work, MAX_WORK, &mut shrunk));
+        assert!(shrunk);
+        let map_cap_after = map.capacity();
+        assert!(map_cap_after >= 2_400 && map_cap_after < map_cap_before);
+        assert!(!should_shrink_map(&map));
+        for i in 1_200..2_400u32 {
+            map.insert(Cow::Owned(format!("k_{i}")), i);
+        }
+        assert_eq!(map.capacity(), map_cap_after);
+
+        // End-to-end GC: arenas with live len > floor keep 2x headroom and settle with !needs_aux_trim().
+        let mut vm = test_vm();
+        for i in 0..5_000 {
+            let c = vm.gc_new_cell() as u32;
+            vm.cells[c as usize] = Slot::num(i as f64);
+            vm.stack.push(Slot(c as u64));
+        }
+        for i in 0..1_200 {
+            let a = vm.atoms.intern(&format!("live_headroom_atom_{i}"));
+            vm.global_map.insert(a, Value::Num(i as f64));
+        }
+        for i in 0..25_000 {
+            vm.gc_new_cell();
+            if i < 10_000 {
+                vm.atoms.intern(&format!("tmp_headroom_atom_{i}"));
+            }
+        }
+        let peak_cells_cap = vm.cells.capacity();
+        let peak_map_cap = vm.atoms.map.capacity();
+        assert!(vm.cells.len() > ARENA_SHRINK_FLOOR);
+        assert!(peak_cells_cap >= 20_000);
+        assert!(peak_map_cap > MAP_SHRINK_FLOOR);
+
+        collect_full(&mut vm);
+        let cells_cap = vm.cells.capacity();
+        let map_cap = vm.atoms.map.capacity();
+        assert!(cells_cap >= vm.cells.len() * 2 && cells_cap < peak_cells_cap);
+        assert!(map_cap >= vm.atoms.map.len() * 2 && map_cap < peak_map_cap);
+        assert!(!vm.needs_aux_trim());
+
+        // Next allocations fit in the 2x headroom without reallocating/rehashing.
+        vm.gc_new_cell();
+        vm.atoms.intern("post_shrink_headroom_atom");
+        assert_eq!(vm.cells.capacity(), cells_cap);
+        assert_eq!(vm.atoms.map.capacity(), map_cap);
     }
 
     #[test]

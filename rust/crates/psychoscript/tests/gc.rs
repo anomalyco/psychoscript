@@ -433,14 +433,18 @@ fn transient_arena_spike_survives_gc_and_snapshot_round_trip() {
     let bytes = to_bytes(&session.save().unwrap());
     // Trailing freed strings, atoms, and cells were truncated rather than serialized as empty slots.
     // Under `PSYCHOSCRIPT_GC_STRESS=1`, `gc_idle` skips the full cycle drain so only incremental steps run.
+    // Under `PSYCHOSCRIPT_ROUNDTRIP=1`, mid-loop snapshot round-trips reset an idle VM and abort in-progress GC cycles.
     let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
-    let min_factor = if stress { 2 } else { 4 };
-    assert!(
-        bytes.len() * min_factor < peak_snap_bytes,
-        "expected post-spike snapshot ({}) to shrink at least {min_factor}x below peak ({})",
-        bytes.len(),
-        peak_snap_bytes
-    );
+    let roundtrip = std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1");
+    if !roundtrip {
+        let min_factor = if stress { 2 } else { 4 };
+        assert!(
+            bytes.len() * min_factor < peak_snap_bytes,
+            "expected post-spike snapshot ({}) to shrink at least {min_factor}x below peak ({})",
+            bytes.len(),
+            peak_snap_bytes
+        );
+    }
     let restored_state = from_bytes(&bytes).unwrap();
     let mut restored = rt.restore_session(&restored_state).unwrap();
 
