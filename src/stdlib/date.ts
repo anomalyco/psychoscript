@@ -5,7 +5,7 @@ import { withPrimitives } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { dateTimeFormatOptions, formatLocale } from "./locale.js"
 
-const constructDate = (ctx: Interpreter<unknown>, args: Array<Value>, proto: Obj) => {
+const constructDate = <R>(ctx: Interpreter<R>, args: Array<Value>, proto: Obj) => {
   if (args.length === 0) return new DateObj(proto, ctx.vm.nowMs())
   if (args.length === 1) {
     const arg = args[0]
@@ -81,7 +81,7 @@ export const dateGlobal = <R>(ctx: Interpreter<R>) => {
       const time = ctx.vm.nowMs()
       return Number.isFinite(time) ? new Date(time).toISOString() : "Invalid Date"
     },
-    construct: (args, newTarget) => constructDate(ctx as Interpreter<unknown>, args, prototypeFrom(newTarget, proto)),
+    construct: (args, newTarget) => constructDate(ctx, args, prototypeFrom(newTarget, proto)),
   })
   methods(builtins, date, [
     ["now", 0, () => ctx.vm.nowMs()],

@@ -202,7 +202,7 @@ describe("RandomService and randomSeed", () => {
     expect(new Set(a).size).toBe(a.length)
   })
 
-  test("seeded Math.random() matches Rust PR #263 SplitMix64 + xorshift64 parity vectors", async () => {
+  test("seeded Math.random() matches Rust SplitMix64 + xorshift64 parity vectors", async () => {
     const rt = Runtime.make()
     const code = "return [Math.random(), Math.random(), Math.random(), Math.random(), Math.random()]"
     const vectors: ReadonlyArray<readonly [number | bigint, ReadonlyArray<number>]> = [
@@ -359,6 +359,84 @@ describe("suspend, snapshot, and resume", () => {
 
     await expect(rt.resume(mutated as never).run()).rejects.toMatchObject({ name: "SnapshotError" })
   })
+
+  test("resumed run reads restoring runtime's clock instead of original per-run clock", async () => {
+    const T1 = T
+    const T2 = T + 86_400_000
+    const code = `
+      const before = Date.now()
+      await pause()
+      return [before, Date.now()]
+    `
+    const waiting = Promise.withResolvers<void>()
+    const suspendRt = Runtime.make({
+      globals: () => ({
+        pause: Host.fn(
+          () => {
+            waiting.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+    const program = suspendRt.program(code, { clock: new FixedClock(T1) })
+    const running = program.run()
+    await waiting.promise
+    const suspended = await program.suspend()
+    await running
+    expect(suspended.ok).toBe("suspended")
+    if (suspended.ok !== "suspended") throw new Error("expected suspended")
+
+    const restoreRt = Runtime.make({
+      clock: new FixedClock(T2),
+      globals: () => ({
+        pause: Host.fn(() => null, { type: "async", idempotent: true }),
+      }),
+    })
+    const resumed = await restoreRt.resume(fromBytes(toBytes(suspended.state)) as Snapshot).run()
+    expect(resumed).toMatchObject({ ok: true, value: [T1, T2] })
+  })
+
+  test("resuming a seeded run on a runtime with custom random uses the restoring runtime's random", async () => {
+    const code = `
+      const before = Math.random()
+      await pause()
+      return [before, Math.random(), Math.random()]
+    `
+    const waiting = Promise.withResolvers<void>()
+    const suspendRt = Runtime.make({
+      globals: () => ({
+        pause: Host.fn(
+          () => {
+            waiting.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+    const program = suspendRt.program(code, { randomSeed: 7 })
+    const running = program.run()
+    await waiting.promise
+    const suspended = await program.suspend()
+    await running
+    expect(suspended.ok).toBe("suspended")
+    if (suspended.ok !== "suspended") throw new Error("expected suspended")
+
+    let calls = 0
+    const restoreRt = Runtime.make({
+      random: { next: () => ++calls / 8 },
+      globals: () => ({
+        pause: Host.fn(() => null, { type: "async", idempotent: true }),
+      }),
+    })
+    const resumed = await restoreRt.resume(fromBytes(toBytes(suspended.state)) as Snapshot).run()
+    expect(resumed).toMatchObject({
+      ok: true,
+      value: [0.09337981892588931, 0.125, 0.25],
+    })
+  })
 })
 
 describe("Effect API parity", () => {
@@ -395,5 +473,29 @@ describe("Effect API parity", () => {
       rt.program("return [Date.now(), Math.random()]", { random: { next: () => 0.25 } }).run(),
     )
     expect(progOutcome).toMatchObject({ ok: true, value: [0, 0.25] })
+  })
+
+  test("session cell APIs only accept cell options (clock/random/randomSeed belong on session creation)", async () => {
+    const rt = Runtime.make()
+    const session = rt.experimental.session({ clock: new FixedClock(T), randomSeed: 7 })
+    expect(expectOk(await session.eval("return [Date.now(), Math.random()]")).value).toEqual([T, 0.09337981892588931])
+
+    // Compile-time check: per-cell eval/program reject clock, random, and randomSeed.
+    const _typecheck = (
+      s: Runtime.Session,
+      es: EffectRuntime.Session,
+    ) => {
+      // @ts-expect-error clock is configured on session creation, not per cell
+      void s.eval("return Date.now()", { clock: new FixedClock(T) })
+      // @ts-expect-error random is configured on session creation, not per cell
+      void s.eval("return Math.random()", { random: { next: () => 0.5 } })
+      // @ts-expect-error randomSeed is configured on session creation, not per cell
+      void s.program("return Math.random()", { randomSeed: 42 })
+      // @ts-expect-error clock is configured on session creation, not per cell
+      void es.eval("return Date.now()", { clock: new EffectFixedClock(T) })
+      // @ts-expect-error randomSeed is configured on session creation, not per cell
+      void es.program("return Math.random()", { randomSeed: 42 })
+    }
+    expect(typeof _typecheck).toBe("function")
   })
 })
