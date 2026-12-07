@@ -39,7 +39,7 @@ test("top-level declarations persist across calls, including destructuring and b
   ])
 })
 
-test("redeclarations share live boxes with earlier closures and reject kind mismatches", async () => {
+test("redeclarations share live boxes with earlier closures across kinds and keep same-cell duplicates strict", async () => {
   const session = Runtime.make().experimental.session()
   await evalOk(
     session,
@@ -68,23 +68,66 @@ test("redeclarations share live boxes with earlier closures and reject kind mism
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
   })
-  expect(await session.eval("var k = 99")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
-  expect(await session.eval("function k() {}")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  // Same-cell duplicate declarations remain strict ParseErrors.
   expect(await session.eval("let n; let n")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   expect(await session.eval("let z = 1; const z = 2")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
+  expect(await session.eval("const w = 1; var w = 2")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   expect(await session.eval("   ")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
-  // const <-> let redeclaration is allowed across cells and shares the same live cell with earlier closures.
-  expect(await session.eval("let k = (() => { throw 'boom' })()")).toMatchObject({ ok: false })
+  // Failed cross-cell redeclaration rolls back kind (const stays const).
+  expect(await session.eval("var k = (() => { throw 'boom' })()")).toMatchObject({ ok: false })
   expect(await session.eval("k = 50")).toMatchObject({
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
   })
-  expect(await evalOk(session, "let k = 99; k = 100; [k, read()()[1]]")).toEqual([100, 100])
+  // Cross-cell redeclaration works across const/let/var/function/class and shares the live cell with closures.
+  expect(await evalOk(session, "var k = 99; k = 100; [k, read()()[1]]")).toEqual([100, 100])
   expect(await evalOk(session, "const k = 10; k")).toBe(10)
   expect(await session.eval("k = 11")).toMatchObject({
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
   })
+  expect(await evalOk(session, "var k; k = 12; [k, read()()[1]]")).toEqual([12, 12])
+  expect(await evalOk(session, "function k() { return 77 }; [k(), typeof read()()[1]]")).toEqual([77, "function"])
+  expect(await evalOk(session, "let k = 88; const v = 22; [k, v]")).toEqual([88, 22])
+  expect(await session.eval("v = 23")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'v'") },
+  })
+  expect(await evalOk(session, "let C = 123; C")).toBe(123)
+  expect(await evalOk(session, "class C { value() { return 456 } }; new C().value()")).toBe(456)
+})
+
+test("top-level session declarations cannot shadow host globals; local shadowing stays allowed", async () => {
+  const rt = Runtime.make({
+    globals: () => ({
+      tools: Host.namespace({ keys: () => ["ping"], resolve: () => Host.fn(() => "pong") }),
+      fetch: Host.fn(() => "fetched"),
+    }),
+  })
+  const session = rt.experimental.session()
+  await evalOk(session, "const keep = 1")
+  for (const code of ["const tools = 1", "let fetch = 2", "var tools = 3", "function fetch() {}", "class tools {}"]) {
+    expect(await session.eval(code)).toMatchObject({
+      ok: false,
+      error: { kind: "ParseError", message: expect.stringContaining("host global") },
+    })
+  }
+  // Rejected cell must not partially rekind earlier declarations in the same script.
+  expect(await session.eval("var keep = 2; const tools = 1")).toMatchObject({
+    ok: false,
+    error: { kind: "ParseError" },
+  })
+  expect(await session.eval("keep = 9")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'keep'") },
+  })
+  // Host globals remain intact and local shadowing inside functions/blocks still works.
+  expect(await evalOk(session, "function f(tools) { return tools } { const fetch = 5; return [f(4), fetch, tools.ping()] }")).toEqual([
+    4,
+    5,
+    "pong",
+  ])
+  expect(await evalOk(session, "[tools.ping(), fetch()]")).toEqual(["pong", "fetched"])
 })
 
 test("save and restore preserves values, closures, shadowing, shared identity, and outer compilation", async () => {

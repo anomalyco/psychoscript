@@ -359,12 +359,20 @@ export class CellSession<R = never> {
     const rekinded: Array<RekindedEntry> = []
     try {
       const compiled = compileCell(parsed.source, this.bindingsMap)
+      for (const name of compiled.declarations.keys()) {
+        if (this.hostNames.has(name)) {
+          return failed({
+            kind: "ParseError",
+            message: `Cannot declare top-level '${name}' because it is a host global.`,
+          })
+        }
+      }
       const cellBindings = buildCellBindings(ctx, this.hostNames, options?.bindings)
       const staged = new Map<string, SavedCellBinding>()
       for (const [name, kind] of compiled.declarations) {
         const existing = this.bindingsMap.get(name)
         if (existing !== undefined) {
-          if (existing.kind !== kind && (existing.kind === "let" || existing.kind === "const")) {
+          if (existing.kind !== kind) {
             const prev = existing.cell.v
             rekinded.push(
               prev instanceof UnloadedCell
