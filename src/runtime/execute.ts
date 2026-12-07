@@ -795,7 +795,7 @@ const fitting = <T>(items: ReadonlyArray<T>, budget: number, size: (item: T) => 
 }
 
 // Warnings have a separate budget so result data cannot starve diagnostics.
-const boundOutput = (result: Result, maxOutputBytes: number): Result => {
+export const boundOutput = (result: Result, maxOutputBytes: number): Result => {
   const serialized = result.ok ? (JSON.stringify(result.value) ?? "null") : ""
   const valueBytes = result.ok ? utf8ByteLength(serialized) : 0
   const valueTruncated = valueBytes > maxOutputBytes

@@ -91,22 +91,22 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "Vm",
       ctor: Vm,
       anchor: "vm",
-      fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault"],
+      fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner"],
       reset: restoreStack,
     },
     {
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled"],
+      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags"],
       skip: ["vm"],
     },
     {
       name: "HostCalls",
       ctor: HostCalls,
       anchor: "hosts",
-      fields: ["runId", "queued", "running", "inbox", "nextID", "blocked", "input"],
+      fields: ["runId", "cellRunIds", "cellNextIds", "queued", "running", "inbox", "nextID", "blocked", "input"],
       skip: ["ctx", "promises"],
     },
     {
@@ -419,6 +419,8 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
         vm.depth !== 0 ||
         vm.sliced ||
         vm.outcome !== undefined ||
+        vm.activeTag !== undefined ||
+        vm.cellOutcomes.size > 0 ||
         vm.scheduler.hasJobs ||
         vm.scheduler.parked.size > 0 ||
         vm.hosts.running.size > 0 ||
@@ -459,42 +461,76 @@ const checkPendingCell = (
   bindings: ReadonlyMap<string, SavedCellBinding>,
 ): Set<string> => {
   if (pending === undefined) return invalid("suspended session snapshot is missing pending cell metadata.")
-  const currentCell = pending.get("currentCell")
-  if (!Number.isSafeInteger(currentCell) || (currentCell as number) < 0) return invalid("invalid pending session cell id.")
-  const added = pending.get("added")
-  if (!Array.isArray(added)) return invalid("invalid pending session declarations.")
+  const nextTag = pending.get("nextTag")
+  if (!Number.isSafeInteger(nextTag) || (nextTag as number) < 1) return invalid("invalid pending session tag counter.")
+  const activeTag = pending.get("activeTag")
+  if (activeTag !== undefined && (!Number.isSafeInteger(activeTag) || (activeTag as number) < 1)) {
+    return invalid("invalid pending session active tag.")
+  }
+  const cells = pending.get("cells")
+  if (!Array.isArray(cells) || cells.length === 0) return invalid("suspended session snapshot has no pending cells.")
+  const seenTags = new Set<number>()
   const allowedHoles = new Set<string>()
-  for (const name of added) {
-    if (typeof name !== "string" || !bindings.has(name)) return invalid("pending session declaration is missing from bindings.")
-    allowedHoles.add(name)
+  for (const raw of cells) {
+    if (typeof raw !== "object" || raw === null) return invalid("invalid pending session cell entry.")
+    const entry = raw as { readonly [key: string]: unknown }
+    const tag = entry.tag
+    if (!Number.isSafeInteger(tag) || (tag as number) < 1 || seenTags.has(tag as number)) {
+      return invalid("invalid pending session cell tag.")
+    }
+    seenTags.add(tag as number)
+    if (typeof entry.runId !== "string") return invalid("invalid pending session runId.")
+    const currentCell = entry.currentCell
+    if (!Number.isSafeInteger(currentCell) || (currentCell as number) < 0) {
+      return invalid("invalid pending session cell id.")
+    }
+    const activeMs = entry.activeMs
+    if (typeof activeMs !== "number" || !Number.isFinite(activeMs) || activeMs < 0) {
+      return invalid("invalid pending session activeMs.")
+    }
+    const logs = entry.logs
+    if (!Array.isArray(logs) || logs.some((line) => typeof line !== "string")) {
+      return invalid("invalid pending session logs.")
+    }
+    const added = entry.added
+    if (!Array.isArray(added)) return invalid("invalid pending session declarations.")
+    for (const name of added) {
+      if (typeof name !== "string" || !bindings.has(name)) {
+        return invalid("pending session declaration is missing from bindings.")
+      }
+      allowedHoles.add(name)
+    }
+    const rekinded = entry.rekinded
+    if (!Array.isArray(rekinded)) return invalid("invalid pending session rekinded list.")
+    for (const item of rekinded) {
+      if (
+        typeof item !== "object" ||
+        item === null ||
+        typeof (item as { name?: unknown }).name !== "string" ||
+        !bindings.has((item as { name: string }).name) ||
+        !BINDING_KINDS.has(String((item as { prevKind?: unknown }).prevKind))
+      ) {
+        return invalid("invalid pending session rekinded entry.")
+      }
+      const key = (item as { prevUnloadedKey?: unknown }).prevUnloadedKey
+      if (key !== undefined && (typeof key !== "string" || key.length === 0)) {
+        return invalid("invalid pending session unloaded key.")
+      }
+    }
+    const cellBindings = entry.bindings
+    if (!Array.isArray(cellBindings)) return invalid("invalid pending session bindings.")
+    for (const pair of cellBindings) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string") {
+        invalid("invalid pending session binding pair.")
+      }
+      const binding = pair[1]
+      if (typeof binding !== "object" || binding === null || !Object.hasOwn(binding, "value")) {
+        invalid("invalid pending session binding value.")
+      }
+    }
   }
-  const rekinded = pending.get("rekinded")
-  if (!Array.isArray(rekinded)) return invalid("invalid pending session rekinded list.")
-  for (const item of rekinded) {
-    if (
-      typeof item !== "object" ||
-      item === null ||
-      typeof (item as { name?: unknown }).name !== "string" ||
-      !bindings.has((item as { name: string }).name) ||
-      !BINDING_KINDS.has(String((item as { prevKind?: unknown }).prevKind))
-    ) {
-      return invalid("invalid pending session rekinded entry.")
-    }
-    const key = (item as { prevUnloadedKey?: unknown }).prevUnloadedKey
-    if (key !== undefined && (typeof key !== "string" || key.length === 0)) {
-      return invalid("invalid pending session unloaded key.")
-    }
-  }
-  const savedBindings = pending.get("savedBindings")
-  if (!Array.isArray(savedBindings)) return invalid("invalid pending session bindings.")
-  for (const pair of savedBindings) {
-    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string") {
-      invalid("invalid pending session binding pair.")
-    }
-    const prev = pair[1]
-    if (prev !== undefined && (typeof prev !== "object" || prev === null || !Object.hasOwn(prev, "value"))) {
-      invalid("invalid pending session saved binding.")
-    }
+  if (activeTag !== undefined && !seenTags.has(activeTag as number)) {
+    return invalid("pending session active tag does not match a pending cell.")
   }
   return allowedHoles
 }
@@ -1101,10 +1137,17 @@ function restoreFrame(frame: Frame): void {
     frame.mode !== Mode.CONSTRUCT &&
     frame.mode !== Mode.PROGRAM &&
     frame.mode !== Mode.BOUNDARY_OUT
-  // A derived constructor's frame holds its new target until `super()` binds `this`.
+  // A derived constructor's frame holds its new target until `super()` binds `this`; a concurrent session cell's
+  // root `PROGRAM` / `BOUNDARY_OUT` frame holds its positive integer tag.
   const newTarget =
     frame.mode === Mode.CONSTRUCT && frame.target instanceof Fn && frame.target.klass !== undefined
-  if (!settles && frame.target !== undefined && !newTarget) invalid("a frame that settles nothing has a target.")
+  const cellTag =
+    (frame.mode === Mode.PROGRAM || frame.mode === Mode.BOUNDARY_OUT) &&
+    Number.isSafeInteger(frame.target) &&
+    (frame.target as number) >= 1
+  if (!settles && frame.target !== undefined && !newTarget && !cellTag) {
+    invalid("a frame that settles nothing has a target.")
+  }
   if ((frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY) && !(frame.target instanceof Resolving))
     invalid("an async frame does not settle a promise.")
   if (frame.mode === Mode.REDO) {
