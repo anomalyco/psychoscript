@@ -4696,8 +4696,12 @@ impl Vm {
                         }
                     }
                     Op::SetLocal(i) => {
-                        let v = self.stack.pop().unwrap_or_default();
-                        self.stack[base + i as usize] = v;
+                        // Guard on Some(v) so the empty-stack path does not share the
+                        // bounds-check panic Location with `stack[base + i]`, preventing
+                        // LLVM from hoisting the cold Location `lea` into the hot path.
+                        if let Some(v) = self.stack.pop() {
+                            self.stack[base + i as usize] = v;
+                        }
                     }
                     Op::GetLocalChk(i, name) => {
                         let v = self.stack[base + i as usize];
