@@ -229,6 +229,13 @@ test("a throw keeps partial mutations and rolls back uninitialized declarations,
     })
     expect(await evalOk(s, "let missing = 9; escaped()")).toBe(9)
   }
+  // Cross-kind orphan recovery: failed const cell is adopted by a later var declaration and stays linked to earlier closures.
+  const cross = runtime.experimental.session()
+  expect(await cross.eval("function getLater() { return later }; const later = (() => { throw 'failed' })()")).toMatchObject({
+    ok: false,
+  })
+  expect(await evalOk(cross, "var later; [later, getLater()]")).toEqual([null, null])
+  expect(await evalOk(cross, "later = 42; getLater()")).toBe(42)
 })
 
 test("existing internal cycle ban is preserved inside sessions", async () => {
@@ -286,9 +293,25 @@ test("host globals are built once per session; saved refs, per-cell bindings, an
 })
 
 test("per-cell bindings temporarily shadow session bindings without overwriting them", async () => {
-  const session = Runtime.make().experimental.session({ bindings: { x: "session" } })
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session({ bindings: { x: "session" } })
   expect(await evalOk(session, "x", { bindings: { x: "call" } })).toBe("call")
   expect(await evalOk(session, "x")).toBe("session")
+
+  // Also temporarily shadows prior top-level declarations without breaking lexical closures or save/restore.
+  await evalOk(session, "const inputs = [1, 2]; const readDeclared = () => inputs")
+  expect(await evalOk(session, "const readBound = () => inputs.cmd; [inputs.cmd, readDeclared()]", { bindings: { inputs: { cmd: "ls" } } })).toEqual([
+    "ls",
+    [1, 2],
+  ])
+  expect(await session.eval("const inputs = 9", { bindings: { inputs: { cmd: "ls" } } })).toMatchObject({
+    ok: false,
+    error: { kind: "ParseError", message: expect.stringContaining("cell binding") },
+  })
+  expect(await evalOk(session, "inputs")).toEqual([1, 2])
+  const restored = runtime.experimental.restore(toBytes(session.save()))
+  expect(await evalOk(restored, "inputs")).toEqual([1, 2])
+  expect(await evalOk(restored, "readBound()", { bindings: { inputs: { cmd: "pwd" } } })).toBe("pwd")
 })
 
 test("await, microtask drain, abort, interrupt of pending host work, and concurrency guard", async () => {
