@@ -93,6 +93,7 @@ export class Driver {
   private wake: (() => void) | undefined
   private stopping = false
   private stopped: Promise<void> | undefined
+  private paused: PromiseWithResolvers<void> | undefined
   private suspending = false
   private cancelled = false
   // Blocking host work interrupted on its own, which interrupts the execution.
@@ -119,6 +120,16 @@ export class Driver {
     this.wake?.()
   }
 
+  /** Pauses the driver before its next VM step until the returned releaser is called. */
+  pause(): () => void {
+    const gate = (this.paused ??= Promise.withResolvers<void>())
+    return () => {
+      if (this.paused !== gate) return
+      this.paused = undefined
+      gate.resolve()
+    }
+  }
+
   /**
    * Runs the VM until the program's body completes, then returns how it ended, `SUSPENDED` once the run was suspended
    * (see `detach`), or `CANCELLED` once cancelled. Host work it started may still be running; `interrupt` stops it.
@@ -131,6 +142,10 @@ export class Driver {
         if (this.interrupted) throw new Interrupted()
         if (this.suspending) return SUSPENDED
         if (this.cancelled) return CANCELLED
+        if (this.paused !== undefined) {
+          await this.paused.promise
+          continue
+        }
         const stop = this.vm.run(this.drainJobs)
         if (stop.kind === "fault") {
           this.checkpoint?.()

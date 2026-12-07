@@ -19,6 +19,13 @@ import { compiledPrelude } from "./prelude/prelude.js"
 import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, UnloadedCell } from "./opcodes.js"
 import { CustomIter, Frame, Mode, Vm, VmInternalFn } from "./vm.js"
 
+/** Minimum UTF-16 length (strings) or byte length (`ArrayBuffer`) spilled to `SessionStore` on save/suspend. */
+export const LEAF_BLOB_MIN_BYTES = 128 * 1024
+
+export type PendingLeafBlob =
+  | { readonly kind: "string"; readonly value: string; readonly refs: Array<[string, string]> }
+  | { readonly kind: "buffer"; readonly value: ArrayBuffer }
+
 // Snapshots of the bytecode VM: the generic graph codec, plus records for the VM's own classes.
 //
 // - **Code is never saved.** A function's code is `["x", ["code", source, index]]`; restore recompiles every saved
@@ -65,6 +72,8 @@ export type CaptureOptions = {
     readonly sources: ReadonlyMap<string, SavedCellSource>
     readonly nextSource: number
     readonly pending?: Map<string, unknown>
+    /** Collect large leaf strings and `ArrayBuffer`s for out-of-band `SessionStore` storage. */
+    readonly spillBlobs?: boolean
   }
 }
 
@@ -77,6 +86,7 @@ export type RestoreOptions = {
     readonly bindings: Map<string, SavedCellBinding>
     readonly orphans: Map<string, Map<CellBindingKind, Cell>>
     readonly hasStore: boolean
+    readonly blobs?: ReadonlyMap<string, Uint8Array>
     readonly pending?: Map<string, unknown>
     readonly allowSuspended?: boolean
   }
@@ -211,6 +221,7 @@ export const captureVm = (
   readonly lost: ReadonlyArray<string>
   /** The labels of the live host values the state reaches (`HostBridge.blocksSuspend`), which a suspend must not save. */
   readonly blocking: ReadonlyArray<string>
+  readonly pendingBlobs: ReadonlyArray<PendingLeafBlob>
 } => {
   vm.compact()
   const ctx = vm.ctx
@@ -228,6 +239,9 @@ export const captureVm = (
   }
   const usedSources = session === undefined ? undefined : new Set<string>()
   const seenUnloaded = session === undefined ? undefined : new Set<string>()
+  const spill = session?.spillBlobs === true
+  const pendingBlobs: Array<PendingLeafBlob> = []
+  const stringBlobs = spill ? new Map<string, Extract<PendingLeafBlob, { kind: "string" }>>() : undefined
   const internals = new Map<unknown, string>()
   for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
   const roots =
@@ -266,6 +280,28 @@ export const captureVm = (
       if (ref !== undefined && usedSources !== undefined) usedSources.add((value as Code).source.id)
       return ref
     },
+    externalString: spill
+      ? (value) => {
+          if (value.length < LEAF_BLOB_MIN_BYTES || !value.isWellFormed()) return undefined
+          let entry = stringBlobs!.get(value)
+          if (entry === undefined) {
+            entry = { kind: "string", value, refs: [] }
+            stringBlobs!.set(value, entry)
+            pendingBlobs.push(entry)
+          }
+          const ref: [string, string] = ["session.blob", ""]
+          entry.refs.push(ref)
+          return ref
+        }
+      : undefined,
+    externalBuffer: spill
+      ? (value) => {
+          if (value.byteLength < LEAF_BLOB_MIN_BYTES) return undefined
+          const slot = pendingBlobs.length
+          pendingBlobs.push({ kind: "buffer", value })
+          return slot
+        }
+      : undefined,
   })
   const headerSources =
     session === undefined
@@ -307,8 +343,70 @@ export const captureVm = (
     records: encoded.records,
     ...(encoded.strings === undefined ? {} : { strings: encoded.strings }),
   }
-  return { snapshot, lost, blocking }
+  return { snapshot, lost, blocking, pendingBlobs }
 }
+
+const mapSyncOrAsync = <A, B, C>(
+  items: ReadonlyArray<A>,
+  fn: (item: A) => B | Promise<B>,
+  finish: (values: ReadonlyArray<B>) => C,
+): C | Promise<C> => {
+  const results: Array<B | Promise<B>> = []
+  let async = false
+  try {
+    for (const item of items) {
+      const res = fn(item)
+      if (res instanceof Promise) async = true
+      results.push(res)
+    }
+  } catch (error) {
+    for (const res of results) if (res instanceof Promise) res.catch(() => {})
+    throw error
+  }
+  return async ? Promise.all(results).then(finish) : finish(results as ReadonlyArray<B>)
+}
+
+/** Writes collected leaf blobs via `put` and patches their keys into `snapshot`, staying sync when `put` is sync. */
+export const spillLeafBlobs = (
+  snapshot: Snapshot,
+  pending: ReadonlyArray<PendingLeafBlob>,
+  put: (bytes: Uint8Array) => string | Promise<string>,
+): Snapshot | Promise<Snapshot> =>
+  mapSyncOrAsync(
+    pending,
+    (item) => put(item.kind === "string" ? utf8Encoder.encode(item.value) : new Uint8Array(item.value).slice()),
+    (keys) => {
+      let hasBuffers = false
+      for (let i = 0; i < pending.length; i++) {
+        const key = keys[i]
+        if (typeof key !== "string" || key.length === 0) throw new Error("SessionStore.put() must return a non-empty string key.")
+        const item = pending[i]!
+        if (item.kind === "string") for (const ref of item.refs) ref[1] = key
+        else hasBuffers = true
+      }
+      if (hasBuffers) {
+        for (const rec of snapshot.records) {
+          if (rec.t === "ArrayBuffer" && typeof rec.k === "number") (rec as { k?: Json }).k = keys[rec.k]!
+        }
+      }
+      return { ...snapshot, header: { ...snapshot.header, session: { ...snapshot.header.session!, blobs: [...new Set(keys)] } } }
+    },
+  )
+
+/** Loads deduplicated leaf blobs via `get`, staying sync when every `get` is synchronous. */
+export const loadLeafBlobs = (
+  keys: ReadonlyArray<string>,
+  get: (key: string) => Uint8Array | Promise<Uint8Array>,
+): Map<string, Uint8Array> | Promise<Map<string, Uint8Array>> =>
+  mapSyncOrAsync(keys, get, (loaded) => {
+    const map = new Map<string, Uint8Array>()
+    for (let i = 0; i < keys.length; i++) {
+      const bytes = loaded[i]
+      if (!(bytes instanceof Uint8Array)) throw new SnapshotError(`SessionStore.get(${JSON.stringify(keys[i])}) did not return a Uint8Array.`)
+      map.set(keys[i]!, bytes)
+    }
+    return map
+  })
 
 /**
  * Restores a saved state into `vm`, a fresh one made for a new runtime with no bindings, after checking the snapshot
@@ -366,7 +464,15 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   }
   const sources = sourcesOf(vm)
   const anchors = new Map<string, object>(anchorsOf(vm).map(([object, name]) => [name, object]))
+  if (session !== undefined && header.session!.blobs !== undefined && session.blobs === undefined) {
+    throw new SnapshotError(
+      session.allowSuspended
+        ? "This session has externalized blobs; pass a store to runtime.experimental.resume()."
+        : "This session has externalized blobs; pass a store to runtime.experimental.restore().",
+    )
+  }
   const unloadedByKey = new Map<string, { readonly cell: UnloadedCell; defined: boolean }>()
+  const decodedStrings = new Map<string, string>()
   let decodedUnloadedRefs = 0
   if (session !== undefined) {
     anchors.set("session.bindings", session.bindings)
@@ -389,6 +495,20 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       }
       if (data[0] === "code" && typeof data[1] === "string" && typeof data[2] === "number") {
         return vm.sourceCodes.get(data[1])?.[data[2]]
+      }
+      if (session !== undefined && data[0] === "session.blob" && data.length === 2 && typeof data[1] === "string") {
+        const key = data[1]
+        const cached = decodedStrings.get(key)
+        if (cached !== undefined) return cached
+        const bytes = session.blobs?.get(key)
+        if (bytes === undefined) return invalid(`unknown session blob key ${JSON.stringify(key)}.`)
+        try {
+          const text = utf8Decoder.decode(bytes)
+          decodedStrings.set(key, text)
+          return text
+        } catch {
+          invalid(`session blob ${JSON.stringify(key)} is not valid UTF-8.`)
+        }
       }
       if (session !== undefined && data[0] === "session.unloaded" && typeof data[1] === "string" && data[1].length > 0) {
         const key = data[1]
@@ -428,6 +548,15 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       }
       return undefined
     },
+    externalBuffer:
+      session === undefined
+        ? undefined
+        : (data) => {
+            if (typeof data !== "string") return undefined
+            const bytes = session.blobs?.get(data)
+            if (bytes === undefined) return invalid(`unknown session blob key ${JSON.stringify(data)}.`)
+            return bytes.slice().buffer
+          },
   })
   if (session !== undefined) {
     const isSuspended = session.allowSuspended === true

@@ -124,6 +124,8 @@ export type Header = {
     readonly nextSource: number
     /** Present when the snapshot holds a suspended in-flight session cell. */
     readonly suspended?: true
+    /** Deduplicated `SessionStore` keys of large leaf strings and buffers externalized from this snapshot. */
+    readonly blobs?: ReadonlyArray<string>
   }
 }
 
@@ -198,9 +200,23 @@ export const validate = (saved: unknown): Snapshot => {
       : (() => {
           const raw = object(header.session, "the session header")
           if (raw.suspended !== undefined && raw.suspended !== true) fail("session.suspended must be true when present.")
+          const blobs =
+            raw.blobs === undefined
+              ? undefined
+              : (() => {
+                  const list = array(raw.blobs, "session.blobs").map((item) => {
+                    const key = string(item, "a session blob key")
+                    if (key.length === 0) fail("a session blob key is empty.")
+                    return key
+                  })
+                  if (list.length === 0) fail("session.blobs must not be empty when present.")
+                  if (new Set(list).size !== list.length) fail("session.blobs contains duplicate keys.")
+                  return list
+                })()
           return {
             nextSource: nonNegativeInt(raw.nextSource, "session.nextSource"),
             ...(raw.suspended === true ? { suspended: true as const } : {}),
+            ...(blobs === undefined ? {} : { blobs }),
           }
         })()
   const checked: Header = {

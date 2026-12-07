@@ -7,10 +7,13 @@ import {
   captureIsland,
   islandIndex,
   liveSourceIds,
+  loadLeafBlobs,
+  type PendingLeafBlob,
   planUnload,
   restoreIsland,
   type SavedCellBinding,
   type SavedCellSource,
+  spillLeafBlobs,
 } from "../snapshot.js"
 import { fromBytes, hash, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { Interrupted } from "./contract.js"
@@ -118,6 +121,8 @@ export class CellSession<R = never> {
   private stoppingCount = 0
   private preparingFaults = 0
   private unloading = false
+  private saving = false
+  private suspendGate: Promise<void> | undefined = undefined
   private suspended = false
   private faultEpoch = 0
 
@@ -142,7 +147,14 @@ export class CellSession<R = never> {
   }
 
   private get busy(): boolean {
-    return this.active.size > 0 || this.stoppingCount > 0 || this.preparingFaults > 0 || this.unloading
+    return (
+      this.active.size > 0 ||
+      this.stoppingCount > 0 ||
+      this.preparingFaults > 0 ||
+      this.unloading ||
+      this.saving ||
+      this.suspendGate !== undefined
+    )
   }
 
   private hasLiveCells(): boolean {
@@ -200,83 +212,89 @@ export class CellSession<R = never> {
     if (allowSuspended && !saw.session.suspended) {
       throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
     }
-    const resumed: Setup<R> = {
-      ...setup,
-      limits: {
-        timeoutMs: saw.limits.timeoutMs ?? undefined,
-        maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
-        maxValueDepth: saw.limits.maxValueDepth,
-      },
+    const blobKeys = saw.session.blobs
+    if (blobKeys !== undefined && options?.store === undefined) {
+      throw new SnapshotError(
+        allowSuspended
+          ? "This session has externalized blobs; pass a store to runtime.experimental.resume()."
+          : "This session has externalized blobs; pass a store to runtime.experimental.restore().",
+      )
     }
-    const run = { id: saw.runId, metadata: saw.metadata }
-    const hostNames = new Set<string>()
-    const ctx = instantiate(resumed, run, undefined, true, hostNames)
-    const freshGlobals = allowSuspended ? undefined : new Map(ctx.globalScope)
-    const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
-    const pending = allowSuspended ? new Map<string, unknown>() : undefined
-    const snapshot = ctx.vm.restore(state, {
-      parse: parseSavedSource,
-      interruption: () => new Interruption(),
-      session: {
-        bindings: session.bindingsMap,
-        orphans: session.orphans,
-        hasStore: options?.store !== undefined,
-        ...(allowSuspended ? { pending, allowSuspended: true } : {}),
-      },
-    })
-    for (const source of snapshot.header.sources) {
-      session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
-    }
-    session.nextSource = snapshot.header.session!.nextSource
-    return { session, ctx, hostNames, freshGlobals, pending }
-  }
-
-  static restore<R>(setup: Setup<R>, saved: Snapshot | Uint8Array | unknown, options?: RestoreSessionOptions): CellSession<R> {
-    try {
-      const { session, ctx, hostNames, freshGlobals } = CellSession.openSnapshot(setup, saved, options, false)
-      // Re-bind the restoring runtime's host globals (which win over saved session bindings, matching Interpreter.attach)
-      // and restore any built-in previously shadowed by a host global that this runtime no longer defines.
-      for (const [name, binding] of freshGlobals!) {
-        if (hostNames.has(name) || !ctx.globalScope.has(name)) ctx.globalScope.set(name, binding)
+    const finish = (blobs: ReadonlyMap<string, Uint8Array> | undefined) => {
+      const resumed: Setup<R> = {
+        ...setup,
+        limits: {
+          timeoutMs: saw.limits.timeoutMs ?? undefined,
+          maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+          maxValueDepth: saw.limits.maxValueDepth,
+        },
       }
-      return session
-    } catch (error) {
-      throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
+      const run = { id: saw.runId, metadata: saw.metadata }
+      const hostNames = new Set<string>()
+      const ctx = instantiate(resumed, run, undefined, true, hostNames)
+      const freshGlobals = allowSuspended ? undefined : new Map(ctx.globalScope)
+      const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
+      const pending = allowSuspended ? new Map<string, unknown>() : undefined
+      const snapshot = ctx.vm.restore(state, {
+        parse: parseSavedSource,
+        interruption: () => new Interruption(),
+        session: {
+          bindings: session.bindingsMap,
+          orphans: session.orphans,
+          hasStore: options?.store !== undefined,
+          ...(blobs === undefined ? {} : { blobs }),
+          ...(allowSuspended ? { pending, allowSuspended: true } : {}),
+        },
+      })
+      for (const source of snapshot.header.sources) {
+        session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
+      }
+      session.nextSource = snapshot.header.session!.nextSource
+      return { session, ctx, hostNames, freshGlobals, pending }
     }
+    if (blobKeys === undefined) return finish(undefined)
+    const loaded = loadLeafBlobs(blobKeys, (key) => options!.store!.get(key))
+    return loaded instanceof Promise ? loaded.then(finish) : finish(loaded)
   }
 
-  static resume<R>(
-    setup: Setup<R>,
-    saved: Snapshot | Uint8Array | unknown,
-    options?: RestoreSessionOptions,
-  ): {
-    readonly session: CellSession<R>
-    readonly program: CellProgramHandle
-    readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: CellProgramHandle }>
-  } {
-    try {
-      const { session, ctx, pending } = CellSession.openSnapshot(setup, saved, options, true)
-      checkDurableCalls(ctx)
-      session.nextTag = pending!.get("nextTag") as number
-      const savedActiveTag = pending!.get("activeTag") as number | undefined
-      const programs = (pending!.get("cells") as ReadonlyArray<EncodedPendingCell>).map((item) => {
-        const cell = makeLiveCell({
-          ...item,
-          added: item.added.map((entry) => ({ ...entry })),
-          rekinded: item.rekinded.map((entry) => ({ ...entry })),
-          cells: [...item.cells],
-          bindings: item.bindings.map(([name, binding]) => [name, binding] as const),
-          logs: [...item.logs],
-          activeBefore: item.activeMs,
+  static restore<R>(setup: Setup<R>, saved: Snapshot | Uint8Array | unknown, options?: RestoreSessionOptions) {
+    return finishOpen(
+      () => CellSession.openSnapshot(setup, saved, options, false),
+      ({ session, ctx, hostNames, freshGlobals }) => {
+        // Re-bind the restoring runtime's host globals (which win over saved session bindings, matching Interpreter.attach)
+        // and restore any built-in previously shadowed by a host global that this runtime no longer defines.
+        for (const [name, binding] of freshGlobals!) {
+          if (hostNames.has(name) || !ctx.globalScope.has(name)) ctx.globalScope.set(name, binding)
+        }
+        return session
+      },
+    )
+  }
+
+  static resume<R>(setup: Setup<R>, saved: Snapshot | Uint8Array | unknown, options?: RestoreSessionOptions) {
+    return finishOpen(
+      () => CellSession.openSnapshot(setup, saved, options, true),
+      ({ session, ctx, pending }) => {
+        checkDurableCalls(ctx)
+        session.nextTag = pending!.get("nextTag") as number
+        const savedActiveTag = pending!.get("activeTag") as number | undefined
+        const programs = (pending!.get("cells") as ReadonlyArray<EncodedPendingCell>).map((item) => {
+          const cell = makeLiveCell({
+            ...item,
+            added: item.added.map((entry) => ({ ...entry })),
+            rekinded: item.rekinded.map((entry) => ({ ...entry })),
+            cells: [...item.cells],
+            bindings: item.bindings.map(([name, binding]) => [name, binding] as const),
+            logs: [...item.logs],
+            activeBefore: item.activeMs,
+          })
+          session.active.set(cell.tag, cell)
+          return { runId: cell.runId, program: session.programHandle(cell, () => cell) }
         })
-        session.active.set(cell.tag, cell)
-        return { runId: cell.runId, program: session.programHandle(cell, () => cell) }
-      })
-      if (savedActiveTag !== undefined) ctx.vm.setActiveTag(savedActiveTag)
-      return { session, program: programs[0]!.program, programs }
-    } catch (error) {
-      throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
-    }
+        if (savedActiveTag !== undefined) ctx.vm.setActiveTag(savedActiveTag)
+        return { session, program: programs[0]!.program, programs }
+      },
+    )
   }
 
   /** Evaluates one cell against this session's persistent top-level bindings. */
@@ -291,6 +309,8 @@ export class CellSession<R = never> {
         throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
       }
       if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
+      if (this.saving) throw new Error("The session can't run a cell while saving.")
+      if (this.suspendGate !== undefined) throw new Error("The session can't run a cell while suspending.")
       return this.prepareCell(code, options)
     })
   }
@@ -566,7 +586,8 @@ export class CellSession<R = never> {
     signalDriver: boolean,
     clearFrameNow = false,
   ): Promise<void> {
-    if (cell.done) return
+    if (this.suspendGate !== undefined) await this.suspendGate
+    if (this.suspended || cell.done) return
     cell.done = true
     this.clearCellHooks(cell)
     const driver = this.driver
@@ -697,12 +718,14 @@ export class CellSession<R = never> {
         running: [],
       })
     }
-    if (this.stoppingCount > 0 || this.preparingFaults > 0) {
+    if (this.stoppingCount > 0 || this.preparingFaults > 0 || this.suspendGate !== undefined) {
       throw new SuspendError({
         message:
-          this.stoppingCount > 0
-            ? "The session can't be suspended while a finished cell is still stopping its host work."
-            : "The session can't be suspended while a cell is loading unloaded bindings.",
+          this.suspendGate !== undefined
+            ? "The session is already suspending."
+            : this.stoppingCount > 0
+              ? "The session can't be suspended while a finished cell is still stopping its host work."
+              : "The session can't be suspended while a cell is loading unloaded bindings.",
         running: [],
       })
     }
@@ -717,24 +740,58 @@ export class CellSession<R = never> {
     const prevActiveTag = vm.activeTag
     vm.setActiveTag(undefined)
     const now = Date.now()
-    const saved = captureSuspended(vm, this.setup.limits, {
+    const spill =
+      this.store === undefined
+        ? undefined
+        : { pendingBlobs: [] as ReadonlyArray<PendingLeafBlob>, restoreRunning: () => {} }
+    let saved = captureSuspended(vm, this.setup.limits, {
       label: "session",
       activeMs: live.reduce((max, c) => Math.max(max, c.activeBefore + (c.attached ? now - c.startedAt : 0)), 0),
       metadata: this.run.metadata,
       maxBytes: options?.maxBytes,
+      spill,
       session: {
         bindings: this.bindingsMap,
         orphans: this.orphans,
         sources: this.sources,
         nextSource: this.nextSource,
         pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
+        spillBlobs: this.store !== undefined,
       },
     })
     if (saved instanceof SuspendError) {
       vm.setActiveTag(prevActiveTag)
       throw saved
     }
+    let unpause: (() => void) | undefined
+    let releaseGate: (() => void) | undefined
+    if (spill !== undefined && spill.pendingBlobs.length > 0) {
+      try {
+        const result = spillLeafBlobs(saved.state, spill.pendingBlobs, (bytes) => this.store!.put(bytes))
+        let spilled: Snapshot
+        if (result instanceof Promise) {
+          const gate = Promise.withResolvers<void>()
+          this.suspendGate = gate.promise
+          releaseGate = () => {
+            if (this.suspendGate === gate.promise) this.suspendGate = undefined
+            gate.resolve()
+          }
+          unpause = this.driver?.pause()
+          spilled = await result
+        } else {
+          spilled = result
+        }
+        saved = { ok: "suspended", state: enforceMaxBytes(spilled, options?.maxBytes, "suspended") }
+      } catch (error) {
+        spill.restoreRunning()
+        vm.setActiveTag(prevActiveTag)
+        releaseGate?.()
+        unpause?.()
+        asSaveError(error)
+      }
+    }
     this.suspended = true
+    releaseGate?.()
     this.faultEpoch++
     for (const cell of live) {
       this.clearCellHooks(cell)
@@ -742,6 +799,7 @@ export class CellSession<R = never> {
     }
     const driver = this.driver
     driver?.detach()
+    unpause?.()
     if (driver !== undefined) await driver.interrupt()
     for (const cell of live) cell.settled.resolve(saved)
     this.active.clear()
@@ -813,7 +871,7 @@ export class CellSession<R = never> {
   }
 
   /** Serializes this session's idle state to a snapshot. Fails with `SuspendError` while busy or over `maxBytes`. */
-  save(options?: SuspendOptions): Snapshot {
+  save(options?: SuspendOptions): Snapshot | Promise<Snapshot> {
     checkMaxBytes(options?.maxBytes)
     if (this.suspended) {
       throw new SuspendError({
@@ -834,9 +892,9 @@ export class CellSession<R = never> {
       savedHosts.push([name, binding])
       this.ctx.globalScope.delete(name)
     }
-    let snapshot: Snapshot
+    let captured: { readonly snapshot: Snapshot; readonly pendingBlobs: ReadonlyArray<PendingLeafBlob> }
     try {
-      snapshot = this.ctx.vm.capture({
+      captured = this.ctx.vm.capture({
         limits: {
           timeoutMs: limits.timeoutMs ?? null,
           maxOutputBytes: limits.maxOutputBytes ?? null,
@@ -850,29 +908,29 @@ export class CellSession<R = never> {
           orphans: this.orphans,
           sources: this.sources,
           nextSource: this.nextSource,
+          spillBlobs: this.store !== undefined,
         },
-      }).snapshot
-    } catch (error) {
-      throw new SuspendError({
-        message: `The session's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
-        running: [],
       })
+    } catch (error) {
+      return asSaveError(error)
     } finally {
       for (const [name, binding] of savedHosts) this.ctx.globalScope.set(name, binding)
     }
-    if (this.sources.size > snapshot.header.sources.length) {
-      this.dropUnusedSources(new Set(snapshot.header.sources.map((source) => source.id)))
+    if (this.sources.size > captured.snapshot.header.sources.length) {
+      this.dropUnusedSources(new Set(captured.snapshot.header.sources.map((source) => source.id)))
     }
-    if (options?.maxBytes !== undefined) {
-      const size = toBytes(snapshot).byteLength
-      if (size > options.maxBytes) {
-        throw new SuspendError({
-          message: `The session's state takes ${size} bytes, more than the ${options.maxBytes}-byte limit, so it couldn't be saved.`,
-          running: [],
-        })
-      }
+    const finish = (snapshot: Snapshot) => enforceMaxBytes(snapshot, options?.maxBytes, "saved")
+    if (captured.pendingBlobs.length === 0) return finish(captured.snapshot)
+    try {
+      const spilled = spillLeafBlobs(captured.snapshot, captured.pendingBlobs, (bytes) => this.store!.put(bytes))
+      if (!(spilled instanceof Promise)) return finish(spilled)
+      this.saving = true
+      return spilled.then(finish).catch(asSaveError).finally(() => {
+        this.saving = false
+      })
+    } catch (error) {
+      return asSaveError(error)
     }
-    return snapshot
   }
 
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
@@ -960,6 +1018,38 @@ export class CellSession<R = never> {
       this.ctx.vm.sourceCodes.delete(id)
     }
   }
+}
+
+const asSnapshotError = (error: unknown): never => {
+  throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
+}
+
+const finishOpen = <A, B>(open: () => A | Promise<A>, map: (value: A) => B): B | Promise<B> => {
+  try {
+    const opened = open()
+    return opened instanceof Promise ? opened.then(map).catch(asSnapshotError) : map(opened)
+  } catch (error) {
+    return asSnapshotError(error)
+  }
+}
+
+const asSaveError = (error: unknown): never => {
+  throw error instanceof SuspendError
+    ? error
+    : new SuspendError({
+        message: `The session's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
+        running: [],
+      })
+}
+
+const enforceMaxBytes = (snapshot: Snapshot, maxBytes: number | undefined, verb: "saved" | "suspended"): Snapshot => {
+  if (maxBytes === undefined) return snapshot
+  const size = toBytes(snapshot).byteLength
+  if (size <= maxBytes) return snapshot
+  throw new SuspendError({
+    message: `The session's state takes ${size} bytes, more than the ${maxBytes}-byte limit, so it couldn't be ${verb}.`,
+    running: [],
+  })
 }
 
 const isHoistedKind = (kind: CellBindingKind): boolean => kind === "var" || kind === "function"

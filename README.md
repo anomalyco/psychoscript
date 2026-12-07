@@ -134,13 +134,15 @@ bytes, rejects with a `SnapshotError`.
 `eval(code, options?)` / `program(code, options?)` calls so top-level `let`, `const`, `var`, `function`, and `class`
 declarations persist (and can be redeclared across calls with any kind; redeclaring `let`, `const`, or `class` allocates a fresh binding cell so running cells and earlier closures keep theirs, while `var`/`function` pairs share the live cell; top-level declarations cannot shadow host globals). Active
 cells interleave at `await` with isolated per-cell `logs`, `bindings`, `runId`, cancellation, and timeouts.
-`session.save(options?)` snapshots the idle session in the same build-pinned format (pruning cell sources that no live
-function references), and `runtime.experimental.restore(state, options?)` loads it back (allowing host globals to be
-added or unused ones removed while still rejecting missing referenced/mutated host globals). `session.suspend(options?)`
-(or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `runtime.experimental.resume(state, options?)`
+`await session.save(options?)` snapshots the idle session in the same build-pinned format (pruning cell sources that no live
+function references), and `await runtime.experimental.restore(state, options?)` loads it back (allowing host globals to be
+added or unused ones removed while still rejecting missing referenced/mutated host globals). `await session.suspend(options?)`
+(or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `await runtime.experimental.resume(state, options?)`
 returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get }` (sync or
 async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
-memory and fault them back in lazily on access. `session.bindings()` returns a shallow summary (`lastCell`, `loaded`,
+memory and fault them back in lazily on access, and automatically externalizes large leaf well-formed strings and
+`ArrayBuffer`s (>= 128 KiB) out of root snapshots on `save()` / `suspend()` (recording their deduplicated keys in
+`header.session.blobs`). `session.bindings()` returns a shallow summary (`lastCell`, `loaded`,
 `storeKey`) without running getters or reading `store`. Available on both `psychoscript`
 and `psychoscript/effect`; may change without compatibility guarantees.
 

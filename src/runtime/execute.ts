@@ -1,6 +1,6 @@
 import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
-import type { CaptureOptions } from "../snapshot.js"
+import type { CaptureOptions, PendingLeafBlob } from "../snapshot.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
@@ -753,6 +753,10 @@ export const captureSuspended = (
     readonly metadata: Json
     readonly maxBytes: number | undefined
     readonly session?: CaptureOptions["session"]
+    readonly spill?: {
+      pendingBlobs: ReadonlyArray<PendingLeafBlob>
+      restoreRunning: () => void
+    }
   },
 ): Suspended | SuspendError => {
   const running = vm
@@ -804,6 +808,11 @@ export const captureSuspended = (
     })
   }
   const snapshot = saved.value.snapshot
+  if (options.spill !== undefined && saved.value.pendingBlobs.length > 0) {
+    options.spill.pendingBlobs = saved.value.pendingBlobs
+    options.spill.restoreRunning = restoreRunning
+    return { ok: "suspended", state: snapshot }
+  }
   if (options.maxBytes !== undefined) {
     const size = toBytes(snapshot).byteLength
     if (size > options.maxBytes) {

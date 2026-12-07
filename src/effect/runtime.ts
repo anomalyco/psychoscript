@@ -171,14 +171,15 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
     experimental: {
       session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),
       restore: (state, restoreOptions) =>
-        Effect.try({
-          try: () => wrapSession<R>(CellSession.restore<R>(setup, state, restoreOptions)),
-          catch: (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
-        }),
+        fromSyncOrPromise(
+          () => CellSession.restore<R>(setup, state, restoreOptions),
+          (session) => wrapSession<R>(session),
+          (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
+        ),
       resume: (state, restoreOptions) =>
-        Effect.try({
-          try: () => {
-            const resumed = CellSession.resume<R>(setup, state, restoreOptions)
+        fromSyncOrPromise(
+          () => CellSession.resume<R>(setup, state, restoreOptions),
+          (resumed) => {
             const programs = resumed.programs.map((item) => ({
               runId: item.runId,
               program: wrap<R>(item.program) as Program<R, SnapshotError>,
@@ -189,8 +190,8 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
               programs,
             }
           },
-          catch: (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
-        }),
+          (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
+        ),
     },
   }
 }
@@ -208,13 +209,14 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
   unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
-    return Effect.try({
-      try: () => session.save(suspendOptions),
-      catch: (error) =>
+    return fromSyncOrPromise(
+      () => session.save(suspendOptions),
+      (snapshot) => snapshot,
+      (error) =>
         error instanceof SuspendError
           ? error
           : new SuspendError({ message: error instanceof Error ? error.message : String(error), running: [] }),
-    })
+    )
   },
   bindings: () => session.bindings(),
 })
@@ -232,6 +234,26 @@ const wrap = <R>(program: ReturnType<typeof makeProgram<R>>): Program<R, never> 
     return fromPromise(() => program.suspend(maxBytes)) as Effect.Effect<Outcome, SuspendError>
   },
 })
+
+// Runs synchronously when `start` returns a value (preserving `Effect.runSync` on storeless/sync stores) and suspends when async.
+const fromSyncOrPromise = <A, B, E>(
+  start: () => A | Promise<A>,
+  map: (value: A) => B,
+  mapError: (error: unknown) => E,
+): Effect.Effect<B, E> =>
+  Effect.suspend(() => {
+    try {
+      const value = start()
+      if (!(value instanceof Promise)) return Effect.succeed(map(value))
+      return fromPromise(() =>
+        value.then(map).catch((error) => {
+          throw mapError(error)
+        }),
+      ) as Effect.Effect<B, E>
+    } catch (error) {
+      return Effect.fail(mapError(error))
+    }
+  })
 
 // A Promise as an Effect: `Interrupted` interrupts, a `SuspendError` or `SnapshotError` fails, and anything else is a
 // defect. Interrupting the Effect aborts the signal and waits for the Promise to settle.

@@ -162,8 +162,8 @@ test("save and restore preserves values, closures, shadowing, shared identity, a
   )
   await evalOk(session, "tax = 0.2; shared.count = 42; let Map = class Fake {}; const later = 7")
 
-  const bytes = toBytes(session.save())
-  const restored = runtime.experimental.restore(bytes)
+  const bytes = toBytes(await session.save())
+  const restored = await runtime.experimental.restore(bytes)
 
   expect(
     await evalOk(
@@ -178,11 +178,11 @@ test("save and restore preserves values, closures, shadowing, shared identity, a
 
   // Continuing after restore creates new unique cell ids and survives a second round-trip.
   await evalOk(restored, "tax = 0.5; const fn2 = () => total(10)")
-  const restored2 = runtime.experimental.restore(restored.save())
+  const restored2 = await runtime.experimental.restore(await restored.save())
   expect(await evalOk(restored2, "fn2()")).toBe(15)
   await evalOk(restored2, "const tax = 1; const fConst = () => tax")
   await evalOk(restored2, "let tax = 2; tax = 3")
-  const restored3 = runtime.experimental.restore(toBytes(restored2.save()))
+  const restored3 = await runtime.experimental.restore(toBytes(await restored2.save()))
   expect(await evalOk(restored3, "[fConst(), tax, (tax = 4, fConst()), tax]")).toEqual([1, 3, 1, 4])
 })
 
@@ -194,20 +194,20 @@ test("save prunes cell sources not referenced by live functions or error stacks"
   await evalOk(session, "const data = [1, 2, 3]")
   await evalOk(session, "const err = new Error('boom')")
 
-  const snap1 = session.save()
+  const snap1 = await session.save()
   // Only cell-1 is retained; Error stacks are materialized strings so cell-4 doesn't need its source.
   expect(snap1.header.sources.map((s) => s.id)).toEqual(["cell-1"])
 
   // Overwriting the only function drops cell-1 and keeps only the new defining cell.
   await evalOk(session, "function getX() { return 0 }")
-  const snap2 = session.save()
+  const snap2 = await session.save()
   expect(snap2.header.sources.map((s) => s.id)).toEqual(["cell-5"])
 
-  const restored = runtime.experimental.restore(toBytes(snap2))
+  const restored = await runtime.experimental.restore(toBytes(snap2))
   expect(await evalOk(restored, "[x, data.length, getX(), err.message]")).toEqual([2, 3, 0, "boom"])
   // New cell id never collides with a previously saved cell id (cell-6 was the read above).
   await evalOk(restored, "const after = () => x + 1")
-  const snap3 = restored.save()
+  const snap3 = await restored.save()
   expect(snap3.header.sources.map((s) => s.id)).toEqual(["cell-5", "cell-7"])
 })
 
@@ -228,7 +228,7 @@ test("a throw keeps partial mutations and rolls back uninitialized declarations,
   ).toMatchObject({ ok: false, error: { message: expect.stringContaining("failed") } })
 
   // Both hot and restored sessions keep partial mutations and adopt the orphan TDZ cell later.
-  const restored = runtime.experimental.restore(toBytes(session.save()))
+  const restored = await runtime.experimental.restore(toBytes(await session.save()))
   for (const s of [session, restored]) {
     expect(await evalOk(s, "[n, o.n, f(), hoisted, typeof missing, typeof skipped]")).toEqual([
       2,
@@ -300,7 +300,7 @@ test("host globals are built once per session; saved refs, per-cell bindings, an
   expect(builds).toBe(1)
   expect(seenRunIds).toEqual(["r1", "r2"])
 
-  const restored = runtime.experimental.restore(toBytes(session.save()))
+  const restored = await runtime.experimental.restore(toBytes(await session.save()))
   expect(builds).toBe(2)
   expect(await evalOk(restored, "[savedWho(), base, typeof input]", { runId: "r3" })).toEqual([
     "r3",
@@ -326,7 +326,7 @@ test("per-cell bindings temporarily shadow session bindings without overwriting 
     error: { kind: "ParseError", message: expect.stringContaining("cell binding") },
   })
   expect(await evalOk(session, "inputs")).toEqual([1, 2])
-  const restored = runtime.experimental.restore(toBytes(session.save()))
+  const restored = await runtime.experimental.restore(toBytes(await session.save()))
   expect(await evalOk(restored, "inputs")).toEqual([1, 2])
   expect(await evalOk(restored, "readBound()", { bindings: { inputs: { cmd: "pwd" } } })).toBe("pwd")
 })
@@ -369,7 +369,7 @@ test("await, microtask drain, abort, interrupt of pending host work, and concurr
   const controller = new AbortController()
   const pending = session.eval("n++; let never = await wait()", { signal: controller.signal })
   await started.promise
-  expect(() => session.save()).toThrow(Runtime.SuspendError)
+  await expect(session.save()).rejects.toThrow(Runtime.SuspendError)
 
   controller.abort("stop")
   await expect(pending).rejects.toMatchObject({ name: "AbortError", cause: "stop" })
@@ -380,7 +380,7 @@ test("await, microtask drain, abort, interrupt of pending host work, and concurr
   // Unawaited host call is interrupted when a cell finishes; awaiting it later rejects with a catchable Error.
   await evalOk(session, "const dangling = hang(); 1")
   expect(danglingAborted).toBe(true)
-  const restored = runtime.experimental.restore(toBytes(session.save()))
+  const restored = await runtime.experimental.restore(toBytes(await session.save()))
   for (const s of [session, restored]) {
     expect(await s.eval("await dangling")).toMatchObject({
       ok: false,
@@ -400,7 +400,7 @@ test("unsaveable host values like StreamingResponse degrade cleanly across save/
   })
   const session = runtime.experimental.session()
   await evalOk(session, "const res = stream(); const status = res.status; null")
-  const restored = runtime.experimental.restore(toBytes(session.save()))
+  const restored = await runtime.experimental.restore(toBytes(await session.save()))
   expect(await evalOk(restored, "status")).toBe(200)
   expect(await restored.eval("await res.text()")).toMatchObject({ ok: false })
 })
@@ -409,13 +409,13 @@ test("snapshot validation enforces strict build, maxBytes, and rejects cross-API
   const r1 = Runtime.make({ globals: () => ({ a: Host.fn(() => 1) }) })
   const session = r1.experimental.session()
   await evalOk(session, "const x = 42")
-  const snap = session.save()
+  const snap = await session.save()
 
-  expect(() => session.save({ maxBytes: 10 })).toThrow(Runtime.SuspendError)
+  await expect(session.save({ maxBytes: 10 })).rejects.toThrow(Runtime.SuspendError)
 
   const tampered = fromBytes(toBytes(snap)) as { header: { build: string } }
   tampered.header.build = "other-build"
-  expect(() => r1.experimental.restore(tampered as unknown as typeof snap)).toThrow(SnapshotError)
+  await expect(r1.experimental.restore(tampered as unknown as typeof snap)).rejects.toThrow(SnapshotError)
 
   // Session snapshot cannot be passed to Runtime.resume().
   await expect(r1.resume(snap).run()).rejects.toThrow(SnapshotError)
@@ -440,7 +440,7 @@ test("snapshot validation enforces strict build, maxBytes, and rejects cross-API
   await running
   expect(suspended.ok).toBe("suspended")
   if (suspended.ok === "suspended") {
-    expect(() => rPark.experimental.restore(suspended.state)).toThrow(SnapshotError)
+    await expect(rPark.experimental.restore(suspended.state)).rejects.toThrow(SnapshotError)
   }
 })
 
@@ -559,13 +559,13 @@ test("async store faults without blocking the event loop and supports cold lazy 
   await session.unload()
 
   // Root snapshot stays near empty-session baseline (~5.4 KB) instead of holding the 10 KB unloaded string.
-  const rootBytes = toBytes(session.save())
+  const rootBytes = toBytes(await session.save())
   expect(rootBytes.byteLength).toBeLessThan(8000)
 
   // Restoring without a store fails loudly.
-  expect(() => runtime.experimental.restore(rootBytes)).toThrow(SnapshotError)
+  await expect(runtime.experimental.restore(rootBytes)).rejects.toThrow(SnapshotError)
 
-  const restored = runtime.experimental.restore(rootBytes, { store })
+  const restored = await runtime.experimental.restore(rootBytes, { store })
   expect(gets).toEqual([])
 
   // While async store.get is pending (25ms x 2 blobs: `helper` then `a`), event-loop timers keep firing.
@@ -614,7 +614,7 @@ test("shared objects, ArrayBuffers, and private closure state unload as one isla
   expect(both.skipped).toEqual([])
   expect(both.keys).toHaveLength(3)
 
-  const restored = runtime.experimental.restore(toBytes(session.save()), { store })
+  const restored = await runtime.experimental.restore(toBytes(await session.save()), { store })
   expect(await evalOk(restored, "shared === alias && (shared.n = 9, alias.n === 9)")).toBe(true)
   expect(await evalOk(restored, "view2.getUint8(0) === 42 && (view1[1] = 7, view2.getUint8(1) === 7)")).toBe(true)
   expect(await evalOk(restored, "setS(55); getS()")).toBe(55)
@@ -676,11 +676,11 @@ test("fork/revert snapshots safely share immutable store blobs across independen
   const s = runtime.experimental.session({ store })
   await evalOk(s, "const arr = [1, 2, 3]")
   await s.unload(["arr"])
-  const checkpoint = toBytes(s.save())
+  const checkpoint = toBytes(await s.save())
 
   // Fork A mutates `arr`; Fork B still sees the original `[1, 2, 3]`.
-  const forkA = runtime.experimental.restore(checkpoint, { store })
-  const forkB = runtime.experimental.restore(checkpoint, { store })
+  const forkA = await runtime.experimental.restore(checkpoint, { store })
+  const forkB = await runtime.experimental.restore(checkpoint, { store })
   await evalOk(forkA, "arr.push(99)")
   await forkA.unload(["arr"])
   expect(await evalOk(forkA, "arr")).toEqual([1, 2, 3, 99])
@@ -896,18 +896,18 @@ test("session.program supports mid-cell suspend and resume across durable host c
   expect(susp1.state.header.session?.suspended).toBe(true)
 
   // Detached pre-handoff session refuses further operations.
-  expect(() => s1.save()).toThrow(Runtime.SuspendError)
+  await expect(s1.save()).rejects.toThrow(Runtime.SuspendError)
   await expect(s1.eval("1")).rejects.toThrow("suspended")
 
   // Idle restore rejects suspended snapshots; resume rejects idle snapshots.
   const rt2 = makeRt()
-  expect(() => rt2.experimental.restore(toBytes(susp1.state))).toThrow(SnapshotError)
-  const idleSnap = rt2.experimental.session().save()
-  expect(() => rt2.experimental.resume(toBytes(idleSnap))).toThrow(SnapshotError)
+  await expect(rt2.experimental.restore(toBytes(susp1.state))).rejects.toThrow(SnapshotError)
+  const idleSnap = await rt2.experimental.session().save()
+  await expect(rt2.experimental.resume(toBytes(idleSnap))).rejects.toThrow(SnapshotError)
 
   // Resume #1 -> finish step1 -> hit step2 -> suspend a second time.
-  const r2 = rt2.experimental.resume(toBytes(susp1.state))
-  expect(() => r2.session.save()).toThrow(Runtime.SuspendError)
+  const r2 = await rt2.experimental.resume(toBytes(susp1.state))
+  await expect(r2.session.save()).rejects.toThrow(Runtime.SuspendError)
   const run2 = r2.program.run()
   gate1.resolve(7)
   await started2.promise
@@ -918,7 +918,7 @@ test("session.program supports mid-cell suspend and resume across durable host c
 
   // Resume #2 -> complete cell -> verify logs, metadata, inputs cleanup, and subsequent eval + save.
   const rt3 = makeRt()
-  const r3 = rt3.experimental.resume(toBytes(susp2.state))
+  const r3 = await rt3.experimental.resume(toBytes(susp2.state))
   gate2.resolve(27)
   const done = await r3.program.run()
   expect(done.ok).toBe(true)
@@ -929,9 +929,9 @@ test("session.program supports mid-cell suspend and resume across durable host c
 
   // Per-cell `inputs` were cleaned up on finish, and all bindings from before & during the cell persist.
   expect(await evalOk(r3.session, "[typeof inputs, base, early, a, b]")).toEqual(["undefined", 10, 15, "job:7", 42])
-  const savedIdle = r3.session.save()
+  const savedIdle = await r3.session.save()
   expect(savedIdle.header.session?.suspended).toBeUndefined()
-  const restoredIdle = rt3.experimental.restore(toBytes(savedIdle))
+  const restoredIdle = await rt3.experimental.restore(toBytes(savedIdle))
   expect(await evalOk(restoredIdle, "[base, early, a, b]")).toEqual([10, 15, "job:7", 42])
 })
 
@@ -992,7 +992,7 @@ test("mid-cell suspend preserves orphan TDZ adoption and const/let redeclaration
   entered = Promise.withResolvers<void>()
   gate = Promise.withResolvers<number>()
   const rtA = makeRt()
-  const resA = rtA.experimental.resume(toBytes(susp.state), { store })
+  const resA = await rtA.experimental.resume(toBytes(susp.state), { store })
   gate.reject(new Error("fail-after-resume"))
   const outA = await resA.program.run()
   expect(outA.ok).toBe(false)
@@ -1006,7 +1006,7 @@ test("mid-cell suspend preserves orphan TDZ adoption and const/let redeclaration
   entered = Promise.withResolvers<void>()
   gate = Promise.withResolvers<number>()
   const rtB = makeRt()
-  const resB = rtB.experimental.resume(toBytes(susp.state), { store })
+  const resB = await rtB.experimental.resume(toBytes(susp.state), { store })
   gate.resolve(77)
   const outB = await resB.program.run()
   expect(outB.ok).toBe(true)
@@ -1049,7 +1049,7 @@ test("mid-cell suspend works while awaiting an async SessionStore.get fault", as
   if (susp.ok !== "suspended") throw new Error("expected suspended")
 
   holdFault = false
-  const resumed = rt.experimental.resume(toBytes(susp.state), { store })
+  const resumed = await rt.experimental.resume(toBytes(susp.state), { store })
   const out = await resumed.program.run()
   expect(out).toMatchObject({ ok: true, value: 11 })
   expect(await evalOk(resumed.session, "len")).toBe(11)
@@ -1138,7 +1138,7 @@ test("idle session restore allows added, updated, and unused removed host global
     "1.0",
     "from-binding",
   ])
-  const snap1 = toBytes(s1.save())
+  const snap1 = toBytes(await s1.save())
 
   // Original session keeps its own host globals intact after save().
   expect(await evalOk(s1, "[oldFn(), Math.custom]")).toEqual([99, true])
@@ -1152,7 +1152,7 @@ test("idle session restore allows added, updated, and unused removed host global
       becomesHost: "from-host",
     }),
   })
-  const s2 = r2.experimental.restore(snap1)
+  const s2 = await r2.experimental.restore(snap1)
   expect(
     await evalOk(
       s2,
@@ -1162,7 +1162,7 @@ test("idle session restore allows added, updated, and unused removed host global
 
   // Re-saving under r2 and restoring into r3 with 'added' removed also succeeds.
   const r3 = Runtime.make({ globals: () => ({ keep: Host.fn(() => "v3") }) })
-  const s3 = r3.experimental.restore(toBytes(s2.save()))
+  const s3 = await r3.experimental.restore(toBytes(await s2.save()))
   expect(await evalOk(s3, "[count, keep(), keptBinding, typeof added, typeof addedNs]")).toEqual([
     5,
     "v3",
@@ -1178,12 +1178,12 @@ test("idle session restore rejects missing referenced, mutated, or snapshot-hook
   const rEmpty = Runtime.make()
   const sRef = rWithFn.experimental.session()
   await evalOk(sRef, "const saved = oldFn; const count = 5")
-  expect(() => rEmpty.experimental.restore(toBytes(sRef.save()))).toThrow(SnapshotError)
+  await expect(rEmpty.experimental.restore(toBytes(await sRef.save()))).rejects.toThrow(SnapshotError)
 
   // Closure mentioning removed host global by name restores; throws ReferenceError only if called.
   const sClosure = rWithFn.experimental.session()
   await evalOk(sClosure, "const ask = () => oldFn(); const count = 5")
-  const rClosure = rEmpty.experimental.restore(toBytes(sClosure.save()))
+  const rClosure = await rEmpty.experimental.restore(toBytes(await sClosure.save()))
   expect(await evalOk(rClosure, "count")).toBe(5)
   expect(await rClosure.eval("ask()")).toMatchObject({
     ok: false,
@@ -1196,7 +1196,7 @@ test("idle session restore rejects missing referenced, mutated, or snapshot-hook
   })
   const sNs = rWithNs.experimental.session()
   await evalOk(sNs, "const savedTools = tools")
-  const rNs = rEmpty.experimental.restore(toBytes(sNs.save()))
+  const rNs = await rEmpty.experimental.restore(toBytes(await sNs.save()))
   expect(await rNs.eval("savedTools.a()")).toMatchObject({
     ok: false,
     error: { kind: "ExecutionFailure", message: expect.stringContaining("TypeError") },
@@ -1206,7 +1206,7 @@ test("idle session restore rejects missing referenced, mutated, or snapshot-hook
   const rWithObj = Runtime.make({ globals: () => ({ cfg: { a: 1 } }) })
   const sMut = rWithObj.experimental.session()
   await evalOk(sMut, "cfg.a = 2")
-  expect(() => rEmpty.experimental.restore(toBytes(sMut.save()))).toThrow(SnapshotError)
+  await expect(rEmpty.experimental.restore(toBytes(await sMut.save()))).rejects.toThrow(SnapshotError)
 
   // HostValue whose owner lost snapshot hooks rejects with SnapshotError.
   const makeHandle = (value: number) => ({ read: () => value })
@@ -1225,7 +1225,7 @@ test("idle session restore rejects missing referenced, mutated, or snapshot-hook
   })
   const sHook = rWithHooks.experimental.session()
   await evalOk(sHook, "const h = open(7)")
-  expect(() => rNoHooks.experimental.restore(toBytes(sHook.save()))).toThrow(SnapshotError)
+  await expect(rNoHooks.experimental.restore(toBytes(await sHook.save()))).rejects.toThrow(SnapshotError)
 })
 
 test("unloaded islands fault in across host changes and reject missing referenced host globals", async () => {
@@ -1245,10 +1245,10 @@ test("unloaded islands fault in across host changes and reject missing reference
   await evalOk(s1, "const healthy = { v: 10 }; const ref = oldFn")
   const unloaded = await s1.unload(["healthy", "ref"])
   expect([...unloaded.unloaded].sort()).toEqual(["healthy", "ref"])
-  const saved = toBytes(s1.save())
+  const saved = toBytes(await s1.save())
 
   const r2 = Runtime.make({ globals: () => ({ newFn: Host.fn(() => 456) }) })
-  const s2 = r2.experimental.restore(saved, { store })
+  const s2 = await r2.experimental.restore(saved, { store })
   expect(await evalOk(s2, "[healthy.v, newFn()]")).toEqual([10, 456])
 
   // Faulting in the island referencing removed oldFn throws SnapshotError, bypassing guest try/catch.
@@ -1259,7 +1259,7 @@ test("unloaded islands fault in across host changes and reject missing reference
   const tampered = JSON.parse(new TextDecoder().decode(blobs.get(healthyKey)!)) as { hosts: unknown }
   tampered.hosts = 42
   blobs.set(healthyKey, new TextEncoder().encode(JSON.stringify(tampered)))
-  const s3 = r2.experimental.restore(saved, { store })
+  const s3 = await r2.experimental.restore(saved, { store })
   await expect(s3.eval("healthy.v")).rejects.toThrow(SnapshotError)
 })
 
@@ -1283,7 +1283,7 @@ test("mid-cell experimental.resume stays strict on host globals", async () => {
   await running
   expect(suspended.ok).toBe("suspended")
   if (suspended.ok !== "suspended") throw new Error("expected suspended")
-  expect(() => r2.experimental.resume(toBytes(suspended.state))).toThrow(SnapshotError)
+  await expect(r2.experimental.resume(toBytes(suspended.state))).rejects.toThrow(SnapshotError)
 })
 
 test("concurrent cells interleave across await, share bindings, and isolate logs, runId, keys, and per-cell bindings", async () => {
@@ -1333,7 +1333,7 @@ test("concurrent cells interleave across await, share bindings, and isolate logs
     logs: ["B:start:beta:run-B", "B:end:beta:run-B"],
   })
   // Session is still busy while A is running.
-  expect(() => session.save()).toThrow(Runtime.SuspendError)
+  await expect(session.save()).rejects.toThrow(Runtime.SuspendError)
 
   gateA.resolve("done-A")
   const resA = await cellA
@@ -1355,7 +1355,7 @@ test("concurrent cells interleave across await, share bindings, and isolate logs
     "undefined",
     "base",
   ])
-  const restored = rt.experimental.restore(toBytes(session.save()))
+  const restored = await rt.experimental.restore(toBytes(await session.save()))
   expect(await evalOk(restored, "[a, b]")).toEqual(["done-A", "done-B"])
 })
 
@@ -1569,7 +1569,7 @@ test("multi-cell session.suspend and experimental.resume preserve logs, bindings
 
   phase = 2
   const rt2 = makeRt()
-  const resumed = rt2.experimental.resume(toBytes(susp.state))
+  const resumed = await rt2.experimental.resume(toBytes(susp.state))
   expect(resumed.programs.map((p) => p.runId)).toEqual(["cell-A", "cell-B"])
 
   // Start cell B before cell A and finish out of order.
@@ -1726,7 +1726,7 @@ test("save/restore and concurrent suspend/resume keep distinct redeclared const 
   const s = rt.experimental.session()
   await evalOk(s, `const box = "a"; const readOld = () => box`)
   await evalOk(s, `const box = "b"`)
-  const restored = rt.experimental.restore(toBytes(s.save()))
+  const restored = await rt.experimental.restore(toBytes(await s.save()))
   expect(await evalOk(restored, "[readOld(), box]")).toEqual(["a", "b"])
 
   const p1 = restored.program(`const box = "w5"; await wait("s1"); return box`, { runId: "r1" }).run()
@@ -1738,7 +1738,7 @@ test("save/restore and concurrent suspend/resume keep distinct redeclared const 
   expect(await p2).toEqual(susp)
 
   const g2 = gatedRuntime()
-  const resumed = g2.rt.experimental.resume(toBytes(susp.state))
+  const resumed = await g2.rt.experimental.resume(toBytes(susp.state))
   const r1 = resumed.programs[0]!.program.run()
   const r2 = resumed.programs[1]!.program.run()
   g2.wait("s1").resolve()
@@ -1779,7 +1779,7 @@ test("redeclaring an unloaded const faults it in safely for live closures and sa
 
   await evalOk(s, `const x = { v: 2 }`)
   expect(await evalOk(s, "[getX(), x.v]")).toEqual([1, 2])
-  const restored = rt.experimental.restore(toBytes(s.save()), { store })
+  const restored = await rt.experimental.restore(toBytes(await s.save()), { store })
   expect(await evalOk(restored, "[getX(), x.v]")).toEqual([1, 2])
 })
 
@@ -1815,7 +1815,7 @@ test("same-tick, next-microtask, and post-abort evals after cell completion do n
     { ok: true, value: 11 },
     { ok: true, value: 22 },
   ])
-  expect(() => s.save()).not.toThrow()
+  await expect(s.save()).resolves.toBeDefined()
 
   const gated = gatedRuntime()
   const gs = gated.rt.experimental.session()
@@ -1827,7 +1827,7 @@ test("same-tick, next-microtask, and post-abort evals after cell completion do n
   const [abortErr, afterRes] = await withTimeout(Promise.all([aborted, afterAbort]), "same-tick eval after abort")
   expect(abortErr).toMatchObject({ name: "AbortError" })
   expect(afterRes).toMatchObject({ ok: true, value: 7 })
-  expect(() => gs.save()).not.toThrow()
+  await expect(gs.save()).resolves.toBeDefined()
 
   const es = EffectRuntime.make().experimental.session()
   const effectResults = await withTimeout(
@@ -1923,7 +1923,7 @@ test("session snapshots prune source.outer to referenced bindings and scale line
       const prev = i > 0 ? `v${i - 1}` : "0"
       await evalOk(s, `const v${i} = ${i}; const f${i} = () => v${i} + ${prev}`)
     }
-    const snap = s.save()
+    const snap = await s.save()
     return { snap, bytes: toBytes(snap) }
   }
   const small = await measure(100)
@@ -1933,7 +1933,7 @@ test("session snapshots prune source.outer to referenced bindings and scale line
   }
   expect(large.bytes.byteLength / small.bytes.byteLength).toBeLessThan(2.5)
 
-  const restored = rt.experimental.restore(large.bytes)
+  const restored = await rt.experimental.restore(large.bytes)
   const checks = await evalOk(
     restored,
     `[${Array.from({ length: 220 }, (_, i) => `f${i}() === ${i + (i > 0 ? i - 1 : 0)}`).join(",")}]`,
@@ -1967,7 +1967,7 @@ test("pruned source.outer preserves typeof, const errors, shadowing, destructuri
     const inst = new Sub()
   `,
   )
-  const snap = s.save()
+  const snap = await s.save()
   const last = snap.header.sources[snap.header.sources.length - 1]!
   const names = new Set(last.outer!.map(([name]) => name))
   expect(names.has("unusedA")).toBe(false)
@@ -1979,7 +1979,7 @@ test("pruned source.outer preserves typeof, const errors, shadowing, destructuri
   expect(names.has("keySym")).toBe(true)
   expect(names.has("initVal")).toBe(true)
 
-  const restored = rt.experimental.restore(toBytes(snap))
+  const restored = await rt.experimental.restore(toBytes(snap))
   expect(await evalOk(restored, "readTypeof()")).toEqual(["number", "undefined"])
   expect(await evalOk(restored, "mutateConst()")).toBe("TypeError")
   expect(await evalOk(restored, "updateAll([3, 4])")).toEqual([500, 4, 7])
@@ -2020,10 +2020,214 @@ test("unloaded islands intern repeated strings and prune outer bindings across f
   expect(blob.strings).toContain("repeated_island_payload_segment_0123456789")
   expect(blob.sources.flatMap((src) => src.outer.map(([n]) => n))).not.toContain("unrelated1")
 
-  const restored = rt.experimental.restore(toBytes(s.save()), { store })
+  const restored = await rt.experimental.restore(toBytes(await s.save()), { store })
   expect(await evalOk(restored, "[payload.items[0].status_label, payload.items[19].row_index, payload.fn(5)]")).toEqual([
     "repeated_island_payload_segment_0123456789",
     19,
     15,
   ])
+
+const makeCasStore = (delayMs = 0) => {
+  const blobs = new Map<string, Uint8Array>()
+  const puts: Array<string> = []
+  const gets: Array<string> = []
+  const wait = <T>(value: T): T | Promise<T> =>
+    delayMs === 0 ? value : new Promise((resolve) => setTimeout(() => resolve(value), delayMs))
+  const store: Runtime.SessionStore = {
+    put(bytes) {
+      const key = new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
+      puts.push(key)
+      const copy = new Uint8Array(bytes)
+      if (delayMs === 0) {
+        blobs.set(key, copy)
+        return key
+      }
+      return new Promise((resolve) =>
+        setTimeout(() => {
+          blobs.set(key, copy)
+          resolve(key)
+        }, delayMs),
+      )
+    },
+    get(key) {
+      gets.push(key)
+      const data = blobs.get(key)
+      if (data === undefined) throw new Error(`missing blob ${key}`)
+      return wait(data)
+    },
+  }
+  return { store, blobs, puts, gets }
+}
+
+test("save/restore externalizes large nested strings via CAS store (sync and async)", async () => {
+  for (const delayMs of [0, 10]) {
+    const { store, blobs, puts, gets } = makeCasStore(delayMs)
+    const rt = Runtime.make()
+    const session = rt.experimental.session({ store })
+
+    await evalOk(session, "const small = { a: 'x'.repeat(1000) }")
+    const smallSnap = await session.save()
+    expect(smallSnap.header.session?.blobs).toBeUndefined()
+    expect(puts).toHaveLength(0)
+
+    await evalOk(
+      session,
+      "const bigA = 'A'.repeat(140_000); const files = { a: bigA, dup: bigA, b: 'B'.repeat(140_000) }",
+    )
+    const snap1 = await session.save({ maxBytes: 16_000 })
+    const raw1 = toBytes(snap1)
+    expect(raw1.byteLength).toBeLessThan(16_000)
+    expect(snap1.header.session?.blobs).toHaveLength(2)
+    // Duplicate string `bigA` within the same snapshot calls store.put once.
+    expect(puts).toHaveLength(2)
+
+    // Mutating a tiny sibling key keeps root snapshot tiny and reuses the same CAS keys.
+    await evalOk(session, "files.c = 'tiny'")
+    const snap2 = await session.save({ maxBytes: 16_000 })
+    expect(snap2.header.session?.blobs).toEqual(snap1.header.session?.blobs)
+    expect(blobs.size).toBe(2)
+
+    await expect(rt.experimental.restore(toBytes(snap2))).rejects.toThrow(SnapshotError)
+    const restored = await rt.experimental.restore(toBytes(snap2), { store })
+    expect(gets).toHaveLength(2)
+    expect(await evalOk(restored, "[files.a.length, files.a === files.dup, files.b[0], files.c]")).toEqual([
+      140_000,
+      true,
+      "B",
+      "tiny",
+    ])
+  }
+})
+
+test("ArrayBuffer leaf blobs preserve shared views, isolate equal buffers, and share CAS keys with strings", async () => {
+  const { store, blobs } = makeCasStore(0)
+  const rt = Runtime.make()
+  const session = rt.experimental.session({ store })
+  await evalOk(
+    session,
+    `
+    const ab1 = new ArrayBuffer(140_000)
+    const u1 = new Uint8Array(ab1)
+    u1.fill(0x41)
+    const u1Slice = new Uint8Array(ab1, 10, 4)
+    const dv1 = new DataView(ab1, 10, 4)
+    const ab2 = new ArrayBuffer(140_000)
+    const u2 = new Uint8Array(ab2)
+    u2.fill(0x41)
+    const sameText = "A".repeat(140_000)
+    `,
+  )
+  const snap = await session.save({ maxBytes: 16_000 })
+  // All three leaves have identical bytes -> one deduplicated CAS key in header.session.blobs.
+  expect(snap.header.session?.blobs).toHaveLength(1)
+  expect(blobs.size).toBe(1)
+
+  const restored = await rt.experimental.restore(toBytes(snap), { store })
+  // Mutating u1 changes shared views u1Slice/dv1, but not distinct equal-content buffer u2 or sameText.
+  expect(
+    await evalOk(
+      restored,
+      `
+      u1[10] = 0x5a
+      ;[u1Slice[0], dv1.getUint8(0), u2[10], sameText.charCodeAt(10), u1.buffer === u1Slice.buffer, u1.buffer === u2.buffer]
+      `,
+    ),
+  ).toEqual([0x5a, 0x5a, 0x41, 0x41, true, false])
+})
+
+test("lone-surrogate large strings stay inline without UTF-8 corruption", async () => {
+  const { store, puts } = makeCasStore(0)
+  const rt = Runtime.make()
+  const session = rt.experimental.session({ store })
+  await evalOk(session, "const raw = '\\uD800'.repeat(140_000)")
+  const snap = await session.save()
+  expect(snap.header.session?.blobs).toBeUndefined()
+  expect(puts).toHaveLength(0)
+  const restored = await rt.experimental.restore(toBytes(snap), { store })
+  expect(await evalOk(restored, "[raw.length, raw.charCodeAt(0), raw.charCodeAt(139_999)]")).toEqual([
+    140_000,
+    0xd800,
+    0xd800,
+  ])
+})
+
+test("suspend/resume spills leaf blobs with async store and rolls back cleanly on store.put failure", async () => {
+  const { store } = makeCasStore(10)
+  let failPut = true
+  const flakyStore: Runtime.SessionStore = {
+    put: (bytes) =>
+      failPut ? new Promise((_, reject) => setTimeout(() => reject(new Error("disk full")), 5)) : store.put(bytes),
+    get: (key) => store.get(key),
+  }
+  const started = Promise.withResolvers<void>()
+  const wait = Promise.withResolvers<number>()
+  const makeRt = () =>
+    Runtime.make({
+      globals: () => ({
+        pause: Host.durableFn<{ ok: true }>({
+          start: () => {
+            started.resolve()
+            return { ok: true }
+          },
+          wait: () => wait.promise,
+          cancel: () => {},
+        }),
+      }),
+    })
+  const rt = makeRt()
+  const session = rt.experimental.session({ store: flakyStore })
+  const prog = session.program("const bag = { big: 'Z'.repeat(140_000) }; const n = await pause(); [bag.big.length, n]")
+  const running = prog.run()
+  await started.promise
+
+  // Failed async store.put rejects suspend with SuspendError and leaves the cell alive.
+  await expect(session.suspend({ maxBytes: 16_000 })).rejects.toThrow(Runtime.SuspendError)
+
+  failPut = false
+  const suspended = await session.suspend({ maxBytes: 16_000 })
+  expect(suspended.ok).toBe("suspended")
+  expect(suspended.state.header.session?.blobs).toHaveLength(1)
+  expect(toBytes(suspended.state).byteLength).toBeLessThan(16_000)
+  expect(await running).toMatchObject({ ok: "suspended" })
+
+  await expect(makeRt().experimental.resume(toBytes(suspended.state))).rejects.toThrow(SnapshotError)
+  const resumed = await makeRt().experimental.resume(toBytes(suspended.state), { store: flakyStore })
+  wait.resolve(42)
+  expect(await resumed.program.run()).toMatchObject({ ok: true, value: [140_000, 42] })
+})
+
+test("leaf blob validation rejects tampered headers/bytes and Effect API preserves Effect.runSync when sync", async () => {
+  const { store, blobs } = makeCasStore(0)
+  const rt = Runtime.make()
+  const session = rt.experimental.session({ store })
+  await evalOk(session, "const box = { s: 'Q'.repeat(140_000) }")
+  const snap = await session.save()
+  const key = snap.header.session!.blobs![0]!
+
+  // Empty or duplicate header.session.blobs rejected.
+  const emptyBlobs = { ...snap, header: { ...snap.header, session: { ...snap.header.session!, blobs: [] } } }
+  await expect(rt.experimental.restore(emptyBlobs, { store })).rejects.toThrow(SnapshotError)
+  const dupBlobs = { ...snap, header: { ...snap.header, session: { ...snap.header.session!, blobs: [key, key] } } }
+  await expect(rt.experimental.restore(dupBlobs, { store })).rejects.toThrow(SnapshotError)
+
+  // Unknown key in record rejected even when header has another valid key.
+  blobs.set("other", new Uint8Array([0x41]))
+  const wrongHeader = { ...snap, header: { ...snap.header, session: { ...snap.header.session!, blobs: ["other"] } } }
+  await expect(rt.experimental.restore(wrongHeader, { store })).rejects.toThrow(SnapshotError)
+
+  // Invalid UTF-8 bytes rejected.
+  blobs.set(key, new Uint8Array([0xff, 0xfe]))
+  await expect(rt.experimental.restore(snap, { store })).rejects.toThrow(SnapshotError)
+
+  // Effect API stays synchronous for storeless sessions (Effect.runSync) and supports async stores.
+  const ert = EffectRuntime.make()
+  const es = ert.experimental.session()
+  expect(Effect.runSync(es.save()).header.build).toBeTypeOf("string")
+  const asyncCas = makeCasStore(5)
+  const esAsync = ert.experimental.session({ store: asyncCas.store })
+  await Effect.runPromise(esAsync.eval("const big = { text: 'E'.repeat(140_000) }"))
+  const esSnap = await Effect.runPromise(esAsync.save())
+  expect(esSnap.header.session?.blobs).toHaveLength(1)
+  const esRestored = await Effect.runPromise(ert.experimental.restore(toBytes(esSnap), { store: asyncCas.store }))
+  expect(await Effect.runPromise(esRestored.eval("big.text.length"))).toMatchObject({ ok: true, value: 140_000 })
 })

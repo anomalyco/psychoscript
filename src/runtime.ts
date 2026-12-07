@@ -80,14 +80,14 @@ export type Runtime = {
     /**
      * Restores a saved idle session into this runtime, which must be the same build and provide every host global
      * directly referenced or mutated by the saved state (added or unused removed host globals are allowed).
-     * Throws a `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings).
+     * Rejects with a `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings or blobs).
      */
-    readonly restore: (state: Snapshot | Uint8Array, options?: RestoreSessionOptions) => Session
+    readonly restore: (state: Snapshot | Uint8Array, options?: RestoreSessionOptions) => Promise<Session>
     /**
      * Resumes a session snapshot that was suspended mid-cell via `session.program(code).suspend()`.
      * Run `program.run()` to finish (or re-suspend) the cell; once it completes, `session` is idle and ready for more cells.
      */
-    readonly resume: (state: Snapshot | Uint8Array, options?: RestoreSessionOptions) => ResumedSession
+    readonly resume: (state: Snapshot | Uint8Array, options?: RestoreSessionOptions) => Promise<ResumedSession>
   }
 }
 
@@ -110,8 +110,8 @@ export type Session = {
   readonly suspend: (options?: SuspendOptions) => Promise<Suspended>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Promise<UnloadResult>
-  /** Saves the idle session to a snapshot. Throws `SuspendError` while busy or over `options.maxBytes`. */
-  readonly save: (options?: SuspendOptions) => Snapshot
+  /** Saves the idle session to a snapshot. Rejects with `SuspendError` while busy or over `options.maxBytes`. */
+  readonly save: (options?: SuspendOptions) => Promise<Snapshot>
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
   readonly bindings: () => ReadonlyArray<SessionBinding>
 }
@@ -148,9 +148,9 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
     experimental: {
       session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),
-      restore: (state, restoreOptions) => wrapSession(CellSession.restore(setup, state, restoreOptions)),
-      resume: (state, restoreOptions) => {
-        const resumed = CellSession.resume(setup, state, restoreOptions)
+      restore: async (state, restoreOptions) => wrapSession(await CellSession.restore(setup, state, restoreOptions)),
+      resume: async (state, restoreOptions) => {
+        const resumed = await CellSession.resume(setup, state, restoreOptions)
         const programs = resumed.programs.map((item) => ({ runId: item.runId, program: wrap(item.program) }))
         return { session: wrapSession(resumed.session), program: programs[0]!.program, programs }
       },
@@ -166,7 +166,7 @@ const wrapSession = (session: CellSession<never>): Session => ({
     return session.suspend(suspendOptions)
   },
   unload: (names) => session.unload(names),
-  save: (suspendOptions) => session.save(suspendOptions),
+  save: async (suspendOptions) => session.save(suspendOptions),
   bindings: () => session.bindings(),
 })
 

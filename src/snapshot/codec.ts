@@ -170,6 +170,10 @@ export type EncodeEnv = {
   readonly specs?: ReadonlyArray<ClassSpec> | undefined
   /** The data the VM names an object or symbol by, saved as `["x", data]`, instead of copying it. */
   readonly external?: ((value: object | symbol) => Json | undefined) | undefined
+  /** Names a large string saved out-of-band as `["x", data]` instead of inlining it. */
+  readonly externalString?: ((value: string) => Json | undefined) | undefined
+  /** Names a large `ArrayBuffer`'s bytes saved out-of-band on its record instead of base64. */
+  readonly externalBuffer?: ((value: ArrayBuffer) => Json | undefined) | undefined
 }
 
 /** What the decoder asks of the fresh runtime it restores into. */
@@ -181,8 +185,10 @@ export type DecodeEnv = {
   readonly interruption: () => Interruption
   readonly hosts?: HostBridge | undefined
   readonly specs?: ReadonlyArray<ClassSpec> | undefined
-  /** What `EncodeEnv.external` named. */
+  /** What `EncodeEnv.external` (or `externalString`) named. */
   readonly external?: ((data: Json) => unknown) | undefined
+  /** What `EncodeEnv.externalBuffer` named (must return a fresh `ArrayBuffer` per record). */
+  readonly externalBuffer?: ((data: Json) => ArrayBuffer | undefined) | undefined
 }
 
 // --- Registries ---
@@ -620,7 +626,10 @@ class Encoder {
 
   value(value: unknown): Encoded {
     switch (typeof value) {
-      case "string":
+      case "string": {
+        const external = this.env.externalString?.(value)
+        return external === undefined ? value : ["x", external]
+      }
       case "boolean":
         return value
       case "undefined":
@@ -814,7 +823,10 @@ class Encoder {
     if (object instanceof DataView) {
       return { t: "DataView", b: this.ref(object.buffer), o: object.byteOffset, l: object.byteLength }
     }
-    if (object instanceof ArrayBuffer) return { t: "ArrayBuffer", d: base64(new Uint8Array(object)) }
+    if (object instanceof ArrayBuffer) {
+      const external = this.env.externalBuffer?.(object)
+      return external === undefined ? { t: "ArrayBuffer", d: base64(new Uint8Array(object)) } : { t: "ArrayBuffer", k: external }
+    }
     if (object instanceof TextDecoder) return { t: "TextDecoder", f: object.fatal, i: object.ignoreBOM }
     const what = typeof object === "function" ? "a host function" : `a host ${object.constructor?.name ?? "object"}`
     this.lose(what)
@@ -1080,6 +1092,10 @@ class Decoder {
         return new Headers(entries)
       }
       case "ArrayBuffer":
+        if (record.k !== undefined) {
+          if (record.d !== undefined) invalid("an ArrayBuffer record cannot have both inline bytes and a blob key.")
+          return this.env.externalBuffer?.(record.k as Json) ?? invalid(`unknown external buffer ${JSON.stringify(record.k)}.`)
+        }
         return fromBase64(text(record.d, "bytes")).buffer
       case "Uint8Array":
       case "DataView": {
