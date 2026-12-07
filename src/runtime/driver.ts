@@ -207,22 +207,6 @@ export class Driver {
   }
 
   /**
-   * The host calls that block a suspend now: every call in progress except an idempotent call, or a durable call in
-   * `started`. A call queued but not started starts on resume, unless its arguments hold host functions, which
-   * can't be saved.
-   */
-  blocking(): Array<{ readonly key: string; readonly path: string }> {
-    return this.vm
-      .calls()
-      .filter(
-        (call) =>
-          call.holdsFunctions ||
-          (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
-      )
-      .map((call) => ({ key: call.key, path: call.label }))
-  }
-
-  /**
    * Whether the run holds live host values: a call whose function can't be found again, that waits on its result, or
    * whose arguments hold host functions.
    */
@@ -257,19 +241,30 @@ export class Driver {
    */
   interrupt(): Promise<void> {
     this.stopping = true
-    return (this.stopped ??= this.stop())
+    return (this.stopped ??= this.stopCalls(undefined))
   }
 
-  private async stop(): Promise<void> {
-    while (this.pending.size > 0) {
-      const entries = [...this.pending.values()]
-      this.pending.clear()
+  /** Stops only host work belonging to concurrent session cell `tag`. */
+  interruptTag(tag: number): Promise<void> {
+    return this.stopCalls(tag)
+  }
+
+  private async stopCalls(tag: number | undefined): Promise<void> {
+    while (true) {
+      const entries: Array<Pending> = []
+      for (const [id, entry] of [...this.pending]) {
+        if (tag !== undefined && entry.tag !== tag) continue
+        this.pending.delete(id)
+        if (tag !== undefined) this.detached.add(id)
+        entries.push(entry)
+      }
+      if (entries.length === 0) break
       for (const entry of entries) entry.abort()
       await Promise.all(entries.map((entry) => entry.done))
     }
     // A suspended run's durable work keeps running, to be waited on at resume.
     if (this.suspending) return
-    const calls = this.vm.calls()
+    const calls = tag === undefined ? this.vm.calls() : this.vm.calls().filter((call) => call.tag === tag)
     for (const call of calls) {
       if (call.status !== "started") continue
       call.status = "completed"
@@ -286,64 +281,21 @@ export class Driver {
       })
     }
     // `wait` or `cancel` has run by now, and its `after` with it.
-    for (const call of calls) this.ended(call.id)
-  }
-
-  /** Stops only host work belonging to concurrent session cell `tag`. */
-  async interruptTag(tag: number): Promise<void> {
-    while (true) {
-      const entries: Array<Pending> = []
-      for (const [id, entry] of [...this.pending]) {
-        if (entry.tag !== tag) continue
-        this.pending.delete(id)
-        this.detached.add(id)
-        entries.push(entry)
-      }
-      if (entries.length === 0) break
-      for (const entry of entries) entry.abort()
-      await Promise.all(entries.map((entry) => entry.done))
-    }
-    if (this.suspending) return
-    const calls = this.vm.calls().filter((call) => call.tag === tag)
     for (const call of calls) {
-      if (call.status !== "started") continue
-      call.status = "completed"
-      const fn = this.function(call)
-      if (!(fn instanceof DurableFn)) continue
-      const entry = new Pending(tag)
-      const ctx = this.contextOf(tag)
-      await new Promise<void>((resolve) => {
-        try {
-          settle(fn.cancel(call.data as Json, this.call(call, entry)), entry, ctx, () => resolve())
-        } catch {
-          resolve()
-        }
-      })
-    }
-    for (const call of calls) {
-      this.detached.delete(call.id)
+      if (tag !== undefined) this.detached.delete(call.id)
       this.ended(call.id)
     }
   }
 
-  /** Starts calls that were queued (including idempotent ones) and waits on durable calls in `started`. */
-  resume(): void {
+  /** Starts queued calls (and waits on durable `started` calls), optionally filtered to cell `tag`. */
+  resume(tag?: number): void {
     if (this.suspending) return
     for (const call of this.vm.calls()) {
+      if (tag !== undefined && call.tag !== tag) continue
       if (call.status === "queued") this.launch(call)
       else if (call.status === "started") this.wait(call)
     }
-  }
-
-  /** Resumes queued/started host calls belonging to concurrent session cell `tag` once its runner attaches. */
-  resumeTag(tag: number): void {
-    if (this.suspending) return
-    for (const call of this.vm.calls()) {
-      if (call.tag !== tag) continue
-      if (call.status === "queued") this.launch(call)
-      else if (call.status === "started") this.wait(call)
-    }
-    this.poke()
+    if (tag !== undefined) this.poke()
   }
 
   // Starts host work now; its outcome goes back to the VM: a blocking call's continues the job that made it, a

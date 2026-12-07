@@ -18,6 +18,7 @@ import { Driver } from "./driver.js"
 import { normalizeError } from "./errors.js"
 import {
   boundOutput,
+  captureSuspended,
   checkDurableCalls,
   checkMaxBytes,
   finishExecution,
@@ -31,7 +32,7 @@ import {
   SuspendError,
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
-import { type AstNode, type Binding, type Diagnostic, PendingThrow } from "./model.js"
+import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
 import { Arr, ArrayBufferObj, Bytes, DataViewObj, MapObj, Obj, SetObj, type Value } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
@@ -148,15 +149,9 @@ export class CellSession<R = never> {
     return false
   }
 
-  private hasUnattachedCells(): boolean {
-    for (const cell of this.active.values()) if (!cell.done && !cell.attached) return true
-    return false
-  }
-
   private isPendingInOtherCell(name: string, tag: number | undefined): boolean {
     for (const cell of this.active.values()) {
-      if (cell.done || cell.tag === tag) continue
-      if (cell.added.includes(name)) return true
+      if (!cell.done && cell.tag !== tag && cell.added.includes(name)) return true
     }
     return false
   }
@@ -171,13 +166,9 @@ export class CellSession<R = never> {
     this.appliedPrev.length = 0
     this.appliedTag = tag
     const cell = tag === undefined ? undefined : this.active.get(tag)
-    if (cell === undefined) {
-      this.ctx.logs = this.idleLogs
-      this.run.id = this.baseRunId
-      return
-    }
-    this.ctx.logs = cell.logs
-    this.run.id = cell.runId
+    this.ctx.logs = cell?.logs ?? this.idleLogs
+    this.run.id = cell?.runId ?? this.baseRunId
+    if (cell === undefined) return
     for (const [name, binding] of cell.bindings) {
       this.appliedPrev.push([name, this.ctx.globalScope.get(name)])
       this.ctx.globalScope.set(name, binding)
@@ -187,57 +178,62 @@ export class CellSession<R = never> {
   static create<R>(setup: Setup<R>, options?: SessionOptions): CellSession<R> {
     const run = { id: options?.runId ?? crypto.randomUUID(), metadata: null as Json }
     const hostNames = new Set<string>()
-    const ctx = instantiate(setup, run, options?.bindings, true, hostNames)
-    return new CellSession(setup, run, ctx, hostNames, options?.store)
+    return new CellSession(setup, run, instantiate(setup, run, options?.bindings, true, hostNames), hostNames, options?.store)
   }
 
-  static restore<R>(
+  private static openSnapshot<R>(
     setup: Setup<R>,
     saved: Snapshot | Uint8Array | unknown,
-    options?: RestoreSessionOptions,
-  ): CellSession<R> {
+    options: RestoreSessionOptions | undefined,
+    allowSuspended: boolean,
+  ) {
+    const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
+    const saw = header(state)
+    if (saw.session === undefined) {
+      throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
+    }
+    if (allowSuspended && !saw.session.suspended) {
+      throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
+    }
+    const resumed: Setup<R> = {
+      ...setup,
+      limits: {
+        timeoutMs: saw.limits.timeoutMs ?? undefined,
+        maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+        maxValueDepth: saw.limits.maxValueDepth,
+      },
+    }
+    const run = { id: saw.runId, metadata: saw.metadata }
+    const hostNames = new Set<string>()
+    const ctx = instantiate(resumed, run, undefined, true, hostNames)
+    const freshGlobals = allowSuspended ? undefined : new Map(ctx.globalScope)
+    const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
+    const pending = allowSuspended ? new Map<string, unknown>() : undefined
+    const snapshot = ctx.vm.restore(state, {
+      parse: parseSavedSource,
+      interruption: () => new Interruption(),
+      session: {
+        bindings: session.bindingsMap,
+        orphans: session.orphans,
+        hasStore: options?.store !== undefined,
+        ...(allowSuspended ? { pending, allowSuspended: true } : {}),
+      },
+    })
+    for (const source of snapshot.header.sources) {
+      session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
+    }
+    session.nextSource = snapshot.header.session!.nextSource
+    return { session, ctx, hostNames, freshGlobals, pending }
+  }
+
+  static restore<R>(setup: Setup<R>, saved: Snapshot | Uint8Array | unknown, options?: RestoreSessionOptions): CellSession<R> {
     try {
-      const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
-      const saw = header(state)
-      if (saw.session === undefined) {
-        throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
-      }
-      const resumed: Setup<R> = {
-        ...setup,
-        limits: {
-          timeoutMs: saw.limits.timeoutMs ?? undefined,
-          maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
-          maxValueDepth: saw.limits.maxValueDepth,
-        },
-      }
-      const run = { id: saw.runId, metadata: saw.metadata }
-      const hostNames = new Set<string>()
-      const ctx = instantiate(resumed, run, undefined, true, hostNames)
-      const freshGlobals = new Map(ctx.globalScope)
-      const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
-      const snapshot = ctx.vm.restore(state, {
-        parse: parseSavedSource,
-        interruption: () => new Interruption(),
-        session: {
-          bindings: session.bindingsMap,
-          orphans: session.orphans,
-          hasStore: options?.store !== undefined,
-        },
-      })
+      const { session, ctx, hostNames, freshGlobals } = CellSession.openSnapshot(setup, saved, options, false)
       // Re-bind the restoring runtime's host globals (which win over saved session bindings, matching Interpreter.attach)
       // and restore any built-in previously shadowed by a host global that this runtime no longer defines.
-      for (const [name, binding] of freshGlobals) {
+      for (const [name, binding] of freshGlobals!) {
         if (hostNames.has(name) || !ctx.globalScope.has(name)) ctx.globalScope.set(name, binding)
       }
-      for (const source of snapshot.header.sources) {
-        session.sources.set(source.id, {
-          id: source.id,
-          code: source.code,
-          textHash: source.hash,
-          outer: source.outer!,
-        })
-      }
-      session.nextSource = snapshot.header.session!.nextSource
       return session
     } catch (error) {
       throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
@@ -254,67 +250,22 @@ export class CellSession<R = never> {
     readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: CellProgramHandle }>
   } {
     try {
-      const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
-      const saw = header(state)
-      if (saw.session === undefined) {
-        throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
-      }
-      if (!saw.session.suspended) {
-        throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
-      }
-      const resumed: Setup<R> = {
-        ...setup,
-        limits: {
-          timeoutMs: saw.limits.timeoutMs ?? undefined,
-          maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
-          maxValueDepth: saw.limits.maxValueDepth,
-        },
-      }
-      const run = { id: saw.runId, metadata: saw.metadata }
-      const hostNames = new Set<string>()
-      const ctx = instantiate(resumed, run, undefined, true, hostNames)
-      const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
-      const pendingMap = new Map<string, unknown>()
-      const snapshot = ctx.vm.restore(state, {
-        parse: parseSavedSource,
-        interruption: () => new Interruption(),
-        session: {
-          bindings: session.bindingsMap,
-          orphans: session.orphans,
-          pending: pendingMap,
-          hasStore: options?.store !== undefined,
-          allowSuspended: true,
-        },
-      })
+      const { session, ctx, pending } = CellSession.openSnapshot(setup, saved, options, true)
       checkDurableCalls(ctx)
-      for (const source of snapshot.header.sources) {
-        session.sources.set(source.id, {
-          id: source.id,
-          code: source.code,
-          textHash: source.hash,
-          outer: source.outer!,
-        })
-      }
-      session.nextSource = snapshot.header.session!.nextSource
-      session.nextTag = pendingMap.get("nextTag") as number
-      const savedActiveTag = pendingMap.get("activeTag") as number | undefined
-      const rawCells = pendingMap.get("cells") as ReadonlyArray<EncodedPendingCell>
-      const programs: Array<{ readonly runId: string; readonly program: CellProgramHandle }> = []
-      for (const item of rawCells) {
+      session.nextTag = pending!.get("nextTag") as number
+      const savedActiveTag = pending!.get("activeTag") as number | undefined
+      const programs = (pending!.get("cells") as ReadonlyArray<EncodedPendingCell>).map((item) => {
         const cell = makeLiveCell({
-          tag: item.tag,
-          runId: item.runId,
-          currentCell: item.currentCell,
+          ...item,
           added: [...item.added],
           rekinded: item.rekinded.map((entry) => ({ ...entry })),
           bindings: item.bindings.map(([name, binding]) => [name, binding] as const),
           logs: [...item.logs],
           activeBefore: item.activeMs,
-          attached: false,
         })
         session.active.set(cell.tag, cell)
-        programs.push({ runId: cell.runId, program: session.handleForResumed(cell) })
-      }
+        return { runId: cell.runId, program: session.programHandle(cell, () => cell) }
+      })
       if (savedActiveTag !== undefined) ctx.vm.setActiveTag(savedActiveTag)
       return { session, program: programs[0]!.program, programs }
     } catch (error) {
@@ -329,77 +280,57 @@ export class CellSession<R = never> {
 
   /** Returns a one-shot suspendable program that executes one cell against this session's bindings. */
   cellProgram(code: string, options?: ProgramOptions): CellProgramHandle {
+    return this.programHandle(undefined, () => {
+      if (this.suspended) {
+        throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
+      }
+      if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
+      return this.prepareCell(code, options)
+    })
+  }
+
+  private programHandle(resumed: LiveCell | undefined, resolveCell: () => LiveCell | Result): CellProgramHandle {
     let claimed = false
-    let cell: LiveCell | undefined
-    let finishedOutcome: Outcome | undefined
+    let cell = resumed
+    let immediate: Outcome | undefined
     const ready = Promise.withResolvers<void>()
     ready.promise.catch(() => {})
     return {
       run: async (runOptions?: RunOptions): Promise<Outcome> => {
         if (claimed) throw new Error("A program runs once; make another with runtime.program or runtime.resume.")
         claimed = true
-        if (runOptions?.signal?.aborted) {
-          ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
-          throw new Interrupted()
-        }
-        if (this.suspended) {
-          ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
-          throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
-        }
-        if (this.unloading) {
-          ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
-          throw new Error("The session can't run a cell while unloading bindings.")
-        }
-        const prepared = this.prepareCell(code, options)
-        if (!("tag" in prepared)) {
-          finishedOutcome = this.bound(prepared)
+        if (cell?.done) {
           ready.resolve()
-          return finishedOutcome
-        }
-        cell = prepared
-        this.active.set(cell.tag, cell)
-        this.attachCell(cell, runOptions)
-        ready.resolve()
-        cell.started.resolve()
-        const driver = this.ensureDriver()
-        driver.poke()
-        try {
-          const outcome = await cell.settled.promise
-          finishedOutcome = outcome
-          return outcome
-        } finally {
-          this.clearCellHooks(cell)
-        }
-      },
-      suspend: async (maxBytes?: number): Promise<Outcome> => {
-        checkMaxBytes(maxBytes)
-        await ready.promise
-        if (finishedOutcome !== undefined) return finishedOutcome
-        if (cell !== undefined && cell.done) return cell.settled.promise
-        return this.suspend(maxBytes === undefined ? undefined : { maxBytes })
-      },
-    }
-  }
-
-  private handleForResumed(cell: LiveCell): CellProgramHandle {
-    let claimed = false
-    return {
-      run: async (runOptions?: RunOptions): Promise<Outcome> => {
-        if (claimed) throw new Error("A program runs once; make another with runtime.program or runtime.resume.")
-        claimed = true
-        if (cell.done) {
-          cell.started.resolve()
           return cell.settled.promise
         }
         if (runOptions?.signal?.aborted) {
-          cell.started.resolve()
-          await this.abortCell(cell.tag, "interrupt")
+          if (cell !== undefined) {
+            ready.resolve()
+            await this.settleCell(cell, { kind: "interrupt" }, true)
+          } else {
+            ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
+          }
           throw new Interrupted()
         }
+        let target: LiveCell | Result
+        try {
+          target = resolveCell()
+        } catch (error) {
+          ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
+          throw error
+        }
+        if (!("tag" in target)) {
+          immediate = this.bound(target)
+          ready.resolve()
+          return immediate
+        }
+        cell = target
+        this.active.set(cell.tag, cell)
         this.attachCell(cell, runOptions)
-        cell.started.resolve()
+        ready.resolve()
         const driver = this.ensureDriver()
-        driver.resumeTag(cell.tag)
+        if (resumed !== undefined) driver.resume(cell.tag)
+        else driver.poke()
         try {
           return await cell.settled.promise
         } finally {
@@ -408,8 +339,9 @@ export class CellSession<R = never> {
       },
       suspend: async (maxBytes?: number): Promise<Outcome> => {
         checkMaxBytes(maxBytes)
-        await cell.started.promise
-        if (cell.done) return cell.settled.promise
+        await ready.promise
+        if (immediate !== undefined) return immediate
+        if (cell?.done) return cell.settled.promise
         return this.suspend(maxBytes === undefined ? undefined : { maxBytes })
       },
     }
@@ -460,8 +392,7 @@ export class CellSession<R = never> {
         this.bindingsMap.set(name, binding)
         added.push(name)
       }
-      const upvalNames = compiled.codes[0]!.upvalNames
-      const cells = upvalNames.map((name) => {
+      const cells = compiled.codes[0]!.upvalNames.map((name) => {
         const binding = this.bindingsMap.get(name)!
         binding.lastCell = id.counter
         return binding.cell
@@ -482,7 +413,6 @@ export class CellSession<R = never> {
         bindings: cellBindings,
         logs: [],
         activeBefore: 0,
-        attached: false,
       })
     } catch (error) {
       return failed(normalizeError(error))
@@ -496,23 +426,17 @@ export class CellSession<R = never> {
     cell.startedAt = Date.now()
     const timeoutMs = this.setup.limits.timeoutMs
     if (timeoutMs !== undefined) {
-      cell.timer = setTimeout(() => {
-        void this.abortCell(cell.tag, "timeout")
-      }, Math.max(0, timeoutMs - cell.activeBefore))
+      cell.timer = setTimeout(() => void this.settleCell(cell, { kind: "timeout" }, true), Math.max(0, timeoutMs - cell.activeBefore))
     }
     if (options?.signal !== undefined) {
-      cell.onAbort = () => {
-        void this.abortCell(cell.tag, "interrupt")
-      }
+      cell.onAbort = () => void this.settleCell(cell, { kind: "interrupt" }, true)
       options.signal.addEventListener("abort", cell.onAbort, { once: true })
     }
   }
 
   private clearCellHooks(cell: LiveCell): void {
-    if (cell.timer !== undefined) {
-      clearTimeout(cell.timer)
-      cell.timer = undefined
-    }
+    if (cell.timer !== undefined) clearTimeout(cell.timer)
+    cell.timer = undefined
     if (cell.signal !== undefined && cell.onAbort !== undefined) {
       cell.signal.removeEventListener("abort", cell.onAbort)
       cell.onAbort = undefined
@@ -526,41 +450,44 @@ export class CellSession<R = never> {
       this.store === undefined
         ? undefined
         : (unloaded: UnloadedCell) => {
-            const tag = this.ctx.vm.activeTag
-            const cell = tag === undefined ? undefined : this.active.get(tag)
+            const cell = this.ctx.vm.activeTag === undefined ? undefined : this.active.get(this.ctx.vm.activeTag)
             if (cell === undefined || cell.done || cell.signal?.aborted) throw new Interrupted()
             return this.faultIn(unloaded, epoch, cell.currentCell)
           }
     const driver = new Driver(this.ctx.vm, undefined, true, onFault, {
       contextFor: (tag) => {
-        if (tag === undefined) return undefined
-        const cell = this.active.get(tag)
+        const cell = tag === undefined ? undefined : this.active.get(tag)
         if (cell !== undefined) this.run.id = cell.runId
         return cell?.context
       },
       canLaunch: (tag) => (tag === undefined ? true : (this.active.get(tag)?.attached ?? false)),
       onCellDone: (tag, completion) => {
-        this.completeCell(tag, completion)
+        const cell = this.active.get(tag)
+        if (cell !== undefined) void this.settleCell(cell, { kind: "done", completion }, false)
         return this.hasLiveCells()
       },
       onCellFaultError: (tag, error) => {
-        if (tag === undefined) return false
-        const cell = this.active.get(tag)
+        const cell = tag === undefined ? undefined : this.active.get(tag)
         if (cell === undefined) return false
-        if (cell.done) {
-          this.ctx.vm.cancelCell(tag)
-          return this.hasLiveCells()
-        }
-        void this.failCellWithError(cell, error)
+        if (cell.done) this.ctx.vm.cancelCell(tag!)
+        else void this.settleCell(cell, { kind: "error", error }, true, true)
         return this.hasLiveCells()
       },
       onCellInterrupted: (tag) => {
-        void this.abortCell(tag, "interrupt")
+        const cell = this.active.get(tag)
+        if (cell !== undefined) void this.settleCell(cell, { kind: "interrupt" }, true)
         return this.hasLiveCells()
       },
       onStuck: (node) => {
-        if (this.hasUnattachedCells()) return "wait"
-        this.failAllStuck(node)
+        for (const cell of this.active.values()) if (!cell.done && !cell.attached) return "wait"
+        const error = new PendingThrow(
+          "Error",
+          "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
+          node,
+        )
+        for (const cell of [...this.active.values()]) {
+          if (!cell.done) void this.settleCell(cell, { kind: "done", completion: { ok: false, error } }, false)
+        }
         return "stop"
       },
     })
@@ -569,8 +496,7 @@ export class CellSession<R = never> {
       .run()
       .catch((error) => {
         for (const cell of [...this.active.values()]) {
-          if (cell.done) continue
-          void this.failCellWithError(cell, error)
+          if (!cell.done) void this.settleCell(cell, { kind: "error", error }, true)
         }
       })
       .finally(() => {
@@ -579,126 +505,72 @@ export class CellSession<R = never> {
     return driver
   }
 
-  private completeCell(tag: number, completion: Completion): void {
-    const cell = this.active.get(tag)
-    if (cell === undefined || cell.done) return
-    cell.done = true
-    this.clearCellHooks(cell)
-    const driver = this.driver
-    const logged = () => (cell.logs.length > 0 ? { logs: [...cell.logs] } : {})
-    const metadata = this.run.metadata
-    this.stoppingCount++
-    const finish = async () => {
-      try {
-        if (driver !== undefined) await driver.interruptTag(tag)
-        if (this.suspended) return
-        if (!completion.ok) {
-          this.cleanupCell(cell, false)
-          if (completion.error instanceof Interruption) {
-            cell.settled.reject(new Interrupted())
-            return
-          }
-          const outcome = this.bound({ ok: false, error: normalizeError(completion.error), ...logged(), metadata })
-          cell.outcome = outcome
-          cell.settled.resolve(outcome)
-          return
-        }
-        const warnings = this.ctx.vm.diagnosticsFor(tag)
-        const value = (completion.value as Json | undefined) ?? null
-        this.cleanupCell(cell, true)
-        const outcome = this.bound({
-          ok: true,
-          value,
-          ...(warnings.length > 0 ? { warnings } : {}),
-          ...logged(),
-          metadata,
-        })
-        cell.outcome = outcome
-        cell.settled.resolve(outcome)
-      } finally {
-        this.stoppingCount--
-      }
-    }
-    void finish()
-  }
-
-  private async abortCell(tag: number, reason: "timeout" | "interrupt"): Promise<void> {
-    const cell = this.active.get(tag)
-    if (cell === undefined || cell.done) return
-    cell.done = true
-    this.clearCellHooks(cell)
-    const driver = this.driver
-    this.stoppingCount++
-    try {
-      if (driver !== undefined) {
-        if (!this.hasLiveCells()) driver.cancel()
-        else driver.poke()
-        await driver.interruptTag(tag)
-      }
-      if (this.suspended) return
-      const logs = cell.logs.length > 0 ? { logs: [...cell.logs] } : {}
-      const metadata = this.run.metadata
-      this.cleanupCell(cell, false)
-      if (reason === "timeout") {
-        const outcome = this.bound({
-          ok: false,
-          error: {
-            kind: "TimeoutExceeded",
-            message: `Execution timed out after ${this.setup.limits.timeoutMs!}ms.`,
-          },
-          ...logs,
-          metadata,
-        })
-        cell.outcome = outcome
-        cell.settled.resolve(outcome)
-        return
-      }
-      cell.settled.reject(new Interrupted())
-    } finally {
-      this.stoppingCount--
-    }
-  }
-
-  private async failCellWithError(cell: LiveCell, error: unknown): Promise<void> {
+  private async settleCell(
+    cell: LiveCell,
+    reason:
+      | { readonly kind: "done"; readonly completion: Completion }
+      | { readonly kind: "timeout" }
+      | { readonly kind: "interrupt" }
+      | { readonly kind: "error"; readonly error: unknown },
+    signalDriver: boolean,
+    clearFrameNow = false,
+  ): Promise<void> {
     if (cell.done) return
     cell.done = true
     this.clearCellHooks(cell)
     const driver = this.driver
     this.stoppingCount++
     try {
-      if (this.ctx.vm.activeTag === cell.tag && this.ctx.vm.frames.length > 0) {
+      if (clearFrameNow && this.ctx.vm.activeTag === cell.tag && this.ctx.vm.frames.length > 0) {
         this.ctx.vm.cancelCell(cell.tag)
       }
       if (driver !== undefined) {
-        if (!this.hasLiveCells()) driver.cancel()
-        else driver.poke()
+        if (signalDriver) {
+          if (!this.hasLiveCells()) driver.cancel()
+          else driver.poke()
+        }
         await driver.interruptTag(cell.tag)
       }
       if (this.suspended) return
       const logs = cell.logs.length > 0 ? { logs: [...cell.logs] } : {}
       const metadata = this.run.metadata
-      this.cleanupCell(cell, false)
-      if (error instanceof Interrupted || error instanceof SnapshotError) {
-        cell.settled.reject(error)
-        return
+      const fail = (error: Diagnostic) => {
+        this.cleanupCell(cell, false)
+        cell.settled.resolve(this.bound({ ok: false, error, ...logs, metadata }))
       }
-      const outcome = this.bound({ ok: false, error: normalizeError(error), ...logs, metadata })
-      cell.outcome = outcome
-      cell.settled.resolve(outcome)
+      if (reason.kind === "interrupt") {
+        this.cleanupCell(cell, false)
+        return cell.settled.reject(new Interrupted())
+      }
+      if (reason.kind === "timeout") {
+        return fail({ kind: "TimeoutExceeded", message: `Execution timed out after ${this.setup.limits.timeoutMs!}ms.` })
+      }
+      if (reason.kind === "error") {
+        this.cleanupCell(cell, false)
+        if (reason.error instanceof Interrupted || reason.error instanceof SnapshotError) {
+          return cell.settled.reject(reason.error)
+        }
+        return cell.settled.resolve(this.bound({ ok: false, error: normalizeError(reason.error), ...logs, metadata }))
+      }
+      const completion = reason.completion
+      if (!completion.ok) {
+        this.cleanupCell(cell, false)
+        if (completion.error instanceof Interruption) return cell.settled.reject(new Interrupted())
+        return cell.settled.resolve(this.bound({ ok: false, error: normalizeError(completion.error), ...logs, metadata }))
+      }
+      const warnings = this.ctx.vm.diagnosticsFor(cell.tag)
+      this.cleanupCell(cell, true)
+      cell.settled.resolve(
+        this.bound({
+          ok: true,
+          value: (completion.value as Json | undefined) ?? null,
+          ...(warnings.length > 0 ? { warnings } : {}),
+          ...logs,
+          metadata,
+        }),
+      )
     } finally {
       this.stoppingCount--
-    }
-  }
-
-  private failAllStuck(node: AstNode | undefined): void {
-    const stuckError = new PendingThrow(
-      "Error",
-      "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
-      node,
-    )
-    for (const cell of [...this.active.values()]) {
-      if (cell.done) continue
-      this.completeCell(cell.tag, { ok: false, error: stuckError })
     }
   }
 
@@ -765,86 +637,38 @@ export class CellSession<R = never> {
       })
     }
     const vm = this.ctx.vm
-    const blocking =
-      this.driver?.blocking() ??
-      vm
-        .calls()
-        .filter(
-          (call) =>
-            call.holdsFunctions ||
-            (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
-        )
-        .map((call) => ({ key: call.key, path: call.label }))
-    if (blocking.length > 0) {
-      throw new SuspendError({
-        message: `The session can't be suspended while ${blocking.map((call) => call.path).join(", ")} ${blocking.length === 1 ? "is" : "are"} running.`,
-        running: blocking,
-      })
-    }
-    const idempotent = vm.calls().filter((call) => call.status === "running")
-    for (const call of idempotent) call.status = "queued"
     const prevActiveTag = vm.activeTag
     vm.setActiveTag(undefined)
-    const restoreState = () => {
-      for (const call of idempotent) call.status = "running"
-      vm.setActiveTag(prevActiveTag)
-    }
     const now = Date.now()
-    const limits = this.setup.limits
-    const maxActiveMs = live.reduce(
-      (max, cell) => Math.max(max, cell.activeBefore + (cell.attached ? now - cell.startedAt : 0)),
-      0,
-    )
-    let snapshot: Snapshot
-    try {
-      snapshot = vm.capture({
-        limits: {
-          timeoutMs: limits.timeoutMs ?? null,
-          maxOutputBytes: limits.maxOutputBytes ?? null,
-          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
-        },
-        activeMs: maxActiveMs,
-        metadata: this.run.metadata,
-        strict: false,
-        session: {
-          bindings: this.bindingsMap,
-          orphans: this.orphans,
-          sources: this.sources,
-          nextSource: this.nextSource,
-          pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
-        },
-      }).snapshot
-    } catch (error) {
-      restoreState()
-      throw new SuspendError({
-        message: `The session's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
-        running: [],
-      })
-    }
-    if (options?.maxBytes !== undefined) {
-      const size = toBytes(snapshot).byteLength
-      if (size > options.maxBytes) {
-        restoreState()
-        throw new SuspendError({
-          message: `The session's state takes ${size} bytes, more than the ${options.maxBytes}-byte limit, so it couldn't be suspended.`,
-          running: [],
-        })
-      }
+    const saved = captureSuspended(vm, this.setup.limits, {
+      label: "session",
+      activeMs: live.reduce((max, c) => Math.max(max, c.activeBefore + (c.attached ? now - c.startedAt : 0)), 0),
+      metadata: this.run.metadata,
+      maxBytes: options?.maxBytes,
+      session: {
+        bindings: this.bindingsMap,
+        orphans: this.orphans,
+        sources: this.sources,
+        nextSource: this.nextSource,
+        pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
+      },
+    })
+    if (saved instanceof SuspendError) {
+      vm.setActiveTag(prevActiveTag)
+      throw saved
     }
     this.suspended = true
     this.faultEpoch++
-    const outcome: Suspended = { ok: "suspended", state: snapshot }
     const driver = this.driver
     driver?.detach()
     if (driver !== undefined) await driver.interrupt()
     for (const cell of live) {
       this.clearCellHooks(cell)
       cell.done = true
-      cell.outcome = outcome
-      cell.settled.resolve(outcome)
+      cell.settled.resolve(saved)
     }
     this.active.clear()
-    return outcome
+    return saved
   }
 
   /**
@@ -866,8 +690,7 @@ export class CellSession<R = never> {
     }
     this.unloading = true
     try {
-      const requested = names ?? [...this.bindingsMap.keys()]
-      const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, requested)
+      const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, names ?? [...this.bindingsMap.keys()])
       const skipped = [...plan.skipped]
       const unloaded: Array<string> = []
       const keys: Array<string> = []
@@ -899,7 +722,7 @@ export class CellSession<R = never> {
         this.ctx.vm.unloadedCount += island.length
         keys.push(key)
       }
-      this.pruneLiveSources()
+      this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
       return { unloaded, skipped, keys }
     } catch (error) {
       if (error instanceof SuspendError) throw error
@@ -985,9 +808,7 @@ export class CellSession<R = never> {
         entries.push({
           name,
           kind: binding.kind,
-          type: info.type,
-          sizeHint: info.sizeHint,
-          preview: info.preview,
+          ...info,
           cellId: binding.cellId,
           lastCell: binding.lastCell,
           loaded: false,
@@ -995,13 +816,10 @@ export class CellSession<R = never> {
         })
         continue
       }
-      const info = summarize(binding.cell.v as Value)
       entries.push({
         name,
         kind: binding.kind,
-        type: info.type,
-        sizeHint: info.sizeHint,
-        preview: info.preview,
+        ...summarize(binding.cell.v as Value),
         cellId: binding.cellId,
         lastCell: binding.lastCell,
         loaded: true,
@@ -1039,19 +857,12 @@ export class CellSession<R = never> {
       }
     }
     const result = this.store!.get(unloaded.key)
-    if (!(result instanceof Promise)) {
-      apply(result)
-      return
-    }
+    if (!(result instanceof Promise)) return apply(result)
     const promise = result.then(apply).finally(() => {
       if (this.inflightFaults.get(unloaded.key) === promise) this.inflightFaults.delete(unloaded.key)
     })
     this.inflightFaults.set(unloaded.key, promise)
     return promise
-  }
-
-  private pruneLiveSources(): void {
-    this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
   }
 
   private dropUnusedSources(used: ReadonlySet<string>): void {
@@ -1098,38 +909,13 @@ type LiveCell = {
   timer: ReturnType<typeof setTimeout> | undefined
   onAbort: (() => void) | undefined
   done: boolean
-  outcome: Outcome | undefined
-  readonly started: PromiseWithResolvers<void>
   readonly settled: PromiseWithResolvers<Outcome>
 }
 
-const makeLiveCell = (init: {
-  readonly tag: number
-  readonly runId: string
-  readonly currentCell: number
-  readonly added: Array<string>
-  readonly rekinded: Array<RekindedEntry>
-  readonly bindings: Array<readonly [string, Binding]>
-  readonly logs: Array<string>
-  readonly activeBefore: number
-  readonly attached: boolean
-}): LiveCell => {
-  const started = Promise.withResolvers<void>()
-  started.promise.catch(() => {})
+const makeLiveCell = (init: Omit<LiveCell, "startedAt" | "attached" | "context" | "signal" | "timer" | "onAbort" | "done" | "settled">): LiveCell => {
   const settled = Promise.withResolvers<Outcome>()
   settled.promise.catch(() => {})
-  return {
-    ...init,
-    startedAt: 0,
-    context: undefined,
-    signal: undefined,
-    timer: undefined,
-    onAbort: undefined,
-    done: false,
-    outcome: undefined,
-    started,
-    settled,
-  }
+  return { ...init, startedAt: 0, attached: false, context: undefined, signal: undefined, timer: undefined, onAbort: undefined, done: false, settled }
 }
 
 const encodePendingCells = (
@@ -1176,12 +962,9 @@ const buildCellBindings = (
   bindings: Readonly<Record<string, Json>> | undefined,
 ): Array<readonly [string, Binding]> => {
   if (bindings === undefined) return []
-  const result: Array<readonly [string, Binding]> = []
-  for (const [name, value] of Object.entries(bindings)) {
-    if (hostNames.has(name)) continue
-    result.push([name, { value: fromJson(ctx, value) }])
-  }
-  return result
+  return Object.entries(bindings)
+    .filter(([name]) => !hostNames.has(name))
+    .map(([name, value]) => [name, { value: fromJson(ctx, value) }] as const)
 }
 
 const summarize = (value: Value): BindingSummary => {

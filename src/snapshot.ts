@@ -456,82 +456,53 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
 
 const BINDING_KINDS = new Set<string>(["var", "let", "const", "function", "class"])
 
+const isPosInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1
+const isObj = (v: unknown): v is { readonly [key: string]: unknown } => typeof v === "object" && v !== null
+
 const checkPendingCell = (
   pending: Map<string, unknown> | undefined,
   bindings: ReadonlyMap<string, SavedCellBinding>,
 ): Set<string> => {
   if (pending === undefined) return invalid("suspended session snapshot is missing pending cell metadata.")
-  const nextTag = pending.get("nextTag")
-  if (!Number.isSafeInteger(nextTag) || (nextTag as number) < 1) return invalid("invalid pending session tag counter.")
+  if (!isPosInt(pending.get("nextTag"))) return invalid("invalid pending session tag counter.")
   const activeTag = pending.get("activeTag")
-  if (activeTag !== undefined && (!Number.isSafeInteger(activeTag) || (activeTag as number) < 1)) {
-    return invalid("invalid pending session active tag.")
-  }
+  if (activeTag !== undefined && !isPosInt(activeTag)) return invalid("invalid pending session active tag.")
   const cells = pending.get("cells")
   if (!Array.isArray(cells) || cells.length === 0) return invalid("suspended session snapshot has no pending cells.")
   const seenTags = new Set<number>()
   const allowedHoles = new Set<string>()
-  for (const raw of cells) {
-    if (typeof raw !== "object" || raw === null) return invalid("invalid pending session cell entry.")
-    const entry = raw as { readonly [key: string]: unknown }
-    const tag = entry.tag
-    if (!Number.isSafeInteger(tag) || (tag as number) < 1 || seenTags.has(tag as number)) {
-      return invalid("invalid pending session cell tag.")
-    }
-    seenTags.add(tag as number)
+  for (const entry of cells) {
+    if (!isObj(entry)) return invalid("invalid pending session cell entry.")
+    if (!isPosInt(entry.tag) || seenTags.has(entry.tag)) return invalid("invalid pending session cell tag.")
+    seenTags.add(entry.tag)
     if (typeof entry.runId !== "string") return invalid("invalid pending session runId.")
-    const currentCell = entry.currentCell
-    if (!Number.isSafeInteger(currentCell) || (currentCell as number) < 0) {
-      return invalid("invalid pending session cell id.")
-    }
-    const activeMs = entry.activeMs
-    if (typeof activeMs !== "number" || !Number.isFinite(activeMs) || activeMs < 0) {
-      return invalid("invalid pending session activeMs.")
-    }
-    const logs = entry.logs
-    if (!Array.isArray(logs) || logs.some((line) => typeof line !== "string")) {
-      return invalid("invalid pending session logs.")
-    }
-    const added = entry.added
-    if (!Array.isArray(added)) return invalid("invalid pending session declarations.")
-    for (const name of added) {
-      if (typeof name !== "string" || !bindings.has(name)) {
-        return invalid("pending session declaration is missing from bindings.")
-      }
+    if (!Number.isSafeInteger(entry.currentCell) || (entry.currentCell as number) < 0) return invalid("invalid pending session cell id.")
+    if (typeof entry.activeMs !== "number" || !Number.isFinite(entry.activeMs) || entry.activeMs < 0) return invalid("invalid pending session activeMs.")
+    if (!Array.isArray(entry.logs) || entry.logs.some((line) => typeof line !== "string")) return invalid("invalid pending session logs.")
+    if (!Array.isArray(entry.added)) return invalid("invalid pending session declarations.")
+    for (const name of entry.added) {
+      if (typeof name !== "string" || !bindings.has(name)) return invalid("pending session declaration is missing from bindings.")
       allowedHoles.add(name)
     }
-    const rekinded = entry.rekinded
-    if (!Array.isArray(rekinded)) return invalid("invalid pending session rekinded list.")
-    for (const item of rekinded) {
+    if (!Array.isArray(entry.rekinded)) return invalid("invalid pending session rekinded list.")
+    for (const item of entry.rekinded) {
+      const key = isObj(item) ? item.prevUnloadedKey : undefined
       if (
-        typeof item !== "object" ||
-        item === null ||
-        typeof (item as { name?: unknown }).name !== "string" ||
-        !bindings.has((item as { name: string }).name) ||
-        !BINDING_KINDS.has(String((item as { prevKind?: unknown }).prevKind))
-      ) {
-        return invalid("invalid pending session rekinded entry.")
-      }
-      const key = (item as { prevUnloadedKey?: unknown }).prevUnloadedKey
-      if (key !== undefined && (typeof key !== "string" || key.length === 0)) {
-        return invalid("invalid pending session unloaded key.")
-      }
+        !isObj(item) ||
+        typeof item.name !== "string" ||
+        !bindings.has(item.name) ||
+        !BINDING_KINDS.has(String(item.prevKind)) ||
+        (key !== undefined && (typeof key !== "string" || key.length === 0))
+      ) return invalid("invalid pending session rekinded entry.")
     }
-    const cellBindings = entry.bindings
-    if (!Array.isArray(cellBindings)) return invalid("invalid pending session bindings.")
-    for (const pair of cellBindings) {
-      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string") {
-        invalid("invalid pending session binding pair.")
-      }
-      const binding = pair[1]
-      if (typeof binding !== "object" || binding === null || !Object.hasOwn(binding, "value")) {
-        invalid("invalid pending session binding value.")
+    if (!Array.isArray(entry.bindings)) return invalid("invalid pending session bindings.")
+    for (const pair of entry.bindings) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !isObj(pair[1]) || !Object.hasOwn(pair[1], "value")) {
+        return invalid("invalid pending session binding pair.")
       }
     }
   }
-  if (activeTag !== undefined && !seenTags.has(activeTag as number)) {
-    return invalid("pending session active tag does not match a pending cell.")
-  }
+  if (activeTag !== undefined && !seenTags.has(activeTag)) return invalid("pending session active tag does not match a pending cell.")
   return allowedHoles
 }
 
