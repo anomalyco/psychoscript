@@ -1,5 +1,6 @@
 import type { Json } from "../data.js"
 import { type Engine, engines, preferEngine } from "../engine.js"
+import type { ClockService, RandomService } from "../services.js"
 import type { Run, Setup } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { MAX_VALUE_DEPTH_LIMIT } from "./limits.js"
@@ -72,6 +73,16 @@ export type Options<G extends Globals = Globals> = {
    * `false` makes them for every run. Default `true`.
    */
   readonly reuse?: boolean | undefined
+  /**
+   * What every run's `Date` and `console.time` read the time from, resumed runs included, instead of the system
+   * clock (`LiveClock`); per-run `clock` overrides this for one run. Host configuration, not saved with a run.
+   */
+  readonly clock?: ClockService | undefined
+  /**
+   * What every run's `Math.random()` reads, resumed runs included, instead of the default generator; per-run
+   * `random` or `randomSeed` overrides this for one run. Host configuration, not saved with a run.
+   */
+  readonly random?: RandomService | undefined
 }
 
 /** Options for `Runtime.program`. */
@@ -80,6 +91,21 @@ export type ProgramOptions = {
   readonly bindings?: Readonly<Record<string, Json>> | undefined
   /** Names this run's host calls (`<runId>:<callId>`); a random UUID by default. */
   readonly runId?: string | undefined
+  /**
+   * What this run's `Date` and `console.time` read the time from, instead of the runtime's `clock`.
+   * A resumed run reads the runtime's.
+   */
+  readonly clock?: ClockService | undefined
+  /**
+   * What this run's `Math.random()` reads, instead of the runtime's `random` or the default generator.
+   * A resumed run reads the runtime's.
+   */
+  readonly random?: RandomService | undefined
+  /**
+   * Seeds this run's `Math.random()` with a SplitMix64 + xorshift64 generator (matching Rust), overriding the
+   * runtime's `random`. The generator state is saved across suspend/resume.
+   */
+  readonly randomSeed?: number | bigint | undefined
 }
 
 /** How `program.suspend` saves a run's state. */
@@ -107,6 +133,8 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
       promises: options.translate?.promises ?? "error",
     },
     idle: options.reuse === false ? undefined : idle,
+    clock: options.clock,
+    random: options.random,
   }
   if (options.engine !== undefined) {
     if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)

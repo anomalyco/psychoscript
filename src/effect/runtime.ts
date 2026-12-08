@@ -24,6 +24,7 @@ import {
   type RestoreSessionOptions,
   type SessionBinding,
   type SessionBindingKind,
+  type SessionCellOptions,
   type SessionOptions,
   type SessionStore,
   type UnloadResult,
@@ -38,6 +39,7 @@ export type {
   Run,
   SessionBinding,
   SessionBindingKind,
+  SessionCellOptions,
   SessionOptions,
   SessionStore,
   Suspended,
@@ -100,9 +102,9 @@ export type ResumedSession<R = never> = {
 /** A persistent interpreter session whose cells run in their callers' fibers and may interleave cooperatively at `await`. */
 export type Session<R = never> = {
   /** Evaluates code against the session's persistent top-level bindings. */
-  readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, SnapshotError, R>
+  readonly eval: (code: string, options?: SessionCellOptions) => Effect.Effect<Result, SnapshotError, R>
   /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
-  readonly program: (code: string, options?: ProgramOptions) => Program<R, SnapshotError>
+  readonly program: (code: string, options?: SessionCellOptions) => Program<R, SnapshotError>
   /** Suspends all currently running cells into one snapshot. Fails with `SuspendError` when idle or blocked. */
   readonly suspend: (options?: SuspendOptions) => Effect.Effect<Suspended, SuspendError>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
@@ -151,14 +153,22 @@ type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] exten
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime<Services<G>> => {
   type R = Services<G>
   const setup = { ...makeSetup<R>(options), adapt }
+  const start = (code: string | Script, programOptions?: ProgramOptions) =>
+    makeProgram(() =>
+      startProgram(setup, code, programOptions?.bindings, programOptions?.runId, {
+        clock: programOptions?.clock,
+        random: programOptions?.random,
+        randomSeed: programOptions?.randomSeed,
+      }),
+    )
   const program = (code: string | Script, programOptions?: ProgramOptions): Program<R> =>
-    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
+    wrap(start(code, programOptions))
   return {
     execute: (code, programOptions) =>
       Effect.flatMap(Effect.context<R>(), (services) =>
         fromPromise((signal) =>
           finishExecution(
-            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
+            start(code, programOptions).run({
               signal,
               context: services,
             }),
@@ -196,11 +206,11 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
 }
 
 const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
-  eval: (code, programOptions) =>
+  eval: (code, cellOptions) =>
     Effect.flatMap(Effect.context<R>(), (services: Context.Context<R>) =>
-      fromPromise((signal) => session.runCell(code, { ...programOptions, signal, context: services })),
+      fromPromise((signal) => session.runCell(code, { ...cellOptions, signal, context: services })),
     ) as Effect.Effect<Result, SnapshotError, R>,
-  program: (code, programOptions) => wrap<R>(session.cellProgram(code, programOptions)) as Program<R, SnapshotError>,
+  program: (code, cellOptions) => wrap<R>(session.cellProgram(code, cellOptions)) as Program<R, SnapshotError>,
   suspend: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return fromPromise(() => session.suspend(suspendOptions)) as Effect.Effect<Suspended, SuspendError>

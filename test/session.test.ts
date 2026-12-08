@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import { Host as EffectHost, Runtime as EffectRuntime } from "../src/effect/index.js"
 import { fromBytes, Host, Runtime, SnapshotError, StreamingResponse, toBytes } from "../src/index.js"
 
-const evalOk = async (session: Runtime.Session, code: string, options?: Runtime.ExecuteOptions) => {
+const evalOk = async (session: Runtime.Session, code: string, options?: Runtime.SessionEvalOptions) => {
   const result = await session.eval(code, options)
   if (!result.ok) throw new Error(result.error.message)
   return result.value

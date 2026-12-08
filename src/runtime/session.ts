@@ -25,6 +25,7 @@ import {
   instantiate,
   type Outcome,
   parseProgram,
+  resolveRunServices,
   type Result,
   type RunOptions,
   type Setup,
@@ -52,6 +53,9 @@ export type SessionOptions = ProgramOptions & {
   /** Optional store enabling `session.unload()` and lazy loading of unloaded bindings on access. */
   readonly store?: SessionStore | undefined
 }
+
+/** Options for one cell executed inside a persistent session (`session.eval` / `session.program`). */
+export type SessionCellOptions = Pick<ProgramOptions, "bindings" | "runId">
 
 export type RestoreSessionOptions = {
   /** Required when the saved session contains unloaded bindings. */
@@ -181,9 +185,12 @@ export class CellSession<R = never> {
   }
 
   static create<R>(setup: Setup<R>, options?: SessionOptions): CellSession<R> {
+    const resolved = resolveRunServices(setup, options)
     const run = { id: options?.runId ?? crypto.randomUUID(), metadata: null as Json }
     const hostNames = new Set<string>()
-    return new CellSession(setup, run, instantiate(setup, run, options?.bindings, true, hostNames), hostNames, options?.store)
+    const ctx = instantiate(resolved.setup, run, options?.bindings, true, hostNames)
+    if (resolved.rngState !== undefined) ctx.vm.rngState = resolved.rngState
+    return new CellSession(resolved.setup, run, ctx, hostNames, options?.store)
   }
 
   private static openSnapshot<R>(
@@ -280,12 +287,12 @@ export class CellSession<R = never> {
   }
 
   /** Evaluates one cell against this session's persistent top-level bindings. */
-  async runCell(code: string, options?: ProgramOptions & RunOptions): Promise<Result> {
+  async runCell(code: string, options?: SessionCellOptions & RunOptions): Promise<Result> {
     return finishExecution(this.cellProgram(code, options).run(options))
   }
 
   /** Returns a one-shot suspendable program that executes one cell against this session's bindings. */
-  cellProgram(code: string, options?: ProgramOptions): CellProgramHandle {
+  cellProgram(code: string, options?: SessionCellOptions): CellProgramHandle {
     return this.programHandle(undefined, () => {
       if (this.suspended) {
         throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
@@ -370,7 +377,7 @@ export class CellSession<R = never> {
     }
   }
 
-  private prepareCell(code: string, options: ProgramOptions | undefined): PrepareOutcome {
+  private prepareCell(code: string, options: SessionCellOptions | undefined): PrepareOutcome {
     const ctx = this.ctx
     const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
     if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })

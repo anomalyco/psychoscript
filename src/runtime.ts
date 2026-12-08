@@ -22,6 +22,7 @@ import {
   type RestoreSessionOptions,
   type SessionBinding,
   type SessionBindingKind,
+  type SessionCellOptions,
   type SessionOptions,
   type SessionStore,
   type UnloadResult,
@@ -36,6 +37,7 @@ export type {
   Run,
   SessionBinding,
   SessionBindingKind,
+  SessionCellOptions,
   SessionOptions,
   SessionStore,
   Suspended,
@@ -50,6 +52,9 @@ export type RunOptions = {
 
 /** Options for `Runtime.execute`. */
 export type ExecuteOptions = ProgramOptions & RunOptions
+
+/** Options for `Session.eval`. */
+export type SessionEvalOptions = SessionCellOptions & RunOptions
 
 /** A reusable confined runtime over host globals. */
 export type Runtime = {
@@ -103,9 +108,9 @@ export type ResumedSession = {
 /** A persistent interpreter session. Multiple `eval` / `program` cells may interleave cooperatively at `await`. */
 export type Session = {
   /** Evaluates code against the session's persistent top-level bindings. Rejects with `AbortError` on abort. */
-  readonly eval: (code: string, options?: ExecuteOptions) => Promise<Result>
+  readonly eval: (code: string, options?: SessionEvalOptions) => Promise<Result>
   /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
-  readonly program: (code: string, options?: ProgramOptions) => Program
+  readonly program: (code: string, options?: SessionCellOptions) => Program
   /** Suspends all currently running cells into one snapshot. Rejects with `SuspendError` when idle or blocked. */
   readonly suspend: (options?: SuspendOptions) => Promise<Suspended>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
@@ -139,7 +144,13 @@ export type Program = {
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime => {
   const setup = makeSetup<never>(options)
   const start = (code: string | Script, programOptions?: ProgramOptions) =>
-    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
+    makeProgram(() =>
+      startProgram(setup, code, programOptions?.bindings, programOptions?.runId, {
+        clock: programOptions?.clock,
+        random: programOptions?.random,
+        randomSeed: programOptions?.randomSeed,
+      }),
+    )
   return {
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),
@@ -159,8 +170,8 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
 }
 
 const wrapSession = (session: CellSession<never>): Session => ({
-  eval: (code, executeOptions) => aborting(session.runCell(code, executeOptions), executeOptions?.signal),
-  program: (code, programOptions) => wrap(session.cellProgram(code, programOptions)),
+  eval: (code, evalOptions) => aborting(session.runCell(code, evalOptions), evalOptions?.signal),
+  program: (code, cellOptions) => wrap(session.cellProgram(code, cellOptions)),
   suspend: async (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return session.suspend(suspendOptions)

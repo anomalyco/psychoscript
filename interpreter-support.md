@@ -510,6 +510,9 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] Math methods: `random`, `max`, `min`, `abs`, `acos`, `acosh`, `asin`, `asinh`, `atan`, `atan2`, `atanh`,
       `floor`, `ceil`, `round`, `trunc`, `sign`, `sqrt`, `cbrt`, `pow`, `hypot`, `cos`, `cosh`, `sin`, `sinh`,
       `tan`, `tanh`, `log`, `log2`, `log10`, `log1p`, `exp`, `expm1`, `f16round`, `fround`, `clz32`, and `imul`.
+      `Math.random()` reads the host-provided `random` service (`RandomService`) or a per-run `randomSeed`
+      (SplitMix64 + xorshift64, matching Rust and preserved across suspend/resume) when configured, falling back to
+      the host engine's `Math.random()`.
 - [x] Native zero-argument behavior for `Number()` and `String()`: they produce `0` and `""`, while
       `Number(undefined)` stays `NaN` and `String(undefined)` stays `"undefined"`.
 - [x] `++` and `--` use psychoscript numeric coercion (numeric strings increment, plain data objects become `NaN`, Dates
@@ -557,15 +560,18 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
       cell too; nested `undefined` prints as `undefined`.
 - [x] Captured `console.assert`, `count`, `countReset`, `group`, `groupCollapsed`, `groupEnd`, `trace`, `time`,
       `timeLog`, and `timeEnd`, worded as in Node. A group indents later lines by two spaces; `assert` and `trace` log
-      at the error level, and `trace` prints no stack. `time` reads the wall clock, so a saved run's timer counts the
-      time it spent saved. Counters, groups and timers are kept in snapshots.
+      at the error level, and `trace` prints no stack. `time` reads the run's clock (`LiveClock` by default, or
+      the host-provided `ClockService` such as `FixedClock` or `TestClock`), so with the default wall clock a saved
+      run's timer counts the time it spent saved. Counters, groups and timers are kept in snapshots.
 
 ## Date
 
-- [x] `Date.now`, `Date.parse`, and `Date.UTC`.
+- [x] `Date.now`, `Date.parse`, and `Date.UTC`. `Date.now()`, zero-argument `new Date()`, and `Date()` read
+      the run's `ClockService` (`LiveClock` by default, or host-provided `FixedClock`, `TestClock`, or custom
+      `clock` on `Runtime.make` or per-run options), clipped with ECMAScript `TimeClip`.
 - [x] `new Date()` from the current time, epoch milliseconds, a date string, another Date, or local components.
 - [x] `Date()` without `new` returns the current time as a string, like JS, but in deterministic ISO format
-      rather than the host's locale/timezone string.
+      (or `"Invalid Date"` when out of range) rather than the host's locale/timezone string.
 - [x] `getTime`, `valueOf`, `toISOString`, `toJSON`, and deterministic ISO `toString`.
 - [x] Local getters: `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, and
       `getMilliseconds`.

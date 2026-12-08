@@ -5,8 +5,8 @@ import { withPrimitives } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { dateTimeFormatOptions, formatLocale } from "./locale.js"
 
-const constructDate = (args: Array<Value>, proto: Obj) => {
-  if (args.length === 0) return new DateObj(proto, Date.now())
+const constructDate = <R>(ctx: Interpreter<R>, args: Array<Value>, proto: Obj) => {
+  if (args.length === 0) return new DateObj(proto, ctx.vm.nowMs())
   if (args.length === 1) {
     const arg = args[0]
     if (arg instanceof DateObj) return new DateObj(proto, arg.time)
@@ -77,11 +77,14 @@ export const dateGlobal = <R>(ctx: Interpreter<R>) => {
     name: "Date",
     length: 7,
     // ISO instead of the host's locale string: date strings are deterministic and must not leak the host timezone.
-    call: () => new Date().toISOString(),
-    construct: (args, newTarget) => constructDate(args, prototypeFrom(newTarget, proto)),
+    call: () => {
+      const time = ctx.vm.nowMs()
+      return Number.isFinite(time) ? new Date(time).toISOString() : "Invalid Date"
+    },
+    construct: (args, newTarget) => constructDate(ctx, args, prototypeFrom(newTarget, proto)),
   })
   methods(builtins, date, [
-    ["now", 0, () => Date.now()],
+    ["now", 0, () => ctx.vm.nowMs()],
     ["parse", 1, (_, args) => Date.parse(coerceToString(args[0]))],
     [
       "UTC",

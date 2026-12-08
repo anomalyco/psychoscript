@@ -17,6 +17,7 @@ import { compileCodes, type Vm } from "../vm.js"
 import { Op } from "../opcodes.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
+import { type ClockService, type RandomService, seededState } from "../services.js"
 
 /**
  * A suspend that failed, leaving the run running: `running` names each host call that blocked it by its key and its
@@ -145,6 +146,33 @@ export type Setup<R> = {
    * `Options.reuse`); absent when every run makes its own.
    */
   readonly idle?: Array<Interpreter<unknown>> | undefined
+  /** What runs read `Date` and `console.time` from; `LiveClock` when absent. */
+  readonly clock?: ClockService | undefined
+  /** What runs read `Math.random()` from; the run's seeded or default generator when absent. */
+  readonly random?: RandomService | undefined
+}
+
+/** Per-run clock and random overrides passed to `startProgram` or `CellSession.create`. */
+export type RunServices = {
+  readonly clock?: ClockService | undefined
+  readonly random?: RandomService | undefined
+  readonly randomSeed?: number | bigint | undefined
+}
+
+/** Resolves per-run clock/random/randomSeed options over runtime defaults. */
+export const resolveRunServices = <R>(
+  setup: Setup<R>,
+  services?: RunServices,
+): { readonly setup: Setup<R>; readonly rngState: bigint | undefined } => {
+  if (services?.random !== undefined && services?.randomSeed !== undefined) {
+    throw new RangeError("Cannot specify both random and randomSeed.")
+  }
+  const clock = services?.clock ?? setup.clock
+  const rngState = services?.randomSeed !== undefined ? seededState(services.randomSeed) : undefined
+  const random = rngState !== undefined ? undefined : (services?.random ?? setup.random)
+  const effectiveSetup: Setup<R> =
+    clock === setup.clock && random === setup.random ? setup : { ...setup, clock, random }
+  return { setup: effectiveSetup, rngState }
 }
 
 /** Turns a suspended outcome into a failure, for callers that only run programs to their end. */
@@ -245,16 +273,20 @@ export const startProgram = <R>(
   code: string | Script,
   bindings?: Readonly<Record<string, Json>>,
   runId: string = crypto.randomUUID(),
-): Running<R> =>
-  new Running(setup, 0, () => {
+  services?: RunServices,
+): Running<R> => {
+  const resolved = resolveRunServices(setup, services)
+  return new Running(resolved.setup, 0, () => {
     const compiled = typeof code === "string" ? compileProgram(code) : { ok: true as const, value: code }
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
-    const runtime = acquire(setup, run, bindings)
+    const runtime = acquire(resolved.setup, run, bindings)
+    if (resolved.rngState !== undefined) runtime.vm.rngState = resolved.rngState
     runtime.vm.hosts.runId = runId
     runtime.vm.start(compiled.value.source, compiled.value.codes)
     return [runtime, run] as const
   })
+}
 
 /**
  * Restores a saved run into this runtime, under the limits it was saved with, ready to run as `startProgram`'s.
@@ -328,6 +360,8 @@ export const instantiate = <R>(
   if (roundTrip && !cell) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  ctx.vm.clock = setup.clock
+  ctx.vm.random = setup.random
   return ctx
 }
 
@@ -366,6 +400,8 @@ const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  ctx.vm.clock = setup.clock
+  ctx.vm.random = setup.random
   return ctx
 }
 

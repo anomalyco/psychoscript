@@ -49,7 +49,7 @@ export const mathGlobal = <R>(ctx: Interpreter<R>) => {
     SQRT1_2: Math.SQRT1_2,
   })
   methods(builtins, math, [
-    ["random", 0, () => Math.random()],
+    ["random", 0, () => ctx.vm.nextRandom()],
     variadic("max", Math.max),
     variadic("min", Math.min),
     variadic("hypot", Math.hypot),

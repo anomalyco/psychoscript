@@ -17,6 +17,7 @@ import { Resolving } from "./scheduler.js"
 import { getInternalPrelude } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, UnloadedCell } from "./opcodes.js"
+import { MAX_U64 } from "./services.js"
 import { CustomIter, Frame, Mode, Vm, VmInternalFn } from "./vm.js"
 
 // Snapshots of the bytecode VM: the generic graph codec, plus records for the VM's own classes.
@@ -91,8 +92,8 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "Vm",
       ctor: Vm,
       anchor: "vm",
-      fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner"],
+      fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes", "rngState"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "clock", "random", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner"],
       reset: restoreStack,
     },
     {
@@ -1227,6 +1228,12 @@ function restoreStack(vm: Vm): void {
       invalid("a getter frame's op is outside its caller's code.")
   })
   if (!Number.isSafeInteger(vm.depth) || vm.depth < 0) invalid("the call depth is not a count.")
+  if (
+    vm.rngState !== undefined &&
+    (typeof vm.rngState !== "bigint" || vm.rngState < 1n || vm.rngState > MAX_U64)
+  ) {
+    invalid("the random state is malformed.")
+  }
 }
 
 // A closure's code and cells, checked; its length comes from its code.
