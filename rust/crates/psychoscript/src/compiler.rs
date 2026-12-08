@@ -2556,9 +2556,6 @@ impl<'a, 's> Compiler<'a, 's> {
             None => {
                 let a = self.atom(id.name.as_str());
                 self.emit(Op::Pop);
-                // Non-builtin targets may be host globals, bindings, or unbound after `typeof`; check `vm.globals`
-                // at runtime instead of `global_of` so unreferenced host globals still report `ThrowConst` and
-                // unbound names still report `ReferenceError` without loading lazy built-ins on error.
                 if !is_builtin_global(id.name.as_str()) {
                     let g = self.global_slot(id.name.as_str());
                     self.emit(Op::GetGlobal(g));
