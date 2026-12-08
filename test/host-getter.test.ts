@@ -369,6 +369,46 @@ describe("Host.getter", () => {
     expect(effectEvents).toEqual(["before:", "after::success:eff"])
   })
 
+  test("aborts call.signal when a Promise-returning Host.getter is cancelled or times out", async () => {
+    const started = latch()
+    let seenSignal: AbortSignal | undefined
+    const runtime = PromiseRuntime.make({
+      globals: () => ({
+        slow: {
+          value: PromiseHost.getter((call) => {
+            seenSignal = call.signal
+            started.resolve()
+            return new Promise(() => {})
+          }),
+        },
+      }),
+    })
+
+    const controller = new AbortController()
+    const run = runtime.execute(`return slow.value`, { signal: controller.signal })
+    await started.promise
+    expect(seenSignal?.aborted).toBe(false)
+    controller.abort()
+    await expect(run).rejects.toThrow("The run was aborted.")
+    expect(seenSignal?.aborted).toBe(true)
+
+    let timeoutSignal: AbortSignal | undefined
+    const timed = PromiseRuntime.make({
+      limits: { timeoutMs: 25 },
+      globals: () => ({
+        slow: {
+          value: PromiseHost.getter((call) => {
+            timeoutSignal = call.signal
+            return new Promise(() => {})
+          }),
+        },
+      }),
+    })
+    const timedRes = await timed.execute(`return slow.value`)
+    expect(timedRes.ok).toBe(false)
+    expect(timeoutSignal?.aborted).toBe(true)
+  })
+
   test("survives program.suspend() and Runtime.resume() (unchanged, mutated object, and extracted getter)", async () => {
     let phase = "before"
     const started = latch()

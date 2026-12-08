@@ -666,7 +666,10 @@ export const hostGlobals = <R>(
       } catch (reason) {
         throw failure(reason, label)
       }
-      if (result instanceof HostWork) return { kind: "block", work: result }
+      if (result instanceof HostWork) {
+        promiseControllers.set(result, () => controller)
+        return { kind: "block", work: result }
+      }
       if (result instanceof Promise) {
         promiseControllers.set(result, () => controller)
         return { kind: "pending", work: result }
