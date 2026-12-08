@@ -4,7 +4,7 @@ import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
 import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
 import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError, walkGraph } from "./snapshot/codec.js"
-import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
+import { FORMAT, type Header, hash, hostsId, isPromiseLike, type Snapshot, validate } from "./snapshot/snapshot.js"
 
 const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
@@ -21,6 +21,9 @@ import { CustomIter, Frame, Mode, Vm, VmInternalFn } from "./vm.js"
 
 /** Minimum UTF-16 length (strings) or byte length (`ArrayBuffer`) spilled to `SessionStore` on save/suspend. */
 export const LEAF_BLOB_MIN_BYTES = 128 * 1024
+
+/** Maximum concurrent `SessionStore.get()` calls when restoring externalized leaf blobs without `getMany`. */
+export const LEAF_BLOB_GET_CONCURRENCY = 8
 
 export type PendingLeafBlob =
   | { readonly kind: "string"; readonly value: string; readonly refs: Array<[string, string]> }
@@ -74,6 +77,8 @@ export type CaptureOptions = {
     readonly pending?: Map<string, unknown>
     /** Collect large leaf strings and `ArrayBuffer`s for out-of-band `SessionStore` storage. */
     readonly spillBlobs?: boolean
+    /** Previously persisted string-to-key map for skipping re-encoding and `store.put()` on unchanged strings. */
+    readonly knownStringKeys?: ReadonlyMap<string, string>
   }
 }
 
@@ -86,7 +91,10 @@ export type RestoreOptions = {
     readonly bindings: Map<string, SavedCellBinding>
     readonly orphans: Map<string, Map<CellBindingKind, Cell>>
     readonly hasStore: boolean
-    readonly blobs?: ReadonlyMap<string, Uint8Array>
+    /** Loaded raw leaf blobs, consumed and deleted in place as their final consumers decode them. */
+    readonly blobs?: Map<string, Uint8Array>
+    /** Target map seeded with decoded large string-to-key entries for subsequent saves. */
+    readonly stringKeys?: Map<string, string>
     readonly pending?: Map<string, unknown>
     readonly allowSuspended?: boolean
   }
@@ -196,7 +204,7 @@ let build: string | undefined
 /**
  * The VM build a snapshot belongs to: the package version, and a hash of the format, the opcode table, the frame
  * modes, the compiler version, the prelude's and the internal helpers' bytecode, the static intrinsic names, and the
- * codec's shape. A runtime must have been made first (the intrinsic names come from it).
+ * codec's shape. Initializes the static intrinsic name table lazily if no runtime has been made yet.
  */
 export const buildId = (): string =>
   (build ??= `${packageJson.version}+${hash(
@@ -222,6 +230,7 @@ export const captureVm = (
   /** The labels of the live host values the state reaches (`HostBridge.blocksSuspend`), which a suspend must not save. */
   readonly blocking: ReadonlyArray<string>
   readonly pendingBlobs: ReadonlyArray<PendingLeafBlob>
+  readonly usedStringKeys: Map<string, string> | undefined
 } => {
   vm.compact()
   const ctx = vm.ctx
@@ -242,6 +251,8 @@ export const captureVm = (
   const spill = session?.spillBlobs === true
   const pendingBlobs: Array<PendingLeafBlob> = []
   const stringBlobs = spill ? new Map<string, Extract<PendingLeafBlob, { kind: "string" }>>() : undefined
+  const usedStringKeys = spill ? new Map<string, string>() : undefined
+  const illFormed = spill ? new Set<string>() : undefined
   const internals = new Map<unknown, string>()
   for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
   const roots =
@@ -283,9 +294,18 @@ export const captureVm = (
     externalString: spill
       ? (value) => {
           if (value.length < LEAF_BLOB_MIN_BYTES) return undefined
+          const known = session.knownStringKeys?.get(value)
+          if (known !== undefined) {
+            usedStringKeys!.set(value, known)
+            return ["session.blob", known]
+          }
           let entry = stringBlobs!.get(value)
           if (entry === undefined) {
-            if (!value.isWellFormed()) return undefined
+            if (illFormed!.has(value)) return undefined
+            if (!value.isWellFormed()) {
+              illFormed!.add(value)
+              return undefined
+            }
             entry = { kind: "string", value, refs: [] }
             stringBlobs!.set(value, entry)
             pendingBlobs.push(entry)
@@ -337,6 +357,9 @@ export const captureVm = (
             session: {
               nextSource: session.nextSource,
               ...(session.pending === undefined ? {} : { suspended: true as const }),
+              ...(usedStringKeys !== undefined && usedStringKeys.size > 0
+                ? { blobs: [...new Set(usedStringKeys.values())] }
+                : {}),
             },
           }),
     },
@@ -344,62 +367,144 @@ export const captureVm = (
     records: encoded.records,
     ...(encoded.strings === undefined ? {} : { strings: encoded.strings }),
   }
-  return { snapshot, lost, blocking, pendingBlobs }
+  return { snapshot, lost, blocking, pendingBlobs, usedStringKeys }
 }
 
-const mapSyncOrAsync = <A, B, C>(
+const mapSyncOrAsyncBounded = <A, B, C>(
   items: ReadonlyArray<A>,
-  fn: (item: A) => B | Promise<B>,
+  fn: (item: A) => B | PromiseLike<B>,
+  concurrency: number,
   finish: (values: ReadonlyArray<B>) => C,
 ): C | Promise<C> => {
-  const results: Array<B | Promise<B>> = []
-  let async = false
-  try {
-    for (const item of items) {
-      const res = fn(item)
-      if (res instanceof Promise) async = true
-      results.push(res)
-    }
-  } catch (error) {
-    for (const res of results) if (res instanceof Promise) res.catch(() => {})
-    throw error
+  const total = items.length
+  const results = new Array<B>(total)
+  let next = 0
+  let done = 0
+  let inFlight = 0
+  let deferred: PromiseWithResolvers<C> | undefined
+  let failed = false
+  let resolved = false
+
+  const fail = (error: unknown) => {
+    if (failed || resolved) return
+    failed = true
+    deferred!.reject(error)
   }
-  return async ? Promise.all(results).then(finish) : finish(results as ReadonlyArray<B>)
+
+  const complete = () => {
+    if (failed || resolved) return
+    resolved = true
+    try {
+      deferred!.resolve(finish(results))
+    } catch (error) {
+      failed = true
+      deferred!.reject(error)
+    }
+  }
+
+  const pump = (): void => {
+    while (!failed && next < total && inFlight < concurrency) {
+      const index = next++
+      let res: B | PromiseLike<B>
+      try {
+        res = fn(items[index]!)
+      } catch (error) {
+        if (deferred === undefined) throw error
+        fail(error)
+        return
+      }
+      if (!isPromiseLike(res)) {
+        results[index] = res
+        done++
+        continue
+      }
+      deferred ??= Promise.withResolvers<C>()
+      inFlight++
+      res.then(
+        (value) => {
+          inFlight--
+          if (failed) return
+          results[index] = value
+          done++
+          if (done === total) return complete()
+          pump()
+        },
+        (error) => {
+          inFlight--
+          fail(error)
+        },
+      )
+    }
+    if (!failed && deferred !== undefined && done === total) complete()
+  }
+
+  pump()
+  return deferred === undefined ? finish(results) : deferred.promise
 }
 
 /** Writes collected leaf blobs via `put` and patches their keys into `snapshot`, staying sync when `put` is sync. */
 export const spillLeafBlobs = (
   snapshot: Snapshot,
   pending: ReadonlyArray<PendingLeafBlob>,
-  put: (bytes: Uint8Array) => string | Promise<string>,
+  put: (bytes: Uint8Array) => string | PromiseLike<string>,
+  stringKeys?: Map<string, string>,
 ): Snapshot | Promise<Snapshot> =>
-  mapSyncOrAsync(
+  mapSyncOrAsyncBounded(
     pending,
     (item) => put(item.kind === "string" ? utf8Encoder.encode(item.value) : new Uint8Array(item.value).slice()),
+    Math.max(1, pending.length),
     (keys) => {
       let hasBuffers = false
       for (let i = 0; i < pending.length; i++) {
         const key = keys[i]
         if (typeof key !== "string" || key.length === 0) throw new Error("SessionStore.put() must return a non-empty string key.")
         const item = pending[i]!
-        if (item.kind === "string") for (const ref of item.refs) ref[1] = key
-        else hasBuffers = true
+        if (item.kind === "string") {
+          for (const ref of item.refs) ref[1] = key
+          stringKeys?.set(item.value, key)
+        } else {
+          hasBuffers = true
+        }
       }
       if (hasBuffers) {
         for (const rec of snapshot.records) {
           if (rec.t === "ArrayBuffer" && typeof rec.k === "number") (rec as { k?: Json }).k = keys[rec.k]!
         }
       }
-      return { ...snapshot, header: { ...snapshot.header, session: { ...snapshot.header.session!, blobs: [...new Set(keys)] } } }
+      const existing = snapshot.header.session?.blobs
+      const blobs = existing === undefined ? [...new Set(keys)] : [...new Set([...existing, ...keys])]
+      return { ...snapshot, header: { ...snapshot.header, session: { ...snapshot.header.session!, blobs } } }
     },
   )
 
-/** Loads deduplicated leaf blobs via `get`, staying sync when every `get` is synchronous. */
+/**
+ * Loads deduplicated leaf blobs via `getMany` when provided, or `get` with bounded concurrency
+ * (`LEAF_BLOB_GET_CONCURRENCY`), staying synchronous when every call returns a value synchronously.
+ */
 export const loadLeafBlobs = (
   keys: ReadonlyArray<string>,
-  get: (key: string) => Uint8Array | Promise<Uint8Array>,
-): Map<string, Uint8Array> | Promise<Map<string, Uint8Array>> =>
-  mapSyncOrAsync(keys, get, (loaded) => {
+  get: (key: string) => Uint8Array | PromiseLike<Uint8Array>,
+  getMany?: (
+    keys: ReadonlyArray<string>,
+  ) => ReadonlyMap<string, Uint8Array | undefined> | PromiseLike<ReadonlyMap<string, Uint8Array | undefined>>,
+): Map<string, Uint8Array> | Promise<Map<string, Uint8Array>> => {
+  if (getMany !== undefined) {
+    const collect = (loaded: ReadonlyMap<string, Uint8Array | undefined>): Map<string, Uint8Array> => {
+      if (!(loaded instanceof Map)) throw new SnapshotError("SessionStore.getMany() did not return a Map.")
+      const map = new Map<string, Uint8Array>()
+      for (const key of keys) {
+        const bytes = loaded.get(key)
+        if (!(bytes instanceof Uint8Array)) {
+          throw new SnapshotError(`SessionStore.getMany() did not return a Uint8Array for ${JSON.stringify(key)}.`)
+        }
+        map.set(key, bytes)
+      }
+      return map
+    }
+    const loaded = getMany(keys)
+    return isPromiseLike(loaded) ? Promise.resolve(loaded).then(collect) : collect(loaded)
+  }
+  return mapSyncOrAsyncBounded(keys, get, LEAF_BLOB_GET_CONCURRENCY, (loaded) => {
     const map = new Map<string, Uint8Array>()
     for (let i = 0; i < keys.length; i++) {
       const bytes = loaded[i]
@@ -408,6 +513,36 @@ export const loadLeafBlobs = (
     }
     return map
   })
+}
+
+// Keys in `bufferKeys` that are also referenced as `["x", ["session.blob", key]]` string leaves.
+const sharedStringBlobKeys = (snapshot: Snapshot, bufferKeys: ReadonlyMap<string, number>): ReadonlySet<string> => {
+  const shared = new Set<string>()
+  const stack: Array<unknown> = [snapshot.roots, snapshot.records]
+  while (stack.length > 0 && shared.size < bufferKeys.size) {
+    const node = stack.pop()
+    if (Array.isArray(node)) {
+      if (node.length === 2 && node[0] === "x" && Array.isArray(node[1])) {
+        const inner = node[1]
+        if (inner.length === 2 && inner[0] === "session.blob" && typeof inner[1] === "string" && bufferKeys.has(inner[1])) {
+          shared.add(inner[1])
+          continue
+        }
+      }
+      for (let i = 0; i < node.length; i++) {
+        const item = node[i]
+        if (typeof item === "object" && item !== null) stack.push(item)
+      }
+      continue
+    }
+    if (typeof node === "object" && node !== null) {
+      for (const value of Object.values(node)) {
+        if (typeof value === "object" && value !== null) stack.push(value)
+      }
+    }
+  }
+  return shared
+}
 
 /**
  * Restores a saved state into `vm`, a fresh one made for a new runtime with no bindings, after checking the snapshot
@@ -474,6 +609,15 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   }
   const unloadedByKey = new Map<string, { readonly cell: UnloadedCell; defined: boolean }>()
   const decodedStrings = new Map<string, string>()
+  const remainingBuffers = new Map<string, number>()
+  if (session?.blobs !== undefined) {
+    for (const rec of snapshot.records) {
+      if (rec.t === "ArrayBuffer" && typeof rec.k === "string") {
+        remainingBuffers.set(rec.k, (remainingBuffers.get(rec.k) ?? 0) + 1)
+      }
+    }
+  }
+  const stringAlsoUses = remainingBuffers.size > 0 ? sharedStringBlobKeys(snapshot, remainingBuffers) : undefined
   let decodedUnloadedRefs = 0
   if (session !== undefined) {
     anchors.set("session.bindings", session.bindings)
@@ -506,6 +650,8 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
         try {
           const text = utf8Decoder.decode(bytes)
           decodedStrings.set(key, text)
+          if (text.length >= LEAF_BLOB_MIN_BYTES) session.stringKeys?.set(text, key)
+          if ((remainingBuffers.get(key) ?? 0) === 0) session.blobs!.delete(key)
           return text
         } catch {
           invalid(`session blob ${JSON.stringify(key)} is not valid UTF-8.`)
@@ -556,7 +702,15 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
             if (typeof data !== "string") return undefined
             const bytes = session.blobs?.get(data)
             if (bytes === undefined) return invalid(`unknown session blob key ${JSON.stringify(data)}.`)
-            return new Uint8Array(bytes).buffer
+            const copy = new Uint8Array(bytes).buffer
+            const left = (remainingBuffers.get(data) ?? 1) - 1
+            if (left <= 0) {
+              remainingBuffers.delete(data)
+              if (decodedStrings.has(data) || !stringAlsoUses?.has(data)) session.blobs!.delete(data)
+            } else {
+              remainingBuffers.set(data, left)
+            }
+            return copy
           },
   })
   if (session !== undefined) {

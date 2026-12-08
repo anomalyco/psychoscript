@@ -10,6 +10,8 @@ export type Call = {
   readonly key: string
   /** Whether the run is being suspended: an interruption now detaches the call instead of ending it. */
   readonly suspending: () => boolean
+  /** @internal Resolves when a tentative suspend pause commits or rolls back; `undefined` when not paused. */
+  readonly paused?: (() => Promise<void> | undefined) | undefined
   /** Aborted when the call is stopped: the run ended, was interrupted, or is being suspended. */
   readonly signal: AbortSignal
   /** The run's opaque context, as given to `execute`, `run` or `resume`. */

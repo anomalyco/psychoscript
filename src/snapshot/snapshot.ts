@@ -4,11 +4,24 @@ import { type Encoded, type Json, type Record, SnapshotError } from "./codec.js"
 
 export { SnapshotError }
 
-/** A snapshot as bytes: UTF-8 JSON. */
-export const toBytes = (snapshot: Snapshot): Uint8Array =>
-  new TextEncoder().encode(
+const utf8Encoder = new TextEncoder()
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
+const encodedBytes = new WeakMap<Snapshot, Uint8Array>()
+
+/** Whether `value` is a Promise or custom thenable. */
+export const isPromiseLike = <A = unknown>(value: unknown): value is PromiseLike<A> =>
+  typeof value === "object" && value !== null && "then" in value && typeof value.then === "function"
+
+/** A snapshot as bytes: UTF-8 JSON. Memoized per `Snapshot` instance (snapshots are immutable once finalized). */
+export const toBytes = (snapshot: Snapshot): Uint8Array => {
+  const cached = encodedBytes.get(snapshot)
+  if (cached !== undefined) return cached
+  const bytes = utf8Encoder.encode(
     nestedPast(snapshot.header.metadata, DEEP_METADATA) ? stringifyDeep(snapshot) : JSON.stringify(snapshot),
   )
+  encodedBytes.set(snapshot, bytes)
+  return bytes
+}
 
 // The run's metadata is the host's, and may nest deeper than `JSON.stringify` recurses (and it slows down that deep):
 // a state holding such metadata is written without recursing. `JSON.parse` reads any depth.
@@ -69,7 +82,7 @@ const walked = (value: unknown): value is object => {
 /** Reads bytes `toBytes` wrote; `restore` checks what they hold. */
 export const fromBytes = (bytes: Uint8Array): unknown => {
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+    return JSON.parse(utf8Decoder.decode(bytes))
   } catch (error) {
     throw new SnapshotError(`Invalid snapshot: the bytes are not UTF-8 JSON (${String(error)}).`)
   }

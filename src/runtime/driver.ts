@@ -94,6 +94,14 @@ export class Driver {
   private stopping = false
   private stopped: Promise<void> | undefined
   private paused: PromiseWithResolvers<void> | undefined
+  private pauseCount = 0
+  // Host completions that settled while paused for a tentative async suspend (discarded on detach, replayed on rollback).
+  private readonly deferred: Array<{
+    readonly id: number
+    readonly tag: number | undefined
+    readonly settled: Settled
+    readonly next: ((value: unknown) => void) | undefined
+  }> = []
   private suspending = false
   private cancelled = false
   // Blocking host work interrupted on its own, which interrupts the execution.
@@ -120,13 +128,21 @@ export class Driver {
     this.wake?.()
   }
 
-  /** Pauses the driver before its next VM step until the returned releaser is called. */
+  /** Pauses the driver before its next VM step and queues host completions until the returned releaser is called. */
   pause(): () => void {
     const gate = (this.paused ??= Promise.withResolvers<void>())
+    this.pauseCount++
+    let released = false
     return () => {
-      if (this.paused !== gate) return
+      if (released) return
+      released = true
+      if (--this.pauseCount > 0 || this.paused !== gate) return
       this.paused = undefined
       gate.resolve()
+      while (this.paused === undefined && this.deferred.length > 0) {
+        const item = this.deferred.shift()!
+        this.report(item.id, item.settled, item.next, item.tag)
+      }
     }
   }
 
@@ -250,6 +266,7 @@ export class Driver {
    */
   detach(): void {
     this.suspending = true
+    this.deferred.length = 0
     for (const id of this.pending.keys()) this.detached.add(id)
     this.wake?.()
   }
@@ -275,6 +292,13 @@ export class Driver {
   }
 
   private async stopCalls(tag: number | undefined): Promise<void> {
+    if (tag === undefined) {
+      this.deferred.length = 0
+    } else {
+      for (let i = this.deferred.length - 1; i >= 0; i--) {
+        if (this.deferred[i]!.tag === tag) this.deferred.splice(i, 1)
+      }
+    }
     while (true) {
       const entries: Array<Pending> = []
       for (const [id, entry] of [...this.pending]) {
@@ -375,7 +399,16 @@ export class Driver {
       get: () => this.observed.get(call.id),
       set: (value) => void this.observed.set(call.id, value),
     }
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.contextOf(call.tag), reported, observed)
+    return new CallContext(
+      call.key,
+      call.args,
+      () => this.suspending,
+      () => this.paused?.promise,
+      entry,
+      this.contextOf(call.tag),
+      reported,
+      observed,
+    )
   }
 
   // A call is over: its observer state is not needed again, and `after` has run by now.
@@ -396,7 +429,7 @@ export class Driver {
     this.pending.set(id, entry)
     const finish = (settled: Settled) => {
       if (this.pending.get(id) === entry) this.pending.delete(id)
-      this.report(id, settled, next)
+      this.report(id, settled, next, entry.tag)
     }
     let result: unknown
     try {
@@ -407,7 +440,18 @@ export class Driver {
     settle(result, entry, this.contextOf(call.tag), finish)
   }
 
-  private report(id: number, settled: Settled, next: ((value: unknown) => void) | undefined): void {
+  private report(
+    id: number,
+    settled: Settled,
+    next: ((value: unknown) => void) | undefined,
+    tag?: number,
+  ): void {
+    if (this.paused !== undefined) {
+      if (this.suspending || this.detached.has(id)) return
+      this.deferred.push({ id, tag, settled, next })
+      return
+    }
+    if (this.suspending) return
     if (next !== undefined && settled.ok) return next(settled.value)
     // Stopped to end or suspend the run: nothing is left to settle. `stop` drops the observer state once `cancel`
     // has run; a suspend keeps it, because the call was detached, not ended.
@@ -459,6 +503,7 @@ class CallContext {
     readonly key: string,
     readonly args: ReadonlyArray<unknown>,
     readonly suspending: () => boolean,
+    readonly paused: () => Promise<void> | undefined,
     private readonly entry: Pending,
     readonly context: unknown,
     readonly reported: Reported,

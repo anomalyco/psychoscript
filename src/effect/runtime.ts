@@ -28,7 +28,7 @@ import {
   type SessionStore,
   type UnloadResult,
 } from "../runtime/session.js"
-import { type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
+import { isPromiseLike, type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
 
 export { Script, SuspendError }
 export type {
@@ -92,17 +92,19 @@ export type Runtime<R = never> = {
 export type ResumedSession<R = never> = {
   readonly session: Session<R>
   /** The first suspended cell's program handle (convenience alias for `programs[0].program`). */
-  readonly program: Program<R, SnapshotError>
+  readonly program: Program<R, SnapshotError | SuspendError>
   /** Every suspended cell's program handle in start order, tagged with its `runId`. */
-  readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: Program<R, SnapshotError> }>
+  readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: Program<R, SnapshotError | SuspendError> }>
 }
 
 /** A persistent interpreter session whose cells run in their callers' fibers and may interleave cooperatively at `await`. */
 export type Session<R = never> = {
+  /** The session's `Run` handle, identical to the object passed to `options.globals(run)`. */
+  readonly run: Run
   /** Evaluates code against the session's persistent top-level bindings. */
-  readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, SnapshotError, R>
+  readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, SnapshotError | SuspendError, R>
   /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
-  readonly program: (code: string, options?: ProgramOptions) => Program<R, SnapshotError>
+  readonly program: (code: string, options?: ProgramOptions) => Program<R, SnapshotError | SuspendError>
   /** Suspends all currently running cells into one snapshot. Fails with `SuspendError` when idle or blocked. */
   readonly suspend: (options?: SuspendOptions) => Effect.Effect<Suspended, SuspendError>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
@@ -182,7 +184,7 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
           (resumed) => {
             const programs = resumed.programs.map((item) => ({
               runId: item.runId,
-              program: wrap<R>(item.program) as Program<R, SnapshotError>,
+              program: wrap<R>(item.program) as Program<R, SnapshotError | SuspendError>,
             }))
             return {
               session: wrapSession<R>(resumed.session),
@@ -197,11 +199,13 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
 }
 
 const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
+  run: session.run,
   eval: (code, programOptions) =>
     Effect.flatMap(Effect.context<R>(), (services: Context.Context<R>) =>
       fromPromise((signal) => session.runCell(code, { ...programOptions, signal, context: services })),
-    ) as Effect.Effect<Result, SnapshotError, R>,
-  program: (code, programOptions) => wrap<R>(session.cellProgram(code, programOptions)) as Program<R, SnapshotError>,
+    ) as Effect.Effect<Result, SnapshotError | SuspendError, R>,
+  program: (code, programOptions) =>
+    wrap<R>(session.cellProgram(code, programOptions)) as Program<R, SnapshotError | SuspendError>,
   suspend: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return fromPromise(() => session.suspend(suspendOptions)) as Effect.Effect<Suspended, SuspendError>
@@ -244,11 +248,13 @@ const fromSyncOrPromise = <A, B, E>(
   Effect.suspend(() => {
     try {
       const value = start()
-      if (!(value instanceof Promise)) return Effect.succeed(map(value))
+      if (!isPromiseLike(value)) return Effect.succeed(map(value))
       return fromPromise(() =>
-        value.then(map).catch((error) => {
-          throw mapError(error)
-        }),
+        Promise.resolve(value)
+          .then(map)
+          .catch((error) => {
+            throw mapError(error)
+          }),
       ) as Effect.Effect<B, E>
     } catch (error) {
       return Effect.fail(mapError(error))

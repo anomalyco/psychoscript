@@ -138,7 +138,7 @@ cells interleave at `await` with isolated per-cell `logs`, `bindings`, `runId`, 
 function references), and `await runtime.experimental.restore(state, options?)` loads it back (allowing host globals to be
 added or unused ones removed while still rejecting missing referenced/mutated host globals). `await session.suspend(options?)`
 (or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `await runtime.experimental.resume(state, options?)`
-returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get }` (sync or
+returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get, getMany? }` (sync or
 async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
 memory and fault them back in lazily on access, and automatically externalizes large leaf well-formed strings and
 `ArrayBuffer`s (>= 128 KiB) out of root snapshots on `save()` / `suspend()` (recording their deduplicated keys in

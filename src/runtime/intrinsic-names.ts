@@ -1,4 +1,5 @@
-import type { Builtins } from "./intrinsics.js"
+import { Interpreter } from "./interpreter.js"
+import { type Builtins, createBuiltins } from "./intrinsics.js"
 import { AsyncIteratorSymbol, IteratorSymbol, ToPrimitiveSymbol, ToStringTagSymbol } from "./model.js"
 import { accessorFunction, Arr, Fn, Native, Obj, type Value } from "./objects.js"
 
@@ -110,10 +111,10 @@ export const unchanged = (value: Obj): boolean => {
   return ctor === Obj || ctor === Arr || ctor === Native || ctor === Fn
 }
 
-/** The static names, in walk order, once a runtime has been made in this process. */
+/** The static names, in walk order, initializing them lazily once if no runtime has been made yet in this process. */
 export const staticNames = (): ReadonlyArray<string> => {
-  if (table === undefined) throw new Error("No runtime has been made yet, so the intrinsics have no names.")
-  return table.names
+  if (table === undefined) new Interpreter({ builtins: createBuiltins() })
+  return table!.names
 }
 
 /** Where the walk that names the static intrinsics starts. */

@@ -16,7 +16,7 @@ import {
   type SavedCellSource,
   spillLeafBlobs,
 } from "../snapshot.js"
-import { fromBytes, hash, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
+import { fromBytes, hash, header, isPromiseLike, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { Interrupted } from "./contract.js"
 import { Driver } from "./driver.js"
 import { normalizeError } from "./errors.js"
@@ -50,6 +50,13 @@ export type SessionStore = {
   readonly put: (bytes: Uint8Array) => string | Promise<string>
   /** Loads bytes previously returned by `put` (sync or async). */
   readonly get: (key: string) => Uint8Array | Promise<Uint8Array>
+  /**
+   * Optional batch loader used when restoring snapshots with externalized leaf blobs (sync or async).
+   * Returns a `Map` from each requested key to its bytes; missing or `undefined` entries fail restore with `SnapshotError`.
+   */
+  readonly getMany?: (
+    keys: ReadonlyArray<string>,
+  ) => ReadonlyMap<string, Uint8Array | undefined> | Promise<ReadonlyMap<string, Uint8Array | undefined>>
 }
 
 export type SessionOptions = ProgramOptions & {
@@ -112,9 +119,12 @@ export class CellSession<R = never> {
   private readonly baseRunId: string
   private readonly ctx: Interpreter<R>
   private readonly setup: Setup<R>
-  private readonly run: { id: string; metadata: Json }
+  /** The session's `Run` handle, identical to the object passed to `options.globals(run)`. */
+  readonly run: { id: string; metadata: Json }
   private readonly hostNames: ReadonlySet<string>
   private readonly store: SessionStore | undefined
+  // Immutable large string -> blob key cache seeded on restore and replaced with live strings after each save.
+  private leafStringKeys = new Map<string, string>()
   private driver: Driver | undefined = undefined
   private appliedTag: number | undefined = undefined
   private nextSource = 0
@@ -156,6 +166,18 @@ export class CellSession<R = never> {
       this.saving ||
       this.suspendGate !== undefined
     )
+  }
+
+  private checkNotBusyForRun(): void {
+    if (this.unloading) {
+      throw new SuspendError({ message: "The session can't run a cell while unloading bindings.", running: [] })
+    }
+    if (this.saving) {
+      throw new SuspendError({ message: "The session can't run a cell while saving.", running: [] })
+    }
+    if (this.suspendGate !== undefined) {
+      throw new SuspendError({ message: "The session can't run a cell while suspending.", running: [] })
+    }
   }
 
   private hasLiveCells(): boolean {
@@ -230,7 +252,7 @@ export class CellSession<R = never> {
           : "This session has externalized blobs; pass a store to runtime.experimental.restore().",
       )
     }
-    const finish = (blobs: ReadonlyMap<string, Uint8Array> | undefined) => {
+    const finish = (blobs: Map<string, Uint8Array> | undefined) => {
       const resumed: Setup<R> = {
         ...setup,
         limits: {
@@ -252,7 +274,7 @@ export class CellSession<R = never> {
           bindings: session.bindingsMap,
           orphans: session.orphans,
           hasStore: options?.store !== undefined,
-          ...(blobs === undefined ? {} : { blobs }),
+          ...(blobs === undefined ? {} : { blobs, stringKeys: session.leafStringKeys }),
           ...(allowSuspended ? { pending, allowSuspended: true } : {}),
         },
       })
@@ -263,8 +285,13 @@ export class CellSession<R = never> {
       return { session, ctx, hostNames, freshGlobals, pending }
     }
     if (blobKeys === undefined) return finish(undefined)
-    const loaded = loadLeafBlobs(blobKeys, (key) => options!.store!.get(key))
-    return loaded instanceof Promise ? loaded.then(finish) : finish(loaded)
+    const store = options!.store!
+    const loaded = loadLeafBlobs(
+      blobKeys,
+      (key) => store.get(key),
+      store.getMany === undefined ? undefined : (keys) => store.getMany!(keys),
+    )
+    return isPromiseLike(loaded) ? Promise.resolve(loaded).then(finish) : finish(loaded)
   }
 
   static restore<R>(setup: Setup<R>, saved: Snapshot | Uint8Array | unknown, options?: RestoreSessionOptions) {
@@ -326,12 +353,13 @@ export class CellSession<R = never> {
     return {
       run: async (runOptions?: RunOptions): Promise<Outcome> => {
         if (claimed) throw new Error("A program runs once; make another with runtime.program or runtime.resume.")
-        claimed = true
         if (cell?.done) {
+          claimed = true
           ready.resolve()
           return cell.settled.promise
         }
         if (runOptions?.signal?.aborted) {
+          claimed = true
           if (cell !== undefined) {
             ready.resolve()
             await this.settleCell(cell, { kind: "interrupt" }, true)
@@ -340,15 +368,19 @@ export class CellSession<R = never> {
           }
           throw new Interrupted()
         }
+        if (this.suspended) {
+          ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
+          throw new SnapshotError("This session was suspended; resume its snapshot with runtime.experimental.resume().")
+        }
+        this.checkNotBusyForRun()
+        claimed = true
         let target: PrepareOutcome
         try {
           while (true) {
             if (this.suspended) {
-              throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
+              throw new SnapshotError("This session was suspended; resume its snapshot with runtime.experimental.resume().")
             }
-            if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
-            if (this.saving) throw new Error("The session can't run a cell while saving.")
-            if (this.suspendGate !== undefined) throw new Error("The session can't run a cell while suspending.")
+            this.checkNotBusyForRun()
             target = resolveCell()
             if (!("fault" in target)) break
             this.preparingFaults++
@@ -764,6 +796,7 @@ export class CellSession<R = never> {
           nextSource: this.nextSource,
           pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
           spillBlobs: this.store !== undefined,
+          ...(this.store === undefined ? {} : { knownStringKeys: this.leafStringKeys }),
         },
       })
     } finally {
@@ -783,7 +816,7 @@ export class CellSession<R = never> {
       unpause = driver?.pause()
       try {
         const result = spillLeafBlobs(saved.state, spill.pendingBlobs, (bytes) => this.store!.put(bytes))
-        const spilled = result instanceof Promise ? await result : result
+        const spilled = isPromiseLike(result) ? await result : result
         saved = { ok: "suspended", state: enforceMaxBytes(spilled, options?.maxBytes, "suspended") }
       } catch (error) {
         releaseGate()
@@ -792,6 +825,7 @@ export class CellSession<R = never> {
       }
     }
     this.suspended = true
+    this.leafStringKeys.clear()
     releaseGate?.()
     this.faultEpoch++
     for (const cell of live) {
@@ -843,7 +877,7 @@ export class CellSession<R = never> {
           continue
         }
         const putResult = this.store.put(bytes)
-        const key = putResult instanceof Promise ? await putResult : putResult
+        const key = isPromiseLike(putResult) ? await putResult : putResult
         if (typeof key !== "string" || key.length === 0) {
           throw new SuspendError({ message: "SessionStore.put() must return a non-empty string key.", running: [] })
         }
@@ -892,7 +926,11 @@ export class CellSession<R = never> {
       savedHosts.push([name, binding])
       this.ctx.globalScope.delete(name)
     }
-    let captured: { readonly snapshot: Snapshot; readonly pendingBlobs: ReadonlyArray<PendingLeafBlob> }
+    let captured: {
+      readonly snapshot: Snapshot
+      readonly pendingBlobs: ReadonlyArray<PendingLeafBlob>
+      readonly usedStringKeys: Map<string, string> | undefined
+    }
     try {
       captured = this.ctx.vm.capture({
         limits: {
@@ -909,6 +947,7 @@ export class CellSession<R = never> {
           sources: this.sources,
           nextSource: this.nextSource,
           spillBlobs: this.store !== undefined,
+          ...(this.store === undefined ? {} : { knownStringKeys: this.leafStringKeys }),
         },
       })
     } catch (error) {
@@ -919,15 +958,24 @@ export class CellSession<R = never> {
     if (this.sources.size > captured.snapshot.header.sources.length) {
       this.dropUnusedSources(new Set(captured.snapshot.header.sources.map((source) => source.id)))
     }
-    const finish = (snapshot: Snapshot) => enforceMaxBytes(snapshot, options?.maxBytes, "saved")
+    const finish = (snapshot: Snapshot) => {
+      const checked = enforceMaxBytes(snapshot, options?.maxBytes, "saved")
+      if (captured.usedStringKeys !== undefined) this.leafStringKeys = captured.usedStringKeys
+      return checked
+    }
     if (captured.pendingBlobs.length === 0) return finish(captured.snapshot)
     this.saving = true
     let async = false
     try {
-      const spilled = spillLeafBlobs(captured.snapshot, captured.pendingBlobs, (bytes) => this.store!.put(bytes))
-      if (!(spilled instanceof Promise)) return finish(spilled)
+      const spilled = spillLeafBlobs(
+        captured.snapshot,
+        captured.pendingBlobs,
+        (bytes) => this.store!.put(bytes),
+        captured.usedStringKeys,
+      )
+      if (!isPromiseLike(spilled)) return finish(spilled)
       async = true
-      return spilled
+      return Promise.resolve(spilled)
         .then(finish)
         .catch(asSaveError)
         .finally(() => {
@@ -999,8 +1047,8 @@ export class CellSession<R = never> {
       }
     }
     const result = this.store!.get(unloaded.key)
-    if (!(result instanceof Promise)) return apply(result)
-    const promise = result.then(apply).finally(() => {
+    if (!isPromiseLike(result)) return apply(result)
+    const promise = Promise.resolve(result).then(apply).finally(() => {
       if (this.inflightFaults.get(unloaded.key) === promise) this.inflightFaults.delete(unloaded.key)
     })
     this.inflightFaults.set(unloaded.key, promise)
@@ -1034,7 +1082,7 @@ const asSnapshotError = (error: unknown): never => {
 const finishOpen = <A, B>(open: () => A | Promise<A>, map: (value: A) => B): B | Promise<B> => {
   try {
     const opened = open()
-    return opened instanceof Promise ? opened.then(map).catch(asSnapshotError) : map(opened)
+    return isPromiseLike(opened) ? Promise.resolve(opened).then(map).catch(asSnapshotError) : map(opened)
   } catch (error) {
     return asSnapshotError(error)
   }

@@ -102,6 +102,8 @@ export type ResumedSession = {
 
 /** A persistent interpreter session. Multiple `eval` / `program` cells may interleave cooperatively at `await`. */
 export type Session = {
+  /** The session's `Run` handle, identical to the object passed to `options.globals(run)`. */
+  readonly run: Run
   /** Evaluates code against the session's persistent top-level bindings. Rejects with `AbortError` on abort. */
   readonly eval: (code: string, options?: ExecuteOptions) => Promise<Result>
   /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
@@ -159,6 +161,7 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
 }
 
 const wrapSession = (session: CellSession<never>): Session => ({
+  run: session.run,
   eval: (code, executeOptions) => aborting(session.runCell(code, executeOptions), executeOptions?.signal),
   program: (code, programOptions) => wrap(session.cellProgram(code, programOptions)),
   suspend: async (suspendOptions) => {

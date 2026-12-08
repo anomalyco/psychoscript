@@ -511,27 +511,37 @@ const completeAfter = (
   done: (settled: Settled) => void,
   result: CallResult = outcome(final),
 ): (() => void) | undefined => {
-  let endedHook: void | Promise<void>
-  try {
-    endedHook = runAfter(observed, call, hooks, result)
-  } catch (error) {
-    done({ ok: false, error })
-    return
-  }
-  if (!(endedHook instanceof Promise)) {
-    done(final)
-    return
-  }
   let finished = false
-  const settle = (result: Settled) => {
+  const settle = (value: Settled) => {
     if (finished) return
     finished = true
-    done(result)
+    done(value)
   }
-  endedHook.then(
-    () => settle(final),
-    (error) => settle({ ok: false, error }),
-  )
+  const run = (): void => {
+    let endedHook: void | Promise<void>
+    try {
+      endedHook = runAfter(observed, call, hooks, result)
+    } catch (error) {
+      settle({ ok: false, error })
+      return
+    }
+    if (!(endedHook instanceof Promise)) {
+      settle(final)
+      return
+    }
+    endedHook.then(
+      () => settle(final),
+      (error) => settle({ ok: false, error }),
+    )
+  }
+  const paused = call.paused?.()
+  if (paused === undefined) {
+    run()
+    return finished ? undefined : () => settle({ ok: false, error: new Interrupted() })
+  }
+  void paused.then(() => {
+    if (!finished) run()
+  })
   return () => settle({ ok: false, error: new Interrupted() })
 }
 
@@ -561,10 +571,25 @@ const phase = (
       if (ended) return
       ended = true
       const final: Settled = stopped ? { ok: false, error: new Interrupted() } : settled
-      const shown = began ? report(final) : undefined
-      if (shown === undefined) return done(final)
-      mark?.()
-      stopAfter = completeAfter(observed, call, hooks, final, done, shown)
+      const run = () => {
+        const shown = began ? report(final) : undefined
+        if (shown === undefined) return done(final)
+        mark?.()
+        stopAfter = completeAfter(observed, call, hooks, final, done, shown)
+      }
+      const paused = call.paused?.()
+      if (paused === undefined) return run()
+      let aborted = false
+      stopAfter = () => {
+        if (aborted) return
+        aborted = true
+        done({ ok: false, error: new Interrupted() })
+      }
+      void paused.then(() => {
+        if (aborted) return
+        stopAfter = undefined
+        run()
+      })
     }
 
     const settle = (next: unknown): void => {

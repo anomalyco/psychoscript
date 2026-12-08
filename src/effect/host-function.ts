@@ -335,12 +335,12 @@ const startRun = <R1, R2>(
       value = run(args, call)
     } catch (error) {
       // A suspend detaches a pending start: no `after`, as `wait` already does.
-      if (!call.suspending()) yield* Effect.uninterruptible(ended(observed, call, hooks.after, { status: "failure", error }))
+      yield* Effect.uninterruptible(ended(observed, call, hooks.after, { status: "failure", error }))
       return yield* Effect.fail(error)
     }
     return yield* Effect.onExit(settleAll(value), (exit) =>
       // A success ends the call in `wait`, which reports it; a suspend detaches the start, so it reports nothing.
-      Exit.isSuccess(exit) || call.suspending()
+      Exit.isSuccess(exit)
         ? Effect.void
         : Effect.uninterruptible(ended(observed, call, hooks.after, outcome(exit))),
     )
@@ -372,12 +372,15 @@ const waitReported = <R2>(
   call: DurableCall,
   after: After<R2> | undefined,
   result: CallResult,
-): Effect.Effect<void, never, R2> => {
-  // Only an `after` needs to know `wait` reported, so a call without one records nothing.
-  if (call.suspending() || after === undefined) return Effect.void
-  call.reported.set()
-  return after(observed, result)
-}
+): Effect.Effect<void, never, R2> =>
+  after === undefined
+    ? Effect.void
+    : afterPause(call, () => {
+        // Only an `after` needs to know `wait` reported, so a call without one records nothing.
+        if (call.suspending()) return Effect.void
+        call.reported.set()
+        return after(observed, result)
+      })
 
 // A durable `cancel` as one Effect: it always runs on a real abort, and reports `interrupted` only for a call
 // `wait` did not report.
@@ -484,13 +487,20 @@ const outcome = (exit: Exit.Exit<unknown, unknown>): CallResult =>
       ? { status: "interrupted" }
       : { status: "failure", error: Cause.squash(exit.cause) }
 
+const afterPause = <R2>(call: Call, run: () => Effect.Effect<void, never, R2>): Effect.Effect<void, never, R2> =>
+  Effect.suspend(() => {
+    const paused = call.paused?.()
+    return paused === undefined ? run() : Effect.flatMap(Effect.promise(() => paused), run)
+  })
+
 // `after` never runs while the run is suspending: the call is detached, not ended.
 const ended = <R2>(
   observed: ObservedCall,
   call: Call,
   after: After<R2> | undefined,
   result: CallResult,
-): Effect.Effect<void, never, R2> => (after === undefined || call.suspending() ? Effect.void : after(observed, result))
+): Effect.Effect<void, never, R2> =>
+  after === undefined ? Effect.void : afterPause(call, () => (call.suspending() ? Effect.void : after(observed, result)))
 
 // A hand-built Fn's HostWork as an Effect: stopping it calls `stop`, then waits for its `done`.
 const fromWork = (work: HostWork): Effect.Effect<unknown, unknown> =>
