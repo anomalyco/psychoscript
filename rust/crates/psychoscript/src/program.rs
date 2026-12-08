@@ -359,6 +359,8 @@ impl Program {
                 r.vm.start = Instant::now();
                 r.vm.start_cpu_meter();
                 r.vm.slice = None;
+                // Each call gets the whole step budget, as it gets the whole timeout.
+                r.vm.start_step_budget();
                 r.vm.stack_base = &probe as *const u8 as usize;
                 r.vm.stack_budget = run::RUN_STACK_BUDGET;
                 if r.vm.fatal.is_none() {
@@ -386,6 +388,41 @@ impl Program {
             r.vm.gc_idle();
         }
         outcome
+    }
+
+    /// Drives a session's run, turning a panic in host or interpreter code into an `ExecutionFailure` that leaves the
+    /// session failed: it can't go on in a torn state, and saving it is refused.
+    pub(crate) fn drive_session_guarded(&mut self, start: impl FnOnce(&mut Vm)) -> Outcome {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drive_session(start))) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                const MESSAGE: &str = "The host panicked during a session call.";
+                let metadata = match self.session_vm() {
+                    Some(vm) => {
+                        vm.fatal.get_or_insert_with(|| {
+                            (crate::DiagnosticKind::ExecutionFailure, MESSAGE.into())
+                        });
+                        vm.host.run.metadata()
+                    }
+                    None => crate::Data::Null,
+                };
+                Outcome {
+                    result: Err(crate::run::diagnostic(
+                        crate::DiagnosticKind::ExecutionFailure,
+                        MESSAGE.into(),
+                    )),
+                    warnings: Vec::new(),
+                    logs: Vec::new(),
+                    truncated: false,
+                    metadata,
+                }
+            }
+        }
+    }
+
+    /// The native stack this program's runtime gives compiling a module in place.
+    pub(crate) fn compile_stack_bytes(&self) -> usize {
+        self.rt.setup().compile_stack_bytes
     }
 
     /// A session's state between its calls, which [`Program::restore_session`] continues.

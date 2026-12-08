@@ -1397,9 +1397,21 @@ impl Vm {
     #[cold]
     fn budget_out(&mut self, check: bool) -> Result<(), Value> {
         let spent = self.host.meter.start - self.budget;
-        self.settle_budget();
-        // A replay's fuel is given back when it ends (see `conversion.rs`): it starts nothing meanwhile.
+        // A replay's fuel is given back when it ends (see `conversion.rs`): its steps are not the run's, and it starts
+        // nothing meanwhile.
         let replaying = self.replay_meter.is_some();
+        if !replaying && let Some(cap) = self.limits.max_steps {
+            let steps = self.host.meter.steps.saturating_add(spent.max(0) as u64);
+            self.host.meter.steps = steps;
+            if steps > cap {
+                self.fatal = Some((
+                    DiagnosticKind::StepExceeded,
+                    format!("The program ran more than {cap} steps."),
+                ));
+                return Err(Value::Undef);
+            }
+        }
+        self.settle_budget();
         if self.host.meter.handover <= 0 {
             self.host.meter.handover = HANDOVER_FUEL;
             if !replaying {
@@ -1443,8 +1455,31 @@ impl Vm {
         self.host.meter.start = self.budget;
     }
 
+    /// Starts a call's step budget from now: the steps spent before it are forgotten, and its first check lands on the
+    /// cap rather than wherever the last call's budget was left.
+    pub(crate) fn start_step_budget(&mut self) {
+        if self.limits.max_steps.is_none() {
+            return;
+        }
+        self.host.meter.steps = 0;
+        self.settle_budget();
+        self.rebudget();
+    }
+
+    /// Steps spent since the run, call or entry started, including the current unsettled batch.
+    pub(crate) fn steps_used(&self) -> u64 {
+        let pending = (self.host.meter.start - self.budget).max(0) as u64;
+        self.host.meter.steps.saturating_add(pending)
+    }
+
     fn rebudget(&mut self) {
-        let b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
+        let mut b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
+        // With a step budget, stop at the cap rather than the fuel's next check: `budget_out` then accounts exactly
+        // the steps left. A run without one takes the same path it always did.
+        if let Some(cap) = self.limits.max_steps {
+            let left = cap.saturating_sub(self.host.meter.steps);
+            b = b.min(i32::try_from(left).unwrap_or(i32::MAX).max(1));
+        }
         self.budget = b;
         self.host.meter.start = b;
     }
