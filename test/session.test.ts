@@ -1782,3 +1782,248 @@ test("redeclaring an unloaded const faults it in safely for live closures and sa
   const restored = rt.experimental.restore(toBytes(s.save()), { store })
   expect(await evalOk(restored, "[getX(), x.v]")).toEqual([1, 2])
 })
+
+const withTimeout = async <T>(promise: Promise<T>, label: string, ms = 2000): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms: ${label}`)), ms)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+test("same-tick, next-microtask, and post-abort evals after cell completion do not hang on a finished driver", async () => {
+  const rt = Runtime.make()
+  const s = rt.experimental.session()
+
+  const a = s.eval("1 + 1")
+  const b = s.eval("2 + 2")
+  expect(await withTimeout(Promise.all([a, b]), "same-tick sync evals")).toMatchObject([
+    { ok: true, value: 2 },
+    { ok: true, value: 4 },
+  ])
+
+  const c = s.eval("10 + 1")
+  await Promise.resolve()
+  const d = s.eval("20 + 2")
+  expect(await withTimeout(Promise.all([c, d]), "next-microtask sync evals")).toMatchObject([
+    { ok: true, value: 11 },
+    { ok: true, value: 22 },
+  ])
+  expect(() => s.save()).not.toThrow()
+
+  const gated = gatedRuntime()
+  const gs = gated.rt.experimental.session()
+  const ac = new AbortController()
+  const aborted = gs.eval(`await wait("hang")`, { signal: ac.signal }).catch((e) => e)
+  await gated.entered("hang")
+  ac.abort()
+  const afterAbort = gs.eval("3 + 4")
+  const [abortErr, afterRes] = await withTimeout(Promise.all([aborted, afterAbort]), "same-tick eval after abort")
+  expect(abortErr).toMatchObject({ name: "AbortError" })
+  expect(afterRes).toMatchObject({ ok: true, value: 7 })
+  expect(() => gs.save()).not.toThrow()
+
+  const es = EffectRuntime.make().experimental.session()
+  const effectResults = await withTimeout(
+    Effect.runPromise(Effect.all([es.eval("1 + 1"), es.eval("2 + 2")], { concurrency: "unbounded" })),
+    "Effect.all concurrent sync evals",
+  )
+  expect(effectResults).toMatchObject([
+    { ok: true, value: 2 },
+    { ok: true, value: 4 },
+  ])
+})
+
+test("cancelling a cell with an unawaited host call neither leaks nor misattributes the rejection", async () => {
+  // Active tag is undefined while sibling waits at await: cancellation rejection must not stay in scheduler.unhandled.
+  const g1 = gatedRuntime()
+  const s1 = g1.rt.experimental.session()
+  const b1 = s1.program(`await wait("b1"); return "b1-ok"`).run()
+  await g1.entered("b1")
+  const ac1 = new AbortController()
+  const a1 = s1.eval(`wait("a1-bg"); await wait("a1-wait")`, { signal: ac1.signal }).catch((e) => e)
+  await g1.entered("a1-wait")
+  ac1.abort()
+  expect(await a1).toMatchObject({ name: "AbortError" })
+  const susp1 = await s1.suspend()
+  expect(new TextDecoder().decode(toBytes(susp1.state))).not.toContain(
+    "Host call was cancelled when the previous cell ended.",
+  )
+  expect(await b1).toEqual(susp1)
+
+  // Active tag belongs to sibling B (paused on an unloaded-binding fault) or to A itself (fault rejection with
+  // clearFrameNow): A's cancelled host call must not leak into unhandled or show up in B's warnings.
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  let getGate: PromiseWithResolvers<void> | undefined
+  let getEntered: PromiseWithResolvers<void> | undefined
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `b${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: async (key) => {
+      getEntered?.resolve()
+      if (getGate !== undefined) await getGate.promise
+      return blobs.get(key)!
+    },
+  }
+  const g2 = gatedRuntime()
+  const s2 = g2.rt.experimental.session({ store })
+  await evalOk(s2, "const cold = 42")
+  await s2.unload(["cold"])
+
+  const ac2 = new AbortController()
+  const a2 = s2.eval(`wait("a2-bg"); await wait("a2-wait")`, { signal: ac2.signal }).catch((e) => e)
+  await g2.entered("a2-wait")
+  getGate = Promise.withResolvers<void>()
+  getEntered = Promise.withResolvers<void>()
+  const b2 = s2.eval("return cold + 1")
+  await getEntered.promise
+  ac2.abort()
+  expect(await a2).toMatchObject({ name: "AbortError" })
+  getGate.resolve()
+  getGate = undefined
+  getEntered = undefined
+  const b2Res = await b2
+  expect(b2Res).toMatchObject({ ok: true, value: 43 })
+  expect(b2Res.ok && b2Res.warnings).toBeUndefined()
+
+  // Active tag is A itself when cancelCell clears A's faulting frame while sibling B stays alive.
+  await s2.unload(["cold"])
+  const b3 = s2.program(`await wait("b3"); return "b3-ok"`).run()
+  await g2.entered("b3")
+  getGate = Promise.withResolvers<void>()
+  getEntered = Promise.withResolvers<void>()
+  const a3 = s2.eval(`wait("a3-bg"); return cold`).catch((e) => e)
+  await getEntered.promise
+  getGate.reject(new SnapshotError("store failed"))
+  getGate = undefined
+  getEntered = undefined
+  expect(await a3).toBeInstanceOf(SnapshotError)
+  const susp2 = await s2.suspend()
+  expect(new TextDecoder().decode(toBytes(susp2.state))).not.toContain(
+    "Host call was cancelled when the previous cell ended.",
+  )
+  expect(await b3).toEqual(susp2)
+})
+
+test("session snapshots prune source.outer to referenced bindings and scale linearly across closures", async () => {
+  const rt = Runtime.make()
+  const measure = async (count: number) => {
+    const s = rt.experimental.session()
+    for (let i = 0; i < count; i++) {
+      const prev = i > 0 ? `v${i - 1}` : "0"
+      await evalOk(s, `const v${i} = ${i}; const f${i} = () => v${i} + ${prev}`)
+    }
+    const snap = s.save()
+    return { snap, bytes: toBytes(snap) }
+  }
+  const small = await measure(100)
+  const large = await measure(220)
+  for (const source of large.snap.header.sources) {
+    expect(source.outer!.length).toBeLessThanOrEqual(1)
+  }
+  expect(large.bytes.byteLength / small.bytes.byteLength).toBeLessThan(2.5)
+
+  const restored = rt.experimental.restore(large.bytes)
+  const checks = await evalOk(
+    restored,
+    `[${Array.from({ length: 220 }, (_, i) => `f${i}() === ${i + (i > 0 ? i - 1 : 0)}`).join(",")}]`,
+  )
+  expect((checks as Array<boolean>).every(Boolean)).toBe(true)
+})
+
+test("pruned source.outer preserves typeof, const errors, shadowing, destructuring, for..of, and classes", async () => {
+  const rt = Runtime.make()
+  const s = rt.experimental.session()
+  await evalOk(s, "const locked = 10; let counter = 1; var shared = 2; const unusedA = 1; const unusedB = 2")
+  await evalOk(s, "class Base { base() { return locked } }")
+  await evalOk(s, "const keySym = 'computed_key_value'; const initVal = 7")
+  await evalOk(
+    s,
+    `
+    const unusedShadow = 99
+    function readTypeof() { return [typeof locked, typeof missingGlobal] }
+    function mutateConst() { try { locked = 20; return 'ok' } catch (e) { return e.name } }
+    function updateAll(arr) {
+      let unusedA = 500
+      for (counter of arr) {}
+      ;({ shared } = { shared: shared + 5 })
+      return [unusedA, counter, shared]
+    }
+    const nested = () => () => locked + counter
+    class Sub extends Base {
+      field = initVal;
+      [keySym]() { return this.base() + this.field }
+    }
+    const inst = new Sub()
+  `,
+  )
+  const snap = s.save()
+  const last = snap.header.sources[snap.header.sources.length - 1]!
+  const names = new Set(last.outer!.map(([name]) => name))
+  expect(names.has("unusedA")).toBe(false)
+  expect(names.has("unusedB")).toBe(false)
+  expect(names.has("locked")).toBe(true)
+  expect(names.has("counter")).toBe(true)
+  expect(names.has("shared")).toBe(true)
+  expect(names.has("Base")).toBe(true)
+  expect(names.has("keySym")).toBe(true)
+  expect(names.has("initVal")).toBe(true)
+
+  const restored = rt.experimental.restore(toBytes(snap))
+  expect(await evalOk(restored, "readTypeof()")).toEqual(["number", "undefined"])
+  expect(await evalOk(restored, "mutateConst()")).toBe("TypeError")
+  expect(await evalOk(restored, "updateAll([3, 4])")).toEqual([500, 4, 7])
+  expect(await evalOk(restored, "nested()()")).toBe(14)
+  expect(await evalOk(restored, "inst[keySym]()")).toBe(17)
+})
+
+test("unloaded islands intern repeated strings and prune outer bindings across fault-in", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `b${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: (key) => blobs.get(key)!,
+  }
+  const rt = Runtime.make()
+  const s = rt.experimental.session({ store })
+  await evalOk(s, "const unrelated1 = 1; const unrelated2 = 2; const factor = 3")
+  await evalOk(
+    s,
+    `
+    const longVal = "repeated_island_payload_segment_0123456789"
+    const payload = {
+      items: Array.from({ length: 20 }, (_, i) => ({ status_label: longVal, row_index: i })),
+      fn: (x) => x * factor,
+    }
+  `,
+  )
+  const { keys } = await s.unload(["payload"])
+  const blob = JSON.parse(new TextDecoder().decode(blobs.get(keys[0]!)!)) as {
+    strings?: Array<string>
+    sources: Array<{ outer: Array<[string, string]> }>
+  }
+  expect(blob.strings).toContain("status_label")
+  expect(blob.strings).toContain("repeated_island_payload_segment_0123456789")
+  expect(blob.sources.flatMap((src) => src.outer.map(([n]) => n))).not.toContain("unrelated1")
+
+  const restored = rt.experimental.restore(toBytes(s.save()), { store })
+  expect(await evalOk(restored, "[payload.items[0].status_label, payload.items[19].row_index, payload.fn(5)]")).toEqual([
+    "repeated_island_payload_segment_0123456789",
+    19,
+    15,
+  ])
+})

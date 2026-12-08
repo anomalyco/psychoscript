@@ -2483,6 +2483,7 @@ fn u_reduce_right(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 // ---------- TextEncoder and TextDecoder ----------
 
+#[derive(Clone)]
 pub struct Decoder {
     pub fatal: bool,
     pub ignore_bom: bool,
