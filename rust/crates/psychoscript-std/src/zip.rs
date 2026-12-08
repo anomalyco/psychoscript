@@ -29,9 +29,11 @@ const METHOD_DEFLATED: u16 = 8;
 const DOS_DATE: u16 = 0x0021;
 const DEFAULT_FILE_MODE: u32 = 0o100_644;
 const DEFAULT_DIRECTORY_MODE: u32 = 0o040_755;
+/// The fixed size of a central directory header before its name, extra field and comment.
 const MIN_CENTRAL_HEADER: usize = 46;
 /// The most all entries of an archive may unpack to in total: a guard against zip bombs.
 const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
+const SIZE_MISMATCH: &str = "an entry's size doesn't match its header";
 
 /// One file or directory of an archive. A directory's name ends with "/".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +47,7 @@ pub struct Entry {
 /// What is wrong with an archive.
 #[derive(Debug, thiserror::Error)]
 pub enum ZipError {
-    #[error("an archive holds at most 65,535 entries and 4 GiB (1 GiB unpacked)")]
+    #[error("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")]
     TooLarge,
     #[error("the data is not a zip archive: {0}")]
     Malformed(&'static str),
@@ -214,9 +216,7 @@ fn read_with_limit(data: &[u8], max_bytes: u64) -> Result<Vec<Entry>, ZipError> 
         let content = match method {
             METHOD_STORED => {
                 if packed_size as u64 != declared {
-                    return Err(ZipError::Malformed(
-                        "an entry's size doesn't match its header",
-                    ));
+                    return Err(ZipError::Malformed(SIZE_MISMATCH));
                 }
                 if declared > remaining {
                     return Err(ZipError::TooLarge);
@@ -227,33 +227,13 @@ fn read_with_limit(data: &[u8], max_bytes: u64) -> Result<Vec<Entry>, ZipError> 
                 if declared > remaining {
                     return Err(ZipError::TooLarge);
                 }
-                let cap = usize::try_from(declared)
-                    .unwrap_or(usize::MAX)
-                    .min(64 * 1024);
-                let mut content = Vec::with_capacity(cap);
-                let mut decoder = DeflateDecoder::new(body);
-                decoder
-                    .by_ref()
-                    .take(declared)
+                let mut content = Vec::with_capacity((size as usize).min(64 * 1024));
+                DeflateDecoder::new(body)
+                    .take(declared + 1)
                     .read_to_end(&mut content)
                     .map_err(|_| ZipError::Malformed("an entry doesn't inflate"))?;
-                let mut extra = [0u8; 1];
-                let overflow = decoder
-                    .read(&mut extra)
-                    .map_err(|_| ZipError::Malformed("an entry doesn't inflate"))?
-                    > 0;
-                if overflow {
-                    if declared == remaining {
-                        return Err(ZipError::TooLarge);
-                    }
-                    return Err(ZipError::Malformed(
-                        "an entry's size doesn't match its header",
-                    ));
-                }
                 if content.len() as u64 != declared {
-                    return Err(ZipError::Malformed(
-                        "an entry's size doesn't match its header",
-                    ));
+                    return Err(ZipError::Malformed(SIZE_MISMATCH));
                 }
                 content
             }
@@ -389,14 +369,17 @@ mod tests {
         assert!(matches!(read(&archive), Err(ZipError::Checksum(name)) if name == "bin/run"));
     }
 
-    fn central_dir_offset(archive: &[u8]) -> usize {
-        let sig = END_OF_DIRECTORY.to_le_bytes();
-        let end = archive.windows(4).rposition(|w| w == sig).unwrap();
+    fn directory_offset(archive: &[u8]) -> usize {
+        let signature = END_OF_DIRECTORY.to_le_bytes();
+        let end = archive
+            .windows(4)
+            .rposition(|window| window == signature)
+            .unwrap();
         u32::from_le_bytes(archive[end + 16..end + 20].try_into().unwrap()) as usize
     }
 
     #[test]
-    fn an_oversized_deflated_entry_is_too_large_not_checksum() {
+    fn an_oversized_deflated_entry_is_too_large() {
         let entries = vec![Entry {
             name: "big.txt".to_owned(),
             data: vec![b'a'; 4096],
@@ -407,32 +390,6 @@ mod tests {
         assert!(matches!(
             read_with_limit(&archive, 4095),
             Err(ZipError::TooLarge)
-        ));
-
-        // Central-directory uncompressed size field (offset +24) patched to the limit while stream inflates past it.
-        let mut lying_at_limit = archive.clone();
-        let cd = central_dir_offset(&lying_at_limit);
-        lying_at_limit[cd + 24..cd + 28].copy_from_slice(&1024u32.to_le_bytes());
-        assert!(matches!(
-            read_with_limit(&lying_at_limit, 1024),
-            Err(ZipError::TooLarge)
-        ));
-
-        let mut lying_zero = archive.clone();
-        lying_zero[cd + 24..cd + 28].copy_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(
-            read_with_limit(&lying_zero, 0),
-            Err(ZipError::TooLarge)
-        ));
-
-        // Lying header below remaining stops at declared + 1 bytes as Malformed without inflating to the archive cap.
-        let mut lying_small = archive;
-        lying_small[cd + 24..cd + 28].copy_from_slice(&16u32.to_le_bytes());
-        assert!(matches!(
-            read_with_limit(&lying_small, 1024),
-            Err(ZipError::Malformed(
-                "an entry's size doesn't match its header"
-            ))
         ));
     }
 
@@ -466,31 +423,37 @@ mod tests {
     #[test]
     fn overlapping_stored_entries_cannot_exceed_the_total_archive_limit() {
         // Two central directory records pointing at the same stored local record.
-        let base = create(&[Entry {
+        let original = Entry {
             name: "one".to_owned(),
             data: b"0123456789".to_vec(),
             mode: DEFAULT_FILE_MODE,
-        }])
-        .unwrap();
-        let cd = central_dir_offset(&base);
-        let sig = END_OF_DIRECTORY.to_le_bytes();
-        let eocd = base.windows(4).rposition(|w| w == sig).unwrap();
-        let record = base[cd..eocd].to_vec();
+        };
+        let base = create(std::slice::from_ref(&original)).unwrap();
+        let directory = directory_offset(&base);
+        let signature = END_OF_DIRECTORY.to_le_bytes();
+        let end = base
+            .windows(4)
+            .rposition(|window| window == signature)
+            .unwrap();
+        let record = base[directory..end].to_vec();
 
         let mut doubled = Vec::new();
-        doubled.extend_from_slice(&base[..cd]);
+        doubled.extend_from_slice(&base[..directory]);
         doubled.extend_from_slice(&record);
         doubled.extend_from_slice(&record);
-        let dir_size = (record.len() * 2) as u32;
+        let directory_size = (record.len() * 2) as u32;
         doubled.extend_from_slice(&END_OF_DIRECTORY.to_le_bytes());
         doubled.extend_from_slice(&[0u8; 4]);
         doubled.extend_from_slice(&2u16.to_le_bytes());
         doubled.extend_from_slice(&2u16.to_le_bytes());
-        doubled.extend_from_slice(&dir_size.to_le_bytes());
-        doubled.extend_from_slice(&(cd as u32).to_le_bytes());
+        doubled.extend_from_slice(&directory_size.to_le_bytes());
+        doubled.extend_from_slice(&(directory as u32).to_le_bytes());
         doubled.extend_from_slice(&0u16.to_le_bytes());
 
-        assert_eq!(read_with_limit(&doubled, 20).unwrap().len(), 2);
+        assert_eq!(
+            read_with_limit(&doubled, 20).unwrap(),
+            vec![original.clone(), original]
+        );
         assert!(matches!(
             read_with_limit(&doubled, 19),
             Err(ZipError::TooLarge)
@@ -499,19 +462,18 @@ mod tests {
 
     #[test]
     fn a_lying_header_size_is_malformed() {
+        // Central-directory uncompressed size sits at offset +24 in each record.
         let mut stored = create(&[Entry {
             name: "s".to_owned(),
             data: b"hi".to_vec(),
             mode: DEFAULT_FILE_MODE,
         }])
         .unwrap();
-        let cd = central_dir_offset(&stored);
-        stored[cd + 24..cd + 28].copy_from_slice(&99u32.to_le_bytes());
+        let directory = directory_offset(&stored);
+        stored[directory + 24..directory + 28].copy_from_slice(&99u32.to_le_bytes());
         assert!(matches!(
             read(&stored),
-            Err(ZipError::Malformed(
-                "an entry's size doesn't match its header"
-            ))
+            Err(ZipError::Malformed(SIZE_MISMATCH))
         ));
 
         let mut deflated = create(&[Entry {
@@ -520,21 +482,62 @@ mod tests {
             mode: DEFAULT_FILE_MODE,
         }])
         .unwrap();
-        let cd = central_dir_offset(&deflated);
-        deflated[cd + 24..cd + 28].copy_from_slice(&500u32.to_le_bytes());
-        assert!(matches!(
-            read(&deflated),
-            Err(ZipError::Malformed(
-                "an entry's size doesn't match its header"
-            ))
-        ));
+        let directory = directory_offset(&deflated);
+        for fake in [0u32, 16, 500, 600] {
+            deflated[directory + 24..directory + 28].copy_from_slice(&fake.to_le_bytes());
+            assert!(matches!(
+                read_with_limit(&deflated, 1024),
+                Err(ZipError::Malformed(SIZE_MISMATCH))
+            ));
+        }
+    }
 
-        deflated[cd + 24..cd + 28].copy_from_slice(&600u32.to_le_bytes());
-        assert!(matches!(
-            read(&deflated),
-            Err(ZipError::Malformed(
-                "an entry's size doesn't match its header"
-            ))
-        ));
+    #[test]
+    fn an_empty_deflated_entry_reads_back() {
+        // Streaming writers emit 0-byte deflated entries (raw DEFLATE empty block: 0x03, 0x00).
+        let name = b"empty.txt";
+        let body = [0x03u8, 0x00];
+        let mut archive = Vec::new();
+        let shared = |out: &mut Vec<u8>| {
+            out.extend_from_slice(&VERSION_NEEDED.to_le_bytes());
+            out.extend_from_slice(&FLAG_UTF8.to_le_bytes());
+            out.extend_from_slice(&METHOD_DEFLATED.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&DOS_DATE.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        };
+        archive.extend_from_slice(&LOCAL_HEADER.to_le_bytes());
+        shared(&mut archive);
+        archive.extend_from_slice(name);
+        archive.extend_from_slice(&body);
+        let directory = archive.len() as u32;
+        archive.extend_from_slice(&CENTRAL_HEADER.to_le_bytes());
+        archive.extend_from_slice(&VERSION_MADE_BY.to_le_bytes());
+        shared(&mut archive);
+        archive.extend_from_slice(&[0u8; 6]);
+        archive.extend_from_slice(&(DEFAULT_FILE_MODE << 16).to_le_bytes());
+        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(name);
+        let directory_size = archive.len() as u32 - directory;
+        archive.extend_from_slice(&END_OF_DIRECTORY.to_le_bytes());
+        archive.extend_from_slice(&[0u8; 4]);
+        archive.extend_from_slice(&1u16.to_le_bytes());
+        archive.extend_from_slice(&1u16.to_le_bytes());
+        archive.extend_from_slice(&directory_size.to_le_bytes());
+        archive.extend_from_slice(&directory.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+
+        assert_eq!(
+            read_with_limit(&archive, 0).unwrap(),
+            vec![Entry {
+                name: "empty.txt".to_owned(),
+                data: Vec::new(),
+                mode: DEFAULT_FILE_MODE,
+            }]
+        );
     }
 }
