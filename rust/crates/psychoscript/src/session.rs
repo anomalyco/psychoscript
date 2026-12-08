@@ -76,7 +76,7 @@ impl Session {
         }
         let limit = vm.limits.source_limit();
         let metadata = vm.host.run.metadata();
-        match crate::run::compile_module(source, name, limit) {
+        match crate::run::compile_module(source, name, false, limit) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),
@@ -665,7 +665,7 @@ impl<'a> HostCtx<'a> {
         }
         let limit = self.vm.limits.source_limit();
         let budget = self.vm.stack_remaining();
-        let compiled = crate::run::compile_module_with_budget(source, name, limit, budget);
+        let compiled = crate::run::compile_module_with_budget(source, name, false, limit, budget);
         let compiled = match compiled {
             Ok(c) => c,
             Err(e) => {

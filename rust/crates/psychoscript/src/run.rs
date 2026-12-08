@@ -47,12 +47,18 @@ struct CompiledProgram {
     code: Arc<str>,
     program: Program,
     atoms: Strings,
+    typescript: bool,
 }
 
 impl Compiled {
     /// The program's source.
     pub fn code(&self) -> &str {
         &self.0.code
+    }
+
+    /// Whether the program was compiled in erasable TypeScript mode.
+    pub fn is_typescript(&self) -> bool {
+        self.0.typescript
     }
 }
 
@@ -112,6 +118,11 @@ impl CompiledModule {
         &self.0.source.code
     }
 
+    /// Whether the module was compiled in erasable TypeScript mode.
+    pub fn is_typescript(&self) -> bool {
+        self.0.source.typescript
+    }
+
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
         self.0.source.clone()
     }
@@ -164,14 +175,19 @@ impl std::fmt::Debug for CompiledModule {
 }
 
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
+pub fn compile_program(
+    code: &str,
+    typescript: bool,
+    max_source_bytes: usize,
+) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms, max_source_bytes)
+    let program = compile(code, typescript, &mut atoms, max_source_bytes)
         .map_err(|e| compile_diagnostic(code, None, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
         atoms,
+        typescript,
     })))
 }
 
@@ -180,9 +196,10 @@ pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, 
 pub fn compile_module(
     code: &str,
     name: &str,
+    typescript: bool,
     max_source_bytes: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_with_budget(code, name, max_source_bytes, RUN_STACK_BUDGET)
+    compile_module_with_budget(code, name, typescript, max_source_bytes, RUN_STACK_BUDGET)
         .map_err(|e| compile_diagnostic(code, Some(name), e))
 }
 
@@ -191,14 +208,17 @@ pub fn compile_module(
 pub(crate) fn compile_module_with_budget(
     code: &str,
     name: &str,
+    typescript: bool,
     max_source_bytes: usize,
     budget: usize,
 ) -> Result<CompiledModule, CompileError> {
     let mut atoms = Strings::fresh();
-    let program = compile_with_budget(code, &mut atoms, max_source_bytes, budget, true)?;
+    let program =
+        compile_with_budget(code, typescript, &mut atoms, max_source_bytes, budget, true)?;
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
+        typescript,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
@@ -210,10 +230,18 @@ pub(crate) fn compile_module_with_budget(
 
 pub(crate) fn compile_module_program(
     code: &str,
+    typescript: bool,
     atoms: &mut Strings,
     max_source_bytes: usize,
 ) -> Result<Program, CompileError> {
-    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, true)
+    compile_with_budget(
+        code,
+        typescript,
+        atoms,
+        max_source_bytes,
+        RUN_STACK_BUDGET,
+        true,
+    )
 }
 
 fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagnostic {
@@ -246,14 +274,23 @@ const COMPILE_NESTED_BASE: usize = 64 << 10;
 
 pub fn compile(
     code: &str,
+    typescript: bool,
     atoms: &mut Strings,
     max_source_bytes: usize,
 ) -> Result<Program, CompileError> {
-    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, false)
+    compile_with_budget(
+        code,
+        typescript,
+        atoms,
+        max_source_bytes,
+        RUN_STACK_BUDGET,
+        false,
+    )
 }
 
 fn compile_with_budget(
     code: &str,
+    typescript: bool,
     atoms: &mut Strings,
     max_source_bytes: usize,
     budget: usize,
@@ -268,9 +305,9 @@ fn compile_with_budget(
     }
     let run_compile = |code: &str, atoms: &mut Strings| {
         if sync_module {
-            compiler::compile_module(code, atoms)
+            compiler::compile_module(code, typescript, atoms)
         } else {
-            compiler::compile(code, atoms)
+            compiler::compile(code, typescript, atoms)
         }
     };
     let headroom = if budget < RUN_STACK_BUDGET {
@@ -283,7 +320,7 @@ fn compile_with_budget(
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= inline_budget;
     let need = match fits(code.len()) {
         true => 0,
-        false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
+        false => nesting::bound(code, typescript).saturating_mul(COMPILE_STACK_PER_LEVEL),
     };
     if budget >= headroom && need <= inline_budget {
         return run_compile(code, atoms);
@@ -386,12 +423,22 @@ pub fn start(
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let (code, mut program, atoms) = match code {
-        Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
+    let (code, mut program, atoms, typescript) = match code {
+        Code::Compiled(c) => (
+            c.0.code.clone(),
+            c.0.program.clone(),
+            c.0.atoms.clone(),
+            c.0.typescript,
+        ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
-                Ok(p) => (Arc::from(code), p, atoms),
+            match compile(
+                code,
+                options.typescript,
+                &mut atoms,
+                rt.setup().limits.source_limit(),
+            ) {
+                Ok(p) => (Arc::from(code), p, atoms, options.typescript),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
             }
         }
@@ -432,7 +479,12 @@ pub fn start(
         vm.code = code.clone();
         vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
         vm.locale = setup.locale.clone();
-        return Ok(Box::new(Running::new_with_entry(vm, code, entry_proto)));
+        return Ok(Box::new(Running::new_with_entry(
+            vm,
+            code,
+            entry_proto,
+            typescript,
+        )));
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
@@ -458,7 +510,7 @@ pub fn start(
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
     vm.load(program);
-    Ok(Box::new(Running::new(vm, code)))
+    Ok(Box::new(Running::new(vm, code, typescript)))
 }
 
 /// A fresh run for a saved program: compiled and set up with the saved limits and no bindings, ready to be filled in.
@@ -471,10 +523,11 @@ pub fn start_for_resume(
     rt: &Runtime,
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
+    let typescript = restored.typescript;
     let code = restored.code;
     let mut atoms = Strings::fresh();
     // The run that saved the state accepted its source: it compiles again whatever its size.
-    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
+    let mut program = compile(&code, typescript, &mut atoms, code.len()).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
         )
@@ -516,7 +569,7 @@ pub fn start_for_resume(
         vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
         vm.locale = setup.locale.clone();
         return Ok(Resumed {
-            running: Box::new(Running::new_with_entry(vm, code, entry_proto)),
+            running: Box::new(Running::new_with_entry(vm, code, entry_proto, typescript)),
             bytecode,
         });
     }
@@ -537,7 +590,7 @@ pub fn start_for_resume(
     vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
-        running: Box::new(Running::new(vm, code)),
+        running: Box::new(Running::new(vm, code, typescript)),
         bytecode,
     })
 }
