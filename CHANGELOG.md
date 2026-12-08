@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `session.drop(names, options?)` (experimental sessions, Promise and Effect APIs) removes top-level bindings and frees
+  their values, unloaded ones without loading them, and returns the `dropped` and `missing` names and the store keys
+  no binding needs any more (`released`). Reading or writing a dropped name, from a new cell or an earlier closure,
+  throws a `ReferenceError` with `options.message(name)` (by default, that the host dropped it to free memory), also
+  after `save()` and `restore()`. Declaring the name again with any kind clears that, and earlier closures see the new
+  binding. A dropped value another binding still reaches stays alive through it.
+
 - **Breaking:** a suspend fails with a `SuspendError`, leaving the run running, while the state it would save still
   reaches a `StreamingResponse`, its body, or a reader or iterator taken from it, and the body can still deliver data.
   It used to save the response as lost, so the resumed run lost the body. Whether the program still holds the response

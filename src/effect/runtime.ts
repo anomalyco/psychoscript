@@ -21,6 +21,8 @@ import {
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
 import {
   CellSession,
+  type DropOptions,
+  type DropResult,
   type RestoreSessionOptions,
   type SessionBinding,
   type SessionBindingKind,
@@ -32,6 +34,8 @@ import { type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
 
 export { Script, SuspendError }
 export type {
+  DropOptions,
+  DropResult,
   Outcome,
   RestoreSessionOptions,
   Result,
@@ -107,6 +111,11 @@ export type Session<R = never> = {
   readonly suspend: (options?: SuspendOptions) => Effect.Effect<Suspended, SuspendError>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Effect.Effect<UnloadResult, SuspendError>
+  /**
+   * Drops top-level bindings to free memory; using a dropped name throws a `ReferenceError` until it's declared again.
+   * Fails with `SuspendError` while busy.
+   */
+  readonly drop: (names: ReadonlyArray<string>, options?: DropOptions) => Effect.Effect<DropResult, SuspendError>
   /** Saves the idle session to a snapshot. Fails with `SuspendError` while busy or over `options.maxBytes`. */
   readonly save: (options?: SuspendOptions) => Effect.Effect<Snapshot, SuspendError>
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
@@ -206,6 +215,14 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
     return fromPromise(() => session.suspend(suspendOptions)) as Effect.Effect<Suspended, SuspendError>
   },
   unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
+  drop: (names, dropOptions) =>
+    Effect.try({
+      try: () => session.drop(names, dropOptions),
+      catch: (error) =>
+        error instanceof SuspendError
+          ? error
+          : new SuspendError({ message: error instanceof Error ? error.message : String(error), running: [] }),
+    }),
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return Effect.try({
