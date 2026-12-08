@@ -2556,14 +2556,15 @@ impl<'a, 's> Compiler<'a, 's> {
             None => {
                 let a = self.atom(id.name.as_str());
                 self.emit(Op::Pop);
-                if self.global_of.contains_key(&a)
-                    || is_builtin_global(id.name.as_str())
-                    || id.name == "undefined"
-                {
-                    self.emit(Op::ThrowConst(a));
-                } else {
-                    self.emit(Op::ThrowRef(a));
+                // Non-builtin targets may be host globals, bindings, or unbound after `typeof`; check `vm.globals`
+                // at runtime instead of `global_of` so unreferenced host globals still report `ThrowConst` and
+                // unbound names still report `ReferenceError` without loading lazy built-ins on error.
+                if !is_builtin_global(id.name.as_str()) {
+                    let g = self.global_slot(id.name.as_str());
+                    self.emit(Op::GetGlobal(g));
+                    self.emit(Op::Pop);
                 }
+                self.emit(Op::ThrowConst(a));
                 Ok(())
             }
         }
@@ -5666,7 +5667,7 @@ fn pattern_name<'x>(p: &'x BindingPattern) -> Option<&'x str> {
 }
 
 fn is_builtin_global(name: &str) -> bool {
-    crate::builtins::GLOBAL_NAMES.contains(&name)
+    crate::host::GLOBAL_NAMES.contains(&name)
 }
 
 fn binary_op(op: BinaryOperator) -> Op {
