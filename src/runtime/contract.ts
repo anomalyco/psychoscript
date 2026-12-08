@@ -159,6 +159,34 @@ export class DurableFn<R = never> {
   ) {}
 }
 
+/** A lazy property getter backed by a synchronous host function; see `Host.getter`. */
+export class Getter<R = never> {
+  declare readonly requirements?: (_: never) => R
+  constructor(
+    readonly fn: Fn<R>,
+    readonly enumerable = true,
+  ) {}
+}
+
+/** Wraps a Promise as blocking `HostWork`, so a sync host call (like `Host.getter`) waits for its resolved value. */
+export const promiseWork = (promise: Promise<unknown>): HostWork => {
+  // The driver starts this work on the next turn; mark it observed so an early rejection is not unhandled.
+  promise.catch(() => {})
+  return new HostWork((_context, done) => {
+    let ended = false
+    const finish = (settled: Settled) => {
+      if (ended) return
+      ended = true
+      done(settled)
+    }
+    promise.then(
+      (value) => finish({ ok: true, value }),
+      (error) => finish({ ok: false, error }),
+    )
+    return () => finish({ ok: false, error: new Interrupted() })
+  })
+}
+
 /** A lazy object of host functions, addressed by path; see `Host.namespace`. */
 export class Namespace<R = never> {
   declare readonly requirements?: (_: never) => R
