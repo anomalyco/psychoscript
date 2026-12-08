@@ -8,6 +8,7 @@ import {
   ArrayBufferObj,
   binaryBytes,
   Bytes,
+  changedMemory,
   define,
   get,
   hidden,
@@ -126,6 +127,8 @@ const numeric = [
   "swap32",
   "swap64",
 ] as const
+
+const readers = new Set(["compare", "indexOf", "lastIndexOf", "includes"])
 
 export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
   const builtins = ctx.builtins
@@ -326,7 +329,12 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
     name,
     length,
     (thisValue, args) => {
-      const target = host(self(thisValue, name).bytes)
+      const owner = self(thisValue, name)
+      // Every delegated method but the readers writes to its bytes, and `copy` to its target's.
+      if (!name.startsWith("read") && !readers.has(name)) {
+        for (const value of [owner, ...args]) if (value instanceof Bytes) changedMemory(value)
+      }
+      const target = host(owner.bytes)
       const method = (target as unknown as Record<string, (...items: Array<unknown>) => unknown>)[name]!
       const result = attempt(() => method.apply(target, args.map(argument)))
       if (result === target) return thisValue

@@ -170,6 +170,8 @@ export type EncodeEnv = {
   readonly specs?: ReadonlyArray<ClassSpec> | undefined
   /** The data the VM names an object or symbol by, saved as `["x", data]`, instead of copying it. */
   readonly external?: ((value: object | symbol) => Json | undefined) | undefined
+  /** Called with every object the state records. */
+  readonly saved?: ((value: object) => void) | undefined
 }
 
 /** What the decoder asks of the fresh runtime it restores into. */
@@ -183,6 +185,8 @@ export type DecodeEnv = {
   readonly specs?: ReadonlyArray<ClassSpec> | undefined
   /** What `EncodeEnv.external` named. */
   readonly external?: ((data: Json) => unknown) | undefined
+  /** Called with every object the state restores, once all are filled in. */
+  readonly restored?: ((value: object) => void) | undefined
 }
 
 // --- Registries ---
@@ -322,6 +326,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     name: "Position",
     ctor: Position,
     fields: ["index", "done", "source", "kind", "arrays"],
+    skip: ["savedBy"],
     // A cursor steps by its index natively (for...of, Map and Set forEach), so it must be one it could have reached.
     reset: (position: { index: unknown; done: unknown; kind: unknown; arrays: unknown }) => {
       if (
@@ -338,7 +343,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     name: "OrderedTable",
     ctor: OrderedTable,
     fields: ["keys", "values", "cursors", "tombstones", "pruneAt"],
-    skip: ["index"],
+    skip: ["index", "savedBy"],
     // The index is derived from the keys.
     reset: (table: { keys: Array<unknown>; index: Map<unknown, number> }) => {
       table.index = new Map()
@@ -708,6 +713,7 @@ class Encoder {
     for (let object = this.work.shift(); object !== undefined; object = this.work.shift()) {
       const id = this.ids.get(object)!
       this.records[id] = this.record(object, id)
+      this.env.saved?.(object)
     }
     for (const [id, params] of this.params) {
       const owner = this.owners.get(params)
@@ -864,7 +870,11 @@ class Encoder {
     for (const key of Object.keys(object)) {
       if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
         continue
-      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
+      if (
+        spec.obj &&
+        (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard" || key === "savedBy")
+      )
+        continue
       throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
     }
     const rawValues = spec.view !== undefined ? spec.view(object as never) : undefined
@@ -948,6 +958,7 @@ export const decode = (
   for (let id = 0; id < saved.records.length; id++) decoder.shell(id)
   for (let id = 0; id < saved.records.length; id++) decoder.fill(id)
   decoder.finish()
+  if (env.restored !== undefined) for (let id = 0; id < saved.records.length; id++) env.restored(decoder.shell(id))
   return saved.roots.map((root) => decoder.value(root))
 }
 

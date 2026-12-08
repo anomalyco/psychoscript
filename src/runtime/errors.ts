@@ -4,6 +4,7 @@ import { createErrorValue, type ErrorType, isErrorType } from "./intrinsics.js"
 import { constructor, methods, prototypeFrom, receiver } from "./native.js"
 import {
   type Callable,
+  changed,
   define,
   get,
   has,
@@ -132,7 +133,10 @@ export const traceFailure = (error: unknown, trace: (node: AstNode) => string): 
   if (!node?.loc || inPrelude(node)) return
   if (error instanceof Throw && error.value instanceof ErrorObj) {
     const slot = error.value.props.get("stack")
-    if (slot instanceof StackSlot && slot.trace === "") slot.locate(trace(node))
+    if (slot instanceof StackSlot && slot.trace === "") {
+      changed(error.value)
+      slot.locate(trace(node))
+    }
     return
   }
   error.trace ??= trace(node)

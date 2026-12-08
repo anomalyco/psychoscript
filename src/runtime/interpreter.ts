@@ -159,6 +159,7 @@ export class Interpreter<R> {
     if (cached !== undefined) return cached
     const module = resolveModule(name, (global) => this.globalScope.get(global)?.value, this.moduleGlobals)
     if (module === undefined) throw new PendingThrow("Error", cannotImport(specifier), site)
+    this.vm.saved.dirty = true
     this.modules.set(name, module)
     return module
   }
@@ -176,6 +177,7 @@ export class Interpreter<R> {
     // Data only: making a namespace runs no program getter.
     if (module instanceof Obj) for (const key of keys(module)) define(namespace, key, peek(module, key))
     define(namespace, "default", module)
+    this.vm.saved.dirty = true
     this.namespaces.set(name, namespace)
     return namespace
   }

@@ -2,6 +2,7 @@ import { fn, methods } from "../runtime/native.js"
 import { withReads } from "../runtime/callback.js"
 import { typeError } from "../runtime/model.js"
 import {
+  changedMemory,
   define,
   entries,
   get,
@@ -139,6 +140,7 @@ export const cryptoGlobal = <R>(ctx: Interpreter<R>) => {
         if (!(args[0] instanceof Bytes)) {
           throw typeError(`crypto.getRandomValues expects a Uint8Array, received ${describeValue(args[0])}.`)
         }
+        changedMemory(args[0])
         crypto.getRandomValues(args[0].bytes)
         return args[0]
       },

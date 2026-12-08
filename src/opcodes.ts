@@ -4,14 +4,32 @@ import type { ErrorType } from "./runtime/intrinsics.js"
 /** Uninitialized lexical binding sentinel (temporal dead zone). */
 export const HOLE: unique symbol = Symbol("psychoscript.hole")
 
+/**
+ * Whether anything a session's last snapshot holds has been written since (`session.changed()`). A session's save,
+ * suspend and restore mark every object, cell, table and iterator position they record as `savedBy` it, and its
+ * built-ins when it starts, so a write to one of them is a write to saved state. A write to anything made since needs
+ * no mark: it only becomes part of the state through a write to something saved.
+ */
+export class Saved {
+  dirty = true
+}
+
+/** The write barrier: something a save records about `target` is about to change. */
+export const wrote = (target: { readonly savedBy: Saved | undefined }): void => {
+  const saved = target.savedBy
+  if (saved !== undefined) saved.dirty = true
+}
+
 /** Mutable box for a binding captured by a closure. */
 export class Cell {
   declare v: unknown
+  declare savedBy: Saved | undefined
   /** The session cell that last read or wrote this box (`SessionBinding.lastUsedCell`). */
   declare used: number
   // Assigned in this order, which restore keeps too (`v`, then the spec's `reset`), so every cell has one shape.
   constructor(v: unknown) {
     this.v = v
+    this.savedBy = undefined
     this.used = 0
   }
 }

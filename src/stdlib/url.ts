@@ -11,6 +11,7 @@ import {
 } from "../runtime/native.js"
 import { IteratorSymbol, PendingThrow, typeError, uriError } from "../runtime/model.js"
 import {
+  changed,
   define,
   defineAccessor,
   entries,
@@ -112,6 +113,7 @@ export const urlGlobal = <R>(ctx: Interpreter<R>) => {
         ? undefined
         : (thisValue, value) => {
             const target = self(thisValue, name)
+            changed(target)
             try {
               target.url[name] = coerceToString(value)
             } catch (error) {
@@ -221,6 +223,11 @@ export const urlSearchParamsGlobal = <R>(ctx: Interpreter<R>) => {
   })
   const self = (thisValue: Value, name: string) =>
     receiver(URLSearchParamsObj, thisValue, `URLSearchParams.prototype.${name}`)
+  const changing = (thisValue: Value, name: string) => {
+    const target = self(thisValue, name)
+    changed(target)
+    return target
+  }
   const wrap = (items: Array<Value>) => new Arr(builtins.Array, items)
   const arg = (args: Array<Value>, index: number): string => coerceToString(args[index])
   const requireArgs = (name: string, args: Array<Value>, count: number): void => {
@@ -235,7 +242,7 @@ export const urlSearchParamsGlobal = <R>(ctx: Interpreter<R>) => {
       2,
       (thisValue, args) => {
         requireArgs("append", args, 2)
-        self(thisValue, "append").params.append(arg(args, 0), arg(args, 1))
+        changing(thisValue, "append").params.append(arg(args, 0), arg(args, 1))
         return undefined
       },
     ],
@@ -244,7 +251,7 @@ export const urlSearchParamsGlobal = <R>(ctx: Interpreter<R>) => {
       1,
       (thisValue, args) => {
         requireArgs("delete", args, 1)
-        const params = self(thisValue, "delete").params
+        const params = changing(thisValue, "delete").params
         if (args[1] !== undefined) params.delete(arg(args, 0), arg(args, 1))
         else params.delete(arg(args, 0))
         return undefined
@@ -280,7 +287,7 @@ export const urlSearchParamsGlobal = <R>(ctx: Interpreter<R>) => {
       2,
       (thisValue, args) => {
         requireArgs("set", args, 2)
-        self(thisValue, "set").params.set(arg(args, 0), arg(args, 1))
+        changing(thisValue, "set").params.set(arg(args, 0), arg(args, 1))
         return undefined
       },
     ],
@@ -288,7 +295,7 @@ export const urlSearchParamsGlobal = <R>(ctx: Interpreter<R>) => {
       "sort",
       0,
       (thisValue) => {
-        self(thisValue, "sort").params.sort()
+        changing(thisValue, "sort").params.sort()
         return undefined
       },
     ],

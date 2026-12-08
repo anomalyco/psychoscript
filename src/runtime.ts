@@ -114,6 +114,8 @@ export type Session = {
   readonly save: (options?: SuspendOptions) => Snapshot
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
   readonly bindings: () => ReadonlyArray<SessionBinding>
+  /** Whether `save()` would record anything the last save, suspend or restore didn't; true until the first save. */
+  readonly changed: () => boolean
 }
 
 /**
@@ -168,6 +170,7 @@ const wrapSession = (session: CellSession<never>): Session => ({
   unload: (names) => session.unload(names),
   save: (suspendOptions) => session.save(suspendOptions),
   bindings: () => session.bindings(),
+  changed: () => session.changed(),
 })
 
 const wrap = (program: ReturnType<typeof makeProgram<never>>): Program => ({

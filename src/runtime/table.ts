@@ -1,3 +1,4 @@
+import { type Saved, wrote } from "../opcodes.js"
 import type { Value } from "./objects.js"
 
 /** The key of a deleted entry. */
@@ -20,6 +21,7 @@ export class OrderedTable {
   private cursors: Array<TableCursor> = []
   private tombstones = 0
   private pruneAt = 16
+  savedBy: Saved | undefined = undefined
 
   get size(): number {
     return this.index.size
@@ -35,6 +37,7 @@ export class OrderedTable {
   }
 
   set(key: Value, value: Value): void {
+    wrote(this)
     const at = this.index.get(key)
     if (at !== undefined) {
       this.values[at] = value
@@ -54,6 +57,7 @@ export class OrderedTable {
   delete(key: Value): boolean {
     const at = this.index.get(key)
     if (at === undefined) return false
+    wrote(this)
     this.index.delete(key)
     this.keys[at] = deleted
     this.values[at] = undefined
@@ -63,6 +67,7 @@ export class OrderedTable {
   }
 
   clear(): void {
+    wrote(this)
     this.keys.fill(deleted)
     this.values.fill(undefined)
     this.index.clear()
@@ -75,7 +80,10 @@ export class OrderedTable {
     return this.track({ index: 0, done: false })
   }
 
-  /** Starts keeping `cursor` in place across compaction. */
+  /**
+   * Starts keeping `cursor` in place across compaction. Not a write to saved state (`Saved`): a cursor matters only to
+   * whatever holds it, and holding it is a write of its own.
+   */
   track<C extends TableCursor>(cursor: C): C {
     if (this.cursors.length >= this.pruneAt) {
       this.cursors = this.cursors.filter((item) => !item.done)

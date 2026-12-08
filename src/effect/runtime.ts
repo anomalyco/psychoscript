@@ -111,6 +111,8 @@ export type Session<R = never> = {
   readonly save: (options?: SuspendOptions) => Effect.Effect<Snapshot, SuspendError>
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
   readonly bindings: () => ReadonlyArray<SessionBinding>
+  /** Whether `save()` would record anything the last save, suspend or restore didn't; true until the first save. */
+  readonly changed: () => boolean
 }
 
 /**
@@ -217,6 +219,7 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
     })
   },
   bindings: () => session.bindings(),
+  changed: () => session.changed(),
 })
 
 // The Effect API over a program's Promise one: `run` gives host calls the caller's services, and interrupting it

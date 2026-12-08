@@ -492,6 +492,29 @@ test("bindings report the last cell that read or wrote each one, through closure
   expect(used(Runtime.make().experimental.restore(session.save()))).toEqual({ a: 2, b: 3, c: 1, readA: 2 })
 })
 
+test("changed() is false after a save until a cell writes saved state", async () => {
+  const session = Runtime.make().experimental.session()
+  expect(session.changed()).toBe(true)
+  await evalOk(session, "const rows = [{ n: 1 }]; const seen = new Map(); const add = (key) => seen.set(key, 1)")
+  const saved = session.save()
+  expect(session.changed()).toBe(false)
+  await evalOk(session, "return rows.map((row) => ({ ...row, twice: row.n * 2 }))")
+  expect(session.changed()).toBe(false)
+  for (const write of ["rows[0].n = 2", "rows.push({ n: 3 })", "add('x')", "let more = 1"]) {
+    const restored = Runtime.make().experimental.restore(saved)
+    await evalOk(restored, write)
+    expect([write, restored.changed()]).toEqual([write, true])
+  }
+})
+
+test("changed() sees a write to saved memory through a view made after the save", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "const bytes = new Uint8Array(4)")
+  session.save()
+  await evalOk(session, "new Uint8Array(bytes.buffer)[0] = 1")
+  expect(session.changed()).toBe(true)
+})
+
 test("psychoscript/effect supports experimental.session and experimental.restore", async () => {
   const runtime = EffectRuntime.make({
     globals: () => ({ getNumber: EffectHost.fn(() => Effect.succeed(3), { type: "async" }) }),

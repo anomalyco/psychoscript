@@ -1,7 +1,18 @@
 import { checkArrayLength } from "../runtime/limits.js"
 import { constructor, methods, prototypeFrom, receiver, requiresNew } from "../runtime/native.js"
 import { rangeError, syntaxError, typeError } from "../runtime/model.js"
-import { binaryBytes, defineAccessor, get, Bytes, Obj, coerceToString, record, type Value } from "../runtime/objects.js"
+import {
+  binaryBytes,
+  changed,
+  changedMemory,
+  defineAccessor,
+  get,
+  Bytes,
+  Obj,
+  coerceToString,
+  record,
+  type Value,
+} from "../runtime/objects.js"
 import { describeValue } from "../runtime/references.js"
 import { readsPending, withReads } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
@@ -93,7 +104,8 @@ export const uint8ArrayGlobal = <R>(ctx: Interpreter<R>) => {
         "setFromBase64",
         1,
         (thisValue, args) => {
-          const bytes = self(thisValue, "setFromBase64").bytes
+          const target = self(thisValue, "setFromBase64")
+          const bytes = target.bytes
           const name = "Uint8Array.prototype.setFromBase64"
           if (typeof args[0] !== "string") throw typeError(`${name} expects a string.`)
           const text = args[0]
@@ -101,6 +113,7 @@ export const uint8ArrayGlobal = <R>(ctx: Interpreter<R>) => {
             const options = base64Options(args[1], name)
             const alphabet = base64Option(options, "alphabet", base64Alphabets, name)
             const lastChunkHandling = base64Option(options, "lastChunkHandling", lastChunkHandlings, name)
+            changedMemory(target)
             return written(name, "base64", () => bytes.setFromBase64(text, { alphabet, lastChunkHandling }))
           })
         },
@@ -109,11 +122,12 @@ export const uint8ArrayGlobal = <R>(ctx: Interpreter<R>) => {
         "setFromHex",
         1,
         (thisValue, args) => {
-          const bytes = self(thisValue, "setFromHex").bytes
+          const target = self(thisValue, "setFromHex")
           const name = "Uint8Array.prototype.setFromHex"
           if (typeof args[0] !== "string") throw typeError(`${name} expects a string.`)
           const text = args[0]
-          return written(name, "hex", () => bytes.setFromHex(text))
+          changedMemory(target)
+          return written(name, "hex", () => target.bytes.setFromHex(text))
         },
       ],
     ],
@@ -139,6 +153,7 @@ export const textEncoderGlobal = <R>(ctx: Interpreter<R>) => {
         if (!(target instanceof Bytes)) {
           throw typeError(`TextEncoder.encodeInto expects a Uint8Array, received ${describeValue(target)}.`)
         }
+        changedMemory(target)
         const result = encoder.encodeInto(coerceToString(args[0]), target.bytes)
         return record(builtins.Object, { read: result.read, written: result.written })
       },
@@ -197,6 +212,7 @@ export class TextDecoderObj extends Obj {
   }
 
   decode(bytes: Uint8Array, stream: boolean) {
+    if (stream || this.seen || this.queued.length > 0) changed(this)
     if (this.queued.length && bytes.length) {
       checkArrayLength(this.queued.length + bytes.length)
       const joined = new Uint8Array(this.queued.length + bytes.length)

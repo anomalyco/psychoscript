@@ -147,6 +147,8 @@ export class CellSession<R = never> {
     ctx.vm.hosts.runId = run.id
     ctx.vm.onTagChange = (tag) => this.switchTag(tag)
     ctx.vm.cellTdzOwner = (name, tag) => this.isPendingInOtherCell(name, tag)
+    // A built-in is in a snapshot only once changed, so a write to one changes what the next save records.
+    for (const value of ctx.intrinsics.values) value.savedBy = ctx.vm.saved
   }
 
   private get busy(): boolean {
@@ -237,6 +239,7 @@ export class CellSession<R = never> {
       session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
     }
     session.nextSource = snapshot.header.session!.nextSource
+    ctx.vm.saved.dirty = false
     return { session, ctx, hostNames, freshGlobals, pending }
   }
 
@@ -445,6 +448,7 @@ export class CellSession<R = never> {
         this.bindingsMap.set(name, binding)
         added.push({ name, binding, prev: existing })
       }
+      if (added.length > 0 || rekinded.length > 0) ctx.vm.saved.dirty = true
       const cells = compiled.codes[0]!.upvalNames.map((name) => {
         const binding = this.bindingsMap.get(name)!
         binding.lastCell = id.counter
@@ -745,6 +749,7 @@ export class CellSession<R = never> {
       vm.setActiveTag(prevActiveTag)
       throw saved
     }
+    vm.saved.dirty = false
     this.suspended = true
     this.faultEpoch++
     for (const cell of live) {
@@ -807,6 +812,7 @@ export class CellSession<R = never> {
           entry.cell.v = token
           unloaded.push(name)
         }
+        this.ctx.vm.saved.dirty = true
         this.ctx.vm.unloadedCount += island.length
         keys.push(key)
       }
@@ -884,7 +890,17 @@ export class CellSession<R = never> {
         })
       }
     }
+    this.ctx.vm.saved.dirty = false
     return snapshot
+  }
+
+  /**
+   * Whether `save()` would record anything the last successful `save()`, `suspend()` or restore didn't: a write to a
+   * binding, an object or a built-in, a promise settling, a declaration, an unload or a load. A cell that only reads
+   * leaves it false; the use stamps and cell counter a save also writes don't count. True until the first save.
+   */
+  changed(): boolean {
+    return this.ctx.vm.saved.dirty
   }
 
   /** Bounded summary of initialized top-level bindings. Never invokes getters or reads `store`. */
@@ -942,6 +958,7 @@ export class CellSession<R = never> {
         const entry = this.bindingsMap.get(unloaded.names[i]!)!
         if (entry.cell.v !== unloaded) continue
         this.ctx.vm.unloadedCount--
+        this.ctx.vm.saved.dirty = true
         entry.cell.v = values[i]
         delete entry.summary
         entry.lastCell = currentCell

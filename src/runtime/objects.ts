@@ -11,7 +11,7 @@ import {
 } from "./model.js"
 import { type Convert, type GeneratorRequest, Invoke, type Prefetch, type Push, type Resume } from "./signals.js"
 import type { Code } from "../code.js"
-import { type Cell, CodeFlags } from "../opcodes.js"
+import { type Cell, CodeFlags, type Saved, wrote } from "../opcodes.js"
 import type { Reaction, Resolving } from "../scheduler.js"
 import type { Frame } from "../vm.js"
 import { OrderedTable, type TableCursor } from "./table.js"
@@ -90,9 +90,19 @@ export const makingIntrinsics = <A>(
   }
 }
 
-/** Marks an intrinsic as changed by the program, so saving a run records it; any other object is left alone. */
+/**
+ * Marks an object as changed by the program: an intrinsic, so saving a run records it, and a session's saved state
+ * (`wrote`). Every write to an object's properties, prototype, extensibility, elements or internal state calls it.
+ */
 export const changed = (target: Obj): void => {
   if (target.intrinsic > 0) target.intrinsic = -target.intrinsic
+  wrote(target)
+}
+
+/** `changed` for a write to a view's memory: the view, and the ArrayBuffer every view of that memory shares. */
+export const changedMemory = (target: Bytes | DataViewObj): void => {
+  changed(target)
+  if (target.buffer !== undefined) changed(target.buffer)
 }
 
 /**
@@ -137,6 +147,8 @@ export class Obj {
   intrinsic = 0
   /** Whether a program accessor was ever defined here: the bulk readers' cue to take their slow paths. */
   hasProgramAccessors = false
+  /** The session whose last snapshot holds this object (see `Saved`). */
+  savedBy: Saved | undefined = undefined
   /** Only on `Array.prototype` and the built-in iterators' prototype: the key whose change clears the protector. */
   declare guard?: { readonly key: PropertyKey; readonly protector: Protector }
   constructor(public proto: Obj | null) {
@@ -327,6 +339,7 @@ export class StackSlot {
     Object.defineProperty(this, "value", {
       get: () => {
         if (this.#trace !== undefined) {
+          wrote(error)
           text = errorToString(error) + this.#trace
           this.#trace = undefined
         }
@@ -652,6 +665,7 @@ export type PositionSource =
 export class Position implements TableCursor {
   index = 0
   done = false
+  savedBy: Saved | undefined = undefined
   constructor(
     readonly source: PositionSource,
     readonly kind: IterationKind,
@@ -664,6 +678,7 @@ export class Position implements TableCursor {
 
   next(): Value {
     if (this.done) return undefined
+    wrote(this)
     const source = this.source
     if (typeof source === "string") {
       if (this.index >= source.length) return this.finish()
@@ -787,6 +802,7 @@ export class RegExpObj extends Wrapper {
     try {
       return work(regex)
     } finally {
+      if (regex.lastIndex !== this.lastIndex) changed(this)
       this.lastIndex = regex.lastIndex
     }
   }
@@ -971,7 +987,11 @@ export class Bytes extends Wrapper {
   }
   /** The program `ArrayBuffer` for this memory, made when first asked for. */
   bufferObj(builtins: Builtins): ArrayBufferObj {
-    return (this.buffer ??= new ArrayBufferObj(builtins.ArrayBuffer, this.memory))
+    if (this.buffer !== undefined) return this.buffer
+    this.buffer = new ArrayBufferObj(builtins.ArrayBuffer, this.memory)
+    // Saved with this memory, so a write through a view of it marks the session that saved it.
+    this.buffer.savedBy = this.savedBy
+    return this.buffer
   }
   /** A view of `count` bytes from `start` on this one's memory, of this one's kind. */
   view(builtins: Builtins, start: number, count: number): Bytes {
@@ -1220,6 +1240,7 @@ const writeElement = (target: Indexed, name: string | number | symbol, value: Va
   const at = index(target, name)
   if (at !== undefined) {
     if (target instanceof Bytes) {
+      changedMemory(target)
       target.bytes[at] = typeof value === "number" ? value : coerceToNumber(value)
       return true
     }
@@ -1462,9 +1483,13 @@ const defineElement = (target: Indexed, at: number, current: Slot | undefined, d
     )
   }
   if (current === undefined || "value" in desc) {
+    if (target instanceof Bytes) {
+      changedMemory(target)
+      target.bytes[at] = coerceToNumber(desc.value)
+      return true
+    }
     changed(target)
-    if (target instanceof Bytes) target.bytes[at] = coerceToNumber(desc.value)
-    else target.items[at] = desc.value
+    target.items[at] = desc.value
   }
   return true
 }

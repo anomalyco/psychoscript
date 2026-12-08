@@ -6,6 +6,7 @@ import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH } from "../runtim
 import { invalidData, IteratorSymbol, rangeError, typeError } from "../runtime/model.js"
 import {
   changed,
+  changedMemory,
   define,
   get,
   has,
@@ -225,6 +226,7 @@ export const sorted = (
   result: Array<Value>,
 ) => {
   if (target instanceof Bytes) {
+    changedMemory(target)
     target.bytes.set(Uint8Array.from(result, coerceToNumber))
     return target
   }

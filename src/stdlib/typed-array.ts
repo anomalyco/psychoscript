@@ -12,6 +12,7 @@ import { IteratorSymbol, rangeError, typeError } from "../runtime/model.js"
 import {
   ArrayBufferObj,
   Bytes,
+  changedMemory,
   DataViewObj,
   define,
   defineAccessor,
@@ -101,6 +102,7 @@ export const finishBytes = (bytes: Uint8Array, into: Obj, offset: number): Value
   if (!Number.isInteger(offset) || offset < 0 || bytes.length + offset > into.bytes.length) {
     throw rangeError("Uint8Array.set: the source does not fit at that offset.")
   }
+  changedMemory(into)
   into.bytes.set(bytes, offset)
   return undefined
 }
@@ -179,6 +181,7 @@ export const typedArrayGlobal = <R>(ctx: Interpreter<R>, kind: Kind, own: KindMe
       1,
       (thisValue, args) => {
         const target = self(thisValue, "fill")
+        changedMemory(target)
         target.bytes.fill(coerceToNumber(args[0]), optNumber(args[1]), optNumber(args[2]))
         return target
       },
@@ -188,6 +191,7 @@ export const typedArrayGlobal = <R>(ctx: Interpreter<R>, kind: Kind, own: KindMe
       0,
       (thisValue) => {
         const target = self(thisValue, "reverse")
+        changedMemory(target)
         target.bytes.reverse()
         return target
       },
@@ -199,6 +203,7 @@ export const typedArrayGlobal = <R>(ctx: Interpreter<R>, kind: Kind, own: KindMe
         const target = self(thisValue, "sort")
         // Without a comparator, typed arrays sort numerically rather than by string.
         if (args[0] === undefined) {
+          changedMemory(target)
           target.bytes.sort()
           return target
         }
@@ -236,6 +241,7 @@ export const typedArrayGlobal = <R>(ctx: Interpreter<R>, kind: Kind, own: KindMe
       2,
       (thisValue, args) => {
         const target = self(thisValue, "copyWithin")
+        changedMemory(target)
         target.bytes.copyWithin(optNumber(args[0]) ?? 0, optNumber(args[1]) ?? 0, optNumber(args[2]))
         return target
       },
@@ -405,6 +411,7 @@ export const dataViewGlobal = <R>(ctx: Interpreter<R>): Native => {
               const at = index(raw!)
               return withPrimitives("number", [args[1]], ([value]) => {
                 const converted = convert(value)
+                changedMemory(target)
                 write.call(target.view, inBounds(target, at, size), converted, Boolean(args[2]))
                 return undefined
               })

@@ -30,6 +30,11 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
   const builtins = ctx.builtins
   const console = new Obj(builtins.Object)
   const state = () => ctx.consoleState
+  // Saved with a session, so a change marks it changed (see `Saved`).
+  const changing = () => {
+    ctx.vm.saved.dirty = true
+    return ctx.consoleState
+  }
   const push = (prefix: string, message: string) => {
     const indent = state().indent
     ctx.logs.push(prefix + (indent === "" ? message : message.replace(/^/gm, indent)))
@@ -43,7 +48,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
   }
   const group = (_: Value, args: Array<Value>) => {
     if (args.length > 0) push("", formatArgs(args))
-    state().indent += "  "
+    changing().indent += "  "
     return undefined
   }
   methods(builtins, console, [
@@ -64,7 +69,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
       (_, args) => {
         const name = label(args[0])
         const count = (state().counts.get(name) ?? 0) + 1
-        state().counts.set(name, count)
+        changing().counts.set(name, count)
         return push("", `${name}: ${count}`)
       },
     ],
@@ -74,7 +79,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
       (_, args) => {
         const name = label(args[0])
         if (!state().counts.has(name)) return push("[warn] ", `Count for '${name}' does not exist`)
-        state().counts.set(name, 0)
+        changing().counts.set(name, 0)
         return undefined
       },
     ],
@@ -84,7 +89,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
       "groupEnd",
       0,
       () => {
-        state().indent = state().indent.slice(2)
+        changing().indent = state().indent.slice(2)
         return undefined
       },
     ],
@@ -95,7 +100,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
       (_, args) => {
         const name = label(args[0])
         if (state().timers.has(name)) return push("[warn] ", `Label '${name}' already exists for console.time()`)
-        state().timers.set(name, Date.now())
+        changing().timers.set(name, Date.now())
         return undefined
       },
     ],
@@ -116,7 +121,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
         const name = label(args[0])
         const time = elapsed(name, "timeEnd")
         if (time === undefined) return undefined
-        state().timers.delete(name)
+        changing().timers.delete(name)
         return push("", `${name}: ${time}`)
       },
     ],

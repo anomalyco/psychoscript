@@ -1,6 +1,7 @@
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
-import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
+import { Arr, ClassInfo, Fn, Native, Obj, Position } from "./runtime/objects.js"
+import { OrderedTable } from "./runtime/table.js"
 import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError, walkGraph } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
@@ -15,7 +16,7 @@ import { HostCalls } from "./host.js"
 import { Resolving } from "./scheduler.js"
 import { getInternalPrelude } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
-import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, UnloadedCell } from "./opcodes.js"
+import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op, type Saved, UnloadedCell } from "./opcodes.js"
 import { CustomIter, Frame, Mode, Vm, VmInternalFn } from "./vm.js"
 
 // Snapshots of the bytecode VM: the generic graph codec, plus records for the VM's own classes.
@@ -93,7 +94,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "saved", "currentCell"],
       reset: restoreStack,
     },
     {
@@ -148,8 +149,9 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "Cell",
       ctor: Cell,
       fields: ["v"],
-      skip: ["used"],
+      skip: ["savedBy", "used"],
       reset: (cell: Cell) => {
+        cell.savedBy = undefined
         cell.used = 0
       },
     },
@@ -213,7 +215,17 @@ export const buildId = (): string =>
     ].join("\n"),
   ))
 
-/** Saves a VM's state as it is now, with every built-in or host global the run changed. Changes nothing. */
+// Marks what a session's save or restore records as the session's, so writing it marks the session changed (`Saved`).
+const markSaved = (saved: Saved) => (value: object) => {
+  if (value instanceof Obj || value instanceof Cell || value instanceof OrderedTable || value instanceof Position) {
+    value.savedBy = saved
+  }
+}
+
+/**
+ * Saves a VM's state as it is now, with every built-in or host global the run changed. Changes nothing, except that a
+ * session's save marks what it records as saved by it (`Saved`).
+ */
 export const captureVm = (
   vm: Vm,
   options: CaptureOptions,
@@ -262,6 +274,7 @@ export const captureVm = (
     strict: options.strict,
     hosts: ctx.hosts,
     specs: vmSpecs(),
+    saved: session === undefined ? undefined : markSaved(vm.saved),
     external: (value): Json | undefined => {
       if (value === HOLE) return "hole"
       if (value instanceof UnloadedCell) {
@@ -391,6 +404,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     interruption: options.interruption,
     hosts: ctx.hosts,
     specs: vmSpecs(),
+    restored: session === undefined ? undefined : markSaved(vm.saved),
     external: (data) => {
       if (data === "hole") return HOLE
       if (!Array.isArray(data)) return undefined

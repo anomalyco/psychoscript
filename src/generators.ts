@@ -1,5 +1,6 @@
 import { type AstNode, type GeneratorRequestKind, Throw, typeError } from "./runtime/model.js"
 import {
+  changed,
   type Cursor,
   type CustomIterator,
   GeneratorObj,
@@ -121,6 +122,7 @@ export const generatorStep = (
         : "Generator is already running.",
     )
   }
+  changed(generator)
   if (generator.state === "suspendedStart" && kind !== "next") generator.state = "completed"
   if (generator.state === "completed") {
     if (kind === "throw") throw new Throw(value)
@@ -147,6 +149,7 @@ export const generatorRequest = (
     return promise
   }
   const generator = thisValue
+  changed(generator)
   const state = generator.state
   if (kind === "next" && state === "completed") {
     resolving.resolve(result(vm, undefined, true))
@@ -173,6 +176,7 @@ export const generatorRequest = (
 
 // AsyncGeneratorCompleteStep: answer the oldest request.
 const completeStep = (vm: Vm, generator: GeneratorObj, completion: Completion, done: boolean) => {
+  changed(generator)
   const next = generator.queue.shift()!
   if (completion.ok) next.resolving.resolve(result(vm, completion.value as Value, done))
   else next.resolving.reject(completion.error)
@@ -180,6 +184,7 @@ const completeStep = (vm: Vm, generator: GeneratorObj, completion: Completion, d
 
 // AsyncGeneratorDrainQueue: once the body has ended, answer the remaining requests in order.
 const drainQueue = (vm: Vm, generator: GeneratorObj) => {
+  changed(generator)
   generator.state = "draining"
   while (true) {
     const next = generator.queue[0]

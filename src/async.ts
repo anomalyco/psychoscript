@@ -7,6 +7,7 @@ import {
   Arr,
   BoundFn,
   type Callable,
+  changed,
   Fn,
   GetterCall,
   isProgramAccessor,
@@ -121,6 +122,7 @@ export class VmScheduler {
   }
 
   then(promise: PromiseObj, reaction: Reaction): void {
+    if (promise.state === "pending" || !promise.handled) changed(promise)
     if (reaction.tag === undefined && this.vm.activeTag !== undefined) reaction.tag = this.vm.activeTag
     if (promise.state === "pending") {
       promise.reactions.push(reaction)
@@ -137,7 +139,9 @@ export class VmScheduler {
 
   detach(promise: PromiseObj, reaction: Reaction): void {
     const index = promise.reactions.indexOf(reaction)
-    if (index >= 0) promise.reactions.splice(index, 1)
+    if (index < 0) return
+    changed(promise)
+    promise.reactions.splice(index, 1)
   }
 
   promiseResolve(value: Value): PromiseObj {
@@ -152,6 +156,8 @@ export class VmScheduler {
   }
 
   resolveWith(promise: PromiseObj, resolution: Value, site?: AstNode): void {
+    // Resolving locks the promise in, whether or not it settles now.
+    changed(promise)
     if (resolution === promise) {
       const cycle = typeError("Chaining cycle detected: a promise cannot resolve with itself.", site)
       this.settle(promise, abrupt(cycle))
@@ -171,6 +177,7 @@ export class VmScheduler {
 
   settle(promise: PromiseObj, completion: Completion): void {
     if (promise.state !== "pending") return
+    changed(promise)
     this.pending--
     promise.state = completion.ok ? "fulfilled" : "rejected"
     promise.result = completion.ok ? completion.value : completion.error

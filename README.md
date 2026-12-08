@@ -143,7 +143,9 @@ async) enables `session.unload(names?)` to move cold top-level bindings (groupin
 memory and fault them back in lazily on access. `session.bindings()` returns a summary (`lastCell`, `lastUsedCell`,
 `loaded`, `storeKey`, and a `sizeHint` counted a bounded way into nested values) without running getters or reading
 `store`; `lastUsedCell` is the last cell that read or wrote a binding as it ran, through earlier cells' closures too.
-Available on both `psychoscript` and `psychoscript/effect`; may change without compatibility guarantees.
+`session.changed()` tells whether a save would record anything the last save, suspend or restore didn't, so a host can
+skip saving after a cell that only read. Available on both `psychoscript` and `psychoscript/effect`; may change without
+compatibility guarantees.
 
 ## Host functions
 

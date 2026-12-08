@@ -2,6 +2,7 @@ import { Invoke } from "../runtime/signals.js"
 import { constructor, methods, prototypeFrom, receiver, requiresNew, iteratorMethods } from "../runtime/native.js"
 import { IteratorSymbol, typeError } from "../runtime/model.js"
 import {
+  changed,
   define,
   defineAccessor,
   get,
@@ -143,6 +144,11 @@ export const weakMapGlobal = <R>(ctx: Interpreter<R>) => {
     construct: (args, newTarget) => filled(ctx, new WeakMapObj(prototypeFrom(newTarget, proto)), args[0], "WeakMap"),
   })
   const self = (thisValue: Value, name: string) => receiver(WeakMapObj, thisValue, `WeakMap.prototype.${name}`).map
+  const changing = (thisValue: Value, name: string) => {
+    const target = receiver(WeakMapObj, thisValue, `WeakMap.prototype.${name}`)
+    changed(target)
+    return target.map
+  }
   // Lookups pass any key through: the host collection answers false for a non-object, as the spec requires.
   const key = (value: Value) => weakKey(value, "as weak map key")
   methods(builtins, proto, [
@@ -155,12 +161,12 @@ export const weakMapGlobal = <R>(ctx: Interpreter<R>) => {
       },
     ],
     ["has", 1, (thisValue, args) => self(thisValue, "has").has(args[0] as Obj)],
-    ["delete", 1, (thisValue, args) => self(thisValue, "delete").delete(args[0] as Obj)],
+    ["delete", 1, (thisValue, args) => changing(thisValue, "delete").delete(args[0] as Obj)],
     [
       "set",
       2,
       (thisValue, args) => {
-        self(thisValue, "set").set(key(args[0]), args[1])
+        changing(thisValue, "set").set(key(args[0]), args[1])
         return thisValue
       },
     ],
@@ -170,7 +176,7 @@ export const weakMapGlobal = <R>(ctx: Interpreter<R>) => {
       (thisValue, args) => {
         const target = self(thisValue, "getOrInsert")
         const k = key(args[0])
-        if (!target.has(k)) target.set(k, args[1])
+        if (!target.has(k)) changing(thisValue, "getOrInsert").set(k, args[1])
         return target.get(k)
       },
     ],
@@ -196,14 +202,19 @@ export const weakSetGlobal = <R>(ctx: Interpreter<R>) => {
     construct: (args, newTarget) => filled(ctx, new WeakSetObj(prototypeFrom(newTarget, proto)), args[0], "WeakSet"),
   })
   const self = (thisValue: Value, name: string) => receiver(WeakSetObj, thisValue, `WeakSet.prototype.${name}`).set
+  const changing = (thisValue: Value, name: string) => {
+    const target = receiver(WeakSetObj, thisValue, `WeakSet.prototype.${name}`)
+    changed(target)
+    return target.set
+  }
   methods(builtins, proto, [
     ["has", 1, (thisValue, args) => self(thisValue, "has").has(args[0] as Obj)],
-    ["delete", 1, (thisValue, args) => self(thisValue, "delete").delete(args[0] as Obj)],
+    ["delete", 1, (thisValue, args) => changing(thisValue, "delete").delete(args[0] as Obj)],
     [
       "add",
       1,
       (thisValue, args) => {
-        self(thisValue, "add").add(weakKey(args[0], "in weak set"))
+        changing(thisValue, "add").add(weakKey(args[0], "in weak set"))
         return thisValue
       },
     ],

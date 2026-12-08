@@ -29,6 +29,7 @@ import {
   BoundFn,
   Builtin,
   type Callable,
+  changed,
   copyDataProperties,
   defineAccessorHalf,
   peek,
@@ -151,6 +152,8 @@ import {
   type TemplateSite,
   UnaryOp,
   UnloadedCell,
+  Saved,
+  wrote,
 } from "./opcodes.js"
 import { ClassInfo, hidden } from "./runtime/objects.js"
 
@@ -324,6 +327,8 @@ export class Vm {
   sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
   unloadedCount = 0
+  /** Whether anything the session's last snapshot holds was written since (see `Saved`). */
+  readonly saved = new Saved()
   /** The session cell running now, which every binding read or write stamps on its `Cell` (`Cell.used`). */
   currentCell = 0
   /** Pending cell fault when `exec()` paused before an upvalue op. */
@@ -883,6 +888,7 @@ export class Vm {
             if (kind !== 1 && (cell.v === hole || kind === 2)) {
               this.failPut(frame, fcode.localNames[slot]!, cell.v, pc, sp)
             }
+            wrote(cell)
             cell.v = v
             pc++
             continue
@@ -916,6 +922,7 @@ export class Vm {
             if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
               return EXEC_FAULT
             }
+            wrote(cell)
             cell.used = this.currentCell
             cell.v = v
             pc++
@@ -1020,6 +1027,7 @@ export class Vm {
               const items = o.items
               // A hole or a new element looks at the prototypes first, which may hold a program setter there.
               if (keyVal < items.length && (keyVal in items || this.plainArrayChain(o))) {
+                changed(o)
                 if (keyVal === 0) items[0] = ""
                 items[keyVal] = v
                 sp -= 2
@@ -1028,6 +1036,7 @@ export class Vm {
                 continue
               }
               if (keyVal === items.length && keyVal < 10_000_000 && this.plainArrayChain(o)) {
+                changed(o)
                 items.push(v)
                 sp -= 2
                 regs[sp - 1] = v
@@ -2022,6 +2031,8 @@ export class Vm {
       target.guard === undefined &&
       !target.props.has(k)
     ) {
+      // A base constructor may return an object a session saved, which then gets the field.
+      wrote(target)
       target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
       return sp
     }
@@ -2103,8 +2114,10 @@ export class Vm {
       throw referenceError("Super constructor may only be called once", frame.code.siteAt(pc))
     }
     const instance = regs[frame.sp - 1] as Value
-    if (a === 1) (regs[bx] as Cell).v = instance
-    else regs[bx] = instance
+    if (a === 1) {
+      wrote(regs[bx] as Cell)
+      ;(regs[bx] as Cell).v = instance
+    } else regs[bx] = instance
     frame.thisValue = instance
     frame.target = undefined
   }
@@ -2514,6 +2527,7 @@ export class Vm {
         return false
       }
       if (gen.state === "suspendedStart" || gen.state === "suspendedYield") {
+        changed(gen)
         gen.state = "executing"
         frame.pc = pc
         frame.sp = sp
@@ -2807,6 +2821,7 @@ export class Vm {
     const arrayProto = this.ctx.builtins.Array
     const strings = new Arr(arrayProto, [...site.cooked])
     define(strings, "raw", new Arr(arrayProto, [...site.raw]), frozen)
+    this.saved.dirty = true
     this.templates.set(key, strings)
     return strings
   }
@@ -3580,6 +3595,7 @@ export class Vm {
           }
           this.unloadedCount--
         }
+        wrote(cell)
         if (op === Op.PUT_UPVAL) cell.used = this.currentCell
         cell.v = v
         return pc + 1

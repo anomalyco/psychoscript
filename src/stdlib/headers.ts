@@ -1,6 +1,6 @@
 import { constructor, methods, prototypeFrom, receiver, requiresNew, iteratorMethods } from "../runtime/native.js"
 import { IteratorSymbol, typeError } from "../runtime/model.js"
-import { define, get, hidden, Arr, HeadersObj, Obj, coerceToString, type Value } from "../runtime/objects.js"
+import { changed, define, get, hidden, Arr, HeadersObj, Obj, coerceToString, type Value } from "../runtime/objects.js"
 import { requireCallback } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { attempt, pairsForEach, readPairs } from "./url.js"
@@ -20,6 +20,11 @@ export const headersGlobal = <R>(ctx: Interpreter<R>) => {
     construct: (args, newTarget) => constructHeaders(ctx, args[0], prototypeFrom(newTarget, proto)),
   })
   const self = (thisValue: Value, name: string) => receiver(HeadersObj, thisValue, `Headers.prototype.${name}`)
+  const changing = (thisValue: Value, name: string) => {
+    const target = self(thisValue, name)
+    changed(target)
+    return target
+  }
   const wrap = (items: Array<Value>) => new Arr(builtins.Array, items)
   const arg = (args: Array<Value>, index: number): string => coerceToString(args[index])
   const requireArgs = (name: string, args: Array<Value>, count: number): void => {
@@ -31,7 +36,7 @@ export const headersGlobal = <R>(ctx: Interpreter<R>) => {
       2,
       (thisValue, args) => {
         requireArgs("append", args, 2)
-        const target = self(thisValue, "append").headers
+        const target = changing(thisValue, "append").headers
         attempt(() => target.append(arg(args, 0), arg(args, 1)))
         return undefined
       },
@@ -41,7 +46,7 @@ export const headersGlobal = <R>(ctx: Interpreter<R>) => {
       1,
       (thisValue, args) => {
         requireArgs("delete", args, 1)
-        const target = self(thisValue, "delete").headers
+        const target = changing(thisValue, "delete").headers
         attempt(() => target.delete(arg(args, 0)))
         return undefined
       },
@@ -70,7 +75,7 @@ export const headersGlobal = <R>(ctx: Interpreter<R>) => {
       2,
       (thisValue, args) => {
         requireArgs("set", args, 2)
-        const target = self(thisValue, "set").headers
+        const target = changing(thisValue, "set").headers
         attempt(() => target.set(arg(args, 0), arg(args, 1)))
         return undefined
       },

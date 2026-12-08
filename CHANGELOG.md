@@ -10,7 +10,9 @@
 
 - Sessions (experimental): `session.bindings()` entries have `lastUsedCell`, the last cell that read or wrote the
   binding as it ran (`typeof` and closures made in earlier cells included), saved with the session; `lastCell` still
-  counts a cell that only names the binding. Snapshots keep their format.
+  counts a cell that only names the binding. `session.changed()` is whether `save()` would record anything the last
+  successful save, suspend or restore didn't: a write to a binding, object, built-in or promise, a declaration, an
+  unload or a load. A cell that only reads leaves it false. Snapshots keep their format.
 
 - **Breaking:** a suspend fails with a `SuspendError`, leaving the run running, while the state it would save still
   reaches a `StreamingResponse`, its body, or a reader or iterator taken from it, and the body can still deliver data.

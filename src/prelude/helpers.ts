@@ -10,6 +10,7 @@ import { AsyncIteratorSymbol, invalidData, IteratorSymbol, PendingThrow } from "
 import { native, receiver } from "../runtime/native.js"
 import { compareText } from "../runtime/operations.js"
 import {
+  changed,
   Arr,
   Bytes,
   coerceToString,
@@ -215,6 +216,7 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
 const table = (builtins: Builtins, op: string, target: Value, key: Value, value: Value): Value => {
   switch (op) {
     case "add":
+      changed(target as Obj)
       if (target instanceof MapObj) target.map.set(key, value)
       else if (target instanceof SetObj) target.set.add(key)
       else if (target instanceof WeakMapObj) target.map.set(weakKey(key, "as weak map key"), value)

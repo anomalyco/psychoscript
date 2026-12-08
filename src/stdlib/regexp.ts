@@ -2,6 +2,7 @@ import type { Builtins } from "../runtime/intrinsics.js"
 import { constructor, type Method, methods, prototypeFrom, receiver } from "../runtime/native.js"
 import { syntaxError, typeError } from "../runtime/model.js"
 import {
+  changed,
   define,
   defineAccessor,
   get,
@@ -124,7 +125,9 @@ export const regexpGlobal = <R>(ctx: Interpreter<R>) => {
     "lastIndex",
     (thisValue) => self(thisValue, "lastIndex").lastIndex,
     (thisValue, value) => {
-      self(thisValue, "lastIndex").lastIndex = coerceToNumber(value)
+      const target = self(thisValue, "lastIndex")
+      changed(target)
+      target.lastIndex = coerceToNumber(value)
     },
   )
   for (const name of flagProperties) {
