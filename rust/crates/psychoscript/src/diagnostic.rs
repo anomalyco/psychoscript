@@ -65,6 +65,9 @@ impl Limits {
         if self.max_source_bytes == Some(0) {
             return Err("max_source_bytes must be at least 1.".into());
         }
+        if self.max_steps == Some(0) {
+            return Err("max_steps must be at least 1.".into());
+        }
         Ok(())
     }
 }

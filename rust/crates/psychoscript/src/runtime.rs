@@ -453,7 +453,7 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// When `timeout_ms`, `max_heap_bytes` or `max_source_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or
+    /// When `timeout_ms`, `max_heap_bytes`, `max_source_bytes` or `max_steps` is `Some(0)`, or `max_value_depth` is `Some(0)` or
     /// more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a
     /// `RangeError`.
     pub fn limits(mut self, limits: Limits) -> Self {
@@ -502,7 +502,7 @@ impl Runtime {
     /// The native stack a run compiling a program or module in place may use, in bytes; 512 KiB by default. A program
     /// nested too deeply for it compiles on a helper thread with the stack its nesting needs, which the thread the
     /// host drives the run on may not have; on wasm32, where no helper thread can be spawned, such a program fails with
-    /// a `ParseError` instead. Raise it for a host thread with more stack (or a wasm32 stack that can take more), and
+    /// an `ExecutionFailure` instead. Raise it for a host thread with more stack (or a wasm32 stack that can take more), and
     /// lower it for a thread with less, so its compiles move to a helper thread.
     pub fn compile_stack_bytes(mut self, bytes: usize) -> Self {
         Arc::make_mut(&mut self.setup).compile_stack_bytes = bytes;

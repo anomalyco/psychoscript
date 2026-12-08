@@ -3245,6 +3245,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
         };
         vm.host.restarts.push(restart);
     }
+    vm.rebudget();
     Ok(())
 }
 

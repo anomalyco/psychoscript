@@ -480,10 +480,10 @@ impl LiveSession {
 
     /// [`LiveSession::enter`] under `limits` for this call only.
     ///
-    /// The call's timeouts, slice and step budget count from it, and the session's own limits are back afterwards,
-    /// whether the call returns or panics (a panic fails the session, as [`LiveSession::enter`] does). The limits are
-    /// checked as [`Runtime::limits`](crate::Runtime::limits) checks them, but an invalid set is refused with a
-    /// `Diagnostic` rather than a panic, and leaves the session as it was.
+    /// The call's timeouts, slice and step budget count from it, its heap limit is enforced for it, and the session's
+    /// own limits are back afterwards, whether the call returns or panics (a panic fails the session, as
+    /// [`LiveSession::enter`] does). The limits are checked as [`Runtime::limits`](crate::Runtime::limits) checks
+    /// them, but an invalid set is refused with a `Diagnostic` rather than a panic, and leaves the session as it was.
     pub fn enter_with<R>(
         &mut self,
         limits: &Limits,
@@ -495,24 +495,65 @@ impl LiveSession {
                 message,
             ));
         }
+        if let Some((kind, message)) = self.vm().fatal.clone() {
+            return Err(crate::run::diagnostic(kind, message));
+        }
         let probe = 0u8;
         let previous = *self.vm().limits;
         let vm = self.vm_mut();
+        // Settle any unsettled budget under the previous limits before saving step count and overriding limits.
+        vm.settle_budget();
+        let previous_steps = vm.host.meter.steps;
+        let saved_heap = vm.enter_heap_limit(limits.max_heap_bytes);
+        let saved_cpu = if limits.clock == crate::Clock::Wall {
+            vm.cpu.take()
+        } else {
+            None
+        };
+        let previous_had_slice = vm.slice.is_some();
+        let saved_slice = if limits.slice_ms.is_none() {
+            vm.slice.take()
+        } else {
+            None
+        };
         *vm.limits = *limits;
 
-        // Restores the limits the session had (and resets the per-entry `CpuMeter` without folding discarded exit
-        // totals) however the entry ends, and poisons the VM on an unwind that escapes it so a caught panic cannot
-        // leave a half-unwound VM usable.
+        // Restores the limits, heap meter, clock/slice state, and step budget the session had (and resets the
+        // per-entry `CpuMeter` without folding discarded exit totals) however the entry ends, and poisons the VM on
+        // an unwind that escapes it so a caught panic cannot leave a half-unwound VM usable.
         struct EnterGuard<'v> {
             vm: &'v mut Vm,
             previous: Limits,
+            saved_heap: Option<crate::heap::SavedHeapMeter>,
+            saved_cpu: Option<Box<crate::cpu::CpuMeter>>,
+            saved_slice: Option<Box<crate::cpu::Slice>>,
+            previous_had_slice: bool,
+            previous_steps: u64,
         }
         impl Drop for EnterGuard<'_> {
             fn drop(&mut self) {
                 *self.vm.limits = self.previous;
-                if let Some(c) = &mut self.vm.cpu {
+                if let Some(saved) = self.saved_heap.take() {
+                    self.vm.restore_heap_limit(saved);
+                }
+                if self.previous.clock == crate::Clock::Wall {
+                    self.vm.cpu = None;
+                } else if let Some(mut c) = self.saved_cpu.take() {
+                    c.reset();
+                    self.vm.cpu = Some(c);
+                } else if let Some(c) = &mut self.vm.cpu {
                     c.reset();
                 }
+                if self.previous.slice_ms.is_none() {
+                    self.vm.slice = None;
+                } else if let Some(s) = self.saved_slice.take() {
+                    self.vm.slice = Some(s);
+                } else if !self.previous_had_slice {
+                    self.vm.slice = None;
+                }
+                self.vm.settle_budget();
+                self.vm.host.meter.steps = self.previous_steps;
+                self.vm.rebudget();
                 if std::thread::panicking() {
                     self.vm.fatal.get_or_insert_with(|| {
                         (
@@ -523,17 +564,18 @@ impl LiveSession {
                 }
             }
         }
-        let guard = EnterGuard { vm, previous };
-        if let Some((kind, message)) = guard.vm.fatal.clone() {
-            return Err(crate::run::diagnostic(kind, message));
-        }
+        let guard = EnterGuard {
+            vm,
+            previous,
+            saved_heap: Some(saved_heap),
+            saved_cpu,
+            saved_slice,
+            previous_had_slice,
+            previous_steps,
+        };
 
         let now = Instant::now();
         guard.vm.start = now;
-        // A call on the wall clock has no thread-CPU meter, even if the session's own limits had one.
-        if guard.vm.limits.clock == crate::Clock::Wall {
-            guard.vm.cpu = None;
-        }
         guard.vm.start_cpu_meter();
         // When only `slice_ms` is set (no `timeout_ms`), defer `ThreadClock::current_now()`
         // until `slice_over` passes `SLICE_SLACK` so short UI entries avoid thread-CPU syscalls
@@ -554,13 +596,16 @@ impl LiveSession {
 
         let used_before = guard.vm.gc_used();
         let span = guard.vm.host_span_at(now);
-        // A panic in the host closure, or in the interpreter under it, fails the session instead of unwinding into the
-        // host: the VM may be torn, so it is not used again.
+        // A panic in the host closure, in queued microtasks drained before exit, or in the interpreter under them,
+        // fails the session instead of unwinding into the host: the VM may be torn, so it is not used again.
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut ctx = HostCtx::new(&mut *guard.vm, span);
             let r = f(&mut ctx);
             let (vm, span) = ctx.into_parts();
             vm.end_host_span(span);
+            if vm.fatal.is_none() && vm.has_pending_work() {
+                vm.drain_jobs();
+            }
             r
         }));
         let result = match caught {
@@ -577,10 +622,6 @@ impl LiveSession {
                 ));
             }
         };
-
-        if guard.vm.fatal.is_none() && guard.vm.has_pending_work() {
-            guard.vm.drain_jobs();
-        }
         if guard.vm.fatal.is_none() {
             guard.vm.gc_live_exit(used_before);
             guard.vm.heap_enter_end();

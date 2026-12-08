@@ -1038,6 +1038,7 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
     let (active, carried) = (restored.active, restored.carried);
     let mut started = run::start_for_resume(rt, restored)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
+    started.running.vm.rebudget();
     let mut r = started.running;
     r.active_before = active;
     r.carried = carried;

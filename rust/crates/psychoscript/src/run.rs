@@ -552,6 +552,9 @@ pub fn start_for_resume(
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
             .map_err(crate::snapshot::SnapshotError::new)?;
+        // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
+        vm.host.meter.steps = restored.steps;
+        vm.rebudget();
         vm.snapshot_base = crate::snapshot::Base::of(&vm);
         vm.start_heap_meter(true, setup.measure_heap);
         let code: Arc<str> = Arc::from(code);
@@ -569,6 +572,7 @@ pub fn start_for_resume(
     let mut vm = Vm::new(host, restored.limits, atoms);
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
     vm.host.meter.steps = restored.steps;
+    vm.rebudget();
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
