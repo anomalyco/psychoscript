@@ -753,10 +753,7 @@ export const captureSuspended = (
     readonly metadata: Json
     readonly maxBytes: number | undefined
     readonly session?: CaptureOptions["session"]
-    readonly spill?: {
-      pendingBlobs: ReadonlyArray<PendingLeafBlob>
-      restoreRunning: () => void
-    }
+    readonly spill?: { pendingBlobs: ReadonlyArray<PendingLeafBlob> }
   },
 ): Suspended | SuspendError => {
   const running = vm
@@ -776,24 +773,24 @@ export const captureSuspended = (
   // Idempotent calls in flight are saved as queued so they run again on resume under the same key.
   const idempotent = vm.calls().filter((call) => call.status === "running")
   for (const call of idempotent) call.status = "queued"
-  const restoreRunning = () => {
-    for (const call of idempotent) call.status = "running"
-  }
-  const saved = attempt(() =>
-    vm.capture({
-      limits: {
-        timeoutMs: limits.timeoutMs ?? null,
-        maxOutputBytes: limits.maxOutputBytes ?? null,
-        ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
-      },
-      activeMs: options.activeMs,
-      metadata: options.metadata,
-      strict: false,
-      ...(options.session === undefined ? {} : { session: options.session }),
-    }),
-  )
+  const saved = attempt(() => {
+    try {
+      return vm.capture({
+        limits: {
+          timeoutMs: limits.timeoutMs ?? null,
+          maxOutputBytes: limits.maxOutputBytes ?? null,
+          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
+        },
+        activeMs: options.activeMs,
+        metadata: options.metadata,
+        strict: false,
+        ...(options.session === undefined ? {} : { session: options.session }),
+      })
+    } finally {
+      for (const call of idempotent) call.status = "running"
+    }
+  })
   if (!saved.ok) {
-    restoreRunning()
     return new SuspendError({
       message: `The ${options.label}'s state couldn't be saved: ${saved.error instanceof Error ? saved.error.message : String(saved.error)}`,
       running: [],
@@ -801,7 +798,6 @@ export const captureSuspended = (
   }
   const blocking = saved.value.blocking
   if (blocking.length > 0) {
-    restoreRunning()
     return new SuspendError({
       message: `The ${options.label} can't be suspended while it holds a response from ${[...new Set(blocking)].join(", ")} whose body is still live.`,
       running: [],
@@ -810,13 +806,11 @@ export const captureSuspended = (
   const snapshot = saved.value.snapshot
   if (options.spill !== undefined && saved.value.pendingBlobs.length > 0) {
     options.spill.pendingBlobs = saved.value.pendingBlobs
-    options.spill.restoreRunning = restoreRunning
     return { ok: "suspended", state: snapshot }
   }
   if (options.maxBytes !== undefined) {
     const size = toBytes(snapshot).byteLength
     if (size > options.maxBytes) {
-      restoreRunning()
       return new SuspendError({
         message: `The ${options.label}'s state takes ${size} bytes, more than the ${options.maxBytes}-byte limit, so it couldn't be suspended.`,
         running: [],

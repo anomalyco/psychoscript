@@ -71,7 +71,7 @@ export type Runtime<R = never> = {
     /**
      * Restores a saved idle session into this runtime, which must be the same build and provide every host global
      * directly referenced or mutated by the saved state (added or unused removed host globals are allowed).
-     * Fails with `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings).
+     * Fails with `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings or blobs).
      */
     readonly restore: (
       state: Snapshot | Uint8Array,

@@ -7,7 +7,7 @@ import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError, w
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
 
 const utf8Encoder = new TextEncoder()
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js"
 import { Code, hashOf } from "./code.js"
 import { COMPILER_VERSION, compileCell, compileSource } from "./compiler/compile.js"
@@ -282,9 +282,10 @@ export const captureVm = (
     },
     externalString: spill
       ? (value) => {
-          if (value.length < LEAF_BLOB_MIN_BYTES || !value.isWellFormed()) return undefined
+          if (value.length < LEAF_BLOB_MIN_BYTES) return undefined
           let entry = stringBlobs!.get(value)
           if (entry === undefined) {
+            if (!value.isWellFormed()) return undefined
             entry = { kind: "string", value, refs: [] }
             stringBlobs!.set(value, entry)
             pendingBlobs.push(entry)
@@ -555,7 +556,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
             if (typeof data !== "string") return undefined
             const bytes = session.blobs?.get(data)
             if (bytes === undefined) return invalid(`unknown session blob key ${JSON.stringify(data)}.`)
-            return bytes.slice().buffer
+            return new Uint8Array(bytes).buffer
           },
   })
   if (session !== undefined) {

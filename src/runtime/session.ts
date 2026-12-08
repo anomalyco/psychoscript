@@ -4,6 +4,7 @@ import { fromJson, type Json } from "../data.js"
 import { Cell, HOLE, UnloadedCell } from "../opcodes.js"
 import {
   type BindingSummary,
+  buildId,
   captureIsland,
   islandIndex,
   liveSourceIds,
@@ -43,21 +44,21 @@ import { type Completion, Interruption } from "./signals.js"
 
 export type SessionBindingKind = CellBindingKind
 
-/** Pluggable blob storage for unloading cold top-level bindings out of memory. */
+/** Pluggable blob storage for unloading cold top-level bindings and externalizing large session leaf blobs. */
 export type SessionStore = {
-  /** Stores an unloaded binding group's bytes and returns its opaque key (sync or async). */
+  /** Stores an unloaded binding group or large leaf blob's bytes and returns its opaque key (sync or async). */
   readonly put: (bytes: Uint8Array) => string | Promise<string>
   /** Loads bytes previously returned by `put` (sync or async). */
   readonly get: (key: string) => Uint8Array | Promise<Uint8Array>
 }
 
 export type SessionOptions = ProgramOptions & {
-  /** Optional store enabling `session.unload()` and lazy loading of unloaded bindings on access. */
+  /** Optional store for `session.unload()` binding groups and automatic externalization of large leaf blobs. */
   readonly store?: SessionStore | undefined
 }
 
 export type RestoreSessionOptions = {
-  /** Required when the saved session contains unloaded bindings. */
+  /** Required when the saved session contains unloaded bindings or externalized leaf blobs. */
   readonly store?: SessionStore | undefined
 }
 
@@ -206,8 +207,17 @@ export class CellSession<R = never> {
   ) {
     const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
     const saw = header(state)
+    const expected = buildId()
+    if (saw.build !== expected) {
+      throw new SnapshotError(
+        `This state was saved by another psychoscript build (${saw.build}); this runtime is ${expected}, so it can't resume it.`,
+      )
+    }
     if (saw.session === undefined) {
       throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
+    }
+    if (!allowSuspended && saw.session.suspended) {
+      throw new SnapshotError("This session snapshot has a suspended cell; resume it with runtime.experimental.resume().")
     }
     if (allowSuspended && !saw.session.suspended) {
       throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
@@ -304,15 +314,7 @@ export class CellSession<R = never> {
 
   /** Returns a one-shot suspendable program that executes one cell against this session's bindings. */
   cellProgram(code: string, options?: ProgramOptions): CellProgramHandle {
-    return this.programHandle(undefined, () => {
-      if (this.suspended) {
-        throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
-      }
-      if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
-      if (this.saving) throw new Error("The session can't run a cell while saving.")
-      if (this.suspendGate !== undefined) throw new Error("The session can't run a cell while suspending.")
-      return this.prepareCell(code, options)
-    })
+    return this.programHandle(undefined, () => this.prepareCell(code, options))
   }
 
   private programHandle(resumed: LiveCell | undefined, resolveCell: () => PrepareOutcome): CellProgramHandle {
@@ -341,6 +343,12 @@ export class CellSession<R = never> {
         let target: PrepareOutcome
         try {
           while (true) {
+            if (this.suspended) {
+              throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
+            }
+            if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
+            if (this.saving) throw new Error("The session can't run a cell while saving.")
+            if (this.suspendGate !== undefined) throw new Error("The session can't run a cell while suspending.")
             target = resolveCell()
             if (!("fault" in target)) break
             this.preparingFaults++
@@ -738,54 +746,47 @@ export class CellSession<R = never> {
     }
     const vm = this.ctx.vm
     const prevActiveTag = vm.activeTag
-    vm.setActiveTag(undefined)
     const now = Date.now()
-    const spill =
-      this.store === undefined
-        ? undefined
-        : { pendingBlobs: [] as ReadonlyArray<PendingLeafBlob>, restoreRunning: () => {} }
-    let saved = captureSuspended(vm, this.setup.limits, {
-      label: "session",
-      activeMs: live.reduce((max, c) => Math.max(max, c.activeBefore + (c.attached ? now - c.startedAt : 0)), 0),
-      metadata: this.run.metadata,
-      maxBytes: options?.maxBytes,
-      spill,
-      session: {
-        bindings: this.bindingsMap,
-        orphans: this.orphans,
-        sources: this.sources,
-        nextSource: this.nextSource,
-        pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
-        spillBlobs: this.store !== undefined,
-      },
-    })
-    if (saved instanceof SuspendError) {
+    const spill = this.store === undefined ? undefined : { pendingBlobs: [] as ReadonlyArray<PendingLeafBlob> }
+    let saved: Suspended | SuspendError
+    vm.setActiveTag(undefined)
+    try {
+      saved = captureSuspended(vm, this.setup.limits, {
+        label: "session",
+        activeMs: live.reduce((max, c) => Math.max(max, c.activeBefore + (c.attached ? now - c.startedAt : 0)), 0),
+        metadata: this.run.metadata,
+        maxBytes: options?.maxBytes,
+        spill,
+        session: {
+          bindings: this.bindingsMap,
+          orphans: this.orphans,
+          sources: this.sources,
+          nextSource: this.nextSource,
+          pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
+          spillBlobs: this.store !== undefined,
+        },
+      })
+    } finally {
       vm.setActiveTag(prevActiveTag)
-      throw saved
     }
+    if (saved instanceof SuspendError) throw saved
+    const driver = this.driver
     let unpause: (() => void) | undefined
     let releaseGate: (() => void) | undefined
     if (spill !== undefined && spill.pendingBlobs.length > 0) {
+      const gate = Promise.withResolvers<void>()
+      this.suspendGate = gate.promise
+      releaseGate = () => {
+        if (this.suspendGate === gate.promise) this.suspendGate = undefined
+        gate.resolve()
+      }
+      unpause = driver?.pause()
       try {
         const result = spillLeafBlobs(saved.state, spill.pendingBlobs, (bytes) => this.store!.put(bytes))
-        let spilled: Snapshot
-        if (result instanceof Promise) {
-          const gate = Promise.withResolvers<void>()
-          this.suspendGate = gate.promise
-          releaseGate = () => {
-            if (this.suspendGate === gate.promise) this.suspendGate = undefined
-            gate.resolve()
-          }
-          unpause = this.driver?.pause()
-          spilled = await result
-        } else {
-          spilled = result
-        }
+        const spilled = result instanceof Promise ? await result : result
         saved = { ok: "suspended", state: enforceMaxBytes(spilled, options?.maxBytes, "suspended") }
       } catch (error) {
-        spill.restoreRunning()
-        vm.setActiveTag(prevActiveTag)
-        releaseGate?.()
+        releaseGate()
         unpause?.()
         asSaveError(error)
       }
@@ -797,7 +798,6 @@ export class CellSession<R = never> {
       this.clearCellHooks(cell)
       cell.done = true
     }
-    const driver = this.driver
     driver?.detach()
     unpause?.()
     if (driver !== undefined) await driver.interrupt()
@@ -921,15 +921,22 @@ export class CellSession<R = never> {
     }
     const finish = (snapshot: Snapshot) => enforceMaxBytes(snapshot, options?.maxBytes, "saved")
     if (captured.pendingBlobs.length === 0) return finish(captured.snapshot)
+    this.saving = true
+    let async = false
     try {
       const spilled = spillLeafBlobs(captured.snapshot, captured.pendingBlobs, (bytes) => this.store!.put(bytes))
       if (!(spilled instanceof Promise)) return finish(spilled)
-      this.saving = true
-      return spilled.then(finish).catch(asSaveError).finally(() => {
-        this.saving = false
-      })
+      async = true
+      return spilled
+        .then(finish)
+        .catch(asSaveError)
+        .finally(() => {
+          this.saving = false
+        })
     } catch (error) {
       return asSaveError(error)
+    } finally {
+      if (!async) this.saving = false
     }
   }
 

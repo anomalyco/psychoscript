@@ -2231,3 +2231,282 @@ test("leaf blob validation rejects tampered headers/bytes and Effect API preserv
   const esRestored = await Effect.runPromise(ert.experimental.restore(toBytes(esSnap), { store: asyncCas.store }))
   expect(await Effect.runPromise(esRestored.eval("big.text.length"))).toMatchObject({ ok: true, value: 140_000 })
 })
+
+test("Buffer-backed SessionStore results copy without aliasing or pooled slab shift", async () => {
+  const { store: base, blobs } = makeCasStore(0)
+  const rt = Runtime.make()
+  const session = rt.experimental.session({ store: base })
+  await evalOk(
+    session,
+    `
+    const ab1 = new ArrayBuffer(140_000)
+    const u1 = new Uint8Array(ab1)
+    u1.fill(0x41)
+    u1[0] = 0x11
+    u1[139_999] = 0x22
+    const ab2 = new ArrayBuffer(140_000)
+    new Uint8Array(ab2).set(u1)
+    `,
+  )
+  const snap = await session.save({ maxBytes: 16_000 })
+  const raw = toBytes(snap)
+  const key = snap.header.session!.blobs![0]!
+  const source = blobs.get(key)!
+
+  // 1. Direct Buffer.from(): two equal ArrayBuffers must not alias each other or the store's Buffer.
+  const directBuf = Buffer.from(source)
+  const restoredDirect = await rt.experimental.restore(raw, {
+    store: { put: base.put, get: () => directBuf },
+  })
+  expect(
+    await evalOk(
+      restoredDirect,
+      `
+      const a = new Uint8Array(ab1), b = new Uint8Array(ab2)
+      a[10] = 0x99
+      ;[ab1.byteLength, ab2.byteLength, a[10], b[10], ab1 === ab2]
+      `,
+    ),
+  ).toEqual([140_000, 140_000, 0x99, 0x41, false])
+  expect(directBuf[10]).toBe(0x41)
+
+  // 2. Pooled Buffer slice: restored ArrayBuffer must have exact slice length/bytes, not the 300 KB slab.
+  const slab = Buffer.alloc(300_000, 0xee)
+  Buffer.from(source).copy(slab, 50_000)
+  const pooledSlice = slab.subarray(50_000, 50_000 + source.byteLength)
+  const restoredPooled = await rt.experimental.restore(raw, {
+    store: { put: base.put, get: () => pooledSlice },
+  })
+  expect(
+    await evalOk(
+      restoredPooled,
+      `
+      const a = new Uint8Array(ab1), b = new Uint8Array(ab2)
+      a[0] = 0x77
+      ;[ab1.byteLength, a[0], a[1], a[139_999], b[0], b[139_999]]
+      `,
+    ),
+  ).toEqual([140_000, 0x77, 0x41, 0x22, 0x11, 0x22])
+  expect(slab[50_000]).toBe(0x11)
+})
+
+test("externalized large strings preserve leading UTF-8 BOM", async () => {
+  const { store } = makeCasStore(0)
+  const rt = Runtime.make()
+  const session = rt.experimental.session({ store })
+  await evalOk(session, "const bom = '\\uFEFF' + 'A'.repeat(140_000)")
+  const snap = await session.save({ maxBytes: 16_000 })
+  expect(snap.header.session?.blobs).toHaveLength(1)
+  const restored = await rt.experimental.restore(toBytes(snap), { store })
+  expect(await evalOk(restored, "[bom.length, bom.codePointAt(0), bom.codePointAt(1)]")).toEqual([
+    140_001,
+    0xfeff,
+    0x41,
+  ])
+})
+
+test("suspend restores call status and activeTag before awaiting store.put and rolls back cleanly on failure", async () => {
+  const started = Promise.withResolvers<void>()
+  const callGate = Promise.withResolvers<string>()
+  const putEntered = Promise.withResolvers<void>()
+  const putGate = Promise.withResolvers<string>()
+  let calls = 0
+  const rt = Runtime.make({
+    globals: () => ({
+      fetchIdem: Host.fn(
+        () => {
+          calls++
+          started.resolve()
+          return callGate.promise
+        },
+        { type: "async", idempotent: true },
+      ),
+    }),
+  })
+  const store: Runtime.SessionStore = {
+    put: () => {
+      putEntered.resolve()
+      return putGate.promise
+    },
+    get: () => {
+      throw new Error("unused")
+    },
+  }
+  const session = rt.experimental.session({ store })
+  const run = session
+    .program("const big = 'M'.repeat(140_000); const res = await fetchIdem(); [big.length, res]")
+    .run()
+  await started.promise
+
+  const suspending = session.suspend()
+  await putEntered.promise
+
+  // Resolve the in-flight idempotent call while store.put() is still pending, then fail store.put().
+  // Restoring call.status right after vm.capture() ensures rollback doesn't clobber "completed" back to "running".
+  callGate.resolve("done")
+  await Promise.resolve()
+  putGate.reject(new Error("put failed"))
+
+  await expect(suspending).rejects.toThrow(Runtime.SuspendError)
+  expect(await run).toMatchObject({ ok: true, value: [140_000, "done"] })
+  expect(calls).toBe(1)
+  expect(await evalOk(session, "1 + 1")).toBe(2)
+})
+
+test("suspend preserves vm.activeTag across async store.put when an in-flight fault fails", async () => {
+  const { store: base } = makeCasStore(0)
+  const faultStarted = Promise.withResolvers<void>()
+  const faultGate = Promise.withResolvers<void>()
+  const putEntered = Promise.withResolvers<void>()
+  const putGate = Promise.withResolvers<string>()
+  let failPut = false
+  let gateGet = false
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      if (!failPut) return base.put(bytes)
+      putEntered.resolve()
+      return putGate.promise
+    },
+    get: async (key) => {
+      if (gateGet) {
+        faultStarted.resolve()
+        await faultGate.promise
+      }
+      return base.get(key)
+    },
+  }
+  const { rt, wait, entered } = gatedRuntime()
+  const session = rt.experimental.session({ store })
+  await evalOk(session, "const cold = { n: 7 }; const big = 'F'.repeat(140_000)")
+  await session.unload(["cold"])
+
+  const sibling = session.program("await wait('sib'); return 'alive'").run()
+  await entered("sib")
+
+  gateGet = true
+  failPut = true
+  const runOutcome = session.program("cold.n + big.length").run().catch((e) => e)
+  await faultStarted.promise
+
+  // While parked on an unloaded binding fault, vm.activeTag must remain the faulting cell so the sibling survives.
+  const suspending = session.suspend()
+  await putEntered.promise
+  faultGate.reject(new SnapshotError("corrupt island"))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  putGate.reject(new Error("store offline"))
+
+  await expect(suspending).rejects.toThrow(Runtime.SuspendError)
+  expect(await runOutcome).toBeInstanceOf(SnapshotError)
+  wait("sib").resolve()
+  expect(await sibling).toMatchObject({ ok: true, value: "alive" })
+  expect(await evalOk(session, "big.length")).toBe(140_000)
+})
+
+test("resumed sibling program.run() throws while suspend() awaits store.put()", async () => {
+  const { store: base } = makeCasStore(0)
+  const g1 = gatedRuntime()
+  const s1 = g1.rt.experimental.session({ store: base })
+  const p1 = s1.program("const big = 'S'.repeat(140_000); await wait('a'); return big.length", { runId: "c1" }).run()
+  await g1.entered("a")
+  const p2 = s1.program("await wait('b'); return 'b-done'", { runId: "c2" }).run()
+  await g1.entered("b")
+  const susp1 = await s1.suspend()
+  expect(await p1).toEqual(susp1)
+  expect(await p2).toEqual(susp1)
+
+  const putEntered = Promise.withResolvers<void>()
+  const putGate = Promise.withResolvers<string>()
+  let bLaunched = 0
+  const startedA = Promise.withResolvers<void>()
+  const rt2 = Runtime.make({
+    globals: () => ({
+      wait: Host.fn(
+        (args) => {
+          if (args[0] === "a") startedA.resolve()
+          if (args[0] === "b") bLaunched++
+          return new Promise(() => {})
+        },
+        { type: "async", idempotent: true },
+      ),
+    }),
+  })
+  const gatedStore: Runtime.SessionStore = {
+    put: async (bytes) => {
+      putEntered.resolve()
+      await putGate.promise
+      return base.put(bytes)
+    },
+    get: (key) => base.get(key),
+  }
+  const resumed = await rt2.experimental.resume(toBytes(susp1.state), { store: gatedStore })
+  const r1 = resumed.programs[0]!.program.run()
+  await startedA.promise
+
+  const susp2 = resumed.session.suspend()
+  await putEntered.promise
+  await expect(resumed.programs[1]!.program.run()).rejects.toThrow(/while suspending/)
+  expect(bLaunched).toBe(0)
+
+  putGate.resolve("go")
+  const out = await susp2
+  expect(out.ok).toBe("suspended")
+  expect(await r1).toEqual(out)
+  expect(bLaunched).toBe(0)
+})
+
+test("openSnapshot validates build and suspended state before loading blobs, and save blocks re-entrant sync put", async () => {
+  const { store: base } = makeCasStore(0)
+  const g = gatedRuntime()
+  const s = g.rt.experimental.session({ store: base })
+  const run = s.program("const big = 'X'.repeat(140_000); await wait('k'); return big.length").run()
+  await g.entered("k")
+  const susp = await s.suspend()
+  expect(await run).toEqual(susp)
+
+  let gets = 0
+  const countingStore: Runtime.SessionStore = {
+    put: base.put,
+    get: (key) => {
+      gets++
+      return base.get(key)
+    },
+  }
+  await expect(g.rt.experimental.restore(susp.state, { store: countingStore })).rejects.toThrow(/suspended cell/)
+  expect(gets).toBe(0)
+
+  const wrongBuild = { ...susp.state, header: { ...susp.state.header, build: "wrong-build" } }
+  await expect(g.rt.experimental.resume(wrongBuild, { store: countingStore })).rejects.toThrow(/another psychoscript build/)
+  expect(gets).toBe(0)
+
+  // Re-entrant synchronous store.put() during save() cannot run eval/save/unload mid-save.
+  const rt = Runtime.make()
+  const errors: Array<unknown> = []
+  let reenter = false
+  let reentrantSession!: Runtime.Session
+  const reentrantStore: Runtime.SessionStore = {
+    put: (bytes) => {
+      if (reenter) {
+        reenter = false
+        errors.push(
+          reentrantSession.save().catch((e) => e),
+          reentrantSession.eval("1").catch((e) => e),
+          reentrantSession.unload().catch((e) => e),
+        )
+      }
+      return base.put(bytes)
+    },
+    get: base.get,
+  }
+  reentrantSession = rt.experimental.session({ store: reentrantStore })
+  await evalOk(reentrantSession, "const big = 'R'.repeat(140_000)")
+  reenter = true
+  const saved = await reentrantSession.save()
+  expect(saved.header.session?.blobs).toHaveLength(1)
+  const [saveErr, evalErr, unloadErr] = await Promise.all(errors)
+  expect(saveErr).toBeInstanceOf(Runtime.SuspendError)
+  expect(evalErr).toBeInstanceOf(Error)
+  expect((evalErr as Error).message).toMatch(/while saving/)
+  expect(unloadErr).toBeInstanceOf(Runtime.SuspendError)
+  // Flag resets cleanly after sync save finishes.
+  expect(await evalOk(reentrantSession, "2 + 2")).toBe(4)
+})
