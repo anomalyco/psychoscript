@@ -112,8 +112,8 @@ pub(crate) enum Phase {
 /// when the cycle returns to `Phase::Idle`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
 enum GcShrinkMode {
-    /// Compute-paced cycles (`gc_point` / `gc_step`): retain `FLOOR` (64k slots) headroom so tight allocation loops
-    /// reuse chunks in place instead of shrinking and reallocating them.
+    /// Compute-paced cycles (`gc_point`, `gc_step`, and `LiveSession::gc_step`): retain `FLOOR` (64k slots) headroom
+    /// so tight allocation loops reuse chunks in place instead of shrinking and reallocating them.
     #[default]
     Compute,
     /// Host-wait and `LiveSession::enter` exit cycles (`gc_idle` / `gc_live_exit`): retain `IDLE_ROOM` (8k slots) so
@@ -156,8 +156,8 @@ const HEAP_CHUNK_MASK: usize = HEAP_CHUNK - 1;
 
 /// From this many slots on, a full arena moves to a new allocation instead of growing in place.
 const ARENA_MOVE_FROM: usize = 4096;
-/// Capacity floors below which post-spike shrinking is skipped (`AuxTrim` uses 4× hysteresis; explicit
-/// `GcShrinkMode::Full` cycles in `Vm::gc_sparse` use `live + 2 * max(live, floor) <= (chunks - 1) * HEAP_CHUNK`).
+/// Capacity floors below which post-spike shrinking is skipped (`AuxTrim` uses 4× hysteresis; `Vm::gc_sparse` uses
+/// `live + 2 * max(live, mode.floor()) <= (chunks - 1) * HEAP_CHUNK`, with `GcShrinkMode::Full` selecting this floor).
 const ARENA_SHRINK_FLOOR: usize = 4096;
 const MAP_SHRINK_FLOOR: usize = 1024;
 /// Matches `Strings::new`'s initial interner map capacity (one 512-bucket table).
@@ -844,6 +844,8 @@ struct Trim {
     hi: usize,
     /// The run may still grow down: its lowest slot isn't known yet.
     scanning: bool,
+    /// Started after `AuxTrim` completed (following a late `shrink_mode` upgrade); skip re-entering `gc_aux_trim`.
+    post_aux: bool,
     /// Free slots, wherever they are.
     free: usize,
 }
@@ -2304,14 +2306,29 @@ impl Vm {
     }
 
     /// Whether live objects in `heap.chunks` plus `2 * max(live, mode.floor())` fit below the heap's last chunk,
-    /// and a `Trim` pass can actually make progress: either the final slot above `floor` is free (truncatable tail)
-    /// or `gc.free` is still ascending (not yet rebuilt lowest-slot-last).
+    /// and a `Trim` pass can make progress: either the final slot above `floor` is free (truncatable tail) or
+    /// `gc.free` endpoints satisfy `first < last` (a cheap endpoint heuristic, not a strict sortedness check, to
+    /// detect an un-reversed sweep list).
     ///
-    /// Shrink floors are scoped by `GcShrinkMode`: `Compute` uses `FLOOR` (64k slots) to avoid chunk thrash in tight
-    /// compute loops, `Idle` (`gc_idle` / `gc_live_exit`) uses `IDLE_ROOM` (8k slots), and `Full`
-    /// (`gc_collect_full`) uses `ARENA_SHRINK_FLOOR` (4k slots). The `last_free || ascending_free` guard keeps a
-    /// persistently pinned tail object from running redundant `Trim` passes that would flip `gc.free` back to
-    /// ascending order on even cycles.
+    /// Shrink floors are scoped by `GcShrinkMode`: `Compute` (`gc_point` / `LiveSession::gc_step`) uses `FLOOR` (64k
+    /// slots) to avoid chunk thrash in tight compute loops, `Idle` (`gc_idle` / `gc_live_exit`) uses `IDLE_ROOM` (8k
+    /// slots), and `Full` (`gc_collect_full`) uses `ARENA_SHRINK_FLOOR` (4k slots). The `last_free || ascending_free`
+    /// guard keeps a persistently pinned tail object from running redundant `Trim` passes that would flip `gc.free`
+    /// back to ascending order on even cycles.
+    fn start_trim(&mut self, post_aux: bool) {
+        let old = std::mem::take(&mut self.gc.free);
+        self.gc.trim = Some(Box::new(Trim {
+            front: 0,
+            back: old.len(),
+            lo: self.heap.len(),
+            hi: self.heap.len(),
+            scanning: true,
+            post_aux,
+            free: old.len(),
+            old,
+        }));
+    }
+
     fn gc_sparse(&self) -> bool {
         self.gc_sparse_for(self.gc.shrink_mode)
     }
@@ -2461,12 +2478,10 @@ impl Vm {
             self.gc_clear_suspend_if_idle();
             return;
         }
-        if self.gc.requested {
-            self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
-            self.gc_point();
-        } else if used <= IDLE_MAX
-            && (self.gc.phase != Phase::Idle
-                || used >= self.gc.live + IDLE_ROOM.max(self.gc.live / 2))
+        if self.gc.requested
+            || (used <= IDLE_MAX
+                && (self.gc.phase != Phase::Idle
+                    || used >= self.gc.live + IDLE_ROOM.max(self.gc.live / 2)))
         {
             self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
             self.gc_run_step();
@@ -2537,7 +2552,8 @@ impl Vm {
         }
     }
 
-    /// Runs one bounded incremental GC step when a cycle is running or due and the VM is not busy.
+    /// Runs one bounded incremental GC step (backing `LiveSession::gc_step`, staying in `GcShrinkMode::Compute`
+    /// unless the active cycle was already upgraded) when a cycle is running or due and the VM is not busy.
     pub(crate) fn gc_step_bounded(&mut self) {
         if self.gc_busy() {
             return;
@@ -2833,22 +2849,28 @@ impl Vm {
             return reclaimed_locals;
         }
         if self.gc.trim.is_none() && self.atoms.gc.aux_trim.is_none() && self.gc_sparse() {
-            let old = std::mem::take(&mut self.gc.free);
-            self.gc.trim = Some(Box::new(Trim {
-                front: 0,
-                back: old.len(),
-                lo: self.heap.len(),
-                hi: self.heap.len(),
-                scanning: true,
-                free: old.len(),
-                old,
-            }));
+            self.start_trim(false);
         }
-        if self.gc.trim.is_some() && !self.gc_trim(&mut work, budget) {
-            return reclaimed_locals;
+        let mut skip_aux = false;
+        if let Some(t) = self.gc.trim.as_deref() {
+            skip_aux = t.post_aux;
+            if !self.gc_trim(&mut work, budget) {
+                return reclaimed_locals;
+            }
         }
-        if !self.gc_aux_trim(&mut work, budget) {
-            return reclaimed_locals;
+        if !skip_aux {
+            let had_aux = self.atoms.gc.aux_trim.is_some();
+            if !self.gc_aux_trim(&mut work, budget) {
+                return reclaimed_locals;
+            }
+            // If `shrink_mode` was upgraded while `AuxTrim` yielded, recheck object `Trim` once within the same
+            // step budget (`post_aux = true` prevents re-entering `gc_aux_trim` or looping on pinned tails).
+            if had_aux && self.gc_sparse() {
+                self.start_trim(true);
+                if !self.gc_trim(&mut work, budget) {
+                    return reclaimed_locals;
+                }
+            }
         }
         self.atoms.gc.phase = Phase::Idle;
         self.gc.phase = Phase::Idle;
@@ -3068,14 +3090,15 @@ mod tests {
         let base_len = vm.heap.len();
         assert_eq!(vm.heap.chunk_count(), 1);
 
-        // 1. Burst 12 full chunks of transient objects (well below the 34-chunk `FLOOR` compute gate).
+        // 1. Burst 12 full chunks of transient objects (well below the `FLOOR` compute gate: 33 chunks at live == 0,
+        //    34 chunks for 1 <= live <= 4,096).
         for _ in 0..(HEAP_CHUNK * 12) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
         let peak_chunks = vm.heap.chunk_count();
         assert!(
-            (12..34).contains(&peak_chunks),
-            "expected moderate burst below 34-chunk compute floor, got {peak_chunks}"
+            (12..33).contains(&peak_chunks),
+            "expected moderate burst below 33-chunk compute floor at live == 0, got {peak_chunks}"
         );
         vm.gc_collect_full();
         assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
@@ -3247,7 +3270,8 @@ mod tests {
 
     #[test]
     fn gc_sparse_floor_is_scoped_by_shrink_mode_and_upgrades_monotonically() {
-        // 1. Compute-paced cycles (`FLOOR` = 65,536) do not trim a 16-chunk (< 34) burst.
+        // 1. Compute-paced cycles (`FLOOR` = 65,536) do not trim a 16-chunk burst (gate is 33 chunks at live == 0;
+        //    34 chunks for 1 <= live <= 4,096).
         let mut vm = test_vm();
         for _ in 0..(HEAP_CHUNK * 16) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
@@ -3259,7 +3283,7 @@ mod tests {
         assert_eq!(
             vm.heap.chunk_count(),
             16,
-            "Compute cycle at 16 chunks (< 34) must not trigger Trim"
+            "Compute cycle at 16 chunks (< 33 at live == 0) must not trigger Trim"
         );
         assert!(!vm.gc_sparse_for(GcShrinkMode::Compute));
         assert!(vm.gc.free.is_sorted());
@@ -3348,6 +3372,132 @@ mod tests {
         m.upgrade(GcShrinkMode::Idle);
         assert_eq!(m, GcShrinkMode::Full);
 
+        // Below-threshold no-op `gc_idle()` / `gc_live_exit()` must leave `shrink_mode` at `Compute`.
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        vm.gc_idle();
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        let quiet = vm.gc_used();
+        vm.gc_live_exit(quiet);
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+
+        // Single-cycle `Compute -> Idle` mid-cycle upgrade (not masked by `gc_collect_full`'s second cycle).
+        while vm.heap.chunk_count() < 6 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        vm.gc_start_for_test();
+        assert!(vm.gc.phase != Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        if !stress() {
+            vm.gc_idle();
+        } else {
+            vm.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+            finish_cycle(&mut vm);
+        }
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            1,
+            "single-cycle mid-cycle Compute -> Idle upgrade must trim 6 chunks (live == 1) to 1"
+        );
+
+        // Late upgrade after `Compute` skipped object `Trim` and yielded inside `AuxTrim`.
+        while vm.heap.chunk_count() < 6 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        for i in 0..16_000 {
+            vm.atoms.alloc(format!("aux_late_upgrade_{i}"));
+        }
+        vm.gc_start_for_test();
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        let mut guard = 0usize;
+        while vm.atoms.gc.aux_trim.is_none() {
+            let b = if vm.gc.phase == Phase::Sweep {
+                1024
+            } else {
+                MAX_WORK
+            };
+            step(&mut vm, b);
+            guard += 1;
+            assert!(
+                guard < 20_000 && vm.gc.phase != Phase::Idle,
+                "expected Compute cycle to yield inside AuxTrim before reaching Idle"
+            );
+        }
+        assert!(
+            vm.gc.trim.is_none(),
+            "Compute mode must have skipped object Trim at 6 chunks"
+        );
+        assert_eq!(vm.heap.chunk_count(), 6);
+        if !stress() {
+            vm.gc_idle();
+        } else {
+            vm.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+            finish_cycle(&mut vm);
+        }
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        assert!(vm.atoms.gc.aux_trim.is_none());
+        assert_eq!(
+            vm.heap.chunk_count(),
+            1,
+            "late Compute -> Idle upgrade inside AuxTrim must recheck gc_sparse and trim 6 chunks to 1"
+        );
+
+        // Same late `AuxTrim` upgrade with a pinned tail object + pinned grow buffers terminates in one cycle.
+        let pa = vm.atoms.alloc("a".repeat(40));
+        let pb = vm.atoms.alloc("b".repeat(40));
+        let mut grows = Vec::with_capacity(GROW_SHRINK_FLOOR + 8);
+        for _ in 0..(GROW_SHRINK_FLOOR + 8) {
+            grows.push(Value::Str(vm.atoms.concat(&[pa, pb])));
+        }
+        let grow_holder = vm.alloc(Obj::new(None, Kind::Array(grows)));
+        vm.push(Value::Obj(grow_holder));
+        while vm.heap.chunk_count() < 6 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let tail = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.push(Value::Obj(tail));
+        for i in 0..12_000 {
+            vm.atoms.alloc(format!("aux_pinned_tail_{i}"));
+        }
+        vm.gc_start_for_test();
+        let mut guard = 0usize;
+        while vm.atoms.gc.aux_trim.is_none() {
+            let b = if vm.gc.phase == Phase::Sweep {
+                1024
+            } else {
+                MAX_WORK
+            };
+            step(&mut vm, b);
+            guard += 1;
+            assert!(
+                guard < 20_000 && vm.gc.phase != Phase::Idle,
+                "expected Compute cycle with pinned tail to enter AuxTrim"
+            );
+        }
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+        let mut finish_steps = 0usize;
+        while vm.gc.phase != Phase::Idle {
+            step(&mut vm, 2048);
+            finish_steps += 1;
+            assert!(
+                finish_steps < 20_000,
+                "post-AuxTrim Trim with pinned tail and grow buffers must terminate without looping"
+            );
+        }
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        assert!(vm.gc.free.is_sorted_by(|a, b| a > b));
+        assert!(!vm.gc_sparse_for(GcShrinkMode::Idle));
+        vm.pop(); // tail
+        vm.pop(); // grow_holder
+        vm.gc_collect_full();
+        assert_eq!(vm.heap.chunk_count(), 1);
+
+        // Mid-cycle `gc_collect_full()` upgrades `Compute -> Full` and trims a 4-chunk heap (live == 1) to 1 chunk.
         while vm.heap.chunk_count() < 4 {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
