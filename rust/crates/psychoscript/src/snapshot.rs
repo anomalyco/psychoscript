@@ -2913,6 +2913,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .iter()
         .map(string)
         .collect::<R<_>>()?;
+    vm.recount_logs();
     vm.console = match st.get("console") {
         None | Some(J::Null) => None,
         Some(c) => {
