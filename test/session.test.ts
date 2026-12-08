@@ -2529,41 +2529,48 @@ test("cold process can restore() and resume() before any VM instantiation", asyn
   expect(await running).toEqual(susp)
   const suspBytes = Buffer.from(toBytes(susp.state)).toString("base64")
 
-  const serializedBlobs = [...blobs.entries()].map(([k, v]) => [k, Buffer.from(v).toString("base64")])
+  const payload = new TextEncoder().encode(
+    JSON.stringify({
+      idleBytes,
+      suspBytes,
+      blobs: [...blobs.entries()].map(([k, v]) => [k, Buffer.from(v).toString("base64")]),
+    }),
+  )
   const indexUrl = JSON.stringify(pathToFileURL(path.resolve(import.meta.dir, "../src/index.ts")).href)
   const storePrelude = `
-    const map = new Map(${JSON.stringify(serializedBlobs)}.map(([k, v]) => [k, new Uint8Array(Buffer.from(v, "base64"))]));
+    const input = await Bun.stdin.json();
+    const map = new Map(input.blobs.map(([k, v]) => [k, new Uint8Array(Buffer.from(v, "base64"))]));
     const store = { put: () => { throw new Error("unexpected put") }, get: (k) => map.get(k) };
   `
 
   const restoreChild = Bun.spawnSync(
     [
-      "bun",
+      process.execPath,
       "-e",
       `import { Runtime } from ${indexUrl};
        ${storePrelude}
        const rt = Runtime.make();
-       const s = await rt.experimental.restore(new Uint8Array(Buffer.from(${JSON.stringify(idleBytes)}, "base64")), { store });
+       const s = await rt.experimental.restore(new Uint8Array(Buffer.from(input.idleBytes, "base64")), { store });
        const out = await s.eval("return [big.length, n + 1]");
        console.log(JSON.stringify(out));`,
     ],
-    { stdout: "pipe", stderr: "pipe" },
+    { stdin: payload, stdout: "pipe", stderr: "pipe" },
   )
   expect({ code: restoreChild.exitCode, stderr: restoreChild.stderr.toString() }).toEqual({ code: 0, stderr: "" })
   expect(JSON.parse(restoreChild.stdout.toString())).toMatchObject({ ok: true, value: [140_000, 42] })
 
   const resumeChild = Bun.spawnSync(
     [
-      "bun",
+      process.execPath,
       "-e",
       `import { Host, Runtime } from ${indexUrl};
        ${storePrelude}
        const rt = Runtime.make({ globals: () => ({ wait: Host.fn(() => "ok", { type: "async", idempotent: true }) }) });
-       const r = await rt.experimental.resume(new Uint8Array(Buffer.from(${JSON.stringify(suspBytes)}, "base64")), { store });
+       const r = await rt.experimental.resume(new Uint8Array(Buffer.from(input.suspBytes, "base64")), { store });
        const out = await r.program.run();
        console.log(JSON.stringify(out));`,
     ],
-    { stdout: "pipe", stderr: "pipe" },
+    { stdin: payload, stdout: "pipe", stderr: "pipe" },
   )
   expect({ code: resumeChild.exitCode, stderr: resumeChild.stderr.toString() }).toEqual({ code: 0, stderr: "" })
   expect(JSON.parse(resumeChild.stdout.toString())).toMatchObject({ ok: true, value: 140_001 })
