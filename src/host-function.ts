@@ -539,9 +539,16 @@ const completeAfter = (
     run()
     return finished ? undefined : () => settle({ ok: false, error: new Interrupted() })
   }
-  void paused.then(() => {
-    if (!finished) run()
-  })
+  // Re-check `call.paused()` on wake in case an earlier waiter's `after` hook started a new tentative suspend.
+  const wait = (gate: Promise<void>): void => {
+    void gate.then(() => {
+      if (finished) return
+      const next = call.paused?.()
+      if (next !== undefined) return wait(next)
+      run()
+    })
+  }
+  wait(paused)
   return () => settle({ ok: false, error: new Interrupted() })
 }
 
@@ -585,11 +592,16 @@ const phase = (
         aborted = true
         done({ ok: false, error: new Interrupted() })
       }
-      void paused.then(() => {
-        if (aborted) return
-        stopAfter = undefined
-        run()
-      })
+      const wait = (gate: Promise<void>): void => {
+        void gate.then(() => {
+          if (aborted) return
+          const next = call.paused?.()
+          if (next !== undefined) return wait(next)
+          stopAfter = undefined
+          run()
+        })
+      }
+      wait(paused)
     }
 
     const settle = (next: unknown): void => {

@@ -2028,6 +2028,7 @@ test("unloaded islands intern repeated strings and prune outer bindings across f
     19,
     15,
   ])
+})
 
 const makeCasStore = (delayMs = 0) => {
   const blobs = new Map<string, Uint8Array>()
@@ -3160,4 +3161,218 @@ test("SessionStore accepts custom PromiseLike thenables for put, get, and getMan
   const ert = EffectRuntime.make()
   const restoredEffect = await Effect.runPromise(ert.experimental.restore(toBytes(snap), { store: batchThenableStore }))
   expect(await Effect.runPromise(restoredEffect.eval("big.length"))).toMatchObject({ ok: true, value: 140_000 })
+})
+
+test("leaf blob externalization runs before intra-snapshot string interning and keeps blob keys un-interned", async () => {
+  const { store } = makeCasStore(0)
+  const rt = Runtime.make()
+  const s = rt.experimental.session({ store })
+  await evalOk(
+    s,
+    `
+    const bigWellFormed = "W".repeat(140_000)
+    const wfCopies = [bigWellFormed, bigWellFormed, bigWellFormed]
+    const bigIllFormed = "\\uD800" + "I".repeat(140_000)
+    const illCopies = [bigIllFormed, bigIllFormed, bigIllFormed]
+    const dualKey = "K".repeat(140_000)
+    const o1 = Object.create(null); o1[dualKey] = dualKey
+    const o2 = Object.create(null); o2[dualKey] = dualKey
+  `,
+  )
+  const snap = await s.save()
+  const blobs = snap.header.session?.blobs ?? []
+  expect(blobs).toHaveLength(2)
+  // Well-formed values are spilled to CAS, never placed in snapshot.strings (unless also repeated as property keys).
+  expect(snap.strings?.some((entry) => entry === "W".repeat(140_000))).toBe(false)
+  // Blob hex keys inside ["x", ["session.blob", key]] are never rewritten into string table entries.
+  for (const key of blobs) expect(snap.strings?.includes(key)).toBe(false)
+  // Repeated >= 128 KiB lone-surrogate strings stay inline and are interned in snapshot.strings.
+  expect(snap.strings?.some((entry) => entry.length === 140_001 && entry.charCodeAt(0) === 0xd800)).toBe(true)
+  // Repeated >= 128 KiB property key is interned while its value is spilled.
+  expect(snap.strings?.includes("K".repeat(140_000))).toBe(true)
+
+  const restored = await rt.experimental.restore(toBytes(snap), { store })
+  expect(
+    await evalOk(
+      restored,
+      `wfCopies.every((x) => x === bigWellFormed && x.length === 140_000)
+        && illCopies.every((x) => x === bigIllFormed && x.length === 140_001 && x.charCodeAt(0) === 0xd800)
+        && o1[dualKey] === dualKey && o2[dualKey] === dualKey && Object.keys(o1)[0] === dualKey`,
+    ),
+  ).toBe(true)
+})
+
+test("Host.observe after() re-checks call.paused() when a sibling hook starts a new tentative suspend on rollback", async () => {
+  const runCase = async (kind: "fn" | "durable" | "effect") => {
+    const blobs = new Map<string, Uint8Array>()
+    let putGate: PromiseWithResolvers<void> | undefined
+    let putEntered: PromiseWithResolvers<void> | undefined
+    const store: Runtime.SessionStore = {
+      put(bytes) {
+        const key = new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
+        const copy = new Uint8Array(bytes)
+        if (putGate !== undefined) {
+          putEntered?.resolve()
+          const gate = putGate.promise
+          return gate.then(() => {
+            blobs.set(key, copy)
+            return key
+          })
+        }
+        blobs.set(key, copy)
+        return key
+      },
+      get: (key) => blobs.get(key)!,
+    }
+    const enteredA = Promise.withResolvers<void>()
+    const enteredB = Promise.withResolvers<void>()
+    const gateA = Promise.withResolvers<string>()
+    const gateB = Promise.withResolvers<string>()
+    const afterLog: Array<{ which: string; duringSecondPause: boolean }> = []
+    let secondPauseActive = false
+    let putGate2: PromiseWithResolvers<void> | undefined
+    let susp2: Promise<Runtime.Suspended> | undefined
+
+    if (kind === "effect") {
+      let es!: EffectRuntime.Session
+      const ert = EffectRuntime.make({
+        globals: () => ({
+          w: EffectHost.observe(
+            EffectHost.fn(
+              (args) =>
+                Effect.promise(() => {
+                  if (args[0] === "A") {
+                    enteredA.resolve()
+                    return gateA.promise
+                  }
+                  enteredB.resolve()
+                  return gateB.promise
+                }),
+              { type: "async", idempotent: true },
+            ),
+            {
+              after: (call) =>
+                Effect.sync(() => {
+                  const which = String(call.args[0])
+                  afterLog.push({ which, duringSecondPause: secondPauseActive })
+                  if (which === "A") {
+                    putGate2 = Promise.withResolvers<void>()
+                    putGate = putGate2
+                    secondPauseActive = true
+                    susp2 = Effect.runPromise(es.suspend())
+                  }
+                }),
+            },
+          ),
+        }),
+      })
+      es = ert.experimental.session({ store })
+      const pA = Effect.runPromise(es.program(`const a = "A".repeat(140_000); return await w("A")`).run())
+      const pB = Effect.runPromise(es.program(`const b = "B".repeat(140_000); return await w("B")`).run())
+      await Promise.all([enteredA.promise, enteredB.promise])
+
+      const putGate1 = Promise.withResolvers<void>()
+      putEntered = Promise.withResolvers<void>()
+      putGate = putGate1
+      const susp1 = Effect.runPromise(es.suspend()).catch((e) => e)
+      await putEntered.promise
+
+      gateA.resolve("va")
+      gateB.resolve("vb")
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+      expect(afterLog).toEqual([])
+
+      putGate = undefined
+      putGate1.reject(new Error("put1 failed"))
+      await susp1
+      for (let i = 0; i < 8; i++) await Promise.resolve()
+      expect(afterLog).toEqual([{ which: "A", duringSecondPause: false }])
+
+      putGate2!.resolve()
+      expect((await susp2!).ok).toBe("suspended")
+      secondPauseActive = false
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+      expect(afterLog).toEqual([{ which: "A", duringSecondPause: false }])
+      expect((await pA).ok).toBe("suspended")
+      expect((await pB).ok).toBe("suspended")
+      return
+    }
+
+    let s!: Runtime.Session
+    const rt = Runtime.make({
+      globals: () => ({
+        w: Host.observe(
+          kind === "fn"
+            ? Host.fn(
+                (args) => {
+                  if (args[0] === "A") {
+                    enteredA.resolve()
+                    return gateA.promise
+                  }
+                  enteredB.resolve()
+                  return gateB.promise
+                },
+                { type: "async", idempotent: true },
+              )
+            : Host.durableFn<{ which: string }>({
+                start: (args) => ({ which: String(args[0]) }),
+                wait: (data) => {
+                  if (data.which === "A") {
+                    enteredA.resolve()
+                    return gateA.promise
+                  }
+                  enteredB.resolve()
+                  return gateB.promise
+                },
+                cancel: () => {},
+              }),
+          {
+            after: (call) => {
+              const which = String(call.args[0])
+              afterLog.push({ which, duringSecondPause: secondPauseActive })
+              if (which === "A") {
+                putGate2 = Promise.withResolvers<void>()
+                putGate = putGate2
+                secondPauseActive = true
+                susp2 = s.suspend()
+              }
+            },
+          },
+        ),
+      }),
+    })
+    s = rt.experimental.session({ store })
+    const pA = s.program(`const a = "A".repeat(140_000); return await w("A")`).run()
+    const pB = s.program(`const b = "B".repeat(140_000); return await w("B")`).run()
+    await Promise.all([enteredA.promise, enteredB.promise])
+
+    const putGate1 = Promise.withResolvers<void>()
+    putEntered = Promise.withResolvers<void>()
+    putGate = putGate1
+    const susp1 = s.suspend().catch((e) => e)
+    await putEntered.promise
+
+    gateA.resolve("va")
+    gateB.resolve("vb")
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    expect(afterLog).toEqual([])
+
+    putGate = undefined
+    putGate1.reject(new Error("put1 failed"))
+    await susp1
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    expect(afterLog).toEqual([{ which: "A", duringSecondPause: false }])
+
+    putGate2!.resolve()
+    expect((await susp2!).ok).toBe("suspended")
+    secondPauseActive = false
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    expect(afterLog).toEqual([{ which: "A", duringSecondPause: false }])
+    expect((await pA).ok).toBe("suspended")
+    expect((await pB).ok).toBe("suspended")
+  }
+
+  await runCase("fn")
+  await runCase("durable")
+  await runCase("effect")
 })

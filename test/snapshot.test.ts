@@ -333,7 +333,7 @@ await outer()`
 describe("snapshots", () => {
   test("hold code by source and function index, with the source's bytecode hash, and never bytecode", () => {
     const snapshot = sliced()
-    expect(snapshot.format).toBe(5)
+    expect(snapshot.format).toBe(6)
     const source = snapshot.header.sources[0]!
     expect(source.id).toBe("main")
     expect(source.bytecode).toBe(hashOf(compileSource(parse(source.code))))
@@ -519,7 +519,7 @@ describe("string interning and array probe", () => {
       return true;
     `)
     expect(setup).toMatchObject({ ok: true })
-    const snap = s.save()
+    const snap = await s.save()
     expect(snap.strings).toContain(bigKey)
     expect(snap.strings).toContain("__proto__")
     expect(snap.strings).toContain("constructor")
@@ -528,7 +528,7 @@ describe("string interning and array probe", () => {
     expect(snap.strings).not.toContain("")
 
     const bytes = toBytes(snap)
-    const restored = rt.experimental.restore(bytes)
+    const restored = await rt.experimental.restore(bytes)
     const check = await restored.eval(`return {
       sameDup: duplicated.length === 16 && duplicated[3] === "\uD800lone_high_surrogate" && duplicated[11] === duplicated[3],
       highCode: duplicated[3].charCodeAt(0),
@@ -622,8 +622,8 @@ describe("string interning and array probe", () => {
       for (let i = 0; i < 513; i++) oddDense[i] = i;
     `)
     expect(res).toMatchObject({ ok: true })
-    const snap = s.save()
-    const restored = rt.experimental.restore(toBytes(snap))
+    const snap = await s.save()
+    const restored = await rt.experimental.restore(toBytes(snap))
     const check = await restored.eval(`return {
       denseLen: dense.length,
       denseUndefIn: 0 in dense && dense[0] === undefined,

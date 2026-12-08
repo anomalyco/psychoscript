@@ -490,7 +490,12 @@ const outcome = (exit: Exit.Exit<unknown, unknown>): CallResult =>
 const afterPause = <R2>(call: Call, run: () => Effect.Effect<void, never, R2>): Effect.Effect<void, never, R2> =>
   Effect.suspend(() => {
     const paused = call.paused?.()
-    return paused === undefined ? run() : Effect.flatMap(Effect.promise(() => paused), run)
+    return paused === undefined
+      ? run()
+      : Effect.flatMap(
+          Effect.promise(() => paused),
+          () => afterPause(call, run),
+        )
   })
 
 // `after` never runs while the run is suspending: the call is detached, not ended.
