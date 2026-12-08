@@ -19,6 +19,8 @@ import {
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
 import {
   CellSession,
+  type DropOptions,
+  type DropResult,
   type RestoreSessionOptions,
   type SessionBinding,
   type SessionBindingKind,
@@ -30,6 +32,8 @@ import type { Snapshot } from "./snapshot/snapshot.js"
 
 export { Script, SuspendError }
 export type {
+  DropOptions,
+  DropResult,
   Outcome,
   RestoreSessionOptions,
   Result,
@@ -110,6 +114,11 @@ export type Session = {
   readonly suspend: (options?: SuspendOptions) => Promise<Suspended>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Promise<UnloadResult>
+  /**
+   * Drops top-level bindings to free memory; using a dropped name throws a `ReferenceError` until it's declared again.
+   * Throws `SuspendError` while busy.
+   */
+  readonly drop: (names: ReadonlyArray<string>, options?: DropOptions) => DropResult
   /** Saves the idle session to a snapshot. Throws `SuspendError` while busy or over `options.maxBytes`. */
   readonly save: (options?: SuspendOptions) => Snapshot
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
@@ -166,6 +175,7 @@ const wrapSession = (session: CellSession<never>): Session => ({
     return session.suspend(suspendOptions)
   },
   unload: (names) => session.unload(names),
+  drop: (names, dropOptions) => session.drop(names, dropOptions),
   save: (suspendOptions) => session.save(suspendOptions),
   bindings: () => session.bindings(),
 })

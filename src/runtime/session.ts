@@ -67,6 +67,20 @@ export type UnloadResult = {
   readonly keys: ReadonlyArray<string>
 }
 
+export type DropOptions = {
+  /** The `ReferenceError` message for reading or writing a dropped name. Defaults to saying the host dropped it. */
+  readonly message?: ((name: string) => string) | undefined
+}
+
+export type DropResult = {
+  /** Bindings removed, loaded or unloaded. */
+  readonly dropped: ReadonlyArray<string>
+  /** Requested names with no top-level binding to drop: undeclared, already dropped, host globals or built-ins. */
+  readonly missing: ReadonlyArray<string>
+  /** `SessionStore` keys no remaining binding needs, which the host may now delete. */
+  readonly released: ReadonlyArray<string>
+}
+
 /** A summary of one initialized top-level binding in a session. */
 export type SessionBinding = {
   readonly name: string
@@ -415,7 +429,8 @@ export class CellSession<R = never> {
       const rekinded: Array<RekindedEntry> = []
       for (const [name, kind] of compiled.declarations) {
         const existing = this.bindingsMap.get(name)
-        if (existing !== undefined && isHoistedKind(existing.kind) && isHoistedKind(kind)) {
+        const dropped = existing?.dropped !== undefined
+        if (existing !== undefined && !dropped && isHoistedKind(existing.kind) && isHoistedKind(kind)) {
           if (existing.kind !== kind) {
             const prev = existing.cell.v
             rekinded.push(
@@ -427,7 +442,8 @@ export class CellSession<R = never> {
           }
           continue
         }
-        const orphan = existing === undefined ? this.takeOrphan(name, kind) : undefined
+        // A dropped binding's cell is reused so earlier closures see the new value.
+        const orphan = existing === undefined ? this.takeOrphan(name, kind) : dropped ? existing.cell : undefined
         if (orphan !== undefined && kind === "var") orphan.v = undefined
         const binding: SavedCellBinding = {
           kind,
@@ -649,6 +665,7 @@ export class CellSession<R = never> {
       if (!uninitialized) continue
       if (this.bindingsMap.get(entry.name) === entry.binding) {
         if (entry.prev !== undefined) {
+          if (entry.prev.cell === entry.binding.cell) entry.binding.cell.v = HOLE
           this.bindingsMap.set(entry.name, entry.prev)
         } else {
           this.bindingsMap.delete(entry.name)
@@ -813,6 +830,45 @@ export class CellSession<R = never> {
     } finally {
       this.unloading = false
     }
+  }
+
+  /**
+   * Drops top-level bindings, freeing their values without loading unloaded ones. Reading or writing a dropped name,
+   * from a new cell or an earlier closure, throws a `ReferenceError` with `options.message`; declaring it again with
+   * any kind clears that and rebinds earlier closures to the new value. A value another binding still reaches stays
+   * alive through it. Fails with `SuspendError` while busy.
+   */
+  drop(names: ReadonlyArray<string>, options?: DropOptions): DropResult {
+    if (this.suspended) {
+      throw new SuspendError({
+        message: "This session was suspended; resume its snapshot with runtime.experimental.resume().",
+        running: [],
+      })
+    }
+    if (this.busy) throw new SuspendError({ message: "The session can't drop bindings while busy.", running: [] })
+    const dropped: Array<string> = []
+    const missing: Array<string> = []
+    const tokens = new Set<UnloadedCell>()
+    for (const name of new Set(names)) {
+      const entry = this.bindingsMap.get(name)
+      if (entry === undefined || entry.dropped !== undefined) {
+        missing.push(name)
+        continue
+      }
+      if (entry.cell.v instanceof UnloadedCell) {
+        tokens.add(entry.cell.v)
+        this.ctx.vm.unloadedCount--
+      }
+      entry.cell.v = HOLE
+      entry.dropped = options?.message?.(name) ?? `'${name}' was dropped by the host to free memory; recompute it.`
+      delete entry.summary
+      dropped.push(name)
+    }
+    if (dropped.length > 0) this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
+    const released = [...tokens]
+      .filter((token) => !token.names.some((name) => this.bindingsMap.get(name)!.cell.v === token))
+      .map((token) => token.key)
+    return { dropped, missing, released }
   }
 
   /** Serializes this session's idle state to a snapshot. Fails with `SuspendError` while busy or over `maxBytes`. */

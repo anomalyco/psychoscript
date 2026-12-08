@@ -321,7 +321,7 @@ export class Vm {
   /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
   markFunctions = false
   /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
-  sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
+  sessionCells: ReadonlyMap<string, { readonly cell: Cell; readonly dropped?: string }> | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
   unloadedCount = 0
   /** Pending cell fault when `exec()` paused before an upvalue op. */
@@ -889,7 +889,7 @@ export class Vm {
             // Op.GET_UPVAL
             const idx = w >>> 16
             const v = cells[idx]!.v
-            if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp)
+            if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp, cells[idx])
             if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
               frame.pc = pc
               frame.sp = sp
@@ -907,7 +907,7 @@ export class Vm {
             const v = ld(regs, --sp)
             const cell = cells[idx]!
             if (kind !== 1 && (cell.v === hole || kind === 2)) {
-              this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
+              this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp, cell)
             }
             if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
               return EXEC_FAULT
@@ -1837,17 +1837,19 @@ export class Vm {
     regs[sp - 1 - n] = top
   }
 
-  private tdzMessage(name: string): string {
+  private tdzMessage(name: string, cell?: Cell): string {
+    const entry = this.sessionCells?.get(name)
+    if (entry?.dropped !== undefined && entry.cell === cell) return entry.dropped
     return this.cellTdzOwner?.(name, this.activeTag)
       ? `Cannot access '${name}' before initialization: another running cell declared it and has not set it yet.`
       : `Cannot access '${name}' before initialization.`
   }
 
-  private failTdz(frame: Frame, name: string, pc: number, sp: number): never {
+  private failTdz(frame: Frame, name: string, pc: number, sp: number, cell?: Cell): never {
     frame.pc = pc
     frame.sp = sp
     if (name === "this") throw referenceError(THIS_BEFORE_SUPER, frame.code.siteAt(pc))
-    throw referenceError(this.tdzMessage(name), frame.code.siteAt(pc))
+    throw referenceError(this.tdzMessage(name, cell), frame.code.siteAt(pc))
   }
 
   private faultOnPut(frame: Frame, unloaded: UnloadedCell, pc: number, sp: number): boolean {
@@ -1861,11 +1863,11 @@ export class Vm {
     return false
   }
 
-  private failPut(frame: Frame, name: string, current: unknown, pc: number, sp: number): never {
+  private failPut(frame: Frame, name: string, current: unknown, pc: number, sp: number, cell?: Cell): never {
     frame.pc = pc
     frame.sp = sp
     if (current === HOLE) {
-      throw referenceError(this.tdzMessage(name), frame.code.siteAt(pc))
+      throw referenceError(this.tdzMessage(name, cell), frame.code.siteAt(pc))
     }
     throw typeError(`Cannot assign to constant '${name}'.`, frame.code.siteAt(pc))
   }
@@ -1873,19 +1875,22 @@ export class Vm {
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
     const global = this.ctx.globalScope.get(name)
+    const entry = global === undefined ? this.sessionCells?.get(name) : undefined
     if (mode === 2) {
       frame.pc = pc
       frame.sp = sp - 1
-      if (global === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
+      if (global === undefined) {
+        throw referenceError(entry?.dropped ?? `Unknown identifier '${name}'.`, fcode.siteAt(pc))
+      }
       throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
     }
     if (global !== undefined) return mode === 1 ? typeofValue(global.value) : global.value
-    const cell = this.sessionCells?.get(name)?.cell
+    const cell = entry?.cell
     if (cell === undefined || cell.v === HOLE) {
-      if (cell !== undefined && this.cellTdzOwner?.(name, this.activeTag)) {
+      if (cell !== undefined && (entry!.dropped !== undefined || this.cellTdzOwner?.(name, this.activeTag))) {
         frame.pc = pc
         frame.sp = sp
-        throw referenceError(this.tdzMessage(name), fcode.siteAt(pc))
+        throw referenceError(this.tdzMessage(name, cell), fcode.siteAt(pc))
       }
       if (mode === 1) return "undefined"
       frame.pc = pc
@@ -3564,7 +3569,7 @@ export class Vm {
         frame.sp = sp
         const cell = op === Op.PUT_CELL ? (regs[bx] as Cell) : cells[bx]!
         if (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) {
-          this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
+          this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp, cell)
         }
         if (op === Op.PUT_UPVAL && this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
           if (cell.v.names.length > 1) {
@@ -3588,7 +3593,7 @@ export class Vm {
         return pc + 1
       case Op.GET_UPVAL: {
         const v = cells[bx]!.v
-        if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp)
+        if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp, cells[bx])
         if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
           frame.pc = instructionStart(fcode.code, pc)
           frame.sp = sp

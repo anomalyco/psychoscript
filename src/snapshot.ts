@@ -41,6 +41,8 @@ export type SavedCellBinding = {
   readonly cellId: string
   lastCell: number
   summary?: BindingSummary
+  /** Set by `session.drop()`: the error message for using the binding, whose cell holds `HOLE` until redeclared. */
+  dropped?: string
 }
 
 export type SavedCellSource = {
@@ -494,6 +496,9 @@ const checkSavedBinding = (entry: unknown): SavedCellBinding => {
   ) {
     return invalid("invalid session binding entry.")
   }
+  if (entry.dropped !== undefined && typeof entry.dropped !== "string") {
+    return invalid("invalid dropped session binding.")
+  }
   if (entry.summary !== undefined) {
     if (
       !isObj(entry.summary) ||
@@ -547,7 +552,9 @@ const checkPendingCell = (
       extraSessionCells.add(binding.cell)
       if (item.prev !== undefined) {
         const prev = checkSavedBinding(item.prev)
-        if (prev.cell === binding.cell) return invalid("pending session previous binding matches new binding.")
+        if (prev.cell === binding.cell && prev.dropped === undefined) {
+          return invalid("pending session previous binding matches new binding.")
+        }
         prevBindings.push(prev)
         extraSessionCells.add(prev.cell)
       }
@@ -637,7 +644,10 @@ const checkSessionMaps = (
       invalid("invalid session binding entry.")
     }
     const checked = checkSavedBinding(entry)
-    if (seenCells.has(checked.cell) || (checked.cell.v === HOLE && !allowedHoles?.has(checked.cell))) {
+    if (
+      seenCells.has(checked.cell) ||
+      (checked.cell.v === HOLE && checked.dropped === undefined && !allowedHoles?.has(checked.cell))
+    ) {
       invalid("invalid session binding entry.")
     }
     seenCells.add(checked.cell)
@@ -646,13 +656,12 @@ const checkSessionMaps = (
       if (!checkedUnloaded.has(token)) {
         checkedUnloaded.add(token)
         if (token.key.length === 0 || token.names.length === 0) invalid("unloaded cell does not list its binding.")
+        // A sibling dropped (and maybe declared again) since the unload no longer holds the token.
         for (const sibling of token.names) {
           const other = bindings.get(sibling)
-          if (other === undefined || other.cell.v !== token) {
-            invalid("unloaded cell group is incomplete.")
-          }
+          if (other === undefined) return invalid("unloaded cell group is incomplete.")
+          if (other.cell.v === token) expectedUnloaded++
         }
-        expectedUnloaded += token.names.length
       }
       unloadedCount++
     }

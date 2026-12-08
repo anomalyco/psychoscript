@@ -140,8 +140,11 @@ added or unused ones removed while still rejecting missing referenced/mutated ho
 (or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `runtime.experimental.resume(state, options?)`
 returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get }` (sync or
 async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
-memory and fault them back in lazily on access. `session.bindings()` returns a summary (`lastCell`, `loaded`,
-`storeKey`, and a `sizeHint` counted a bounded way into nested values) without running getters or reading `store`. Available on both `psychoscript`
+memory and fault them back in lazily on access. `session.drop(names, options?)` discards bindings (unloaded ones without
+loading them) and reports store keys nothing needs any more; using a dropped name throws a `ReferenceError` with
+`options.message(name)` until a declaration of it rebinds the name and earlier closures. `session.bindings()` returns
+a summary (`lastCell`, `loaded`, `storeKey`, and a `sizeHint` counted a bounded way into nested values) without running
+getters or reading `store`. Available on both `psychoscript`
 and `psychoscript/effect`; may change without compatibility guarantees.
 
 ## Host functions

@@ -2049,3 +2049,57 @@ test("unloaded islands intern repeated strings and prune outer bindings across f
     15,
   ])
 })
+
+test("drop() frees top-level bindings and leaves a tombstone that new cells and earlier closures hit", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "let rows = [1, 2]; const a = { x: rows }; const read = () => rows; const write = () => { rows = 3 }")
+  expect(session.drop(["rows", "nope", "globalThis"])).toEqual({
+    dropped: ["rows"],
+    missing: ["nope", "globalThis"],
+    released: [],
+  })
+  expect(session.bindings().map((b) => b.name)).toEqual(["a", "read", "write"])
+  const error = "ReferenceError: 'rows' was dropped by the host to free memory; recompute it."
+  for (const code of ["rows", "typeof rows", "rows = 1", "read()", "write()"]) {
+    expect(await session.eval(code)).toMatchObject({ ok: false, error: { message: expect.stringContaining(error) } })
+  }
+  expect(await evalOk(session, "a.x")).toEqual([1, 2])
+  expect(session.drop(["a"], { message: (name) => `${name} expired` }).dropped).toEqual(["a"])
+  expect(await session.eval("a")).toMatchObject({ ok: false, error: { message: expect.stringContaining("a expired") } })
+})
+
+test("declaring a dropped name again clears its tombstone and rebinds earlier closures", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "const rows = 1; var v = 2; const read = () => [rows, v]")
+  session.drop(["rows", "v"])
+  expect(await session.eval("const rows = rows + 1")).toMatchObject({ ok: false })
+  expect(await session.eval("rows")).toMatchObject({ ok: false, error: { message: expect.stringContaining("dropped") } })
+  expect(await session.eval("var v; v")).toMatchObject({ ok: true, value: null })
+  expect(await evalOk(session, "let rows = 5; read()")).toEqual([5, null])
+})
+
+test("dropped bindings survive save/restore, and dropping unloaded ones reports released store keys", async () => {
+  const { store, gets } = makeMemoryStore(0)
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "const shared = {}; const a = { shared }; const b = { shared }; const c = 3; const read = () => a")
+  await session.unload(["shared", "a", "b", "c"])
+  const keys = Object.fromEntries(session.bindings().map((binding) => [binding.name, binding.storeKey]))
+  expect(session.drop(["a", "c"])).toEqual({ dropped: ["a", "c"], missing: [], released: [keys.c!] })
+  const restored = runtime.experimental.restore(toBytes(session.save()), { store })
+  expect(gets).toEqual([])
+  expect(await restored.eval("read()")).toMatchObject({ ok: false, error: { message: expect.stringContaining("dropped") } })
+  expect(await evalOk(restored, "[typeof b.shared, b.shared === shared]")).toEqual(["object", true])
+  expect(gets).toEqual([keys.b!])
+})
+
+test("drop() waits for running cells", async () => {
+  const gate = Promise.withResolvers<void>()
+  const runtime = Runtime.make({ globals: () => ({ wait: Host.fn(() => gate.promise, { type: "async" }) }) })
+  const session = runtime.experimental.session()
+  await evalOk(session, "const rows = 1")
+  const running = session.eval("await wait(); rows")
+  expect(() => session.drop(["rows"])).toThrow("can't drop bindings while busy")
+  gate.resolve()
+  expect(await running).toMatchObject({ ok: true, value: 1 })
+})
