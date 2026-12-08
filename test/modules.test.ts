@@ -23,15 +23,16 @@ describe("modules", () => {
   })
 
   test("ungranted std:* module says this runtime doesn't provide it", async () => {
-    const runtime = Runtime.make({ globals: () => ({}) })
-    const cases: ReadonlyArray<readonly [string, string]> = [
-      ['import fs from "std:fs"; return fs', "std:fs"],
-      ['import { fetch } from "std:fetch"; return fetch', "std:fetch"],
-      ['import * as c from "std:crypto"; return c', "std:crypto"],
-      ['return require("std:env")', "std:env"],
-      ['return require("std:fs/promises")', "std:fs/promises"],
-      ['return await import("std:fs")', "std:fs"],
-    ]
+    const runtime = Runtime.make({ globals: () => ({ fs: { promises: {} } }) })
+    const cases = [
+      [`import fs from "std:fs"; return fs`, "std:fs"],
+      [`import { fetch } from "std:fetch"; return fetch`, "std:fetch"],
+      [`import * as c from "std:crypto"; return c`, "std:crypto"],
+      [`import "std:fs"`, "std:fs"],
+      [`return require("std:env")`, "std:env"],
+      [`return require("std:fs/promises")`, "std:fs/promises"],
+      [`return await import("std:fs")`, "std:fs"],
+    ] as const
     for (const [code, specifier] of cases) {
       const result = await runtime.execute(code)
       expect(result.ok).toBe(false)
@@ -43,11 +44,12 @@ describe("modules", () => {
 
   test("empty std: suffix and bare package names still say packages can't be installed", async () => {
     const runtime = Runtime.make({ globals: () => ({}) })
-    for (const [code, specifier] of [
-      ['return require("std:")', "std:"],
-      ['return require("std")', "std"],
-      ['return require("lodash")', "lodash"],
-    ] as const) {
+    const cases = [
+      [`return require("std:")`, "std:"],
+      [`return require("std")`, "std"],
+      [`return require("lodash")`, "lodash"],
+    ] as const
+    for (const [code, specifier] of cases) {
       const result = await runtime.execute(code)
       expect(result.ok).toBe(false)
       if (!result.ok) {
@@ -81,11 +83,11 @@ describe("modules", () => {
 
   test("mapped std:* module without its global still says this runtime doesn't provide it", async () => {
     const runtime = Runtime.make({ modules: { "std:fs": "fs" }, globals: () => ({}) })
-    for (const code of ['import fs from "std:fs"; return fs', 'return require("std:fs")']) {
+    for (const code of [`import fs from "std:fs"; return fs`, `return require("std:fs")`]) {
       const result = await runtime.execute(code)
       expect(result.ok).toBe(false)
       if (!result.ok) {
-        expect(result.error.message).toStartWith('Error: Cannot import "std:fs": this runtime doesn\'t provide it.')
+        expect(result.error.message).toStartWith(`Error: Cannot import "std:fs": this runtime doesn't provide it.`)
       }
     }
   })
