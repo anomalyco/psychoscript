@@ -13,11 +13,21 @@ import {
   HostWork,
   Interrupted,
   Namespace,
-  promiseWork,
   type Settled,
   type Snapshot,
   type Type,
 } from "./runtime/contract.js"
+import {
+  type GetterOptions,
+  makeFn,
+  makeGetter,
+  observeValue,
+  type Options,
+  type Properties,
+  setWorkObserver,
+  type WorkHooks,
+  type WorkObserveOptions,
+} from "./runtime/host-describe.js"
 import { HostFailure } from "./runtime/model.js"
 
 // Host functions a program calls as globals. Arguments cross into the host as copies (`Date`, `Map`, `Set`,
@@ -37,98 +47,21 @@ export type ObservedCall = Call & {
   readonly path: ReadonlyArray<string>
 }
 
-export type { CallResult, Snapshot, Type }
+export type { CallResult, GetterOptions, Options, Properties, Snapshot, Type }
 export { DurableFn, Fn, Getter, Namespace }
 export { functionMarker } from "./runtime/contract.js"
-
-export type Options =
-  | {
-      readonly type?: "sync" | "sync-thenable"
-      readonly idempotent?: false
-      readonly snapshot?: Snapshot | undefined
-      /**
-       * The function whose `name` and `length` the program sees. By default the one given to `fn`, so a wrapper can
-       * keep the name and length of the function it stands for.
-       */
-      readonly source?: Function
-      /**
-       * Lets a program call the function with `new`, as it would a class. `new` calls it the same way a plain call
-       * does, and the program gets what it returns.
-       */
-      readonly constructible?: boolean
-      /**
-       * Lets the program pass back a function that was inside a result, on its own or inside an argument: it arrives
-       * as the host function itself, and the run can't be suspended until the call completes. Without it, such a
-       * function is treated like any other function in an argument (see `Runtime.Translate`).
-       */
-      readonly takesFunctions?: boolean
-      /**
-       * Own properties attached to the function in the program (methods, nested objects, constants), so one global or
-       * returned value can be both callable and carry members (`agent(prompt)` and `agent.start(options)`).
-       */
-      readonly properties?: Readonly<Record<string, unknown>> | undefined
-    }
-  | {
-      readonly type: "async"
-      /**
-       * Safe to run twice: a suspend aborts a call in progress, and the resumed run calls it again with the same key.
-       * Without it, a suspend fails while a call is in progress. A predicate decides per call, from the arguments as
-       * they crossed to the host; it is called once, when the call is queued, and the saved call keeps its answer. It
-       * must be synchronous, fast and pure, and must not mutate the arguments: they are the call's own.
-       */
-      readonly idempotent?: boolean | ((args: ReadonlyArray<unknown>) => boolean)
-      readonly snapshot?: Snapshot | undefined
-      readonly constructible?: boolean
-      readonly takesFunctions?: boolean
-      readonly source?: Function
-      readonly properties?: Readonly<Record<string, unknown>> | undefined
-    }
-
 export { HostFailure as Failure }
 
 /** A host function: `f` gets the program's arguments, as they crossed, and the call, and returns a value or a Promise. */
 export const fn = (f: (args: ReadonlyArray<any>, call: Call) => unknown, options: Options = {}): Fn =>
-  new Fn(
-    f,
-    options.type ?? "sync",
-    options.type === "async"
-      ? typeof options.idempotent === "function"
-        ? options.idempotent
-        : options.idempotent === true
-      : false,
-    options.snapshot,
-    options.constructible === true,
-    options.takesFunctions === true,
-    options.source,
-    options.properties,
-  )
-
-export type GetterOptions = {
-  /** Whether the property is enumerable on the object. Defaults to `true`. */
-  readonly enumerable?: boolean
-  readonly snapshot?: Snapshot | undefined
-}
+  makeFn(f as (args: ReadonlyArray<unknown>, call: RunCall) => unknown, options)
 
 /**
  * A lazy property getter backed by a synchronous host function: `f` is called only when the program reads the
  * property, and may return a value or a Promise (which suspends the read until it settles).
  */
 export const getter = (f: (call: Call) => unknown, options: GetterOptions = {}): Getter =>
-  new Getter(
-    new Fn(
-      (_args, call) => {
-        const result = f(call)
-        return result instanceof Promise ? promiseWork(result) : result
-      },
-      "sync",
-      false,
-      options.snapshot,
-      false,
-      false,
-      f,
-    ),
-    options.enumerable ?? true,
-  )
+  makeGetter(f as (call: RunCall) => unknown, options)
 
 /** Hooks around every call of an observed host function. A failing `before` stops the call. */
 export type ObserveHooks = {
@@ -165,170 +98,130 @@ export type Observed<T> =
  * members of properties are observed too, each key appended to the path. A plain JS function is lowered as a plain
  * host global is: `sync`, taking functions, with its own name and length.
  */
-export const observe = <T extends Observable>(value: T, hooks: ObserveHooks): Observed<T> => {
-  if (hooks.before === undefined && hooks.after === undefined) return value as unknown as Observed<T>
-  return observeValue(value, hooks, [], new Set()) as Observed<T>
+export const observe = <T extends Observable>(value: T, hooks: ObserveHooks): Observed<T> =>
+  observeCore(value, hooks) as Observed<T>
+
+type RawPhase = (args: ReadonlyArray<unknown>, call: RunCall) => unknown
+type RawDurablePhase = (data: unknown, call: RunDurableCall) => unknown
+
+type CallShape = { readonly args: ReadonlyArray<unknown> }
+
+const observeCore = <C extends CallShape>(value: unknown, hooks: WorkHooks<C>, options?: WorkObserveOptions): unknown => {
+  if (hooks.before === undefined && hooks.after === undefined) return value
+  const withContext = options?.withContext === true
+  return observeValue(value, {
+    fn: (target, path) => (args, call) =>
+      observedRun(target.type, observedCall<C>(call, args, path, withContext), call, target.run, hooks),
+    durable: (target, path) => ({
+      start: (args, call) => startRun(args, call, target.start, hooks, path, withContext),
+      wait: (data, call) => waitRun(data, call, target.wait, hooks, path, withContext),
+      cancel: (data, call) => cancelRun(data, call, target.cancel, hooks, path, withContext),
+    }),
+    adapt: options?.adapt,
+  })
 }
 
-type RawPhase = (args: ReadonlyArray<unknown>, call: Call) => unknown
-type RawDurablePhase = (data: unknown, call: DurableCall) => unknown
-
-const observeValue = (value: unknown, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): unknown => {
-  if (value instanceof Fn) return observeFn(value, hooks, path, seen)
-  if (value instanceof DurableFn) return observeDurable(value, hooks, path, seen)
-  if (value instanceof Getter) return observeGetter(value, hooks, path, seen)
-  if (value instanceof Namespace) return observeNamespace(value, hooks, path, seen)
-  if (typeof value === "function") return observeFn(lower(value), hooks, path, seen)
-  return value
-}
-
-const observeGetter = (getter: Getter<any>, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): Getter =>
-  new Getter(observeFn(getter.fn, hooks, path, seen), getter.enumerable)
-
-const observeFn = (fn: Fn<any>, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): Fn =>
-  new Fn(
-    (args, call) => observedRun(fn.type, observedCall(call, args, path), call, fn.run, hooks),
-    fn.type,
-    fn.idempotent,
-    fn.snapshot,
-    fn.constructible,
-    fn.takesFunctions,
-    fn.source ?? fn.run,
-    observeProperties(fn.properties, hooks, path, seen),
-  ) as Fn
-
-const observeDurable = (
-  fn: DurableFn<any>,
-  hooks: ObserveHooks,
+const observedCall = <C>(
+  call: RunCall,
+  args: ReadonlyArray<unknown>,
   path: ReadonlyArray<string>,
-  seen: Set<object>,
-): DurableFn =>
-  new DurableFn(
-    (args, call) => startRun(args, call as Call, fn.start as RawPhase, hooks, path),
-    (data, call) => waitRun(data, call as DurableCall, fn.wait as RawDurablePhase, hooks, path),
-    (data, call) => cancelRun(data, call as DurableCall, fn.cancel as RawDurablePhase, hooks, path),
-    observeProperties(fn.properties, hooks, path, seen),
-  )
-
-const observeNamespace = (
-  ns: Namespace<any>,
-  hooks: ObserveHooks,
-  path: ReadonlyArray<string>,
-  seen: Set<object>,
-): Namespace =>
-  new Namespace(
-    (at) => ns.keys(at),
-    (at) => {
-      const found = ns.resolve(at)
-      if (found instanceof HostFailure) return found
-      return observeValue(found, hooks, [...path, ...at], seen) as Fn | DurableFn
+  withContext: boolean,
+): C => {
+  const base = {
+    key: call.key,
+    args,
+    path,
+    suspending: call.suspending,
+    get signal() {
+      return call.signal
     },
-  )
-
-// Observes the function-valued members of a properties object, keeping every key in its order. A value with nothing
-// to observe is kept as it is.
-const observeProperties = (
-  properties: Readonly<Record<string, unknown>> | undefined,
-  hooks: ObserveHooks,
-  path: ReadonlyArray<string>,
-  seen: Set<object>,
-): Readonly<Record<string, unknown>> | undefined =>
-  properties === undefined ? undefined : (observeMembers(properties, hooks, path, seen) as Readonly<Record<string, unknown>>)
-
-const observeMembers = (members: object, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): object => {
-  if (seen.has(members)) return members
-  seen.add(members)
-  let changed = false
-  const out: Record<string, unknown> = {}
-  for (const [key, member] of Object.entries(members)) {
-    const next = observeMember(member, hooks, [...path, key], seen)
-    if (next !== member) changed = true
-    out[key] = next
   }
-  seen.delete(members)
-  return changed ? out : members
-}
-
-const observeMember = (value: unknown, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): unknown => {
-  if (
-    value instanceof Fn ||
-    value instanceof DurableFn ||
-    value instanceof Getter ||
-    value instanceof Namespace ||
-    typeof value === "function"
-  ) {
-    return observeValue(value, hooks, path, seen)
+  if (withContext) {
+    Object.defineProperty(base, "context", { value: call.context, enumerable: true, writable: true, configurable: true })
   }
-  if (isPlainObject(value)) return observeMembers(value, hooks, path, seen)
-  return value
+  return base as unknown as C
 }
-
-const isPlainObject = (value: unknown): value is object => {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
-  const prototype = Object.getPrototypeOf(value)
-  return prototype === Object.prototype || prototype === null
-}
-
-// A plain JS function as psychoscript lowers a plain function global (see `runtime/extensions.ts`): `sync`, taking
-// functions, with its own name and length, and its own enumerable properties.
-const lower = (value: Function): Fn => {
-  const entries = Object.entries(value)
-  return fn(
-    (args) => value(...args),
-    {
-      takesFunctions: true,
-      source: value,
-      ...(entries.length > 0 ? { properties: Object.fromEntries(entries) } : {}),
-    },
-  ) as Fn
-}
-
-const observedCall = (call: Call, args: ReadonlyArray<unknown>, path: ReadonlyArray<string>): ObservedCall => ({
-  key: call.key,
-  args,
-  path,
-  suspending: call.suspending,
-  get signal() {
-    return call.signal
-  },
-})
 
 // The object a durable call's `before` saw in `start`, kept on the driver by call id so a rebuilt wrapper (a round
 // trip, a namespace lookup) still gives `after` the same one. A run resumed into a fresh runtime has no `start`, so
 // `wait` or `cancel` builds a fresh object there: identity cannot hold across a resume.
-const durableObserved = (call: DurableCall, path: ReadonlyArray<string>): ObservedCall => {
+const durableObserved = <C>(call: RunDurableCall, path: ReadonlyArray<string>, withContext: boolean): C => {
   const seen = call.observed?.get()
-  if (seen !== undefined) return seen
-  const observed = observedCall(call, call.args, path)
+  if (seen !== undefined) return seen as unknown as C
+  const observed = observedCall<C>(call, call.args, path, withContext)
   // The Promise API's call has no `context`; the driver keeps whatever shape this API's hooks are given.
   call.observed?.set(observed as unknown as RunObservedCall)
   return observed
 }
 
+// Starts one layer (`HostWork`, `Promise`, or immediate value) and returns a stop handle while pending. Calling the
+// handle returns `true` when a `HostWork` is finishing its own cleanup and will call `onSettled` itself.
+const startStep = (
+  context: unknown,
+  value: unknown,
+  onSettled: (settled: Settled) => void,
+): (() => boolean) | undefined => {
+  if (value instanceof HostWork) {
+    let done = false
+    let stop: (() => void) | void
+    try {
+      stop = value.start(context, (settled) => {
+        if (done) return
+        done = true
+        onSettled(settled)
+      })
+    } catch (error) {
+      if (!done) {
+        done = true
+        onSettled({ ok: false, error })
+      }
+      return undefined
+    }
+    if (done) return undefined
+    return () => {
+      if (done) return true
+      if (typeof stop === "function") {
+        try {
+          stop()
+        } catch {
+          // A hand-built work's stop that throws never calls `done`: settle now, once, as the stop would have.
+          done = true
+          return false
+        }
+      }
+      return true
+    }
+  }
+  if (value instanceof Promise) {
+    value.then(
+      (resolved) => onSettled({ ok: true, value: resolved }),
+      (error) => onSettled({ ok: false, error }),
+    )
+    return () => false
+  }
+  onSettled({ ok: true, value })
+  return undefined
+}
+
 // One call: `before`, the function, and `after` when it really ends. A sync function with sync hooks stays synchronous;
 // anything else leaves the program a value, a pending promise, or work to block on.
-const observedRun = (
+const observedRun = <C extends CallShape>(
   type: Type,
-  observed: ObservedCall,
+  observed: C,
   call: RunCall,
   raw: (args: ReadonlyArray<unknown>, call: RunCall) => unknown,
-  hooks: ObserveHooks,
-): unknown => (type === "async" ? asyncRun(observed, call, raw, hooks) : syncRun(observed, call, raw, hooks))
-
-const syncRun = (
-  observed: ObservedCall,
-  call: RunCall,
-  raw: (args: ReadonlyArray<unknown>, call: RunCall) => unknown,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
 ): unknown => {
+  const kind = type === "async" ? "async" : "sync"
   const early = hooks.before?.(observed)
-  if (early instanceof Promise) return gated("sync", early, observed, call, raw, hooks)
+  if (isPending(early)) return gated(kind, early, observed, call, raw, hooks)
   let value: unknown
   try {
     value = raw(observed.args, call)
   } catch (error) {
     return failureAfter(error, observed, call, hooks)
   }
+  if (kind === "async") return pending(value, observed, call, hooks)
   // A sync call that gave a Promise is still pending: the program gets a promise at once, and `after` waits for it.
   if (value instanceof Promise) return announce(pending(value, observed, call, hooks))
   // A HostWork blocks through its first layer; if that gives another pending value, the program gets a promise for it.
@@ -336,47 +229,31 @@ const syncRun = (
   return successAfter(value, observed, call, hooks)
 }
 
-const asyncRun = (
-  observed: ObservedCall,
-  call: RunCall,
-  raw: (args: ReadonlyArray<unknown>, call: RunCall) => unknown,
-  hooks: ObserveHooks,
-): unknown => {
-  const early = hooks.before?.(observed)
-  if (early instanceof Promise) return gated("async", early, observed, call, raw, hooks)
-  let value: unknown
-  try {
-    value = raw(observed.args, call)
-  } catch (error) {
-    return failureAfter(error, observed, call, hooks)
-  }
-  return pending(value, observed, call, hooks)
-}
-
-// A hook result: void is done, a Promise is waited for.
-const successAfter = (value: unknown, observed: ObservedCall, call: RunCall, hooks: ObserveHooks): unknown => {
+// A hook result: void is done, a Promise or HostWork is waited for.
+const successAfter = <C>(value: unknown, observed: C, call: RunCall, hooks: WorkHooks<C>): unknown => {
   const ended = runAfter(observed, call, hooks, { status: "success", value })
-  return ended instanceof Promise ? waited(ended, { ok: true, value }) : value
+  return isPending(ended) ? waited(ended, { ok: true, value }) : value
 }
 
-const failureAfter = (error: unknown, observed: ObservedCall, call: RunCall, hooks: ObserveHooks): unknown => {
+const failureAfter = <C>(error: unknown, observed: C, call: RunCall, hooks: WorkHooks<C>): unknown => {
   const ended = runAfter(observed, call, hooks, { status: "failure", error })
-  if (ended instanceof Promise) return waited(ended, { ok: false, error })
+  if (isPending(ended)) return waited(ended, { ok: false, error })
   throw error
 }
 
 // A work that settles with what `before` gave, then runs the call through the same watcher a sync result uses.
-const gated = (
+const gated = <C extends CallShape>(
   type: "sync" | "async",
-  before: Promise<void>,
-  observed: ObservedCall,
+  before: Promise<void> | HostWork,
+  observed: C,
   call: RunCall,
   raw: (args: ReadonlyArray<unknown>, call: RunCall) => unknown,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
 ): HostWork =>
   new HostWork((context, done) => {
+    let stopped = false
     let ended = false
-    let stopChild: (() => void) | void = undefined
+    let stopStep: (() => boolean) | undefined
 
     const finish = (settled: Settled): void => {
       if (ended) return
@@ -386,46 +263,52 @@ const gated = (
 
     const settle = (value: unknown): void => {
       if (ended) return
-      const child = pending(value, observed, call, hooks, type === "async")
-      const stop = child.start(context, finish)
-      if (!ended) stopChild = stop
+      let advanced = false
+      const stop = startStep(context, pending(value, observed, call, hooks, type === "async"), (settled) => {
+        advanced = true
+        stopStep = undefined
+        finish(settled)
+      })
+      if (!advanced && !ended) stopStep = stop
     }
 
-    before.then(
-      () => {
-        if (ended) return
-        let value: unknown
-        try {
-          value = raw(observed.args, call)
-        } catch (error) {
-          return settle(rejected(error))
-        }
-        // A sync call that gave a Promise is still pending: the program gets a promise at once, and `after` waits for it.
-        if (type === "sync" && value instanceof Promise) {
-          ended = true
-          return done({ ok: true, value: pending(value, observed, call, hooks) })
-        }
-        settle(value)
-      },
+    let advanced = false
+    const stop = startStep(context, before, (settled) => {
+      advanced = true
+      stopStep = undefined
+      if (ended) return
+      if (stopped) return finish({ ok: false, error: new Interrupted() })
       // A failing `before` stops the call, and `after` does not run.
-      (error) => finish({ ok: false, error }),
-    )
+      if (!settled.ok) return finish(settled)
+      let value: unknown
+      try {
+        value = raw(observed.args, call)
+      } catch (error) {
+        return settle(rejected(error))
+      }
+      // A sync call that gave a Promise is still pending: the program gets a promise at once, and `after` waits for it.
+      if (type === "sync" && value instanceof Promise) {
+        ended = true
+        return done({ ok: true, value: pending(value, observed, call, hooks) })
+      }
+      settle(value)
+    })
+    if (!advanced && !ended) stopStep = stop
 
     return () => {
       if (ended) return
-      if (typeof stopChild === "function") return stopChild()
-      // Stopped while `before` was running: the call never began.
-      ended = true
-      done({ ok: false, error: new Interrupted() })
+      stopped = true
+      if (stopStep !== undefined && stopStep()) return
+      finish({ ok: false, error: new Interrupted() })
     }
   })
 
 // What a sync call leaves pending the program's promise: a work that waits for the end and fires `after` there.
-const pending = (
+const pending = <C>(
   value: unknown,
-  observed: ObservedCall,
+  observed: C,
   call: Call,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
   deep = true,
 ): HostWork => {
   // The driver starts this work a step later, and a Promise that rejects in between would be unhandled: this marks it
@@ -434,59 +317,32 @@ const pending = (
   return new HostWork((context, done) => {
     let stopped = false
     let ended = false
-    let waitingOnWork = false
-    let stopInner: (() => void) | void = undefined
+    let stopStep: (() => boolean) | undefined
     let stopAfter: (() => void) | undefined
 
     const finish = (settled: Settled): void => {
       if (ended) return
       ended = true
       const final: Settled = stopped ? { ok: false, error: new Interrupted() } : settled
-      stopAfter = completeAfter(observed, call, hooks, final, done)
+      stopAfter = completeAfter(context, observed, call, hooks, final, done)
     }
 
     const settle = (next: unknown): void => {
       if (ended) return
-      waitingOnWork = next instanceof HostWork
-      if (next instanceof HostWork) {
-        let localDone = false
-        try {
-          const stop = next.start(context, (settled) => {
-            localDone = true
-            stopInner = undefined
-            if (ended) return
-            if (stopped) return finish(settled)
-            if (settled.ok && isPending(settled.value)) {
-              if (deep) return settle(settled.value)
-              ended = true
-              return done({ ok: true, value: pending(settled.value, observed, call, hooks) })
-            }
-            finish(settled)
-          })
-          if (!localDone && !ended) stopInner = stop
-        } catch (error) {
-          finish({ ok: false, error })
+      let advanced = false
+      const stop = startStep(context, next, (settled) => {
+        advanced = true
+        stopStep = undefined
+        if (ended) return
+        if (stopped) return finish(settled)
+        if (settled.ok && isPending(settled.value)) {
+          if (deep) return settle(settled.value)
+          ended = true
+          return done({ ok: true, value: pending(settled.value, observed, call, hooks) })
         }
-        return
-      }
-      if (next instanceof Promise) {
-        next.then(
-          (settled) => {
-            if (ended || stopped) return
-            if (isPending(settled)) {
-              if (deep) return settle(settled)
-              ended = true
-              return done({ ok: true, value: pending(settled, observed, call, hooks) })
-            }
-            finish({ ok: true, value: settled })
-          },
-          (error) => {
-            if (!ended && !stopped) finish({ ok: false, error })
-          },
-        )
-        return
-      }
-      finish({ ok: true, value: next })
+        finish(settled)
+      })
+      if (!advanced && !ended) stopStep = stop
     }
 
     settle(value)
@@ -494,16 +350,7 @@ const pending = (
     return () => {
       if (ended) return stopAfter?.()
       stopped = true
-      if (typeof stopInner === "function") {
-        try {
-          stopInner()
-        } catch {
-          // A hand-built work's stop that throws never calls `done`: settle now, once, as the stop would have.
-          return finish({ ok: false, error: new Interrupted() })
-        }
-      }
-      // A HostWork's cleanup is waited for, like the Effect API's: its `done` reports the interruption.
-      if (waitingOnWork) return
+      if (stopStep !== undefined && stopStep()) return
       finish({ ok: false, error: new Interrupted() })
     }
   })
@@ -515,75 +362,79 @@ const announce = (value: HostWork): HostWork => new HostWork((_, done) => void d
 // A work that settles with a failure, so a caught throw takes the same path as a result.
 const rejected = (error: unknown): HostWork => new HostWork((_, done) => void done({ ok: false, error }))
 
-// A work that waits for an async hook, then settles with the call's result.
-const waited = (wait: Promise<void>, settled: Settled): HostWork =>
-  new HostWork((_, done) => {
-    let ended = false
-    const finish = (result: Settled) => {
-      if (ended) return
-      ended = true
-      done(result)
-    }
-    wait.then(
-      () => finish(settled),
-      (error) => finish({ ok: false, error }),
-    )
-    // The hook was already called; stopping the run only stops waiting for it.
-    return () => finish({ ok: false, error: new Interrupted() })
-  })
+// Waits for an async hook (`Promise` or `HostWork`) before settling with `final`.
+const waitHook = (
+  context: unknown,
+  wait: Promise<unknown> | HostWork,
+  final: Settled,
+  done: (settled: Settled) => void,
+): (() => void) | undefined => {
+  let finished = false
+  let stopped = false
+  const settle = (result: Settled) => {
+    if (finished) return
+    finished = true
+    done(result)
+  }
+  const stop = startStep(context, wait, (hook) =>
+    settle(!hook.ok ? hook : stopped ? { ok: false, error: new Interrupted() } : final),
+  )
+  if (finished || stop === undefined) return undefined
+  return () => {
+    if (finished) return
+    stopped = true
+    if (!stop()) settle({ ok: false, error: new Interrupted() })
+  }
+}
 
-const runAfter = (
-  observed: ObservedCall,
+// A work that waits for an async hook, then settles with the call's result.
+const waited = (wait: Promise<unknown> | HostWork, settled: Settled): HostWork =>
+  new HostWork((context, done) => waitHook(context, wait, settled, done))
+
+const runAfter = <C>(
+  observed: C,
   call: Call,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
   result: CallResult,
-): void | Promise<void> => {
+): void | Promise<void> | HostWork => {
   // `after` never runs while the run is suspending: the call is detached, not ended.
   if (hooks.after === undefined || call.suspending()) return
   return hooks.after(observed, result)
 }
 
-// Runs `after` and gives `done` its result, unless the run stops first: a hook still running is given up on.
-const completeAfter = (
-  observed: ObservedCall,
+// Runs `after` and gives `done` its result, unless the run stops first: a Promise hook still running is given up on,
+// while a HostWork hook finishes its cleanup first.
+const completeAfter = <C>(
+  context: unknown,
+  observed: C,
   call: Call,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
   final: Settled,
   done: (settled: Settled) => void,
   result: CallResult = outcome(final),
 ): (() => void) | undefined => {
-  let endedHook: void | Promise<void>
+  let endedHook: void | Promise<void> | HostWork
   try {
     endedHook = runAfter(observed, call, hooks, result)
   } catch (error) {
     done({ ok: false, error })
     return
   }
-  if (!(endedHook instanceof Promise)) {
+  if (!isPending(endedHook)) {
     done(final)
     return
   }
-  let finished = false
-  const settle = (result: Settled) => {
-    if (finished) return
-    finished = true
-    done(result)
-  }
-  endedHook.then(
-    () => settle(final),
-    (error) => settle({ ok: false, error }),
-  )
-  return () => settle({ ok: false, error: new Interrupted() })
+  return waitHook(context, endedHook, final, done)
 }
 
 // One durable phase as work: wait for `before` if there is one, run the phase, settle what it gave through its
 // pending layers, then give how it ended to `report` (`undefined` means this end is not reported) before settling
 // with it. A failing or unfinished `before` ends the call as it is, with no `after` and without running the phase.
-const phase = (
-  observed: ObservedCall,
+const phase = <C>(
+  observed: C,
   call: Call,
-  hooks: ObserveHooks,
-  before: void | Promise<void>,
+  hooks: WorkHooks<C>,
+  before: void | Promise<void> | HostWork,
   run: () => unknown,
   report: (settled: Settled) => CallResult | undefined,
   mark?: () => void,
@@ -594,8 +445,7 @@ const phase = (
     // Whether `before` finished and the phase started: a stop before then is not the phase's end, so it reports
     // nothing. `wait` and `cancel` have no `before` and begin at once.
     let began = false
-    let waitingOnWork = false
-    let stopInner: (() => void) | void
+    let stopStep: (() => boolean) | undefined
     let stopAfter: (() => void) | undefined
 
     const close = (settled: Settled): void => {
@@ -605,42 +455,20 @@ const phase = (
       const shown = began ? report(final) : undefined
       if (shown === undefined) return done(final)
       mark?.()
-      stopAfter = completeAfter(observed, call, hooks, final, done, shown)
+      stopAfter = completeAfter(context, observed, call, hooks, final, done, shown)
     }
 
     const settle = (next: unknown): void => {
       if (ended) return
-      waitingOnWork = next instanceof HostWork
-      if (next instanceof HostWork) {
-        let localDone = false
-        try {
-          const stop = next.start(context, (settled) => {
-            localDone = true
-            stopInner = undefined
-            if (ended) return
-            if (settled.ok && isPending(settled.value)) return settle(settled.value)
-            close(settled)
-          })
-          if (!localDone && !ended) stopInner = stop
-        } catch (error) {
-          close({ ok: false, error })
-        }
-        return
-      }
-      if (next instanceof Promise) {
-        next.then(
-          (settled) => {
-            if (ended) return
-            if (isPending(settled)) return settle(settled)
-            close({ ok: true, value: settled })
-          },
-          (error) => {
-            if (!ended) close({ ok: false, error })
-          },
-        )
-        return
-      }
-      close({ ok: true, value: next })
+      let advanced = false
+      const stop = startStep(context, next, (settled) => {
+        advanced = true
+        stopStep = undefined
+        if (ended) return
+        if (!stopped && settled.ok && isPending(settled.value)) return settle(settled.value)
+        close(settled)
+      })
+      if (!advanced && !ended) stopStep = stop
     }
 
     const begin = (): void => {
@@ -654,46 +482,41 @@ const phase = (
       settle(value)
     }
 
-    if (before instanceof Promise) {
-      before.then(
-        () => {
-          if (!ended) begin()
-        },
+    if (isPending(before)) {
+      let advanced = false
+      const stop = startStep(context, before, (settled) => {
+        advanced = true
+        stopStep = undefined
+        if (ended) return
+        if (stopped) return close({ ok: false, error: new Interrupted() })
         // A failing `before` stops the call: no phase, no data, no after.
-        (error) => {
-          if (ended) return
+        if (!settled.ok) {
           ended = true
-          done({ ok: false, error })
-        },
-      )
+          return done(settled)
+        }
+        begin()
+      })
+      if (!advanced && !ended) stopStep = stop
     } else begin()
 
     return () => {
       if (ended) return stopAfter?.()
       stopped = true
-      if (typeof stopInner === "function") {
-        try {
-          stopInner()
-        } catch {
-          // A hand-built work's stop that throws never calls `done`: settle now, once, as the stop would have.
-          return close({ ok: false, error: new Interrupted() })
-        }
-      }
-      // A HostWork's cleanup is waited for: its `done` reports the interruption.
-      if (waitingOnWork) return
+      if (stopStep !== undefined && stopStep()) return
       close({ ok: false, error: new Interrupted() })
     }
   })
 
 // A durable `start`: `before` once, then the raw start. A failing start reports `after(failure)`.
-const startRun = (
+const startRun = <C>(
   args: ReadonlyArray<unknown>,
-  call: Call,
+  call: RunCall,
   run: RawPhase,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
   path: ReadonlyArray<string>,
+  withContext: boolean,
 ): unknown => {
-  const observed = observedCall(call, args, path)
+  const observed = observedCall<C>(call, args, path, withContext)
   call.observed?.set(observed as unknown as RunObservedCall)
   return phase(
     observed,
@@ -708,14 +531,15 @@ const startRun = (
 
 // A durable `wait`: its end is the call's end, unless the run is suspending, which detaches it. The driver's call
 // records the report, so a wrapper rebuilt by a round trip or a namespace lookup still knows.
-const waitRun = (
+const waitRun = <C>(
   data: unknown,
-  call: DurableCall,
+  call: RunDurableCall,
   run: RawDurablePhase,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
   path: ReadonlyArray<string>,
+  withContext: boolean,
 ): unknown => {
-  const observed = durableObserved(call, path)
+  const observed = durableObserved<C>(call, path, withContext)
   return phase(
     observed,
     call,
@@ -730,14 +554,15 @@ const waitRun = (
 
 // A durable `cancel`: it always runs on a real abort, and reports `interrupted` only for a call `wait` did not
 // report.
-const cancelRun = (
+const cancelRun = <C>(
   data: unknown,
-  call: DurableCall,
+  call: RunDurableCall,
   run: RawDurablePhase,
-  hooks: ObserveHooks,
+  hooks: WorkHooks<C>,
   path: ReadonlyArray<string>,
+  withContext: boolean,
 ): unknown => {
-  const observed = durableObserved(call, path)
+  const observed = durableObserved<C>(call, path, withContext)
   return phase(
     observed,
     call,
@@ -749,7 +574,8 @@ const cancelRun = (
   )
 }
 
-const isPending = (value: unknown): boolean => value instanceof Promise || value instanceof HostWork
+const isPending = (value: unknown): value is Promise<unknown> | HostWork =>
+  value instanceof Promise || value instanceof HostWork
 
 const outcome = (settled: Settled): CallResult =>
   settled.ok
@@ -759,6 +585,8 @@ const outcome = (settled: Settled): CallResult =>
       : settled.error instanceof HostDefect
         ? { status: "failure", error: settled.error.error }
         : { status: "failure", error: settled.error }
+
+setWorkObserver(observeCore)
 
 /**
  * A host function whose work keeps running across a suspend. `start` begins it and gives JSON data, kept in a saved
