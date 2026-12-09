@@ -3191,7 +3191,9 @@ impl Vm {
             )
         {
             let at = pc.saturating_sub(1);
-            f.offset = func.site(at, f.site).or_else(|| func.meta.pos.get(at).copied());
+            f.offset = func
+                .site(at, f.site)
+                .or_else(|| func.meta.pos.get(at).copied());
             if f.offset.is_some() {
                 f.source = func.source();
             }
@@ -7929,7 +7931,10 @@ mod string_ic_tests {
 
         // Native proto uses zero-length IC and shared empty ProtoMeta.
         assert_eq!(vm_a.native_proto.ic.0.len(), 0);
-        assert!(Arc::ptr_eq(&vm_a.native_proto.meta, &vm_b.native_proto.meta));
+        assert!(Arc::ptr_eq(
+            &vm_a.native_proto.meta,
+            &vm_b.native_proto.meta
+        ));
 
         // Execute module entry in vm_a and verify compact IC hints & no_upvals Arc sharing.
         let main = Value::Obj(vm_a.alloc(Obj::new(
@@ -8049,7 +8054,9 @@ mod string_ic_tests {
         assert_eq!(
             s1.call(
                 "compute",
-                &[crate::Data::from(serde_json::json!({ "a": 17, "b": 25, "total": 0 }))]
+                &[crate::Data::from(
+                    serde_json::json!({ "a": 17, "b": 25, "total": 0 })
+                )]
             )
             .json()
             .expect("compute"),
@@ -8073,7 +8080,9 @@ mod string_ic_tests {
         assert_eq!(
             s2.call(
                 "compute",
-                &[crate::Data::from(serde_json::json!({ "a": 3, "b": 4, "total": 0 }))]
+                &[crate::Data::from(
+                    serde_json::json!({ "a": 3, "b": 4, "total": 0 })
+                )]
             )
             .json()
             .expect("compute after restore"),
