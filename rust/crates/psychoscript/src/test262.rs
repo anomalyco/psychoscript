@@ -2,15 +2,13 @@
 //! `test/test262/run.ts`: `$assert` with its checks, `compareArray`, `Test262Error`, `$DONE` and
 //! `$DONOTEVALUATE` are host functions; `assert` itself is program code the runner prepends.
 
-use std::cell::RefCell;
-use std::sync::Arc;
-
 use crate::builtins::arg;
 use crate::object::{Closure, FastMath, Kind, Obj};
 use crate::strings::Strings;
 use crate::value::{Id, Value};
 use crate::vm::{NativeFn, Res, Vm};
 use crate::{Diagnostic, DiagnosticKind, Limits, compiler, convert};
+use std::cell::RefCell;
 
 const STACK_SIZE: usize = 256 << 20;
 const STACK_BUDGET: usize = 64 << 20;
