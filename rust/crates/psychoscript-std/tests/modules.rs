@@ -2455,6 +2455,77 @@ fn fs_loader_same_filename_in_two_roots_never_collides() {
 }
 
 #[test]
+fn fs_loader_secondary_roots_never_leak_host_paths_in_stacks_or_diagnostics() {
+    let dir = TempDir::new("fs-roots-no-leak");
+    dir.write(
+        "root1/first.js",
+        "import { second } from \"second.js\";\nexport const run = () => second();",
+    );
+    dir.write(
+        "root2/second.js",
+        "import { third } from \"extra/third.js\";\nexport function second() { return third(); }",
+    );
+    dir.write(
+        "root3/extra/third.js",
+        "export function third() { throw new Error(\"boom\"); }",
+    );
+    dir.write(
+        "root2/broken.js",
+        "import \"./missing.js\";\nexport const x = 1;",
+    );
+
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    let root3 = dir.join("root3");
+    let canonical_dir = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+    let raw_prefix = dir.path().to_string_lossy().into_owned();
+    let canonical_prefix = canonical_dir.to_string_lossy().into_owned();
+
+    let loader =
+        FsLoader::in_roots([root1.clone(), root2.clone(), root3.clone()]).with_bare_in_roots(true);
+    let bench = module_bench(Modules::new(loader), &root1);
+
+    let stack = bench.ok(r#"
+        import { run } from "./first.js";
+        try {
+            run();
+            return "no error";
+        } catch (e) {
+            return e.stack;
+        }
+    "#);
+    let stack = stack.as_str().expect("stack string");
+    assert!(
+        stack.contains("first.js:"),
+        "expected root1 relative id: {stack}"
+    );
+    assert!(
+        stack.contains("<root:1>/second.js:"),
+        "expected relativized root2 id: {stack}"
+    );
+    assert!(
+        stack.contains("<root:2>/extra/third.js:"),
+        "expected relativized root3 id: {stack}"
+    );
+    assert!(
+        !stack.contains(&raw_prefix) && !stack.contains(&canonical_prefix),
+        "stack leaked host filesystem path: {stack}"
+    );
+
+    let load_err = bench
+        .failed("import \"./broken.js\"; return 1;")
+        .message_lossy();
+    assert!(
+        load_err.contains("imported from \"<root:1>/broken.js\""),
+        "expected relativized referrer in load error: {load_err}"
+    );
+    assert!(
+        !load_err.contains(&raw_prefix) && !load_err.contains(&canonical_prefix),
+        "load diagnostic leaked host filesystem path: {load_err}"
+    );
+}
+
+#[test]
 fn fs_loader_with_no_roots_answers_nothing() {
     let dir = TempDir::new("fs-roots-empty");
     let loader = FsLoader::in_roots(Vec::<PathBuf>::new());

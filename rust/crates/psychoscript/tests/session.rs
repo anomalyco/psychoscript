@@ -743,3 +743,57 @@ fn each_call_starts_with_a_fresh_carried_budget() {
         assert_eq!(ok(&s.call("f", &[])), json!(4950));
     }
 }
+
+#[test]
+fn session_save_and_restore_preserves_resolved_globals_across_eval_module() {
+    let rt = Runtime::make().globals(|_| {
+        [
+            ("hostThing", HostValue::from("from-runtime-host")),
+            ("hostCleared", HostValue::from("from-runtime-cleared")),
+            (
+                "overrideGlobals",
+                HostValue::Function(HostFunction::direct(|ctx, _| {
+                    ctx.set_global("hostThing", Val::num(42.0))?;
+                    let initial = ctx.get_global("hostCleared")?;
+                    ctx.set_global("hostCleared", Val::undefined())?;
+                    Ok(initial)
+                })),
+            ),
+        ]
+    });
+
+    // Neither `hostThing` nor `hostCleared` appears in the initial session source, so they are not
+    // in `vm.global_names` and rely on `vm.resolved_globals` across `save` / `restore_session`.
+    let (mut s, started) = rt.session(
+        "return { override() { return overrideGlobals(); } }",
+        &ProgramOptions::new(),
+    );
+    ok(&started);
+    assert_eq!(ok(&s.call("override", &[])), json!("from-runtime-cleared"));
+    assert_eq!(
+        ok(&s.eval_module("return [hostThing, typeof hostCleared];", "before.js")),
+        json!([42, "undefined"])
+    );
+
+    let saved = s.save().expect("session saves");
+    assert!(
+        saved.0["state"]["resolvedGlobals"].is_array(),
+        "resolvedGlobals should be persisted when HostCtx resolved or wrote globals"
+    );
+    let mut restored = rt
+        .restore_session(&from_bytes(&to_bytes(&saved)).expect("from_bytes"))
+        .expect("restore_session");
+
+    // Both the fast path (no new lazy built-ins) and the slow path (loading `RegExp`) preserve overrides.
+    assert_eq!(
+        ok(&restored.eval_module("return [hostThing, typeof hostCleared];", "after_fast.js")),
+        json!([42, "undefined"])
+    );
+    assert_eq!(
+        ok(&restored.eval_module(
+            "return [new RegExp('a').test('a'), hostThing, typeof hostCleared];",
+            "after_lazy.js",
+        )),
+        json!([true, 42, "undefined"])
+    );
+}

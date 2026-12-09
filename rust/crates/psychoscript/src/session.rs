@@ -76,9 +76,10 @@ impl Session {
             return self.program.drive_session(|_| {});
         }
         let limit = vm.limits.source_limit();
+        let typescript = vm.typescript;
         let metadata = vm.host.run.metadata();
         let budget = self.program.compile_stack_bytes();
-        match crate::run::compile_module_guarded(source, name, false, 0, limit, budget) {
+        match crate::run::compile_module_guarded(source, name, typescript, 0, limit, budget) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),
@@ -763,8 +764,14 @@ impl<'a> HostCtx<'a> {
         }
         let limit = self.vm.limits.source_limit();
         let budget = self.vm.stack_remaining();
-        let compiled =
-            crate::run::compile_module_with_budget(source, name, false, 0, limit, budget);
+        let compiled = crate::run::compile_module_with_budget(
+            source,
+            name,
+            self.vm.typescript,
+            0,
+            limit,
+            budget,
+        );
         let compiled = match compiled {
             Ok(c) => c,
             Err(e) => {

@@ -1728,15 +1728,33 @@ test("session snapshot headers list the suspended run ids and every store key th
   await evalOk(session, "const a = [1]; const b = [2]; const c = [3]")
   await session.unload(["a"])
   const storeKeys = () => session.bindings().flatMap((binding) => binding.storeKey ?? [])
-  expect(session.save().header.session?.storeKeys).toEqual(storeKeys())
+  const idleSaved = session.save()
+  const idleKeys = storeKeys()
+  expect(idleSaved.header.session?.storeKeys).toEqual(idleKeys)
 
   await session.unload(["c"])
   void session.program("await wait(0); a", { runId: "run-A" }).run()
   void session.program("await wait(1); b", { runId: "run-B" }).run()
   await Promise.all(started.map((item) => item.promise))
   const suspended = await session.suspend()
-  expect(suspended.state.header.session).toMatchObject({ runIds: ["run-A", "run-B"], storeKeys: storeKeys() })
-  expect(storeKeys()).toHaveLength(2)
+  const suspKeys = storeKeys()
+  expect(suspended.state.header.session).toMatchObject({ runIds: ["run-A", "run-B"], storeKeys: suspKeys })
+  expect(suspKeys).toHaveLength(2)
+
+  const { header, validate } = await import("../src/snapshot/snapshot.js")
+  const idleRaw = fromBytes(toBytes(idleSaved))
+  expect(header(idleRaw).session).toEqual(idleSaved.header.session)
+  expect(validate(idleRaw).header.session).toEqual(idleSaved.header.session)
+
+  const suspRaw = fromBytes(toBytes(suspended.state))
+  expect(header(suspRaw).session).toEqual(suspended.state.header.session)
+  expect(validate(suspRaw).header.session).toEqual(suspended.state.header.session)
+  expect(() =>
+    header({ ...(suspRaw as object), header: { ...suspended.state.header, session: { nextSource: 1, runIds: [1] } } }),
+  ).toThrow(SnapshotError)
+  expect(() =>
+    header({ ...(suspRaw as object), header: { ...suspended.state.header, session: { nextSource: 1, storeKeys: [1] } } }),
+  ).toThrow(SnapshotError)
 })
 
 test("psychoscript/effect isolates per-fiber services across concurrent cells and multi-cell resume", async () => {

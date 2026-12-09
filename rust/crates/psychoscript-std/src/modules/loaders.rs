@@ -279,6 +279,8 @@ struct FsLoaderInner {
     /// The directories specifiers are looked up in, in the order they shadow each other. [`FsLoader::new`] and
     /// [`FsLoader::in_root`] give one; [`FsLoader::in_roots`] gives the caller's.
     roots: Vec<PathBuf>,
+    /// Precomputed canonical form of each entry in `roots`, for relativizing module ids without syscalls.
+    canonical_roots: Vec<PathBuf>,
     scope: FsScope,
     /// Whether a bare specifier is looked up in the roots instead of falling through to the host's modules.
     bare_in_roots: bool,
@@ -318,13 +320,31 @@ impl FileStamp {
     }
 }
 
+fn canonical_root(path: &Path) -> PathBuf {
+    canonicalize_loose(path).unwrap_or_else(|| normalize(path))
+}
+
+fn slash_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
 impl FsLoader {
     /// Modules read from "base_dir", with every path confined to "scope".
     pub fn new(base_dir: impl Into<PathBuf>, scope: FsScope) -> Self {
         let base_dir = base_dir.into();
+        let canonical_roots = vec![canonical_root(&base_dir)];
         Self {
             inner: Arc::new(FsLoaderInner {
                 roots: vec![base_dir.clone()],
+                canonical_roots,
                 base_dir,
                 scope,
                 bare_in_roots: false,
@@ -351,12 +371,14 @@ impl FsLoader {
     /// starts being looked up that way only once [`with_bare_in_roots`](Self::with_bare_in_roots) turns that on.
     pub fn in_roots(roots: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
         let roots: Vec<PathBuf> = roots.into_iter().map(Into::into).collect();
+        let canonical_roots = roots.iter().map(|root| canonical_root(root)).collect();
         let base_dir = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
         Self {
             inner: Arc::new(FsLoaderInner {
                 base_dir,
                 scope: FsScope::roots(roots.clone()),
                 roots,
+                canonical_roots,
                 bare_in_roots: false,
                 resolver: None,
                 cache: RwLock::default(),
@@ -406,6 +428,7 @@ impl FsLoader {
         let mut inner = FsLoaderInner {
             base_dir: source.base_dir.clone(),
             roots: source.roots.clone(),
+            canonical_roots: source.canonical_roots.clone(),
             scope: source.scope.clone(),
             bare_in_roots: source.bare_in_roots,
             resolver: source.resolver.clone(),
@@ -581,23 +604,36 @@ impl FsLoader {
         Ok((canonical, meta))
     }
 
-    /// The id a run knows a file by: its path relative to the base directory when it is under it, and its
-    /// canonical path otherwise.
+    /// The id a run knows a file by: its path relative to the base directory when under it, a root-tagged
+    /// relative path when under a later root (or confined scope root), and its canonical path only for
+    /// unrestricted paths outside every root.
     fn id_of(&self, path: &Path) -> String {
-        match path.strip_prefix(self.canonical_base()) {
-            Ok(relative) => {
-                let text = relative.to_string_lossy();
-                #[cfg(windows)]
-                {
-                    text.replace('\\', "/")
-                }
-                #[cfg(not(windows))]
-                {
-                    text.into_owned()
+        if let Some(base) = self.inner.canonical_roots.first()
+            && let Ok(relative) = path.strip_prefix(base)
+        {
+            return slash_path(relative);
+        }
+        for (index, root) in self.inner.canonical_roots.iter().enumerate().skip(1) {
+            if let Ok(relative) = path.strip_prefix(root) {
+                return format!("<root:{index}>/{}", slash_path(relative));
+            }
+        }
+        if let Ok(relative) = path.strip_prefix(self.canonical_base()) {
+            return slash_path(relative);
+        }
+        for (index, root) in self.inner.roots.iter().enumerate().skip(1) {
+            if let Ok(relative) = path.strip_prefix(canonical_root(root)) {
+                return format!("<root:{index}>/{}", slash_path(relative));
+            }
+        }
+        if let FsScope::Roots(roots) = &self.inner.scope {
+            for (index, root) in roots.iter().enumerate() {
+                if let Ok(relative) = path.strip_prefix(canonical_root(root)) {
+                    return format!("<scope:{index}>/{}", slash_path(relative));
                 }
             }
-            Err(_) => path.to_string_lossy().into_owned(),
         }
+        slash_path(path)
     }
 
     fn deps(&self) -> RwLockReadGuard<'_, HashMap<PathBuf, HashSet<PathBuf>>> {
@@ -654,7 +690,7 @@ impl FsLoader {
 
     /// The base directory as a path a canonical file can be compared with.
     fn canonical_base(&self) -> PathBuf {
-        canonicalize_loose(&self.inner.base_dir).unwrap_or_else(|| normalize(&self.inner.base_dir))
+        canonical_root(&self.inner.base_dir)
     }
 
     fn cache(&self) -> RwLockReadGuard<'_, HashMap<PathBuf, FsCacheEntry>> {

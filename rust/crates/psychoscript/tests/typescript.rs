@@ -1142,3 +1142,82 @@ fn wrapped_callee_preserves_name_in_errors_and_named_eval_and_edge_semantics() {
         assert_eq!(diag.kind, expected_kind, "{src}: {}", diag.message_lossy());
     }
 }
+
+#[test]
+fn eval_module_inherits_typescript_mode_across_sessions_host_ctx_and_restore() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "hostEval",
+            HostValue::Function(HostFunction::direct(|ctx, _| {
+                ctx.eval_module(
+                    "type Box = { n: number }\nconst b: Box = { n: 7 }\nreturn b.n",
+                    "ctx_mod.ts",
+                )
+            })),
+        )]
+    });
+
+    // 1. Durable Session in TypeScript mode: Session::eval_module, HostCtx::eval_module, and post-restore eval_module.
+    let (mut session, init) = rt.session(
+        "const viaHost: () => number = () => hostEval()\nreturn { viaHost }",
+        &ts_program(),
+    );
+    init.json().expect("ts session starts");
+    assert_eq!(
+        session
+            .eval_module("const x: number = 21\nreturn x * 2", "s1.ts")
+            .json()
+            .expect("Session::eval_module accepts TS"),
+        json!(42)
+    );
+    assert_eq!(
+        session
+            .call("viaHost", &[])
+            .json()
+            .expect("HostCtx::eval_module in Session"),
+        json!(7)
+    );
+
+    let saved = session.save().expect("ts session saves");
+    let mut restored = rt
+        .restore_session(&from_bytes(&to_bytes(&saved)).expect("from_bytes"))
+        .expect("restore_session");
+    assert_eq!(
+        restored
+            .eval_module(
+                "interface P { v: number }\nconst p: P = { v: 99 }\nreturn p.v",
+                "s2.ts"
+            )
+            .json()
+            .expect("post-restore Session::eval_module keeps TS mode"),
+        json!(99)
+    );
+
+    // 2. LiveSession in TypeScript mode: LiveSession::eval_module and HostCtx::eval_module.
+    let mut live = rt
+        .live_session("const seed: number = 1", &ts_program())
+        .expect("ts live session starts");
+    assert_eq!(
+        live.eval_module("const n: number = 13\nreturn n * 3", "live1.ts")
+            .json()
+            .expect("LiveSession::eval_module accepts TS"),
+        json!(39)
+    );
+    let via_enter = live
+        .enter(|ctx| {
+            ctx.eval_module("const k: number = 11\nreturn k + 1", "live2.ts")
+                .expect("HostCtx::eval_module in LiveSession")
+                .as_f64()
+        })
+        .expect("enter ok");
+    assert_eq!(via_enter, Some(12.0));
+
+    // 3. Plain JavaScript sessions still reject TypeScript syntax in eval_module.
+    let (mut js_session, js_init) = rt.session("return {}", &ProgramOptions::new());
+    js_init.json().expect("js session starts");
+    let err = js_session
+        .eval_module("const x: number = 1\nreturn x", "bad.js")
+        .result
+        .expect_err("JS session must reject TS annotations");
+    assert_eq!(err.kind, DiagnosticKind::ParseError);
+}

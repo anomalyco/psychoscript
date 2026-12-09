@@ -205,6 +205,12 @@ export const validate = (saved: unknown): Snapshot => {
           return {
             nextSource: nonNegativeInt(raw.nextSource, "session.nextSource"),
             ...(raw.suspended === true ? { suspended: true as const } : {}),
+            ...(raw.runIds === undefined
+              ? {}
+              : { runIds: array(raw.runIds, "session.runIds").map((id) => string(id, "a session run id")) }),
+            ...(raw.storeKeys === undefined
+              ? {}
+              : { storeKeys: array(raw.storeKeys, "session.storeKeys").map((key) => string(key, "a session store key")) }),
           }
         })()
   const checked: Header = {

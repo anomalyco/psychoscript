@@ -298,6 +298,13 @@ impl Vm {
         if key <= SYM_LAST || !self.is_callable(&set) || self.has_key(id, key) {
             return None;
         }
+        let flags = self.heap[id as usize].flags;
+        if flags & FROZEN != 0 {
+            return Some(Err(self.read_only(key)));
+        }
+        if flags & NON_EXTENSIBLE != 0 {
+            return Some(Err(self.not_extensible(key)));
+        }
         let k = Value::Str(self.atoms.atom_str(key));
         let outer = self.op_access;
         self.op_access = false;
@@ -1308,18 +1315,18 @@ impl Vm {
         {
             return r;
         }
+        let flags = self.heap[id as usize].flags;
         if let Kind::HostItems(hooks) = &self.heap[id as usize].kind
             && key > SYM_LAST
             && !self.has_key(id, key)
         {
             let del = hooks[2];
-            if self.host_item_delete(id, del, key, computed)? {
+            if flags & (FROZEN | SEALED) == 0 && self.host_item_delete(id, del, key, computed)? {
                 return Ok(true);
             }
             let k = self.key_text(key);
             return Err(self.type_error(&format!("Cannot delete property '{k}'.")));
         }
-        let flags = self.heap[id as usize].flags;
         let index = self.atoms.index(key);
         let (name, length) = (self.names.name, self.names.length);
         let fixed = flags & (FROZEN | SEALED) != 0;

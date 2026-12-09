@@ -775,6 +775,13 @@ impl Enc<'_> {
         if let Some(s) = &vm.session {
             state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
         }
+        if let Some(resolved) = vm.resolved_globals.as_deref()
+            && !resolved.is_empty()
+        {
+            let mut list: Vec<u32> = resolved.iter().copied().collect();
+            list.sort_unstable();
+            state["resolvedGlobals"] = json!(list);
+        }
         // The boot image's own cells, which a boot run's base covers and a resumed run rebuilds from the image.
         if base.cells > 0 {
             state["bootCells"] = json!(
@@ -3071,6 +3078,26 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for g in field_list(st, "globalMap")? {
         vm.global_map.insert(u32_(at(g, 0)?)?, dec.val(at(g, 1)?)?);
     }
+    vm.resolved_globals = match st.get("resolvedGlobals") {
+        None | Some(J::Null) => None,
+        Some(list) => {
+            let atoms_len = vm.atoms.counts().1;
+            let mut set = rustc_hash::FxHashSet::default();
+            for a in list
+                .as_array()
+                .ok_or_else(|| invalid("the resolved globals are malformed."))?
+            {
+                let atom = u32_(a)?;
+                if (atom as usize) >= atoms_len
+                    || vm.atoms.atom_str(atom) == crate::strings::NO_ATOM
+                {
+                    return Err(invalid("a resolved global atom is out of range."));
+                }
+                set.insert(atom);
+            }
+            (!set.is_empty()).then(|| Box::new(set))
+        }
+    };
     let templates: Vec<Option<Id>> = field_list(st, "templates")?
         .iter()
         .map(|t| dec.opt_id(t))
