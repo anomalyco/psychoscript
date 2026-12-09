@@ -745,7 +745,7 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
         }
-        Kind::Ordinary => {
+        Kind::Ordinary | Kind::HostItems(_) => {
             // Without index keys, the own keys are the enumerable string-keyed properties in their order.
             let props = &vm.heap[id as usize].props.items;
             if props.iter().all(|p| vm.atoms.index(p.key).is_none()) {
@@ -1150,6 +1150,7 @@ fn flush(vm: &mut Vm, fr: crate::native::Frame, out: &mut String) {
     };
     if let Some(b) = vm.heap.bytes_of(buf) {
         b.extend_from_slice(out.as_bytes());
+        vm.charge_heap(out.len() as u64);
     }
     out.clear();
 }

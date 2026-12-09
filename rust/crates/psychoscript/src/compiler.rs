@@ -39,33 +39,73 @@ const MAX_NESTING: u32 = 2_000;
 /// (256 KiB); `run::compile` refuses a larger one.
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
-pub fn compile(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, false, false)
+pub fn compile(source: &str, typescript: bool, atoms: &mut Strings) -> R<Program> {
+    compile_as(source, typescript, atoms, false, false)
 }
 
 /// Compiles a synchronous named module: top-level `return` yields the module value directly and
 /// top-level `await` / `for await` are rejected.
-pub(crate) fn compile_module(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, false, true)
+pub(crate) fn compile_module(source: &str, typescript: bool, atoms: &mut Strings) -> R<Program> {
+    compile_as(source, typescript, atoms, false, true)
 }
 
 /// Compiles a built-in the reference writes in its bytecode prelude, from the reference's source: its `$Call(f,
 /// thisArg, ...args)` is a call of `f` with that receiver and `$ArraySet(array, index, value)` an element write, as
 /// the reference lowers them; any other `$` helper is a global the caller binds.
 pub(crate) fn compile_internal(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, true, false)
+    compile_as(source, false, atoms, true, false)
 }
 
-/// The offset of the first token after a class element's leading `static`.
-fn skip_static(source: &str, start: u32) -> u32 {
-    let rest = &source[start as usize + "static".len()..];
-    (source.len() - rest.trim_start().len()) as u32
+/// The offset of the first token after a class element's leading modifiers (`static`, TS access/override modifiers).
+fn skip_method_modifiers(source: &str, start: u32, key_start: u32) -> u32 {
+    let bytes = source.as_bytes();
+    let limit = (key_start as usize).min(bytes.len());
+    let mut at = (start as usize).min(limit);
+    while at < limit {
+        while at < limit && source[at..limit].starts_with(char::is_whitespace) {
+            at += source[at..limit].chars().next().map_or(1, char::len_utf8);
+        }
+        let word_start = at;
+        while at < limit && bytes[at].is_ascii_lowercase() {
+            at += 1;
+        }
+        if at == word_start
+            || (at < bytes.len()
+                && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' || bytes[at] == b'$'))
+        {
+            return word_start as u32;
+        }
+        let word = &source[word_start..at];
+        if !matches!(
+            word,
+            "static"
+                | "public"
+                | "private"
+                | "protected"
+                | "override"
+                | "readonly"
+                | "abstract"
+                | "declare"
+        ) {
+            return word_start as u32;
+        }
+        while at < limit && source[at..limit].starts_with(char::is_whitespace) {
+            at += source[at..limit].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    at as u32
 }
 
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
 const ARENA_KEEP_BYTES: usize = 256 * 1024;
 
-fn compile_as(source: &str, atoms: &mut Strings, internal: bool, sync_module: bool) -> R<Program> {
+fn compile_as(
+    source: &str,
+    typescript: bool,
+    atoms: &mut Strings,
+    internal: bool,
+    sync_module: bool,
+) -> R<Program> {
     thread_local! {
         /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
         /// a short program's compile then allocates no arena of its own.
@@ -73,7 +113,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool, sync_module: bo
     }
     ARENA.with(|arena| match arena.try_borrow_mut() {
         Ok(mut arena) => {
-            let r = compile_in(&arena, source, atoms, internal, sync_module);
+            let r = compile_in(&arena, source, typescript, atoms, internal, sync_module);
             match arena.capacity() > ARENA_KEEP_BYTES {
                 true => *arena = Allocator::default(),
                 false => arena.reset(),
@@ -81,13 +121,21 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool, sync_module: bo
             r
         }
         // A compile within a compile on one thread: none is, but it would only cost an arena.
-        Err(_) => compile_in(&Allocator::default(), source, atoms, internal, sync_module),
+        Err(_) => compile_in(
+            &Allocator::default(),
+            source,
+            typescript,
+            atoms,
+            internal,
+            sync_module,
+        ),
     })
 }
 
 fn compile_in(
     allocator: &Allocator,
     source: &str,
+    typescript: bool,
     atoms: &mut Strings,
     internal: bool,
     sync_module: bool,
@@ -99,9 +147,21 @@ fn compile_in(
             offset: None,
         });
     }
+    // `SourceType::ts()` alone is a script unless the file has an import or export, where a top-level `for await`
+    // does not parse.
+    let module_st = if typescript {
+        SourceType::ts().with_module(true)
+    } else {
+        SourceType::mjs()
+    };
+    let script_st = if typescript {
+        SourceType::ts().with_script(true)
+    } else {
+        SourceType::script()
+    };
     let renamed: String;
     let mut await_alias = None;
-    let mut parsed = parse(allocator, source, SourceType::mjs());
+    let mut parsed = parse(allocator, source, module_st);
     // The reference parses a script that allows top-level `await`: `await` is a plain name there, read as the
     // operator only where an expression starts with it. A program whose first error is naming something `await` is
     // parsed again as a script, unless it also uses `await` as an expression at the top level; then the names are
@@ -112,15 +172,15 @@ fn compile_in(
         .next()
         .is_some_and(|d| names_await(source, d))
     {
-        let script = parse(allocator, source, SourceType::script());
+        let script = parse(allocator, source, script_st);
         if script.diagnostics.errors().next().is_none()
             && !script.fatal_error
             && !TopLevelAwait::uses(&script.program)
         {
             parsed = script;
-        } else if let Some((text, alias)) = rename_await_names(source) {
+        } else if let Some((text, alias)) = rename_await_names(source, module_st) {
             renamed = text;
-            parsed = parse(allocator, &renamed, SourceType::mjs());
+            parsed = parse(allocator, &renamed, module_st);
             await_alias = Some(alias);
         }
     }
@@ -162,36 +222,41 @@ fn compile_in(
     }
     // Parsed as a module for top-level `await`, but bound as a script, like the reference: top-level functions and
     // `var`s share one scope, so redeclaring one as the other is allowed.
-    parsed.program.source_type = SourceType::script();
+    parsed.program.source_type = script_st;
     let program = &parsed.program;
-    if let Some(export) = program
-        .body
-        .iter()
-        .find(|s| s.is_module_declaration() && !matches!(s, Statement::ImportDeclaration(_)))
-    {
+    if typescript {
+        check_unsupported_ts(program)?;
+    }
+    if let Some(export) = program.body.iter().find(|s| {
+        s.is_module_declaration()
+            && !matches!(s, Statement::ImportDeclaration(_))
+            && !(typescript && is_erased_stmt(s))
+    }) {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
             message: "SyntaxError: Exports aren't available. Return the result instead.".into(),
             offset: Some(export.span().start),
         });
     }
-    // Acorn does not read decorators: the first `@` is an unexpected character.
-    struct Decorators(Option<u32>);
-    impl<'a> Visit<'a> for Decorators {
-        fn visit_decorator(&mut self, it: &Decorator<'a>) {
-            if self.0.is_none_or(|at| it.span.start < at) {
-                self.0 = Some(it.span.start);
+    if !typescript {
+        // Acorn does not read decorators in JS mode: the first `@` is an unexpected character.
+        struct Decorators(Option<u32>);
+        impl<'a> Visit<'a> for Decorators {
+            fn visit_decorator(&mut self, it: &Decorator<'a>) {
+                if self.0.is_none_or(|at| it.span.start < at) {
+                    self.0 = Some(it.span.start);
+                }
             }
         }
-    }
-    let mut decorators = Decorators(None);
-    decorators.visit_program(program);
-    if let Some(at) = decorators.0 {
-        return Err(CompileError {
-            kind: DiagnosticKind::ParseError,
-            message: parse_message("Unexpected character '@'"),
-            offset: Some(at),
-        });
+        let mut decorators = Decorators(None);
+        decorators.visit_program(program);
+        if let Some(at) = decorators.0 {
+            return Err(CompileError {
+                kind: DiagnosticKind::ParseError,
+                message: parse_message("Unexpected character '@'"),
+                offset: Some(at),
+            });
+        }
     }
     let mut depth = DepthCheck {
         depth: 0,
@@ -217,6 +282,7 @@ fn compile_in(
     c.await_alias = await_alias;
     c.internal = internal;
     c.sync_module = sync_module;
+    c.typescript = typescript;
     c.source = program.source_text;
     c.find_unbound(program);
     c.find_field_values(program);
@@ -246,14 +312,14 @@ fn parse<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -
 /// The source with each `await` the reference reads as a name replaced by the returned five-letter identifier, which
 /// the source does not contain, padded with spaces to keep every offset (an escaped `await` is longer); `await`
 /// expressions stay. `None` when the module parse fails for another reason.
-fn rename_await_names(source: &str) -> Option<(String, String)> {
+fn rename_await_names(source: &str, module_st: SourceType) -> Option<(String, String)> {
     let alias = (0..100)
         .map(|i| format!("$aw{i:02}"))
         .find(|p| !source.contains(p.as_str()))?;
     let mut text = source.to_owned();
     for _ in 0..256 {
         let allocator = Allocator::default();
-        let parsed = parse(&allocator, &text, SourceType::mjs());
+        let parsed = parse(&allocator, &text, module_st);
         let first = parsed.diagnostics.errors().next();
         // After an escaped `await` label, its `break` reports a plain unexpected token.
         let escaped_await = |d: &oxc_diagnostics::OxcDiagnostic| {
@@ -1166,6 +1232,27 @@ fn unsupported(what: &str, span: oxc_span::Span) -> CompileError {
 }
 
 #[derive(Clone, Copy)]
+enum ConstPrim {
+    Num(f64),
+    Bool(bool),
+    Null,
+    Undef,
+}
+
+impl ConstPrim {
+    fn num(n: f64) -> Self {
+        // Canonicalize NaN bit patterns so bytecode and module bytes match across architectures.
+        ConstPrim::Num(if n.is_nan() { f64::NAN } else { n })
+    }
+}
+
+/// Recursion and node-visit caps for compile-time constant folding.
+const MAX_CONST_FOLD_DEPTH: u8 = 64;
+const MAX_CONST_FOLD_NODES: u16 = 256;
+/// Bounds hoisted-function reachability analysis per statement list on adversarial inputs.
+const MAX_HOIST_GRAPH_FNS: usize = 512;
+
+#[derive(Clone, Copy)]
 enum Store {
     Local(u32),
     Cell(u32),
@@ -1237,6 +1324,9 @@ struct FnState<'a> {
     new_target: u32,
     /// A method whose `super` reads its home object, or an arrow that takes it from its method.
     home: bool,
+    /// Conservative lower bound on the source offset in the immediate parent function at which
+    /// this closure can first be created or reached (for TDZ-sound outer `const` propagation).
+    min_call_pos: u32,
 }
 
 struct Compiler<'a, 's> {
@@ -1245,6 +1335,7 @@ struct Compiler<'a, 's> {
     atoms: &'s mut Strings,
     fns: Vec<FnState<'a>>,
     syms: FxHashMap<SymbolId, SymInfo>,
+    const_vals: FxHashMap<SymbolId, ConstPrim>,
     captured: FxHashSet<SymbolId>,
     protos: Vec<FuncProto>,
     consts: Vec<Value>,
@@ -1286,6 +1377,8 @@ struct Compiler<'a, 's> {
     internal: bool,
     /// Compiling a synchronous named module (`is_async = false; is_program = false`).
     sync_module: bool,
+    /// Compiling a TypeScript source with type-only syntax erased.
+    typescript: bool,
     /// The text the program was parsed from, which spans index.
     source: &'a str,
 }
@@ -1306,6 +1399,7 @@ impl<'a, 's> Compiler<'a, 's> {
             atoms,
             fns: Vec::new(),
             syms: FxHashMap::default(),
+            const_vals: FxHashMap::default(),
             captured: FxHashSet::default(),
             protos: Vec::new(),
             consts: Vec::new(),
@@ -1332,6 +1426,7 @@ impl<'a, 's> Compiler<'a, 's> {
             last_home: false,
             internal: false,
             sync_module: false,
+            typescript: false,
             source: "",
         }
     }
@@ -1639,6 +1734,21 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Const(i));
     }
 
+    fn push_const_prim(&mut self, val: ConstPrim) {
+        match val {
+            ConstPrim::Num(n) => self.push_num(n),
+            ConstPrim::Bool(b) => {
+                self.emit(if b { Op::True } else { Op::False });
+            }
+            ConstPrim::Null => {
+                self.emit(Op::Null);
+            }
+            ConstPrim::Undef => {
+                self.emit(Op::Undef);
+            }
+        }
+    }
+
     /// A BigInt literal, from its decimal digits; past the size cap, the RangeError where it stands.
     fn push_bigint(&mut self, digits: &str) {
         if let Some(i) = self.big_consts.get(digits) {
@@ -1724,10 +1834,15 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn decl_end(&self, s: SymbolId) -> u32 {
         // The end of the whole declaration, so references from inside the initializer stay checked.
-        self.nodes
+        let mut end = self
+            .nodes
             .kind(self.scoping.symbol_declaration(s))
             .span()
-            .end
+            .end;
+        for r in self.scoping.symbol_redeclarations(s) {
+            end = end.max(self.nodes.kind(r.declaration).span().end);
+        }
+        end
     }
 
     /// Emits a scope's entry: fresh cells, TDZ markers, `var` initial values.
@@ -1765,6 +1880,9 @@ impl<'a, 's> Compiler<'a, 's> {
     /// kind, name)` global: kind 0 a default import, 1 a namespace, 2 a named export, 3 a bare import.
     fn imports(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
         for st in stmts {
+            if self.typescript && is_erased_stmt(st) {
+                continue;
+            }
             let Statement::ImportDeclaration(d) = st else {
                 continue;
             };
@@ -1797,6 +1915,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     None,
                 )?;
                 self.emit(Op::Pop);
+                continue;
             }
             for spec in specifiers {
                 let (kind, name, local, pos) = match spec {
@@ -1807,6 +1926,9 @@ impl<'a, 's> Compiler<'a, 's> {
                         (1, None, &x.local, x.span.start)
                     }
                     ImportDeclarationSpecifier::ImportSpecifier(x) => {
+                        if self.typescript && x.import_kind.is_type() {
+                            continue;
+                        }
                         (2, Some(x.imported.name().as_str()), &x.local, x.span.start)
                     }
                 };
@@ -1855,10 +1977,154 @@ impl<'a, 's> Compiler<'a, 's> {
         Ok(())
     }
 
-    fn hoist_functions(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
+    /// Records pure primitive `const` initializers declared directly in a non-`switch` statement list
+    /// before hoisting sibling functions, so safe reads inside those functions can fold them.
+    fn scan_const_decls(&mut self, stmts: &'a [Statement<'a>]) {
+        for st in stmts {
+            let Statement::VariableDeclaration(d) = st else {
+                continue;
+            };
+            if self.typescript && d.declare {
+                continue;
+            }
+            if d.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for decl in &d.declarations {
+                let (BindingPattern::BindingIdentifier(id), Some(init)) = (&decl.id, &decl.init)
+                else {
+                    continue;
+                };
+                let Some(sym) = id.symbol_id.get() else {
+                    continue;
+                };
+                let sym = self.class_inner.get(&sym).copied().unwrap_or(sym);
+                let Some(info) = self.syms.get(&sym).copied() else {
+                    continue;
+                };
+                if !info.is_const || info.switch_scoped || info.depth != self.depth() {
+                    continue;
+                }
+                if let Some(val) = self.eval_const_expr(init) {
+                    self.const_vals.insert(sym, val);
+                }
+            }
+        }
+    }
+
+    /// Returns a conservative lower bound on the source offset inside the current function from
+    /// which each direct `FunctionDeclaration` in `decls` can first be transitively reached.
+    fn compute_hoist_call_pos(
+        &self,
+        decls: &[&'a Function<'a>],
+        scope: Option<ScopeId>,
+        block_span: oxc_span::Span,
+    ) -> Vec<u32> {
+        let Some(scope) = scope else {
+            return vec![0; decls.len()];
+        };
+        if decls.len() > MAX_HOIST_GRAPH_FNS {
+            return vec![0; decls.len()];
+        }
+        let enclosing_fn = |pos: u32| -> Option<usize> {
+            let k = decls.partition_point(|d| d.span.start <= pos);
+            let j = k.checked_sub(1)?;
+            (pos < decls[j].span.end).then_some(j)
+        };
+        let mut early = vec![u32::MAX; decls.len()];
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        for (i, f) in decls.iter().enumerate() {
+            let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                early[i] = 0;
+                continue;
+            };
+            if !self.is_bound(sym)
+                || self.scoping.symbol_scope_id(sym) != scope
+                || !self.scoping.symbol_redeclarations(sym).is_empty()
+            {
+                early[i] = 0;
+                continue;
+            }
+            for &rid in self.scoping.get_resolved_reference_ids(sym) {
+                let pos = self
+                    .nodes
+                    .kind(self.scoping.get_reference(rid).node_id())
+                    .span()
+                    .start;
+                if pos < block_span.start {
+                    early[i] = early[i].min(pos);
+                } else if pos >= block_span.end {
+                    early[i] = early[i].min(block_span.start);
+                } else if let Some(j) = enclosing_fn(pos) {
+                    if j != i {
+                        adj[j].push(i);
+                    }
+                } else {
+                    early[i] = early[i].min(pos);
+                }
+            }
+        }
+        let mut heap = std::collections::BinaryHeap::new();
+        for (i, &e) in early.iter().enumerate() {
+            if e < u32::MAX {
+                heap.push(std::cmp::Reverse((e, i)));
+            }
+        }
+        while let Some(std::cmp::Reverse((e, u))) = heap.pop() {
+            if e != early[u] {
+                continue;
+            }
+            for &v in &adj[u] {
+                if e < early[v] {
+                    early[v] = e;
+                    heap.push(std::cmp::Reverse((e, v)));
+                }
+            }
+        }
+        early
+    }
+
+    fn hoist_functions(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        scope: Option<ScopeId>,
+        block_span: oxc_span::Span,
+    ) -> R<()> {
+        let decls: Vec<&'a Function<'a>> = stmts
+            .iter()
+            .filter_map(|st| match st {
+                Statement::FunctionDeclaration(f)
+                    if !(self.typescript && (f.declare || f.body.is_none())) =>
+                {
+                    Some(f.as_ref())
+                }
+                _ => None,
+            })
+            .collect();
+        if decls.is_empty() {
+            return Ok(());
+        }
+        let early = self.compute_hoist_call_pos(&decls, scope, block_span);
+        for (f, min_call_pos) in decls.into_iter().zip(early) {
+            self.closure_for_function_at(f, None, min_call_pos)?;
+            let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
+            match id {
+                Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
+                None => {
+                    self.emit(Op::Pop);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hoist_functions_at(&mut self, stmts: &'a [Statement<'a>], min_call_pos: u32) -> R<()> {
         for st in stmts {
             if let Statement::FunctionDeclaration(f) = st {
-                self.closure_for_function(f, None)?;
+                if self.typescript && (f.declare || f.body.is_none()) {
+                    continue;
+                }
+                self.closure_for_function_at(f, None, min_call_pos)?;
                 let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
                 match id {
                     Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
@@ -1869,6 +2135,158 @@ impl<'a, 's> Compiler<'a, 's> {
             }
         }
         Ok(())
+    }
+
+    /// Returns the known primitive value of `const` binding `s` if a read at `ref_pos` inside
+    /// the current function is statically guaranteed to observe `s` initialized (never in TDZ).
+    fn const_val_of(&self, s: SymbolId, ref_pos: u32) -> Option<ConstPrim> {
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let val = *self.const_vals.get(&s)?;
+        let info = self.syms.get(&s)?;
+        if !info.is_const || info.switch_scoped {
+            return None;
+        }
+        if info.depth == self.depth() {
+            (!self.needs_check(info, ref_pos)).then_some(val)
+        } else if info.depth < self.depth() {
+            // Any descendant closure at depth > info.depth can run only after the direct child
+            // closure at `info.depth + 1` has been created or reached inside `info.depth`.
+            (self.fns[info.depth + 1].min_call_pos >= info.decl_end).then_some(val)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates a pure, non-throwing primitive constant expression with exact IEEE-754 semantics.
+    fn eval_const_expr(&self, expr: &Expression<'_>) -> Option<ConstPrim> {
+        let mut budget = MAX_CONST_FOLD_NODES;
+        self.eval_const_expr_rec(expr, 0, &mut budget)
+    }
+
+    fn eval_const_expr_rec(
+        &self,
+        expr: &Expression<'_>,
+        depth: u8,
+        budget: &mut u16,
+    ) -> Option<ConstPrim> {
+        if depth >= MAX_CONST_FOLD_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if self.typescript {
+            match expr {
+                Expression::TSAsExpression(t) => {
+                    return self.eval_const_expr_rec(&t.expression, depth + 1, budget);
+                }
+                Expression::TSSatisfiesExpression(t) => {
+                    return self.eval_const_expr_rec(&t.expression, depth + 1, budget);
+                }
+                Expression::TSNonNullExpression(t) => {
+                    return self.eval_const_expr_rec(&t.expression, depth + 1, budget);
+                }
+                Expression::TSInstantiationExpression(t) => {
+                    return self.eval_const_expr_rec(&t.expression, depth + 1, budget);
+                }
+                _ => {}
+            }
+        }
+        match expr {
+            Expression::NumericLiteral(n) => Some(ConstPrim::num(n.value)),
+            Expression::BooleanLiteral(b) => Some(ConstPrim::Bool(b.value)),
+            Expression::NullLiteral(_) => Some(ConstPrim::Null),
+            Expression::ParenthesizedExpression(p) => {
+                self.eval_const_expr_rec(&p.expression, depth + 1, budget)
+            }
+            Expression::Identifier(id) => match self.ident_symbol(id) {
+                Some(s) => self.const_val_of(s, id.span.start),
+                None if id.name == "undefined" => Some(ConstPrim::Undef),
+                None => None,
+            },
+            Expression::UnaryExpression(u) => {
+                let v = self.eval_const_expr_rec(&u.argument, depth + 1, budget)?;
+                match (u.operator, v) {
+                    (UnaryOperator::UnaryNegation, ConstPrim::Num(x)) => Some(ConstPrim::num(-x)),
+                    (UnaryOperator::UnaryPlus, ConstPrim::Num(x)) => Some(ConstPrim::num(x)),
+                    (UnaryOperator::BitwiseNot, ConstPrim::Num(x)) => {
+                        Some(ConstPrim::num((!crate::value::to_int32(x)) as f64))
+                    }
+                    (UnaryOperator::LogicalNot, ConstPrim::Num(x)) => {
+                        Some(ConstPrim::Bool(x == 0.0 || x.is_nan()))
+                    }
+                    (UnaryOperator::LogicalNot, ConstPrim::Bool(b)) => Some(ConstPrim::Bool(!b)),
+                    (UnaryOperator::LogicalNot, ConstPrim::Null | ConstPrim::Undef) => {
+                        Some(ConstPrim::Bool(true))
+                    }
+                    _ => None,
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                let ConstPrim::Num(a) = self.eval_const_expr_rec(&b.left, depth + 1, budget)?
+                else {
+                    return None;
+                };
+                let ConstPrim::Num(c) = self.eval_const_expr_rec(&b.right, depth + 1, budget)?
+                else {
+                    return None;
+                };
+                match b.operator {
+                    BinaryOperator::Addition => Some(ConstPrim::num(a + c)),
+                    BinaryOperator::Subtraction => Some(ConstPrim::num(a - c)),
+                    BinaryOperator::Multiplication => Some(ConstPrim::num(a * c)),
+                    BinaryOperator::Division => Some(ConstPrim::num(a / c)),
+                    BinaryOperator::Remainder => Some(ConstPrim::num(crate::vm::js_rem(a, c))),
+                    BinaryOperator::BitwiseAnd => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x & y) as f64))
+                    }
+                    BinaryOperator::BitwiseOR => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x | y) as f64))
+                    }
+                    BinaryOperator::BitwiseXOR => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x ^ y) as f64))
+                    }
+                    BinaryOperator::ShiftLeft => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num(x.wrapping_shl(y as u32 & 31) as f64))
+                    }
+                    BinaryOperator::ShiftRight => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x >> (y as u32 & 31)) as f64))
+                    }
+                    BinaryOperator::ShiftRightZeroFill => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num(((x as u32) >> (y as u32 & 31)) as f64))
+                    }
+                    BinaryOperator::LessThan => Some(ConstPrim::Bool(a < c)),
+                    BinaryOperator::LessEqualThan => Some(ConstPrim::Bool(a <= c)),
+                    BinaryOperator::GreaterThan => Some(ConstPrim::Bool(a > c)),
+                    BinaryOperator::GreaterEqualThan => Some(ConstPrim::Bool(a >= c)),
+                    BinaryOperator::StrictEquality => Some(ConstPrim::Bool(a == c)),
+                    BinaryOperator::StrictInequality => Some(ConstPrim::Bool(a != c)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` folds to a number that `push_num` emits as `Op::Int`.
+    fn is_int_const(&self, expr: &Expression<'_>) -> bool {
+        let Some(ConstPrim::Num(n)) = self.eval_const_expr(expr) else {
+            return false;
+        };
+        n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
+    }
+
+    /// Exact constant integer in `1..=255` for fused `arr[idx + off]` element offsets.
+    fn u8_pos_const(&self, expr: &Expression<'_>) -> Option<u8> {
+        let ConstPrim::Num(v) = self.eval_const_expr(expr)? else {
+            return None;
+        };
+        // Require off >= 1 so off == 0 unambiguously means plain `arr[idx]` with no `+`.
+        (v.fract() == 0.0 && v >= 1.0 && v <= u8::MAX as f64).then_some(v as u8)
     }
 
     fn needs_check(&self, info: &SymInfo, ref_pos: u32) -> bool {
@@ -1914,6 +2332,10 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn load_symbol(&mut self, s: SymbolId, ref_pos: u32) -> R<()> {
         let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        if let Some(val) = self.const_val_of(s, ref_pos) {
+            self.push_const_prim(val);
+            return Ok(());
+        }
         let info = self.symbol_info(s)?;
         let chk = self.needs_check(&info, ref_pos);
         if info.depth == self.depth() {
@@ -1976,25 +2398,51 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn find_unbound(&mut self, program: &oxc_ast::ast::Program) {
-        struct Withs(Vec<oxc_span::Span>);
-        impl<'a> Visit<'a> for Withs {
+        struct Erased {
+            spans: Vec<oxc_span::Span>,
+            typescript: bool,
+        }
+        impl<'a> Visit<'a> for Erased {
             fn visit_with_statement(&mut self, it: &WithStatement<'a>) {
-                self.0.push(it.body.span());
+                self.spans.push(it.body.span());
+            }
+            fn visit_statement(&mut self, it: &Statement<'a>) {
+                if self.typescript && is_erased_stmt(it) {
+                    self.spans.push(it.span());
+                    return;
+                }
+                walk::walk_statement(self, it);
+            }
+            fn visit_import_specifier(&mut self, it: &ImportSpecifier<'a>) {
+                if self.typescript && it.import_kind.is_type() {
+                    self.spans.push(it.span);
+                    return;
+                }
+                walk::walk_import_specifier(self, it);
             }
         }
-        let mut withs = Withs(Vec::new());
-        withs.visit_program(program);
-        if withs.0.is_empty() {
+        let mut erased = Erased {
+            spans: Vec::new(),
+            typescript: self.typescript,
+        };
+        erased.visit_program(program);
+        if !self.typescript && erased.spans.is_empty() {
             return;
         }
         let inside = |span: oxc_span::Span| {
-            withs
-                .0
+            erased
+                .spans
                 .iter()
                 .any(|w| w.start <= span.start && span.end <= w.end)
         };
         for sym in self.scoping.symbol_ids() {
-            if inside(self.scoping.symbol_span(sym))
+            let flags = self.scoping.symbol_flags(sym);
+            if self.typescript && !flags.is_value() {
+                self.unbound.insert(sym);
+                continue;
+            }
+            if !erased.spans.is_empty()
+                && inside(self.scoping.symbol_span(sym))
                 && self
                     .scoping
                     .symbol_redeclarations(sym)
@@ -2108,14 +2556,12 @@ impl<'a, 's> Compiler<'a, 's> {
             None => {
                 let a = self.atom(id.name.as_str());
                 self.emit(Op::Pop);
-                if self.global_of.contains_key(&a)
-                    || is_builtin_global(id.name.as_str())
-                    || id.name == "undefined"
-                {
-                    self.emit(Op::ThrowConst(a));
-                } else {
-                    self.emit(Op::ThrowRef(a));
+                if !is_builtin_global(id.name.as_str()) {
+                    let g = self.global_slot(id.name.as_str());
+                    self.emit(Op::GetGlobal(g));
+                    self.emit(Op::Pop);
                 }
+                self.emit(Op::ThrowConst(a));
                 Ok(())
             }
         }
@@ -2229,12 +2675,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 } else if let Expression::BinaryExpression(b) = key
                     && b.operator == BinaryOperator::Addition
                     && let Some(idx) = self.plain_local_read_u8(&b.left)
-                    && let Expression::NumericLiteral(n) = b.right.without_parentheses()
-                    && n.value >= 1.0
-                    && n.value <= 255.0
-                    && n.value.fract() == 0.0
+                    && let Some(off) = self.u8_pos_const(&b.right)
                 {
-                    (idx, n.value as u8)
+                    (idx, off)
                 } else {
                     return false;
                 };
@@ -2285,7 +2728,7 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// Emits a `LocalStore` local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
-    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i32` literal (excluding `-0.0`).
+    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i32` constant (excluding `-0.0`).
     fn try_emit_local_imm_to(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
         let Expression::BinaryExpression(b) = rhs.without_parentheses() else {
             return false;
@@ -2299,21 +2742,20 @@ impl<'a, 's> Compiler<'a, 's> {
                 };
                 let (Some(src), Some(k)) = (
                     self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
-                    Self::i32_literal(rhs),
+                    self.i32_const(rhs),
                 ) else {
                     return false;
                 };
                 (crate::bytecode::LOCAL_OP_ADD_I, src, k)
             }
             BinaryOperator::Subtraction => {
-                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, self.i32_const(rhs)) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
                     (crate::bytecode::LOCAL_OP_SUB_I, src, k)
-                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
-                {
+                } else if let (Some(k), Expression::Identifier(id)) = (self.i32_const(lhs), rhs) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
@@ -2324,14 +2766,13 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
             }
             BinaryOperator::Multiplication => {
-                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, self.i32_const(rhs)) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
                     (crate::bytecode::LOCAL_OP_MUL_I, src, k)
-                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
-                {
+                } else if let (Some(k), Expression::Identifier(id)) = (self.i32_const(lhs), rhs) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
@@ -2347,7 +2788,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 };
                 let (Some(src), Some(k)) = (
                     self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
-                    Self::i32_literal(rhs),
+                    self.i32_const(rhs),
                 ) else {
                     return false;
                 };
@@ -2360,17 +2801,132 @@ impl<'a, 's> Compiler<'a, 's> {
         true
     }
 
-    /// Exact integer literal fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`.
-    fn i32_literal(e: &Expression) -> Option<i32> {
-        let v = match e.without_parentheses() {
-            Expression::NumericLiteral(n) => n.value,
+    fn is_numeric_literal(e: &Expression) -> bool {
+        match e.without_parentheses() {
+            Expression::NumericLiteral(_) => true,
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-                let Expression::NumericLiteral(n) = u.argument.without_parentheses() else {
+                matches!(
+                    u.argument.without_parentheses(),
+                    Expression::NumericLiteral(_)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_num_one(e: &Expression) -> bool {
+        matches!(e.without_parentheses(), Expression::NumericLiteral(n) if n.value == 1.0)
+    }
+
+    /// Plain mutable local incremented by `1` in `for (...; i < lim; u)`: `i++`/`++i`, or
+    /// `i += 1` / `i = i + 1` / `i = 1 + i` when `f.init` sets `i` to a numeric literal and
+    /// `i` has no other write or redeclaration inside the remainder of the loop (so `i` stays
+    /// a JS `Number` and `+ 1` is identical to `++`).
+    fn for_loop_inc_local(&self, f: &ForStatement<'a>, u: &Expression<'a>) -> Option<u32> {
+        match u.without_parentheses() {
+            Expression::UpdateExpression(upd) if upd.operator == UpdateOperator::Increment => {
+                let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
+                else {
                     return None;
                 };
-                -n.value
+                self.plain_local(upd_id)
             }
-            _ => return None,
+            Expression::AssignmentExpression(a) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(upd_id) = &a.left else {
+                    return None;
+                };
+                let idx_u32 = self.plain_local(upd_id)?;
+                let idx_sym = self.ident_symbol(upd_id)?;
+                let upd_ref = upd_id.reference_id.get()?;
+                match a.operator {
+                    AssignmentOperator::Addition if Self::is_num_one(&a.right) => {}
+                    AssignmentOperator::Assign => {
+                        let Expression::BinaryExpression(bin) = a.right.without_parentheses()
+                        else {
+                            return None;
+                        };
+                        let is_idx = |e: &Expression| {
+                            matches!(
+                                e.without_parentheses(),
+                                Expression::Identifier(id) if self.ident_symbol(id) == Some(idx_sym)
+                            )
+                        };
+                        if bin.operator != BinaryOperator::Addition
+                            || !((is_idx(&bin.left) && Self::is_num_one(&bin.right))
+                                || (Self::is_num_one(&bin.left) && is_idx(&bin.right)))
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                let init_end = match f.init.as_ref()? {
+                    ForStatementInit::VariableDeclaration(d)
+                        if matches!(
+                            d.kind,
+                            VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                        ) =>
+                    {
+                        let decl = d.declarations.iter().rev().find(|decl| {
+                            matches!(
+                                &decl.id,
+                                BindingPattern::BindingIdentifier(bid)
+                                    if bid.symbol_id.get() == Some(idx_sym)
+                            )
+                        })?;
+                        decl.init.as_ref().filter(|e| Self::is_numeric_literal(e))?;
+                        decl.span.end
+                    }
+                    other => {
+                        let Expression::AssignmentExpression(init_a) =
+                            other.as_expression()?.without_parentheses()
+                        else {
+                            return None;
+                        };
+                        let AssignmentTarget::AssignmentTargetIdentifier(init_id) = &init_a.left
+                        else {
+                            return None;
+                        };
+                        if init_a.operator != AssignmentOperator::Assign
+                            || self.ident_symbol(init_id) != Some(idx_sym)
+                            || !Self::is_numeric_literal(&init_a.right)
+                        {
+                            return None;
+                        }
+                        init_a.span.end
+                    }
+                };
+                let loop_end = f.span.end;
+                let in_tail = |span: oxc_span::Span| span.start >= init_end && span.end <= loop_end;
+                if in_tail(self.scoping.symbol_span(idx_sym))
+                    || self
+                        .scoping
+                        .symbol_redeclarations(idx_sym)
+                        .iter()
+                        .any(|r| in_tail(r.span))
+                {
+                    return None;
+                }
+                let has_other_write =
+                    self.scoping
+                        .get_resolved_reference_ids(idx_sym)
+                        .iter()
+                        .any(|rid| {
+                            *rid != upd_ref && {
+                                let r = self.scoping.get_reference(*rid);
+                                r.is_write() && in_tail(self.nodes.kind(r.node_id()).span())
+                            }
+                        });
+                (!has_other_write).then_some(idx_u32)
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact constant integer fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`/`LocalStore`.
+    fn i32_const(&self, e: &Expression) -> Option<i32> {
+        let ConstPrim::Num(v) = self.eval_const_expr(e)? else {
+            return None;
         };
         if v.fract() == 0.0
             && v >= i32::MIN as f64
@@ -2398,17 +2954,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 let Expression::Identifier(idx_id) = bin.left.without_parentheses() else {
                     return None;
                 };
-                let Expression::NumericLiteral(n) = bin.right.without_parentheses() else {
-                    return None;
-                };
-                let v = n.value;
-                // Require off >= 1 so off == 0 unambiguously means plain `arr[idx]` with no `+`.
-                if v.fract() == 0.0 && v >= 1.0 && v <= u8::MAX as f64 {
-                    let idx_l = self.plain_local_read(idx_id)?;
-                    Some((v as u8, arr_l, idx_l))
-                } else {
-                    None
-                }
+                let off = self.u8_pos_const(&bin.right)?;
+                let idx_l = self.plain_local_read(idx_id)?;
+                Some((off, arr_l, idx_l))
             }
             _ => None,
         }
@@ -2418,6 +2966,9 @@ impl<'a, 's> Compiler<'a, 's> {
     /// and never to throw, so evaluating `e` before reading `arr`/`idx` in `SetElemLocalOff` is
     /// completely unobservable.
     fn is_pure_set_elem_rhs(&self, e: &Expression) -> bool {
+        if self.eval_const_expr(e).is_some() {
+            return true;
+        }
         match e.without_parentheses() {
             Expression::NumericLiteral(_)
             | Expression::BooleanLiteral(_)
@@ -2552,17 +3103,22 @@ impl<'a, 's> Compiler<'a, 's> {
         };
         self.init_scope(&syms);
         self.imports(&program.body)?;
-        self.hoist_functions(&program.body)?;
-        if program.body.is_empty()
+        self.scan_const_decls(&program.body);
+        self.hoist_functions(&program.body, program.scope_id.get(), program.span)?;
+        let last_runtime = if self.typescript {
+            program.body.iter().rposition(|st| !is_erased_stmt(st))
+        } else {
+            program.body.len().checked_sub(1)
+        };
+        if last_runtime.is_none()
             && let Some(d) = program.directives.last()
         {
             let text = js_str(&d.expression.value);
             self.push_str(&text);
             self.emit(Op::Return);
         }
-        let n = program.body.len();
         for (i, st) in program.body.iter().enumerate() {
-            if i + 1 == n
+            if Some(i) == last_runtime
                 && let Statement::ExpressionStatement(e) = st
             {
                 self.pos = e.span.start;
@@ -2613,6 +3169,15 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn closure_for_function(&mut self, f: &'a Function<'a>, name: Option<&str>) -> R<()> {
+        self.closure_for_function_at(f, name, f.span.start)
+    }
+
+    fn closure_for_function_at(
+        &mut self,
+        f: &'a Function<'a>,
+        name: Option<&str>,
+        min_call_pos: u32,
+    ) -> R<()> {
         let Some(body) = &f.body else {
             return Err(unsupported("Function declarations without a body", f.span));
         };
@@ -2638,6 +3203,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_arrow: false,
             self_sym,
             text: Some([f.span.start, f.span.end]),
+            min_call_pos,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -2668,6 +3234,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_arrow: true,
             self_sym: None,
             text: Some([f.span.start, f.span.end]),
+            min_call_pos: f.span.start,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -2683,6 +3250,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.f().class = spec.class;
         self.f().fields = spec.fields;
         self.f().method = spec.method;
+        self.f().min_call_pos = spec.min_call_pos;
         let no_items: &[FormalParameter<'a>] = &[];
         let (items, rest) = match spec.params {
             Some(p) => (&p.items[..], p.rest.as_deref()),
@@ -2790,7 +3358,8 @@ impl<'a, 's> Compiler<'a, 's> {
         }
         match spec.body {
             FnBody::Block(b) => {
-                self.hoist_functions(&b.statements)?;
+                self.scan_const_decls(&b.statements);
+                self.hoist_functions(&b.statements, spec.scope, b.span)?;
                 for st in &b.statements {
                     self.stmt(st)?;
                 }
@@ -2876,11 +3445,15 @@ impl<'a, 's> Compiler<'a, 's> {
             None => Vec::new(),
         };
         self.init_scope(&syms);
-        self.hoist_functions(&b.body)?;
+        self.scan_const_decls(&b.body);
+        self.hoist_functions(&b.body, b.scope_id.get(), b.span)?;
         self.stmts(&b.body)
     }
 
     fn stmt(&mut self, st: &'a Statement<'a>) -> R<()> {
+        if self.typescript && is_erased_stmt(st) {
+            return Ok(());
+        }
         self.pos = st.span().start;
         match st {
             Statement::BlockStatement(b) => self.block(b),
@@ -3027,7 +3600,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Some(l) = self.plain_local(id)
         {
             self.pos = a.span.start;
-            if let Some(k) = Self::i32_literal(&a.right) {
+            if let Some(k) = self.i32_const(&a.right) {
                 self.emit(Op::AddLocalI(l, k));
             } else {
                 self.expr(&a.right)?;
@@ -3039,7 +3612,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && a.operator == AssignmentOperator::Subtraction
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && let Some(l) = self.plain_local(id)
-            && let Some(k) = Self::i32_literal(&a.right)
+            && let Some(k) = self.i32_const(&a.right)
         {
             self.pos = a.span.start;
             self.emit(Op::SubLocalI(l, k));
@@ -3052,7 +3625,7 @@ impl<'a, 's> Compiler<'a, 's> {
             )
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && let Some(dst) = self.plain_local(id).and_then(|l| u8::try_from(l).ok())
-            && let Some(k) = Self::i32_literal(&a.right)
+            && let Some(k) = self.i32_const(&a.right)
         {
             let kind = if a.operator == AssignmentOperator::Multiplication {
                 crate::bytecode::LOCAL_OP_MUL_I
@@ -3407,10 +3980,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Expression::Identifier(lhs_id) = b.left.without_parentheses()
             && let Expression::Identifier(rhs_id) = b.right.without_parentheses()
             && let Some(u) = &f.update
-            && let Expression::UpdateExpression(upd) = u.without_parentheses()
-            && upd.operator == UpdateOperator::Increment
-            && let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
-            && let Some(idx_u32) = self.plain_local(upd_id)
+            && let Some(idx_u32) = self.for_loop_inc_local(f, u)
             && let Ok(idx) = u8::try_from(idx_u32)
             && self.plain_local_read(lhs_id) == Some(idx_u32)
             && let Some(lim) = self
@@ -3684,7 +4254,7 @@ impl<'a, 's> Compiler<'a, 's> {
         };
         self.init_scope(&syms);
         for case in &s.cases {
-            self.hoist_functions(&case.consequent)?;
+            self.hoist_functions_at(&case.consequent, s.span.start)?;
         }
         let mut jumps = Vec::new();
         for case in &s.cases {
@@ -4033,12 +4603,12 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn assign_simple(&mut self, s: &'a SimpleAssignmentTarget<'a>) -> R<()> {
-        if let Some(m) = Self::super_member(s.as_member_expression()) {
-            return self.super_target(m.object().span());
-        }
-        match s {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.store_ident(id),
-            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+        match unwrap_simple_target(s, self.typescript) {
+            Some(UnwrappedTarget::Ident(id)) => self.store_ident(id),
+            Some(UnwrappedTarget::Member(m)) if Self::super_member(Some(m)).is_some() => {
+                self.super_target(m.object().span())
+            }
+            Some(UnwrappedTarget::Member(MemberExpression::StaticMemberExpression(m))) => {
                 self.expr(&m.object)?;
                 self.emit(Op::Swap);
                 let a = self.atom(m.property.name.as_str());
@@ -4046,7 +4616,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Pop);
                 Ok(())
             }
-            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+            Some(UnwrappedTarget::Member(MemberExpression::ComputedMemberExpression(m))) => {
                 self.expr(&m.object)?;
                 self.expr(&m.expression)?;
                 self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
@@ -4055,14 +4625,19 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Pop);
                 Ok(())
             }
-            other => Err(unsupported("This assignment target", other.span())),
+            _ => Err(unsupported("This assignment target", s.span())),
         }
     }
 
     // ---------- expressions ----------
 
     fn expr_named(&mut self, e: &'a Expression<'a>, name: Option<&str>) -> R<()> {
-        match e {
+        let inner = if self.typescript {
+            unwrap_ts_expr(e)
+        } else {
+            e
+        };
+        match inner {
             Expression::ClassExpression(c) if c.id.is_none() => {
                 self.pos = c.span.start;
                 self.compile_class(c, name)
@@ -4107,8 +4682,18 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::ObjectExpression(o) => self.object_lit(o)?,
             Expression::ArrowFunctionExpression(a) => self.closure_for_arrow(a, None)?,
             Expression::FunctionExpression(f) => self.closure_for_function(f, None)?,
-            Expression::UnaryExpression(u) => self.unary(u)?,
+            Expression::UnaryExpression(u) => {
+                if let Some(val) = self.eval_const_expr(e) {
+                    self.push_const_prim(val);
+                } else {
+                    self.unary(u)?;
+                }
+            }
             Expression::BinaryExpression(b) => {
+                if let Some(val) = self.eval_const_expr(e) {
+                    self.push_const_prim(val);
+                    return Ok(());
+                }
                 if self.try_emit_linear_op(b) {
                     return Ok(());
                 }
@@ -4127,7 +4712,7 @@ impl<'a, 's> Compiler<'a, 's> {
                             return Ok(());
                         }
                         (Some((sym, ai)), None)
-                            if !is_int_literal(&b.right)
+                            if !self.is_int_const(&b.right)
                                 && !self.expr_writes_symbol(&b.right, sym) =>
                         {
                             self.expr(&b.right)?;
@@ -4182,7 +4767,12 @@ impl<'a, 's> Compiler<'a, 's> {
                     Some(argc) => self.emit(Op::New(argc)),
                     None => self.emit(Op::NewSpread),
                 };
-                self.name_callee(at, &n.callee);
+                let callee = if self.typescript {
+                    unwrap_ts_expr(&n.callee)
+                } else {
+                    &n.callee
+                };
+                self.name_callee(at, callee);
             }
             Expression::StaticMemberExpression(m) if matches!(m.object, Expression::Super(_)) => {
                 if let Some(m) = e.as_member_expression() {
@@ -4224,6 +4814,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.chains.push(Vec::new());
                 match &c.expression {
                     ChainElement::CallExpression(call) => self.call(call)?,
+                    ChainElement::TSNonNullExpression(t) if self.typescript => {
+                        self.expr(&t.expression)?;
+                    }
                     other => match other.as_member_expression() {
                         Some(m) => self.expr(m_as_expr(m))?,
                         None => return Err(unsupported("TypeScript syntax", other.span())),
@@ -4299,6 +4892,12 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::PrivateInExpression(p) => {
                 return Err(unsupported("Private fields", p.span));
             }
+            Expression::TSAsExpression(t) if self.typescript => self.expr(&t.expression)?,
+            Expression::TSSatisfiesExpression(t) if self.typescript => self.expr(&t.expression)?,
+            Expression::TSNonNullExpression(t) if self.typescript => self.expr(&t.expression)?,
+            Expression::TSInstantiationExpression(t) if self.typescript => {
+                self.expr(&t.expression)?
+            }
             other => return Err(unsupported("This syntax", other.span())),
         }
         Ok(())
@@ -4349,7 +4948,12 @@ impl<'a, 's> Compiler<'a, 's> {
 
     /// `tag\`...\``: calls the tag, read like a callee, with the site's strings array and the substitutions.
     fn tagged_template(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<()> {
-        match &t.tag {
+        let tag = if self.typescript {
+            unwrap_ts_expr(&t.tag)
+        } else {
+            &t.tag
+        };
+        match tag {
             tag if Self::super_member(tag.as_member_expression()).is_some() => {
                 if let Some(m) = tag.as_member_expression() {
                     self.super_get(m, true)?;
@@ -4501,7 +5105,7 @@ impl<'a, 's> Compiler<'a, 's> {
                                 self.expr(&p.value)?;
                             }
                             // A computed key names an anonymous function when the literal runs.
-                            if is_anonymous_fn(&p.value) {
+                            if is_anonymous_fn(&p.value, self.typescript) {
                                 self.emit_at(p.value.span().start, Op::NameByKey(0));
                             }
                             if p.method {
@@ -4549,7 +5153,11 @@ impl<'a, 's> Compiler<'a, 's> {
     /// `delete`: a member expression deletes, optionally; an identifier fails when it runs, as in the reference;
     /// anything else is evaluated and gives true.
     fn delete(&mut self, argument: &'a Expression<'a>) -> R<()> {
-        let argument = argument.without_parentheses();
+        let argument = if self.typescript {
+            unwrap_ts_expr(argument)
+        } else {
+            argument.without_parentheses()
+        };
         if let Expression::Identifier(id) = argument {
             let msg = self.str_const("Only data fields may be deleted.");
             self.pos = id.span.start;
@@ -4557,7 +5165,12 @@ impl<'a, 's> Compiler<'a, 's> {
             return Ok(());
         }
         let member = match argument {
-            Expression::ChainExpression(c) => c.expression.as_member_expression(),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::TSNonNullExpression(t) if self.typescript => {
+                    unwrap_ts_expr(&t.expression).as_member_expression()
+                }
+                other => other.as_member_expression(),
+            },
             other => other.as_member_expression(),
         };
         let Some(member) = member else {
@@ -4639,7 +5252,12 @@ impl<'a, 's> Compiler<'a, 's> {
                 _ => {}
             }
         }
-        match &c.callee {
+        let callee_expr = if self.typescript {
+            unwrap_ts_expr(&c.callee)
+        } else {
+            &c.callee
+        };
+        match callee_expr {
             callee if Self::super_member(callee.as_member_expression()).is_some() => {
                 if let Some(m) = callee.as_member_expression() {
                     self.super_get(m, true)?;
@@ -4681,7 +5299,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Some(argc) => self.emit(Op::Call(argc)),
             None => self.emit(Op::CallSpread),
         };
-        self.name_callee(at, &c.callee);
+        self.name_callee(at, callee_expr);
         // A callee that isn't a function fails at the callee, which the reference's node has without parentheses.
         let callee = c.callee.without_parentheses().span().start;
         if callee != self.pos {
@@ -4700,7 +5318,12 @@ impl<'a, 's> Compiler<'a, 's> {
     fn unary(&mut self, u: &'a UnaryExpression<'a>) -> R<()> {
         match u.operator {
             UnaryOperator::Typeof => {
-                if let Expression::Identifier(id) = &u.argument
+                let arg = if self.typescript {
+                    unwrap_ts_expr(&u.argument)
+                } else {
+                    &u.argument
+                };
+                if let Expression::Identifier(id) = arg
                     && self.ident_symbol(id).is_none()
                     && id.name.as_str() != "undefined"
                     && id.name.as_str() != "arguments"
@@ -4738,40 +5361,51 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn assignment(&mut self, a: &'a AssignmentExpression<'a>) -> R<()> {
-        if let Some(m) = Self::super_member(a.left.as_member_expression()) {
+        let op = a.operator;
+        if op == AssignmentOperator::Assign
+            && matches!(
+                &a.left,
+                AssignmentTarget::ArrayAssignmentTarget(_)
+                    | AssignmentTarget::ObjectAssignmentTarget(_)
+            )
+        {
+            self.expr(&a.right)?;
+            self.emit(Op::Dup);
+            return self.assign_target(&a.left);
+        }
+        let target = a
+            .left
+            .as_simple_assignment_target()
+            .and_then(|t| unwrap_simple_target(t, self.typescript));
+        if let Some(UnwrappedTarget::Member(m)) = target
+            && let Some(m) = Self::super_member(Some(m))
+        {
             return self.super_assign(m, a);
         }
-        let op = a.operator;
         if op == AssignmentOperator::Assign {
-            match &a.left {
-                AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            return match target {
+                Some(UnwrappedTarget::Ident(id)) => {
                     self.expr_named(&a.right, Some(id.name.as_str()))?;
                     self.emit(Op::Dup);
-                    return self.store_ident(id);
+                    self.store_ident(id)
                 }
-                AssignmentTarget::StaticMemberExpression(m) => {
+                Some(UnwrappedTarget::Member(MemberExpression::StaticMemberExpression(m))) => {
                     self.expr(&m.object)?;
                     self.expr(&a.right)?;
                     let at = self.atom(m.property.name.as_str());
                     self.emit_member(Op::SetProp(at), &m.object, None);
-                    return Ok(());
+                    Ok(())
                 }
-                AssignmentTarget::ComputedMemberExpression(m) => {
+                Some(UnwrappedTarget::Member(MemberExpression::ComputedMemberExpression(m))) => {
                     self.expr(&m.object)?;
                     self.expr(&m.expression)?;
                     self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
                     self.expr(&a.right)?;
                     self.emit_member(Op::SetElem, &m.object, Some(&m.expression));
-                    return Ok(());
+                    Ok(())
                 }
-                AssignmentTarget::ArrayAssignmentTarget(_)
-                | AssignmentTarget::ObjectAssignmentTarget(_) => {
-                    self.expr(&a.right)?;
-                    self.emit(Op::Dup);
-                    return self.assign_target(&a.left);
-                }
-                other => return Err(unsupported("This assignment target", other.span())),
-            }
+                _ => Err(unsupported("This assignment target", a.left.span())),
+            };
         }
         let logical = match op {
             AssignmentOperator::LogicalAnd => Some(Op::JumpIfFalseKeep(0)),
@@ -4779,8 +5413,8 @@ impl<'a, 's> Compiler<'a, 's> {
             AssignmentOperator::LogicalNullish => Some(Op::JumpIfNotNullishKeep(0)),
             _ => None,
         };
-        match &a.left {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+        match target {
+            Some(UnwrappedTarget::Ident(id)) => {
                 if let Some(jop) = logical {
                     self.load_ident(id)?;
                     let j = self.emit(jop);
@@ -4796,7 +5430,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Dup);
                 self.store_ident(id)
             }
-            AssignmentTarget::StaticMemberExpression(m) => {
+            Some(UnwrappedTarget::Member(MemberExpression::StaticMemberExpression(m))) => {
                 let at = self.atom(m.property.name.as_str());
                 self.expr(&m.object)?;
                 self.emit(Op::Dup);
@@ -4817,7 +5451,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit_member(Op::SetProp(at), &m.object, None);
                 Ok(())
             }
-            AssignmentTarget::ComputedMemberExpression(m) => {
+            Some(UnwrappedTarget::Member(MemberExpression::ComputedMemberExpression(m))) => {
                 self.expr(&m.object)?;
                 self.expr(&m.expression)?;
                 self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
@@ -4840,21 +5474,18 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit_member(Op::SetElem, &m.object, Some(&m.expression));
                 Ok(())
             }
-            other => Err(unsupported("This assignment target", other.span())),
+            _ => Err(unsupported("This assignment target", a.left.span())),
         }
     }
 
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<()> {
-        if let Some(m) = Self::super_member(u.argument.as_member_expression()) {
-            return self.super_update(m, u);
-        }
         let step = if u.operator == UpdateOperator::Increment {
             Op::Inc
         } else {
             Op::Dec
         };
-        match &u.argument {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+        match unwrap_simple_target(&u.argument, self.typescript) {
+            Some(UnwrappedTarget::Ident(id)) => {
                 self.load_ident(id)?;
                 if u.prefix {
                     self.emit(step);
@@ -4866,7 +5497,10 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 self.store_ident(id)
             }
-            SimpleAssignmentTarget::StaticMemberExpression(m) => {
+            Some(UnwrappedTarget::Member(m)) if Self::super_member(Some(m)).is_some() => {
+                self.super_update(m, u)
+            }
+            Some(UnwrappedTarget::Member(MemberExpression::StaticMemberExpression(m))) => {
                 let at = self.atom(m.property.name.as_str());
                 self.expr(&m.object)?;
                 self.emit(Op::Dup);
@@ -4884,7 +5518,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Ok(())
             }
-            SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+            Some(UnwrappedTarget::Member(MemberExpression::ComputedMemberExpression(m))) => {
                 self.expr(&m.object)?;
                 self.expr(&m.expression)?;
                 self.emit_member(Op::WriteKey, &m.object, Some(&m.expression));
@@ -4905,7 +5539,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 Ok(())
             }
-            other => Err(unsupported("This update target", other.span())),
+            _ => Err(unsupported("This update target", u.argument.span())),
         }
     }
 }
@@ -4944,6 +5578,8 @@ struct FnSpec<'a, 'n> {
     self_sym: Option<SymbolId>,
     /// The function's source text, as `Function.prototype.toString` returns it (see `FuncProto::text`).
     text: Option<[u32; 2]>,
+    /// Earliest source offset in the immediate parent function at which this closure can execute.
+    min_call_pos: u32,
 }
 
 impl<'a> FnState<'a> {
@@ -4971,6 +5607,7 @@ impl<'a> FnState<'a> {
             this_upval: None,
             new_target: 0,
             home: false,
+            min_call_pos: 0,
         }
     }
 }
@@ -5027,22 +5664,7 @@ fn pattern_name<'x>(p: &'x BindingPattern) -> Option<&'x str> {
 }
 
 fn is_builtin_global(name: &str) -> bool {
-    crate::builtins::GLOBAL_NAMES.contains(&name)
-}
-
-fn is_int_literal(expr: &Expression<'_>) -> bool {
-    let n = match expr.without_parentheses() {
-        Expression::NumericLiteral(n) => n.value,
-        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-            if let Expression::NumericLiteral(n) = &u.argument {
-                -n.value
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
-    };
-    n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
+    crate::host::GLOBAL_NAMES.contains(&name)
 }
 
 fn binary_op(op: BinaryOperator) -> Op {
@@ -5093,7 +5715,10 @@ fn compound_op(op: AssignmentOperator) -> Op {
 // ---------- classes ----------
 
 /// A class element the reference compiles: a method, an accessor or a field, with a plain or computed name.
-fn supported_member(m: &ClassElement) -> bool {
+fn supported_member(m: &ClassElement, typescript: bool) -> bool {
+    if typescript && is_erased_member(m) {
+        return true;
+    }
     let (key, computed) = match m {
         ClassElement::MethodDefinition(d) => (&d.key, d.computed),
         ClassElement::PropertyDefinition(d) => (&d.key, d.computed),
@@ -5142,7 +5767,8 @@ fn class_syntax_name(m: &ClassElement) -> &'static str {
 }
 
 /// NamedEvaluation: whether `e` is an anonymous function or class definition, which takes the name it is given.
-fn is_anonymous_fn(e: &Expression) -> bool {
+fn is_anonymous_fn(e: &Expression, typescript: bool) -> bool {
+    let e = if typescript { unwrap_ts_expr(e) } else { e };
     match e {
         Expression::ArrowFunctionExpression(_) => true,
         Expression::FunctionExpression(f) => f.id.is_none(),
@@ -5154,18 +5780,30 @@ fn is_anonymous_fn(e: &Expression) -> bool {
 impl<'a, 's> Compiler<'a, 's> {
     /// Notes the class field initializers, whose references come from a function of their own.
     fn find_field_values(&mut self, program: &oxc_ast::ast::Program) {
-        struct Fields(Vec<oxc_span::Span>);
+        struct Fields {
+            spans: Vec<oxc_span::Span>,
+            typescript: bool,
+        }
         impl<'a> Visit<'a> for Fields {
             fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+                if self.typescript
+                    && (it.declare
+                        || it.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition)
+                {
+                    return;
+                }
                 if let Some(v) = &it.value {
-                    self.0.push(v.span());
+                    self.spans.push(v.span());
                 }
                 walk::walk_property_definition(self, it);
             }
         }
-        let mut f = Fields(Vec::new());
+        let mut f = Fields {
+            spans: Vec::new(),
+            typescript: self.typescript,
+        };
         f.visit_program(program);
-        self.field_values = f.0;
+        self.field_values = f.spans;
     }
 
     /// Whether a reference at `at` is in a field initializer that its declaration at `decl` is not in.
@@ -5260,7 +5898,11 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn class_declaration(&mut self, c: &'a Class<'a>) -> R<()> {
-        if c.body.body.iter().any(|m| !supported_member(m)) {
+        if c.body
+            .body
+            .iter()
+            .any(|m| !supported_member(m, self.typescript))
+        {
             return self.compile_class(c, None);
         }
         self.compile_class(c, None)?;
@@ -5276,7 +5918,12 @@ impl<'a, 's> Compiler<'a, 's> {
     /// A class definition, which leaves its constructor on the stack (see `classes.rs`). `name` is an anonymous
     /// class's NamedEvaluation name.
     fn compile_class(&mut self, c: &'a Class<'a>, name: Option<&str>) -> R<()> {
-        if let Some(m) = c.body.body.iter().find(|m| !supported_member(m)) {
+        if let Some(m) = c
+            .body
+            .body
+            .iter()
+            .find(|m| !supported_member(m, self.typescript))
+        {
             return self.throw_syntax(class_syntax_name(m), m.span());
         }
         let saved_pos = self.pos;
@@ -5296,8 +5943,12 @@ impl<'a, 's> Compiler<'a, 's> {
             }
             None => None,
         };
+        let ts = self.typescript;
         // A computed field's key is evaluated once, in order, into a binding of its own.
         for m in &c.body.body {
+            if ts && is_erased_member(m) {
+                continue;
+            }
             if let ClassElement::PropertyDefinition(p) = m
                 && p.computed
             {
@@ -5312,7 +5963,9 @@ impl<'a, 's> Compiler<'a, 's> {
             self.expr(sc)?;
         }
         let ctor = c.body.body.iter().find_map(|m| match m {
-            ClassElement::MethodDefinition(d) if d.kind == MethodDefinitionKind::Constructor => {
+            ClassElement::MethodDefinition(d)
+                if d.kind == MethodDefinitionKind::Constructor && !(ts && is_erased_member(m)) =>
+            {
                 Some(d)
             }
             _ => None,
@@ -5322,7 +5975,11 @@ impl<'a, 's> Compiler<'a, 's> {
             .body
             .iter()
             .filter_map(|m| match m {
-                ClassElement::PropertyDefinition(p) if !p.r#static => Some(&**p),
+                ClassElement::PropertyDefinition(p)
+                    if !p.r#static && !(ts && is_erased_member(m)) =>
+                {
+                    Some(&**p)
+                }
                 _ => None,
             })
             .collect();
@@ -5331,7 +5988,11 @@ impl<'a, 's> Compiler<'a, 's> {
             .body
             .iter()
             .filter_map(|m| match m {
-                ClassElement::PropertyDefinition(p) if p.r#static => Some(&**p),
+                ClassElement::PropertyDefinition(p)
+                    if p.r#static && !(ts && is_erased_member(m)) =>
+                {
+                    Some(&**p)
+                }
                 _ => None,
             })
             .collect();
@@ -5360,6 +6021,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     is_arrow: false,
                     self_sym: None,
                     text: Some([c.span.start, c.span.end]),
+                    min_call_pos: c.span.start,
                 })?
             }
             None => self.compile_function(FnSpec {
@@ -5375,6 +6037,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_arrow: false,
                 self_sym: None,
                 text: Some([c.span.start, c.span.end]),
+                min_call_pos: c.span.start,
             })?,
         };
         self.pos = c.span.start;
@@ -5382,6 +6045,9 @@ impl<'a, 's> Compiler<'a, 's> {
         let at = heritage.map_or(c.span.start, |s| s.without_parentheses().span().start);
         self.emit_at(at, Op::Class(derived));
         for m in &c.body.body {
+            if ts && is_erased_member(m) {
+                continue;
+            }
             match m {
                 ClassElement::PropertyDefinition(p) if p.computed => {
                     let Some(e) = p.key.as_expression() else {
@@ -5414,9 +6080,11 @@ impl<'a, 's> Compiler<'a, 's> {
                     };
                     let flags = u8::from(d.r#static) | if d.computed { 2 } else { 0 } | kind;
                     self.pos = d.span.start;
-                    // `static` belongs to the class element, not the method, so the text starts after it.
-                    let start = match d.r#static {
-                        true => skip_static(self.source, d.span.start),
+                    // `static` and TypeScript modifiers belong to the class element, not the method, so the text starts after them.
+                    let start = match d.r#static || ts {
+                        true => {
+                            skip_method_modifiers(self.source, d.span.start, d.key.span().start)
+                        }
                         false => d.span.start,
                     };
                     self.closure_for_method(&d.value, "", [start, d.span.end])?;
@@ -5440,6 +6108,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_arrow: false,
                 self_sym: None,
                 text: None,
+                min_call_pos: c.span.start,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Closure(idx));
@@ -5465,6 +6134,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_arrow: false,
                 self_sym: None,
                 text: None,
+                min_call_pos: c.span.start,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Dup);
@@ -5500,6 +6170,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_arrow: false,
             self_sym: None,
             text: Some(text),
+            min_call_pos: f.span.start,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -5513,7 +6184,7 @@ impl<'a, 's> Compiler<'a, 's> {
             match &p.value {
                 Some(v) => {
                     self.expr(v)?;
-                    if is_anonymous_fn(v) {
+                    if is_anonymous_fn(v, self.typescript) {
                         self.emit_at(v.span().start, Op::NameByKey(0));
                     }
                 }
@@ -5597,6 +6268,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     is_arrow: false,
                     self_sym: None,
                     text: Some(text),
+                    min_call_pos: f.span.start,
                 })?;
                 self.emit(Op::Closure(idx));
                 Ok(())
@@ -5795,5 +6467,492 @@ impl<'a, 's> Compiler<'a, 's> {
             return self.throw_message("Destructuring into super.x is not supported.", at);
         }
         self.throw_syntax("Super", at)
+    }
+}
+
+// ---------- erasable TypeScript ----------
+
+/// Rejects non-erasable TypeScript syntax (`enum`, `namespace` with values, parameter properties, decorators,
+/// `import =`, `export =`, angle-bracket type assertions) with `UnsupportedSyntax` at the earliest site.
+fn check_unsupported_ts(program: &oxc_ast::ast::Program) -> R<()> {
+    struct Check {
+        first: Option<(u32, &'static str)>,
+        in_ambient: bool,
+    }
+    impl Check {
+        fn record(&mut self, at: u32, message: &'static str) {
+            if self.first.is_none_or(|(prev, _)| at < prev) {
+                self.first = Some((at, message));
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Check {
+        fn visit_decorator(&mut self, it: &Decorator<'a>) {
+            self.record(it.span.start, "SyntaxError: Decorators are not supported.");
+        }
+
+        fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+            if it.declare || self.in_ambient {
+                return;
+            }
+            self.record(
+                it.span.start,
+                "SyntaxError: TypeScript enums are not supported. Use a plain object instead.",
+            );
+        }
+
+        fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+            if it.declare || self.in_ambient || is_type_only_namespace(it) {
+                return;
+            }
+            self.record(
+                it.span.start,
+                "SyntaxError: TypeScript namespaces with runtime values are not supported.",
+            );
+        }
+
+        fn visit_ts_external_module_declaration(&mut self, it: &TSExternalModuleDeclaration<'a>) {
+            if it.declare || self.in_ambient {
+                return;
+            }
+            self.record(
+                it.span.start,
+                "SyntaxError: TypeScript namespaces with runtime values are not supported.",
+            );
+        }
+
+        fn visit_ts_import_equals_declaration(&mut self, it: &TSImportEqualsDeclaration<'a>) {
+            if self.in_ambient {
+                return;
+            }
+            self.record(
+                it.span.start,
+                "SyntaxError: TypeScript 'import =' declarations are not supported.",
+            );
+        }
+
+        fn visit_ts_export_assignment(&mut self, it: &TSExportAssignment<'a>) {
+            if self.in_ambient {
+                return;
+            }
+            self.record(
+                it.span.start,
+                "SyntaxError: TypeScript 'export =' declarations are not supported.",
+            );
+        }
+
+        fn visit_ts_type_assertion(&mut self, it: &TSTypeAssertion<'a>) {
+            if self.in_ambient {
+                return;
+            }
+            self.record(
+                it.span.start,
+                "SyntaxError: Angle-bracket type assertions are not supported. Use 'as' instead.",
+            );
+        }
+
+        fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
+            if !self.in_ambient && (it.accessibility.is_some() || it.readonly || it.r#override) {
+                self.record(
+                    it.span.start,
+                    "SyntaxError: TypeScript parameter properties are not supported. Declare and assign the field in the constructor instead.",
+                );
+            }
+            walk::walk_formal_parameter(self, it);
+        }
+
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if it.declare {
+                let prev = self.in_ambient;
+                self.in_ambient = true;
+                walk::walk_variable_declaration(self, it);
+                self.in_ambient = prev;
+                return;
+            }
+            walk::walk_variable_declaration(self, it);
+        }
+
+        fn visit_function(&mut self, it: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            if it.declare {
+                let prev = self.in_ambient;
+                self.in_ambient = true;
+                walk::walk_function(self, it, flags);
+                self.in_ambient = prev;
+                return;
+            }
+            walk::walk_function(self, it, flags);
+        }
+
+        fn visit_class(&mut self, it: &Class<'a>) {
+            if it.declare {
+                let prev = self.in_ambient;
+                self.in_ambient = true;
+                walk::walk_class(self, it);
+                self.in_ambient = prev;
+                return;
+            }
+            walk::walk_class(self, it);
+        }
+
+        fn visit_ts_global_declaration(&mut self, it: &TSGlobalDeclaration<'a>) {
+            let prev = self.in_ambient;
+            self.in_ambient = true;
+            walk::walk_ts_global_declaration(self, it);
+            self.in_ambient = prev;
+        }
+    }
+    let mut check = Check {
+        first: None,
+        in_ambient: false,
+    };
+    check.visit_program(program);
+    if let Some((at, message)) = check.first {
+        return Err(CompileError {
+            kind: DiagnosticKind::UnsupportedSyntax,
+            message: message.into(),
+            offset: Some(at),
+        });
+    }
+    Ok(())
+}
+
+/// Whether a `namespace` / `module` declaration contains only type declarations (no runtime values).
+fn is_type_only_namespace(m: &TSNamespaceDeclaration) -> bool {
+    if m.declare {
+        return true;
+    }
+    match &m.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => is_type_only_namespace(inner),
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.directives.is_empty()
+                && block
+                    .body
+                    .iter()
+                    .all(|st| matches!(st, Statement::EmptyStatement(_)) || is_erased_stmt(st))
+        }
+    }
+}
+
+fn is_erased_decl(d: &Declaration) -> bool {
+    match d {
+        Declaration::TSTypeAliasDeclaration(_)
+        | Declaration::TSInterfaceDeclaration(_)
+        | Declaration::TSGlobalDeclaration(_) => true,
+        Declaration::TSExternalModuleDeclaration(m) => m.declare,
+        Declaration::TSNamespaceDeclaration(m) => is_type_only_namespace(m),
+        Declaration::TSEnumDeclaration(e) => e.declare,
+        Declaration::VariableDeclaration(v) => v.declare,
+        Declaration::FunctionDeclaration(f) => f.declare || f.body.is_none(),
+        Declaration::ClassDeclaration(c) => c.declare,
+        Declaration::TSImportEqualsDeclaration(_) => false,
+    }
+}
+
+/// Whether a statement is purely type-only (erased with no runtime effect in TypeScript mode).
+fn is_erased_stmt(st: &Statement) -> bool {
+    if let Some(d) = st.as_declaration() {
+        return is_erased_decl(d);
+    }
+    match st {
+        Statement::TSNamespaceExportDeclaration(_) => true,
+        Statement::ImportDeclaration(d) => {
+            d.import_kind.is_type()
+                || d.specifiers.as_ref().is_some_and(|specs| {
+                    !specs.is_empty()
+                        && specs.iter().all(|s| {
+                            matches!(
+                                s,
+                                ImportDeclarationSpecifier::ImportSpecifier(x)
+                                    if x.import_kind.is_type()
+                            )
+                        })
+                })
+        }
+        Statement::ExportAllDeclaration(d) => d.export_kind.is_type(),
+        Statement::ExportDeclaration(d) => is_erased_decl(&d.declaration),
+        Statement::ExportNamedDeclaration(d) => {
+            d.export_kind.is_type()
+                || (!d.specifiers.is_empty()
+                    && d.specifiers.iter().all(|s| s.export_kind.is_type()))
+        }
+        Statement::ExportFromDeclaration(d) => {
+            d.export_kind.is_type()
+                || (!d.specifiers.is_empty()
+                    && d.specifiers.iter().all(|s| s.export_kind.is_type()))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a class element is purely type-only (erased with no runtime effect in TypeScript mode).
+fn is_erased_member(m: &ClassElement) -> bool {
+    match m {
+        ClassElement::TSIndexSignature(_) => true,
+        ClassElement::PropertyDefinition(p) => {
+            p.declare || p.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition
+        }
+        ClassElement::MethodDefinition(d) => {
+            d.r#type == MethodDefinitionType::TSAbstractMethodDefinition || d.value.body.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Unwraps erased TypeScript expression wrappers (`as`, `satisfies`, `!`, instantiation) and parens.
+fn unwrap_ts_expr<'a>(mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        e = match e {
+            Expression::ParenthesizedExpression(p) => &p.expression,
+            Expression::TSAsExpression(t) => &t.expression,
+            Expression::TSSatisfiesExpression(t) => &t.expression,
+            Expression::TSNonNullExpression(t) => &t.expression,
+            Expression::TSTypeAssertion(t) => &t.expression,
+            Expression::TSInstantiationExpression(t) => &t.expression,
+            _ => return e,
+        };
+    }
+}
+
+enum UnwrappedTarget<'a> {
+    Ident(&'a IdentifierReference<'a>),
+    Member(&'a MemberExpression<'a>),
+}
+
+fn unwrap_simple_target<'a>(
+    s: &'a SimpleAssignmentTarget<'a>,
+    typescript: bool,
+) -> Option<UnwrappedTarget<'a>> {
+    match s {
+        SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(UnwrappedTarget::Ident(id)),
+        SimpleAssignmentTarget::StaticMemberExpression(_)
+        | SimpleAssignmentTarget::ComputedMemberExpression(_) => {
+            s.as_member_expression().map(UnwrappedTarget::Member)
+        }
+        SimpleAssignmentTarget::TSAsExpression(t) if typescript => {
+            unwrap_expr_target(&t.expression, typescript)
+        }
+        SimpleAssignmentTarget::TSSatisfiesExpression(t) if typescript => {
+            unwrap_expr_target(&t.expression, typescript)
+        }
+        SimpleAssignmentTarget::TSNonNullExpression(t) if typescript => {
+            unwrap_expr_target(&t.expression, typescript)
+        }
+        SimpleAssignmentTarget::TSTypeAssertion(t) if typescript => {
+            unwrap_expr_target(&t.expression, typescript)
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_expr_target<'a>(e: &'a Expression<'a>, typescript: bool) -> Option<UnwrappedTarget<'a>> {
+    let e = if typescript { unwrap_ts_expr(e) } else { e };
+    match e {
+        Expression::Identifier(id) => Some(UnwrappedTarget::Ident(id)),
+        e @ (Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)) => {
+            e.as_member_expression().map(UnwrappedTarget::Member)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_safe_outer_consts_and_fuses_immediates() {
+        let src = r#"
+            "use strict";
+            const SQRT = Math.sqrt;
+            const SIM_W = 96;
+            const SIM_H = 60;
+            const PERTURBANCE = 0.03;
+            function make() {
+                const buf = new Float32Array(256);
+                function update() {
+                    let s = 0;
+                    for (let x = 0; x < SIM_W; x += 1) {
+                        const row = x * SIM_W;
+                        s += buf[row + SIM_W * 2] * PERTURBANCE + (SIM_H - 2);
+                    }
+                    return s;
+                }
+                return {
+                    paint(u) {
+                        const sx = u * SIM_W;
+                        const a = buf;
+                        const base = 0;
+                        const hY = a[base + SIM_W * 2];
+                        return sx + hY + a[base + SIM_W * 2] + SQRT(0.6 * 0.6 + 1);
+                    },
+                    update,
+                };
+            }
+            return make;
+        "#;
+        let mut atoms = Strings::new();
+        let prog =
+            compile_module(src, false, &mut atoms).unwrap_or_else(|e| panic!("{}", e.message));
+        let update = prog
+            .protos
+            .iter()
+            .find(|p| atoms.text(p.name) == "update")
+            .expect("update proto");
+        let paint = prog
+            .protos
+            .iter()
+            .find(|p| atoms.text(p.name) == "paint")
+            .expect("paint proto");
+
+        // Neither `update` nor `paint` may emit `GetUpvalChk` for any folded numeric `const`.
+        for proto in [update, paint] {
+            for op in &proto.code {
+                if let Op::GetUpvalChk(_, name) = *op {
+                    let text = atoms.text(name);
+                    assert!(
+                        !matches!(text, "SIM_W" | "SIM_H" | "PERTURBANCE"),
+                        "unexpected GetUpvalChk({text}) in {}",
+                        atoms.text(proto.name)
+                    );
+                }
+            }
+        }
+        // `update` only captures `buf`, not `SIM_W`/`SIM_H`/`PERTURBANCE`.
+        assert_eq!(update.captures.len(), 1);
+        assert!(
+            update
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::JumpUnlessI(Arith::Lt, 96, _))),
+            "expected fused JumpUnlessI(Lt, 96) in update: {:?}",
+            update.code
+        );
+        assert!(
+            update
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::LocalStore(crate::bytecode::LOCAL_OP_MUL_I, _, 96))),
+            "expected fused LocalStore(MUL_I, 96) in update: {:?}",
+            update.code
+        );
+        assert!(
+            update.code.iter().any(|op| matches!(op, Op::AddI(192))),
+            "expected folded AddI(192) in update: {:?}",
+            update.code
+        );
+        assert!(
+            paint
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::LocalStore(crate::bytecode::LOCAL_OP_MUL_I, _, 96))),
+            "expected fused LocalStore(MUL_I, 96) in paint: {:?}",
+            paint.code
+        );
+        assert!(
+            paint
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::LocalStore(crate::bytecode::LOCAL_OP_GET_ELEM, _, idx_off) if (idx_off >> 16) == 192)),
+            "expected fused LocalStore(GET_ELEM, off=192) in paint: {:?}",
+            paint.code
+        );
+        assert!(
+            paint
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::GetElemLocalOff(192, _, _))),
+            "expected fused GetElemLocalOff(192) in paint: {:?}",
+            paint.code
+        );
+        // `0.6 * 0.6 + 1` folds to a single constant `1.36`.
+        let expected_bits = (0.6_f64 * 0.6_f64 + 1.0_f64).to_bits();
+        assert!(
+            prog.consts
+                .iter()
+                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == expected_bits))
+        );
+    }
+
+    #[test]
+    fn keeps_upval_chk_for_early_hoisted_call() {
+        let src = "g(); const X = 96; function g() { return f(); } function f() { return X; }";
+        let mut atoms = Strings::new();
+        let prog = compile(src, false, &mut atoms).unwrap_or_else(|e| panic!("{}", e.message));
+        let f = prog
+            .protos
+            .iter()
+            .find(|p| atoms.text(p.name) == "f")
+            .expect("f proto");
+        assert!(
+            f.code.iter().any(|op| matches!(op, Op::GetUpvalChk(_, _))),
+            "expected TDZ GetUpvalChk in f: {:?}",
+            f.code
+        );
+    }
+
+    #[test]
+    fn canonicalizes_folded_nan_bits() {
+        let mut atoms = Strings::new();
+        let prog =
+            compile("return 0 / 0;", false, &mut atoms).unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(
+            prog.consts
+                .iter()
+                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == f64::NAN.to_bits()))
+        );
+    }
+
+    fn has_for_loop(src: &str) -> (bool, bool) {
+        let mut atoms = Strings::new();
+        let prog =
+            compile(src, false, &mut atoms).unwrap_or_else(|e| panic!("compile: {}", e.message));
+        let lt = prog
+            .protos
+            .iter()
+            .any(|f| f.code.iter().any(|op| matches!(op, Op::ForLoopLt(_, _))));
+        let le = prog
+            .protos
+            .iter()
+            .any(|f| f.code.iter().any(|op| matches!(op, Op::ForLoopLe(_, _))));
+        (lt, le)
+    }
+
+    #[test]
+    fn fuses_numeric_add_one_for_loops_only_when_sound() {
+        for src in [
+            "function f(n) { for (let i = 0; i < n; i += 1) {} }",
+            "function f(n) { for (var i = 0; i < n; i += 1) {} }",
+            "function f(n) { let i; for (i = 0; i < n; i += 1) {} }",
+            "function f(n) { for (let i = -3; i < n; i = i + 1) {} }",
+            "function f(n) { for (let i = 0.5; i < n; i = 1 + i) {} }",
+            "function f(n) { for (let i = -0, k = 1; i < n; i += 1) {} }",
+        ] {
+            assert_eq!(
+                has_for_loop(src),
+                (true, false),
+                "expected ForLoopLt: {src}"
+            );
+        }
+        assert_eq!(
+            has_for_loop("function f(n) { for (let i = 0; i <= n; i += 1) {} }"),
+            (false, true)
+        );
+        for src in [
+            "function f(n) { for (let i = '0'; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0n; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 2) {} }",
+            "function f(n) { let i = 0; for (; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { i = 'x'; } }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { [i] = ['x']; } }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { ({ i } = { i: 'x' }); } }",
+            "function f(n) { for (let i = 0, _ = (i = 'x'); i < n; i += 1) {} }",
+            "function f(n) { for (var i = 0; i < n; i += 1) { var i = 'x'; } }",
+            "function f(n) { for (i = 0; i < n; i += 1) { var i = 'x'; } }",
+            "function f(n) { for (var i = 0, [i] = ['x']; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { const g = () => i; } }",
+            "function f(n) { for (const i = 0; i < n; i += 1) {} }",
+        ] {
+            assert_eq!(has_for_loop(src), (false, false), "must not fuse: {src}");
+        }
     }
 }

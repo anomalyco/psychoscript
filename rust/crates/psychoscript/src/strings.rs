@@ -203,6 +203,8 @@ pub struct Strings {
     pub(crate) grow: Vec<String>,
     /// The `grow` buffer short strings are appended to, so making one allocates nothing of its own.
     pub(crate) arena: u32,
+    /// Whether `Vm::heap_meter` is active; gates `StrGc::reused` counting in `push_slow` (fits in padding after `arena`).
+    pub(crate) metered: bool,
     pub(crate) wtf: Vec<Box<[u16]>>,
     pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
     pub(crate) atom_str: Vec<StrId>,
@@ -238,6 +240,7 @@ impl Strings {
             bufs: Vec::with_capacity(448),
             grow: Vec::new(),
             arena: NO_GROW,
+            metered: false,
             wtf: Vec::new(),
             map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
             atom_str: Vec::with_capacity(320),
@@ -286,6 +289,7 @@ impl Strings {
             bufs: roomy(&image.bufs, 64),
             grow: image.grow.clone(),
             arena: image.arena,
+            metered: false,
             wtf: image.wtf.clone(),
             map: image.map.clone(),
             atom_str: roomy(&image.atom_str, 32),
@@ -321,8 +325,14 @@ impl Strings {
             return self.push(Cow::Owned(text), ascii);
         }
         let id = self.push(Cow::Owned(text), false);
-        self.bufs[id as usize].aux = self.wtf.len() as u32;
-        self.wtf.push(units.into());
+        let w = if self.has_free_wtf() {
+            self.reuse_wtf(units.into())
+        } else {
+            let w = self.wtf.len() as u32;
+            self.wtf.push(units.into());
+            w
+        };
+        self.bufs[id as usize].aux = w;
         id
     }
 
@@ -377,7 +387,7 @@ impl Strings {
     /// A new shared buffer holding `s`; a collector may give it the index of a dropped one.
     #[inline]
     fn new_grow(&mut self, s: String) -> usize {
-        if !self.gc.grow_free.is_empty() {
+        if self.has_free_grow() {
             return self.reuse_grow(s);
         }
         self.grow.push(s);
@@ -562,6 +572,9 @@ impl Strings {
         } else {
             std::mem::replace(&mut self.bufs[made as usize], StrBuf::empty())
         };
+        if let Some(w) = self.bufs[a as usize].wtf_index() {
+            self.release_wtf_builder(w);
+        }
         entry.builder = builder;
         self.bufs[a as usize] = entry;
     }
@@ -629,7 +642,7 @@ impl Strings {
     /// Live string slots, excluding freed slots waiting on the collector's free list.
     #[inline(always)]
     pub fn live_len(&self) -> usize {
-        self.bufs.len().saturating_sub(self.gc.free.len())
+        self.bufs.len().saturating_sub(self.bufs_free_len())
     }
 
     /// Whether live strings have reached `max`; checks `bufs.len()` first so the hot path avoids touching `gc`.
@@ -1049,6 +1062,55 @@ mod tests {
         );
         let wide = s.alloc_units(&[0xd800]);
         assert!(s.concat_num(wide, 1.0, false).is_none() && s.is_wtf(wide) && !s.is_wtf(b));
+    }
+
+    #[test]
+    fn alloc_units_empty_never_pushes_wtf_and_push_wtf_reuses_slots() {
+        let mut s = Strings::new();
+        let empty = s.alloc_units(&[]);
+        assert!(!s.is_wtf(empty) && s.wtf.is_empty());
+
+        // Short runs clear overwritten `wtf` slots without eagerly initializing `LazyStrGc`.
+        let base = s.alloc_units(&[0xD800]);
+        let ch = s.alloc_static("x");
+        s.bufs[base as usize].builder = true;
+        for _ in 0..10 {
+            s.push_in_place(base, ch);
+        }
+        if s.gc_limit > 0 {
+            assert!(
+                !s.gc.is_init(),
+                "short push_wtf run must not allocate StrGc"
+            );
+            assert!(s.wtf[0].is_empty());
+        } else {
+            // Under PSYCHOSCRIPT_GC_STRESS=1, gc_limit is 0 so alloc_units initializes StrGc immediately.
+            assert!(s.wtf.len() <= 2);
+        }
+
+        // Once `wtf` reaches the shrink floor (64), slots are queued and reused so growth stops.
+        for _ in 0..200 {
+            s.push_in_place(base, ch);
+        }
+        assert!(s.gc.is_init());
+        assert!(s.is_wtf(base));
+        assert_eq!(s.sref(base).len16(), 211);
+        assert!(
+            s.wtf.len() <= 64,
+            "expected push_wtf to cap wtf growth at shrink floor, got len={}",
+            s.wtf.len()
+        );
+
+        // When `StrGc` is already initialized, `push_wtf` reuses slots immediately (at most 2 live/prev).
+        let mut s2 = Strings::new();
+        let _ = &mut *s2.gc;
+        let b2 = s2.alloc_units(&[0xD800]);
+        let ch2 = s2.alloc_static("y");
+        s2.bufs[b2 as usize].builder = true;
+        for _ in 0..100 {
+            s2.push_in_place(b2, ch2);
+        }
+        assert!(s2.wtf.len() <= 2, "got len={}", s2.wtf.len());
     }
 
     #[test]
