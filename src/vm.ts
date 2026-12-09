@@ -43,6 +43,7 @@ import {
   defineOwnProperty,
   getOwn,
   own,
+  parseArrayIndex,
   hasOwn,
   HostNamespace,
   IteratorObj,
@@ -1021,7 +1022,8 @@ export class Vm {
               const items = o.items
               // A hole or a new element looks at the prototypes first, which may hold a program setter there.
               if (keyVal < items.length && (keyVal in items || this.plainArrayChain(o))) {
-                // A built-in or host global array is saved by name until it changes.
+                // A built-in or host global array is saved by name until it changes, and a session reuses a loaded-back
+                // group's key until it changes.
                 changed(o)
                 if (keyVal === 0) items[0] = ""
                 items[keyVal] = v
@@ -1790,11 +1792,14 @@ export class Vm {
     return true
   }
 
-  // Whether an array's chain is the built-in one with no program accessors, so a hole or append can skip it.
+  // Whether an array's chain is the built-in one with no index anywhere on it, so a hole or append can skip the chain:
+  // no element on `Array.prototype` and no index property on it or `Object.prototype` (counted again after one changes).
   private plainArrayChain(o: Arr): boolean {
-    const proto = o.proto
+    const builtins = this.ctx.builtins
     return (
-      proto === this.ctx.builtins.Array && !proto.hasProgramAccessors && !this.ctx.builtins.Object.hasProgramAccessors
+      o.proto === builtins.Array &&
+      (builtins.Array as Arr).items.length === 0 &&
+      (this.ctx.prototypeIndexes.none ??= !hasIndexKey(builtins.Array) && !hasIndexKey(builtins.Object))
     )
   }
 
@@ -2024,6 +2029,7 @@ export class Vm {
       target.extensible &&
       target.intrinsic === 0 &&
       target.guard === undefined &&
+      target.watch === undefined &&
       !target.props.has(k)
     ) {
       target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
@@ -4133,6 +4139,10 @@ const NEXT: GeneratorRequest = { kind: "next", value: undefined }
 // Where the call at `pc` is located: its own node, or inside the VM's internal code, the call that entered it.
 const callSiteOf = (frame: Frame, pc: number) =>
   (frame.code.flags & CodeFlags.INTERNAL) === 0 ? frame.code.siteAt(pc) : frame.origin
+
+// Whether an object has an own property named like an array index.
+const hasIndexKey = (target: Obj): boolean =>
+  target.props.keys().some((key) => typeof key === "string" && parseArrayIndex(key) !== undefined)
 
 // Rewrites an array's first item in place, so arrays a native returns share the item shape JSC sees in the VM's own.
 const normalizeItems = (value: unknown) => {

@@ -2,6 +2,8 @@ import { expect, test } from "bun:test"
 import { Effect } from "effect"
 import { Host as EffectHost, Runtime as EffectRuntime } from "../src/effect/index.js"
 import { fromBytes, Host, Runtime, SnapshotError, StreamingResponse, toBytes } from "../src/index.js"
+import { makeSetup } from "../src/runtime/options.js"
+import { CellSession } from "../src/runtime/session.js"
 
 const evalOk = async (session: Runtime.Session, code: string, options?: Runtime.ExecuteOptions) => {
   const result = await session.eval(code, options)
@@ -823,6 +825,92 @@ test("a write inside an object in a host global array survives save and restore"
   await evalOk(session, "seed[0].n = 7")
   const restored = runtime.experimental.restore(toBytes(session.save()))
   expect(await evalOk(restored, "seed[0].n")).toBe(7)
+})
+
+test("a group loaded back and unchanged unloads again under its key, which stays listed while it is loaded", async () => {
+  const { store, blobs } = makeMemoryStore()
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "const rows = Array.from({ length: 2000 }, (_, i) => ({ i, tags: new Set([i]) }))")
+  await evalOk(session, "null")
+  await session.trim()
+  const key = "blob_1"
+  await evalOk(session, "rows.length")
+  expect(session.bindings()).toMatchObject([{ name: "rows", loaded: true, storeKey: key }])
+  expect(session.save().header.session?.storeKeys).toEqual([key])
+  await evalOk(session, "null")
+  expect((await session.trim()).unloaded).toMatchObject([{ names: ["rows"] }])
+  expect(session.bindings()).toMatchObject([{ name: "rows", loaded: false, storeKey: key }])
+  expect(blobs.size).toBe(1)
+})
+
+test.each([
+  ["a property set", "x.a = 2"],
+  ["a delete", "delete x.a"],
+  ["a nested push", "x.list.push(1)"],
+  ["an element write", "x.list[0] = 9"],
+  ["a sort", "x.list.sort()"],
+  ["a freeze", "Object.freeze(x.list)"],
+  ["a Map set", "x.map.set('k', 1)"],
+  ["a Set add", "x.set.add(2)"],
+  ["a Date setter", "x.date.setFullYear(2000)"],
+  ["a class field on a returned base", "class B { constructor() { return x } }; class D extends B { f = 1 }; new D()"],
+  ["a reassignment", "x = { ...x }"],
+  ["a redeclaration", "const x = 1"],
+  ["a binding sharing it", "const y = x.list"],
+])("%s in a group loaded back makes the next unload encode it again", async (_, change) => {
+  const { store } = makeMemoryStore()
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "let x = { a: 1, list: [3, 1, 2], map: new Map(), set: new Set([1]), date: new Date(0) }")
+  const [key] = (await session.unload()).keys
+  await evalOk(session, change)
+  expect((await session.unload()).keys).not.toContain(key)
+})
+
+test.each([
+  ["functions", "const x = { f: () => 1 }"],
+  ["typed arrays", "const x = { bytes: new Uint8Array(4) }"],
+])("a group holding %s is encoded again even unchanged", async (_, declaration) => {
+  const { store, blobs } = makeMemoryStore()
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, declaration)
+  await session.unload()
+  await evalOk(session, "x; null")
+  expect(session.bindings()[0]!.storeKey).toBeUndefined()
+  await session.unload()
+  expect(blobs.size).toBe(2)
+})
+
+test("a malformed group loaded back rejects the cell instead of reaching its catch", async () => {
+  const { store, blobs } = makeMemoryStore()
+  const corrupt = (key: string) => {
+    const blob = JSON.parse(new TextDecoder().decode(blobs.get(key)))
+    blob.records[0] = null
+    return new TextEncoder().encode(JSON.stringify(blob))
+  }
+  const session = Runtime.make().experimental.session({ store: { put: store.put, get: corrupt } })
+  await evalOk(session, "let x = { n: 1 }")
+  await session.unload()
+  await expect(session.eval("try { return x.n } catch { return 'caught' }")).rejects.toThrow(SnapshotError)
+})
+
+test("trims that only reuse keys still drop the sources of finished cells", async () => {
+  const session = CellSession.create(makeSetup({}), { store: makeMemoryStore().store })
+  await session.runCell("const x = [1]")
+  for (let i = 0; i < 3; i++) {
+    await session.runCell("x.length")
+    await session.trim({ all: true })
+  }
+  expect(session["sources"].size).toBe(0)
+})
+
+test("trim forgets a group loaded back whose binding moved on, releasing its value", async () => {
+  const session = CellSession.create(makeSetup({}), { store: makeMemoryStore().store })
+  await session.runCell("let x = Array(50000).fill(1)")
+  await session.trim({ all: true })
+  await session.runCell("let y = x; x = null")
+  await session.runCell("null")
+  await session.trim()
+  expect(session["loaded"].has("x")).toBe(false)
 })
 
 test("unload throws SuspendError when no store is configured", async () => {

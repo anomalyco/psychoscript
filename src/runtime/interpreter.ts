@@ -5,7 +5,7 @@ import type { Builtins } from "./intrinsics.js"
 import { IntrinsicNames } from "./intrinsic-names.js"
 import { type AstNode, type Binding, IteratorSymbol, PendingThrow } from "./model.js"
 import { isRuntimeModule, moduleName, resolveModule } from "./modules.js"
-import { define, type HostNamespace, keys, peek, makingIntrinsics, nativeRule, Obj, Protector, type Value } from "./objects.js"
+import { define, type HostNamespace, keys, peek, makingIntrinsics, nativeRule, Obj, Protector, PrototypeIndexes, type Value } from "./objects.js"
 import type { HostResult } from "../host.js"
 import { Prelude } from "../prelude/prelude.js"
 import type { ConsoleState } from "../stdlib/console.js"
@@ -51,6 +51,7 @@ export class Interpreter<R> {
   namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
+  readonly prototypeIndexes = new PrototypeIndexes()
   /** What `console.count`, `group` and `time` remember between calls. Saved with the run. */
   consoleState!: ConsoleState
   /** Every object made with the intrinsics, by id. */
@@ -84,7 +85,8 @@ export class Interpreter<R> {
       ["this", { value: undefined }],
       ...intrinsics.map(([name, value]) => [name, { value }] as const),
     ])
-    this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
+    this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector, indexes: this.prototypeIndexes }
+    this.builtins.Object.guard = { protector: this.protector, indexes: this.prototypeIndexes }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
     this.reset()
     this.attach(options)

@@ -1,4 +1,4 @@
-import type { Value } from "./objects.js"
+import type { Value, Watch } from "./objects.js"
 
 /** The key of a deleted entry. */
 export const deleted: unique symbol = Symbol("psychoscript.deleted")
@@ -20,6 +20,8 @@ export class OrderedTable {
   private cursors: Array<TableCursor> = []
   private tombstones = 0
   private pruneAt = 16
+  /** Only on the table of a Map or Set a session loaded back from its store: what a change here ends. */
+  declare watch?: Watch
 
   get size(): number {
     return this.index.size
@@ -35,6 +37,7 @@ export class OrderedTable {
   }
 
   set(key: Value, value: Value): void {
+    if (this.watch !== undefined) this.unwatch()
     const at = this.index.get(key)
     if (at !== undefined) {
       this.values[at] = value
@@ -54,6 +57,7 @@ export class OrderedTable {
   delete(key: Value): boolean {
     const at = this.index.get(key)
     if (at === undefined) return false
+    if (this.watch !== undefined) this.unwatch()
     this.index.delete(key)
     this.keys[at] = deleted
     this.values[at] = undefined
@@ -63,11 +67,18 @@ export class OrderedTable {
   }
 
   clear(): void {
+    if (this.watch !== undefined) this.unwatch()
     this.keys.fill(deleted)
     this.values.fill(undefined)
     this.index.clear()
     this.tombstones = this.keys.length
     this.compact()
+  }
+
+  // A change ends a session's watch on this table.
+  private unwatch(): void {
+    this.watch!.clean = false
+    this.watch = undefined
   }
 
   /** A cursor at the first entry, moved along by `advance`. */

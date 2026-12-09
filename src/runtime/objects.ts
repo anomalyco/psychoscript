@@ -90,9 +90,22 @@ export const makingIntrinsics = <A>(
   }
 }
 
-/** Marks an intrinsic as changed by the program, so saving a run records it; any other object is left alone. */
+/** Marks an intrinsic as changed by the program, so saving a run records it, and ends a session's watch on `target`. */
 export const changed = (target: Obj): void => {
   if (target.intrinsic > 0) target.intrinsic = -target.intrinsic
+  if (target.watch !== undefined) {
+    target.watch.clean = false
+    // Back on the fast paths that skip a watched object.
+    target.watch = undefined
+  }
+}
+
+/**
+ * A session's watch on the objects of a group it loaded back from its store: `clean` until the program writes to any of
+ * them, so the group can go back under the same key without being encoded again.
+ */
+export class Watch {
+  clean = true
 }
 
 /**
@@ -104,10 +117,23 @@ export class Protector {
   intact = true
 }
 
-/** Clears a guarded object's protector when `name` is the key it guards. */
+/**
+ * Whether `Array.prototype` and `Object.prototype` have no own index property, so writing an array's hole or appending
+ * to it can skip their chain; `undefined` until counted again after one of those keys changed. Written only when that
+ * happens: the VM's hot loop reads it, and a write there costs a recompile.
+ */
+export class PrototypeIndexes {
+  none: boolean | undefined = true
+}
+
+/** Clears a guarded object's protector when `name` is the key it guards, and its prototype index count for an index. */
 const guard = (target: Obj, name: PropertyKey): void => {
   const guarded = target.guard
-  if (guarded !== undefined && guarded.key === name) guarded.protector.intact = false
+  if (guarded === undefined) return
+  if (guarded.key === name) guarded.protector.intact = false
+  const indexes = guarded.indexes
+  if (indexes === undefined || indexes.none === undefined) return
+  if (typeof name === "string" && parseArrayIndex(name) !== undefined) indexes.none = undefined
 }
 
 /** Ordinary assignment: writable, enumerable, configurable. */
@@ -138,7 +164,9 @@ export class Obj {
   /** Whether a program accessor was ever defined here: the bulk readers' cue to take their slow paths. */
   hasProgramAccessors = false
   /** Only on `Array.prototype` and the built-in iterators' prototype: the key whose change clears the protector. */
-  declare guard?: { readonly key: PropertyKey; readonly protector: Protector }
+  declare guard?: { readonly key?: PropertyKey; readonly protector: Protector; readonly indexes?: PrototypeIndexes }
+  /** Only on objects a session loaded back from its store: what a write here ends (see `changed`). */
+  declare watch?: Watch
   constructor(public proto: Obj | null) {
     if (making !== undefined) making.push(this)
   }

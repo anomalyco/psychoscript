@@ -131,6 +131,31 @@ describe("arrays", () => {
       "Making an array's length read-only",
     )
   })
+
+  test("a hole or append can't shadow a read-only index on a prototype", () => {
+    expect(
+      value(`Object.defineProperty(Object.prototype, "1", { value: 42, writable: false })
+        Object.defineProperty(Object.prototype, "3", { value: 42, writable: false })
+        const a = [0, , 2]
+        const refused = []
+        for (const i of [1, 3]) try { a[i] = 9 } catch (e) { refused.push(e.message) }
+        return [a.length, refused]`),
+    ).toEqual([3, ["Cannot assign to read only property '1'.", "Cannot assign to read only property '3'."]])
+  })
+
+  test("a hole is writable again once the read-only index on a prototype is gone", () => {
+    expect(
+      value(`Object.defineProperty(Object.prototype, "1", { value: 42, writable: false, configurable: true })
+        Object.prototype.temp = 0
+        delete Object.prototype.temp
+        const a = [0, , 2]
+        let refused
+        try { a[1] = 9 } catch (e) { refused = e.message }
+        delete Object.prototype[1]
+        a[1] = 8
+        return [refused, a]`),
+    ).toEqual(["Cannot assign to read only property '1'.", [0, 8, 2]])
+  })
 })
 
 describe("reading descriptors and names", () => {
