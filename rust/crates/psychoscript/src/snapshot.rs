@@ -389,7 +389,7 @@ pub(crate) fn hosts_id_with(
 pub fn bytecode_hash(program: &crate::bytecode::Program) -> String {
     let mut text = String::new();
     for p in &program.protos {
-        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.pos, p.nlocals));
+        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.meta.pos, p.nlocals));
     }
     text.push_str(&format!("{}", program.consts.len()));
     hex(hash(text.as_bytes()))
@@ -2213,17 +2213,22 @@ impl Dec<'_> {
             }
             _ => return Err(invalid("a frame's mode is unknown.")),
         };
+        let upvals: Vec<u32> = at(j, 3)?
+            .as_array()
+            .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
+            .iter()
+            .map(u32_)
+            .collect::<R<_>>()?;
+        let upvals = if upvals.is_empty() {
+            vm.no_upvals.clone()
+        } else {
+            upvals.into()
+        };
         Ok(Box::new(Frame {
             func,
             pc,
             base: usize_(at(j, 2)?)?,
-            upvals: at(j, 3)?
-                .as_array()
-                .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
-                .iter()
-                .map(u32_)
-                .collect::<R<Vec<u32>>>()?
-                .into(),
+            upvals,
             hbase: u32_(at(j, 4)?)?,
             extra: self.vals(at(j, 5)?)?.into(),
             argc: u32_(at(j, 6)?)?,
@@ -2409,12 +2414,17 @@ impl Dec<'_> {
                     .map(u32_)
                     .collect::<R<_>>()?;
                 let p = vm.protos[proto].clone();
-                if upvals.len() != p.captures.len() {
+                if upvals.len() != p.meta.captures.len() {
                     return Err(invalid("a closure's cells do not match its captures."));
                 }
+                let upvals = if upvals.is_empty() {
+                    vm.no_upvals.clone()
+                } else {
+                    upvals.into()
+                };
                 Kind::Closure(Box::new(Closure {
                     proto: p,
-                    upvals: upvals.into(),
+                    upvals,
                     this: self.val(f(3)?)?,
                     home: self.val(f(4)?)?,
                     fields: self.val(f(5)?)?,

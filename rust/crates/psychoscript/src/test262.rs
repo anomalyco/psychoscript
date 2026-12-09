@@ -84,7 +84,7 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
         Some(fp),
         Kind::Closure(Box::new(Closure {
             proto,
-            upvals: Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,
