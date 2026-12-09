@@ -3134,10 +3134,15 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Return);
         let mut f = self.fns.pop().expect("program state");
         let ic_len = assign_ic_slots(&mut f.code);
+        let ic = if self.sync_module {
+            crate::bytecode::Ic::default()
+        } else {
+            crate::bytecode::Ic::new(ic_len as usize)
+        };
         self.protos.insert(
             0,
             FuncProto {
-                ic: crate::bytecode::Ic::new(ic_len),
+                ic,
                 code: f.code.into_boxed_slice(),
                 meta: std::sync::Arc::new(ProtoMeta {
                     pos: f.pos.into_boxed_slice(),
@@ -3145,7 +3150,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     callees: f.callees.into_boxed_slice(),
                     sites: f.sites.into_boxed_slice(),
                     text: None,
-                    ic_len: ic_len as u32,
+                    ic_len,
                 }),
                 name,
                 nparams: 0,
@@ -3410,8 +3415,13 @@ impl<'a, 's> Compiler<'a, 's> {
         self.pos = saved_pos;
         let name = self.atom(spec.name);
         let ic_len = assign_ic_slots(&mut f.code);
+        let ic = if self.sync_module {
+            crate::bytecode::Ic::default()
+        } else {
+            crate::bytecode::Ic::new(ic_len as usize)
+        };
         self.protos.push(FuncProto {
-            ic: crate::bytecode::Ic::new(ic_len),
+            ic,
             code: f.code.into_boxed_slice(),
             meta: std::sync::Arc::new(ProtoMeta {
                 pos: f.pos.into_boxed_slice(),
@@ -3420,7 +3430,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 sites: f.sites.into_boxed_slice(),
                 // A prelude built-in's offsets are in its own source, not the program's.
                 text: spec.text.filter(|_| !self.internal),
-                ic_len: ic_len as u32,
+                ic_len,
             }),
             name,
             nparams,

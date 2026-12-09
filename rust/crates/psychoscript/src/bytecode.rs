@@ -61,7 +61,7 @@ pub enum Op {
     /// Property read: `(atom, ic_slot)` where `ic_slot` indexes `FuncProto::ic`.
     GetProp(Atom, u32),
     /// `GetLocal(i)` followed by `GetProp(a)`: reads property `a` of local `i` without pushing the receiver.
-    /// First operand packs `(local as u32) | ((ic_slot as u32) << 16)` (`local <= 65_535`, dense IC slot saturating at `65_535`).
+    /// Packed as `(local | (ic_slot << 16), atom)` (`local <= 65_535`, dense `ic_slot` saturating at `65_535`).
     GetPropLocal(u32, Atom),
     /// Property write: `(atom, ic_slot)` where `ic_slot` indexes `FuncProto::ic`.
     SetProp(Atom, u32),
@@ -645,12 +645,12 @@ const _: () = assert!(std::mem::size_of::<Op>() == 12);
 /// For `GetPropLocal(packed, atom)`, the low 16 bits hold the local index (`<= 65_535`) and the
 /// high 16 bits hold the dense IC slot (saturating at `u16::MAX` if a single function exceeds
 /// 65,535 property sites; IC entries are checked hints so sharing the last slot is always sound).
-pub(crate) fn assign_ic_slots(code: &mut [Op]) -> usize {
+pub(crate) fn assign_ic_slots(code: &mut [Op]) -> u32 {
     let mut next: u32 = 0;
     for op in code.iter_mut() {
         match op {
             Op::GetProp(_, slot) | Op::SetProp(_, slot) | Op::GetMethod(_, slot) => {
-                *slot = next;
+                *slot = next.min(u32::MAX - 1);
                 next = next.saturating_add(1);
             }
             Op::GetPropLocal(packed, _) => {
@@ -664,7 +664,7 @@ pub(crate) fn assign_ic_slots(code: &mut [Op]) -> usize {
             _ => {}
         }
     }
-    next as usize
+    next
 }
 
 /// One inline-cache word per property-access instruction: where a member instruction last found its
@@ -675,9 +675,6 @@ pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
 
 impl Ic {
     pub(crate) fn new(n: usize) -> Ic {
-        if n == 0 {
-            return Ic(Box::new([]));
-        }
         Ic((0..n)
             .map(|_| std::sync::atomic::AtomicU32::new(0))
             .collect())

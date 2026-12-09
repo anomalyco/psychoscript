@@ -286,15 +286,8 @@ pub(crate) fn compile_module_with_budget(
     budget: usize,
 ) -> Result<CompiledModule, CompileError> {
     let mut atoms = Strings::fresh();
-    let mut program =
+    let program =
         compile_with_budget(code, typescript, &mut atoms, max_source_bytes, budget, true)?;
-    // A CompiledModule is always cloned into a VM by `Vm::load_module`, so keep its template
-    // protos free of unused per-VM inline-cache allocations (matching `module_bytes::decode`).
-    for proto in &mut program.protos {
-        if let Some(p) = Arc::get_mut(proto) {
-            p.ic = crate::bytecode::Ic::default();
-        }
-    }
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),

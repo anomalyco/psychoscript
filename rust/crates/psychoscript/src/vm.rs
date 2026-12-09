@@ -7798,13 +7798,18 @@ mod string_ic_tests {
         assert!(fast == FastMath::StrCharCodeAt);
         assert!(crate::builtins::string::fast_math_of(f) == FastMath::StrCharCodeAt);
 
-        let mut atoms = Strings::fresh();
-        let Ok(program) =
-            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", false, &mut atoms)
-        else {
-            panic!("compile failed");
-        };
-        let entry = program.protos[0].clone();
+        let compiled = crate::run::compile_module(
+            "return 'abc'.charCodeAt(1);",
+            "string_ic.js",
+            false,
+            0,
+            1024,
+        )
+        .expect("compile failed");
+        let mut run_vm = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        run_vm.setup();
+        let entry_idx = run_vm.load_module(&compiled).expect("load_module");
+        let entry = run_vm.protos[entry_idx].clone();
         let ic_slot = entry
             .code
             .iter()
@@ -7815,8 +7820,6 @@ mod string_ic_tests {
             .expect("Op::GetMethod emitted for 'abc'.charCodeAt(1)");
         assert_eq!(entry.ic.0.len(), 1);
         assert_ne!(entry.ic.0[ic_slot].load(Relaxed) as usize, expected_slot);
-        let mut run_vm = super::Vm::new(RunHost::bare(), Limits::default(), atoms);
-        run_vm.load(program);
         let main = Value::Obj(run_vm.alloc(Obj::new(
             Some(run_vm.realm.function_proto),
             Kind::Closure(Box::new(Closure {
@@ -8096,5 +8099,32 @@ mod string_ic_tests {
                 .unwrap_or("")
                 .contains("obj.total = obj.a + obj.b")
         );
+    }
+
+    #[test]
+    fn assign_ic_slots_saturates_get_prop_local_and_keeps_slot_in_bounds() {
+        let mut code = Vec::with_capacity(65_541);
+        for i in 0..65_538u32 {
+            code.push(Op::GetPropLocal(i % 1024, 7));
+        }
+        code.push(Op::GetProp(8, 0));
+        code.push(Op::SetProp(9, 0));
+        code.push(Op::GetMethod(10, 0));
+
+        let ic_len = crate::bytecode::assign_ic_slots(&mut code);
+        assert_eq!(ic_len, 65_539);
+        for (i, &op) in code[..65_538].iter().enumerate() {
+            let Op::GetPropLocal(packed, atom) = op else {
+                panic!("expected GetPropLocal");
+            };
+            assert_eq!(atom, 7);
+            assert_eq!(packed & 0xffff, (i as u32) % 1024);
+            let slot = packed >> 16;
+            assert_eq!(slot, (i as u32).min(u16::MAX as u32));
+            assert!(slot < ic_len);
+        }
+        assert_eq!(code[65_538], Op::GetProp(8, 65_536));
+        assert_eq!(code[65_539], Op::SetProp(9, 65_537));
+        assert_eq!(code[65_540], Op::GetMethod(10, 65_538));
     }
 }

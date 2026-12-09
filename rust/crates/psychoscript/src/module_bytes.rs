@@ -42,6 +42,7 @@ const FORMAT_VERSION: u32 = 3;
 const HEADER_LEN: usize = 24;
 /// Maximum locals allowed in a single decoded prototype.
 const MAX_LOCALS: u32 = 65_535;
+const _: () = assert!(MAX_LOCALS <= u16::MAX as u32);
 /// Maximum upfront `Vec::with_capacity` reservation while decoding untrusted counts.
 const MAX_PREALLOC: usize = 4096;
 /// Maximum literal property reservation accepted on `Op::NewObject(n)`.
@@ -452,10 +453,14 @@ macro_rules! define_op_codec {
             $(
                 h.u64($tag as u64);
                 h.str(stringify!($variant));
-                h.str(stringify!($shape));
+                h.str(define_op_codec!(@wire_shape $shape));
             )*
         }
     };
+
+    (@wire_shape u32_ic) => { "u32" };
+    (@wire_shape local_ic_u32) => { "u32_u32" };
+    (@wire_shape $other:ident) => { stringify!($other) };
 
     (@pat $v:ident unit, $a:ident, $b:ident, $c:ident) => { Op::$v };
     (@pat $v:ident u32, $a:ident, $b:ident, $c:ident) => { Op::$v($a) };
@@ -1280,7 +1285,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             sites.push((pc, [obj_off, key_off]));
         }
 
-        let ic_len = assign_ic_slots(&mut code_ops) as u32;
+        let ic_len = assign_ic_slots(&mut code_ops);
         protos.push(Arc::new(FuncProto {
             ic: Ic::default(),
             code: code_ops.into_boxed_slice(),
