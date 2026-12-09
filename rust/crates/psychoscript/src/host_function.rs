@@ -58,6 +58,13 @@ impl HostString {
         matches!(self.0, Text::Utf8(_))
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            Text::Utf8(s) => s.capacity(),
+            Text::Utf16(units) => units.len().saturating_mul(std::mem::size_of::<u16>()),
+        }
+    }
+
     /// The string as UTF-8, with U+FFFD for each unpaired surrogate.
     pub fn to_string_lossy(&self) -> std::borrow::Cow<'_, str> {
         match &self.0 {
