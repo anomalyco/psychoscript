@@ -329,27 +329,62 @@ class ReadableStream {
   }
   tee() {
     const reader = this.getReader()
-    const controllers = []
-    let reading = false
+    const controllers = [null, null]
+    const cancelled = [false, false]
+    const reasons = [undefined, undefined]
+    let reading = null
+    let closed = false
     const pump = () => {
-      if (reading) return
-      reading = true
-      reader.read().then(
+      if (reading !== null) return reading
+      if (closed || (cancelled[0] && cancelled[1])) return undefined
+      reading = reader.read().then(
         ({ value, done }) => {
-          reading = false
-          for (const controller of controllers) {
-            if (done) controller.close()
-            else controller.enqueue(value)
+          reading = null
+          if (closed) return
+          if (done) {
+            closed = true
+            for (let i = 0; i < 2; i += 1) {
+              if (!cancelled[i]) controllers[i].close()
+            }
+            return
+          }
+          for (let i = 0; i < 2; i += 1) {
+            if (!cancelled[i]) controllers[i].enqueue(value)
           }
         },
         (error) => {
-          reading = false
-          for (const controller of controllers) controller.error(error)
+          reading = null
+          closed = true
+          for (let i = 0; i < 2; i += 1) {
+            if (!cancelled[i]) controllers[i].error(error)
+          }
         },
       )
+      return reading
     }
-    const branch = () => new ReadableStream({ start: (controller) => { controllers.push(controller) }, pull: pump })
-    return [branch(), branch()]
+    // The first branch's cancel resolves right away so sequential "await a.cancel(); await b.text()" cannot deadlock.
+    const cancel = (index) => (reason) => {
+      cancelled[index] = true
+      reasons[index] = reason
+      if (cancelled[0] && cancelled[1] && !closed) {
+        closed = true
+        return reader.cancel([reasons[0], reasons[1]])
+      }
+      return undefined
+    }
+    const branch = (index) => new ReadableStream({
+      start: (controller) => { controllers[index] = controller },
+      pull: pump,
+      cancel: cancel(index),
+    })
+    const branches = [branch(0), branch(1)]
+    reader.closed.catch((error) => {
+      closed = true
+      for (let i = 0; i < 2; i += 1) {
+        if (!cancelled[i]) controllers[i].error(error)
+      }
+    })
+    return branches
   }
   values() {
     const reader = this.getReader()
