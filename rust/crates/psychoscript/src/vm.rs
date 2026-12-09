@@ -417,6 +417,8 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// Whether this run started in erasable TypeScript mode (`ProgramOptions::typescript`).
+    pub(crate) typescript: bool,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -632,6 +634,7 @@ impl Vm {
             log_bytes: 0,
             log_dropped: 0,
             line_offset: 0,
+            typescript: false,
         }
     }
 

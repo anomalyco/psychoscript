@@ -1155,3 +1155,123 @@ fn super_writes_report_whether_the_key_was_computed() {
         [w("x", "1", false), w("y", "2", true)]
     );
 }
+
+#[test]
+fn frozen_sealed_and_non_extensible_host_items_enforce_integrity() {
+    let rt = runtime(Arc::default());
+    let out = result(
+        &rt,
+        r#"const catchMsg = (f) => {
+            try { return ["ok", f()]; } catch (e) { return [e.constructor.name, e.message]; }
+        };
+        const events = [];
+        const makeTracked = (proto) => {
+            const store = { a: 1, b: 2 };
+            return [
+                store,
+                make4(
+                    proto,
+                    (k) => store[k],
+                    (k, v) => { events.push("set:" + k); store[k] = v; },
+                    (k) => { events.push("del:" + k); return delete store[k]; },
+                ),
+            ];
+        };
+
+        // 1. Object.freeze blocks missing-key and own writes/deletes without invoking hooks,
+        // while reads and inherited setters still run.
+        let inheritedSeen = null;
+        const [fStore, frozen] = makeTracked({ set inherited(v) { inheritedSeen = v; } });
+        Object.defineProperty(frozen, "own", { value: 10, writable: true, configurable: true });
+        Object.freeze(frozen);
+        const freezeRes = [
+            frozen.a,
+            catchMsg(() => { frozen.a = 9; }),
+            catchMsg(() => { frozen["c"] = 9; }),
+            catchMsg(() => { frozen.own = 11; }),
+            catchMsg(() => delete frozen.a),
+            catchMsg(() => delete frozen["b"]),
+            catchMsg(() => delete frozen.own),
+            catchMsg(() => { frozen.inherited = "ok"; return inheritedSeen; }),
+            fStore.a,
+            fStore.b,
+            frozen.own,
+        ];
+
+        // 2. Object.seal blocks missing-key writes/deletes and own deletes, but allows updating writable own props.
+        const [sStore, sealed] = makeTracked({});
+        Object.defineProperty(sealed, "own", { value: 10, writable: true, configurable: true });
+        Object.seal(sealed);
+        const sealRes = [
+            catchMsg(() => { sealed.a = 9; }),
+            catchMsg(() => { sealed.own = 20; return sealed.own; }),
+            catchMsg(() => delete sealed.a),
+            catchMsg(() => delete sealed.own),
+            sStore.a,
+        ];
+
+        // 3. Object.preventExtensions blocks missing-key writes, but allows missing-key deletes and own writes/deletes.
+        const [pStore, nonExt] = makeTracked({});
+        Object.defineProperty(nonExt, "own", { value: 10, writable: true, configurable: true });
+        Object.preventExtensions(nonExt);
+        const nonExtRes = [
+            catchMsg(() => { nonExt.a = 9; }),
+            catchMsg(() => { nonExt.own = 30; return nonExt.own; }),
+            catchMsg(() => delete nonExt.a),
+            catchMsg(() => delete nonExt["b"]),
+            catchMsg(() => delete nonExt.own),
+            pStore.a,
+            pStore.b,
+            "own" in nonExt,
+        ];
+
+        return { events, freezeRes, sealRes, nonExtRes };"#,
+    );
+
+    assert_eq!(out["events"], json!(["del:a", "del:b"]));
+    assert_eq!(
+        out["freezeRes"],
+        json!([
+            1,
+            ["TypeError", "Cannot assign to read only property 'a'."],
+            ["TypeError", "Cannot assign to read only property 'c'."],
+            ["TypeError", "Cannot assign to read only property 'own'."],
+            ["TypeError", "Cannot delete property 'a'."],
+            ["TypeError", "Cannot delete property 'b'."],
+            ["TypeError", "Cannot delete property 'own'."],
+            ["ok", "ok"],
+            1,
+            2,
+            10,
+        ])
+    );
+    assert_eq!(
+        out["sealRes"],
+        json!([
+            [
+                "TypeError",
+                "Cannot add property a, object is not extensible."
+            ],
+            ["ok", 20],
+            ["TypeError", "Cannot delete property 'a'."],
+            ["TypeError", "Cannot delete property 'own'."],
+            1,
+        ])
+    );
+    assert_eq!(
+        out["nonExtRes"],
+        json!([
+            [
+                "TypeError",
+                "Cannot add property a, object is not extensible."
+            ],
+            ["ok", 30],
+            ["ok", true],
+            ["ok", true],
+            ["ok", true],
+            null,
+            null,
+            false,
+        ])
+    );
+}

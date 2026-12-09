@@ -1058,7 +1058,13 @@ impl Running {
     }
 
     /// A run whose body is prototype `entry_proto` of the VM's tables.
-    pub fn new_with_entry(vm: Vm, code: Arc<str>, entry_proto: usize, typescript: bool) -> Self {
+    pub fn new_with_entry(
+        mut vm: Vm,
+        code: Arc<str>,
+        entry_proto: usize,
+        typescript: bool,
+    ) -> Self {
+        vm.typescript = typescript;
         Self {
             vm,
             code,
