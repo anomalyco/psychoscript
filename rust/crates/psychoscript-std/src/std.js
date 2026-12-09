@@ -496,8 +496,6 @@ class TransformStream {
   constructor(transformer = {}) {
     let readable
     let writable
-    // Transformer lifecycle: "active" -> "flushing" | "cancelling" | "done".
-    // Once past "active", transform, flush and cancel never double-fire or run out of order.
     let phase = "active"
     let cancelling = null
     const fail = (error) => {
@@ -505,8 +503,7 @@ class TransformStream {
       readable.error(error)
       writable.error(error)
     }
-    // A throw or rejection in any transformer callback must error both sides: once writable is
-    // errored, pipeTo's writer.abort() becomes a no-op, leaving readable hanging forever otherwise.
+    // Any callback failure must error both sides: once writable is errored, pipeTo's abort is a no-op.
     const run = (fn) => {
       try {
         return Promise.resolve(fn()).catch((error) => {
@@ -815,7 +812,7 @@ function codec(format, direction) {
         const out = call(handle.write, chunkBytes(chunk))
         if (out.length > 0) controller.enqueue(out)
       } catch (error) {
-        // Closing here releases the codec and its SuspendGuard when JS validation throws before handle.write.
+        // Close the handle if chunkBytes throws before the host sees the error.
         handle.close()
         throw error
       }

@@ -913,7 +913,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
             async start() { throw new Error('async-start-boom') },
           })),
         )
-        // controller.error inside transform errors readable and subsequent writes.
         const ctrlErrStream = new TransformStream({
           transform(_chunk, controller) { controller.error(new Error('ctrl-err')) },
         })
@@ -922,7 +921,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
         await cw.write('a')
         const ctrlReadErr = await cr.read().then(() => 'ok', (error) => error.message)
         const ctrlWriteErr = await cw.write('b').then(() => 'ok', (error) => error.message)
-        // controller.error inside flush rejects writer.close() instead of resolving as closed.
         const flushCtrlErrStream = new TransformStream({
           flush(controller) { controller.error(new Error('flush-ctrl-err')) },
         })
@@ -930,7 +928,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
         const fcr = flushCtrlErrStream.readable.getReader()
         const flushCloseErr = await fcw.close().then(() => 'ok', (error) => error.message)
         const flushReadErr = await fcr.read().then(() => 'ok', (error) => error.message)
-        // Cancelling readable errors writable immediately, even with an unawaited cancel() callback.
         let unawaitedTransformCalls = 0
         let unawaitedCancelCalls = 0
         const cancelWithCb = new TransformStream({
@@ -944,15 +941,12 @@ fn transform_stream_propagates_errors_to_both_sides() {
         const cancelPending = cancelWithCb.readable.cancel(new Error('reader-stopped'))
         const afterUnawaitedCancelWrite = await kcw.write('a').then(() => 'ok', (error) => error.message)
         await cancelPending
-        // Throwing inside transformer.cancel rejects readable.cancel and errors writable.
         const throwingCancel = new TransformStream({
           cancel() { throw new Error('cancel-boom') },
         })
         const tkw = throwingCancel.writable.getWriter()
         const cancelErr = await throwingCancel.readable.cancel('ignored').then(() => 'ok', (error) => error.message)
         const afterThrowingCancelWrite = await tkw.write('a').then(() => 'ok', (error) => error.message)
-        // Throwing inside transformer.cancel via writable.abort rejects asynchronously, unlocks writable,
-        // errors readable with the cancel error, and does not clobber upstream pipeTo errors.
         const abortThrowing = new TransformStream({
           cancel() { throw new Error('abort-cancel-boom') },
         })
@@ -966,7 +960,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
           pull() { throw new Error('upstream-err') },
         })
         const pipeUpstreamErr = await failingSource.pipeTo(pipeAbortStream.writable).then(() => 'ok', (error) => error.message)
-        // Cancelling readable after flush already finished (with queued chunks left) must not run transformer.cancel.
         let flushed = false
         let cancelAfterFlushCalls = 0
         const flushThenBreak = new TransformStream({
@@ -979,7 +972,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
         })
         await ReadableStream.from(['a']).pipeTo(flushThenBreak.writable)
         for await (const _chunk of flushThenBreak.readable) break
-        // Concurrent readable.cancel and writable.abort run transformer.cancel only once.
         let concurrentCancelCalls = 0
         const concurrentCancel = new TransformStream({
           async cancel() {
@@ -991,7 +983,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
           concurrentCancel.readable.cancel('r1'),
           concurrentCancel.writable.abort('r2'),
         ])
-        // controller.terminate inside transform closes readable (keeping queued chunks) and errors writable.
         let transformCalls = 0
         const termStream = new TransformStream({
           transform(chunk, controller) {
@@ -1004,7 +995,6 @@ fn transform_stream_propagates_errors_to_both_sides() {
         await tw.write('kept')
         const afterTermWrite = await tw.write('dropped').then(() => 'ok', (error) => error.name)
         const termRead = await drain(termStream.readable)
-        // controller.terminate inside flush must still allow writer.close() and pipeTo() to resolve.
         const termInFlush = new TransformStream({
           transform(chunk, controller) { controller.enqueue(chunk) },
           flush(controller) {
