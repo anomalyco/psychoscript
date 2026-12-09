@@ -429,15 +429,15 @@ pub(crate) struct LoadedCodeState {
 }
 
 impl Vm {
-    /// Returns an exact breakdown of heap and VM-table bytes allocated by this VM.
-    pub fn allocated_bytes(&self) -> crate::mem_stats::AllocatedBytes {
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this VM.
+    pub(crate) fn allocated_bytes(&self) -> crate::mem_stats::AllocatedBytes {
         let mut seen = std::collections::HashSet::new();
         self.allocated_bytes_dedup(&mut seen)
     }
 
-    /// Returns an exact breakdown of heap and VM-table bytes allocated by this VM, deduplicating
-    /// shared `Arc` allocations against `seen_shared`.
-    pub fn allocated_bytes_dedup(
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this VM,
+    /// deduplicating shared `Arc` allocations against `seen_shared`.
+    pub(crate) fn allocated_bytes_dedup(
         &self,
         seen_shared: &mut std::collections::HashSet<usize>,
     ) -> crate::mem_stats::AllocatedBytes {

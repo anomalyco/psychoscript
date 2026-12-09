@@ -98,15 +98,23 @@ impl Session {
         self.program.save_session()
     }
 
-    /// Returns an exact breakdown of heap and VM-table bytes allocated by this session.
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, or [`AllocatedBytes::default()`](crate::AllocatedBytes::default) if the session
+    /// has no active VM (for example, after a startup failure). See
+    /// [`AllocatedBytes`](crate::AllocatedBytes) for what is included and excluded.
     pub fn allocated_bytes(&self) -> crate::AllocatedBytes {
         let mut seen = std::collections::HashSet::new();
         self.allocated_bytes_dedup(&mut seen)
     }
 
-    /// Returns an exact breakdown of heap and VM-table bytes allocated by this session,
-    /// deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources) against
-    /// `seen_shared` across multiple sessions.
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources,
+    /// shared host globals/buffers) against `seen_shared` across multiple sessions.
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured sessions
+    /// alive until the pass finishes so freed heap addresses are never reused mid-pass. Returns
+    /// [`AllocatedBytes::default()`](crate::AllocatedBytes::default) if the session has no active
+    /// VM.
     pub fn allocated_bytes_dedup(
         &self,
         seen_shared: &mut std::collections::HashSet<usize>,

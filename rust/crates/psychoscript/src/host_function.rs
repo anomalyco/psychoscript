@@ -174,6 +174,23 @@ impl SharedBytes {
     pub(crate) fn same(&self, other: &SharedBytes) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
+
+    pub(crate) fn addr(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
+    }
+
+    pub(crate) fn is_unique(&self) -> bool {
+        std::sync::Arc::strong_count(&self.0) == 1
+    }
+
+    /// Returns the backing `Vec<u8>` capacity without blocking, or `0` if currently locked.
+    pub(crate) fn try_capacity(&self) -> usize {
+        match self.0.try_lock() {
+            Ok(guard) => guard.capacity(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().capacity(),
+            Err(std::sync::TryLockError::WouldBlock) => 0,
+        }
+    }
 }
 
 /// An `ArrayBuffer` or typed array on the host's side.

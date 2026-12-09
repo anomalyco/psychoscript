@@ -1,22 +1,44 @@
-//! Exact heap and VM-table allocation breakdown ([`AllocatedBytes`]) for a PsychoScript VM.
+//! Detailed heap and VM-table allocation breakdown ([`AllocatedBytes`]) for a PsychoScript VM.
 //!
 //! Unlike [`crate::heap::measure`] (the portable, deterministic size model for
-//! [`crate::Limits::max_heap_bytes`]), this module accounts for actual Rust heap allocations:
+//! [`crate::Limits::max_heap_bytes`]), this module accounts for real Rust heap allocations:
 //! unoccupied `Heap` chunk slabs, per-object `Props` and `Kind` backing buffers, bytecode
 //! prototypes and inline caches, shared `Arc` metadata (deduplicated across VMs via a shared
 //! pointer set), string/atom interner arenas, VM execution and GC tables, and host bindings.
+//!
+//! Because some third-party or type-erased structures do not expose their internal allocations,
+//! values are a close lower-bound approximation rather than an allocator-exact RSS figure:
+//! - Compiled `regress::Regex` automaton tables are opaque and excluded (only `RegExpData`,
+//!   `source`, and `flags` capacities are counted).
+//! - Heap buffers owned inside type-erased [`LiveSession::set_data`](crate::LiveSession::set_data)
+//!   values and [`HostCtx::local_fn`](crate::HostCtx::local_fn) closures are opaque (only the
+//!   outer `Box<dyn Any>` / `Rc<dyn Fn>` concrete sizes via `size_of_val` are counted).
+//! - `hashbrown` trailing SIMD control-group padding bytes are excluded (bucket count plus one
+//!   control byte per bucket is counted).
+//! - Excess capacity inside `url::Url` strings and `num_bigint::BigInt` digit buffers is excluded
+//!   (active length / limb count is counted).
+//! - Opaque `HostFunction`, `DurableFunction`, `Namespace`, and `StreamingResponse` internals are
+//!   excluded.
+//! - Re-entrant `RefCell::try_borrow` (on `LIVE_STORES` / `object_ids`) and `Mutex::try_lock` (on
+//!   `SharedBytes`) return `0` on contention rather than panicking or blocking.
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
-use std::sync::Arc;
+use std::ops::AddAssign;
 use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bytecode::{Capture, FuncProto, ModuleSource, Op, ProtoMeta};
+use crate::conversion::Request as ConvertRequest;
 use crate::cross::{Cross, Step, Visit};
-use crate::host::{FnEntry, HostExtra, HostProviders, InFlight, Queued, Restart, ResultRoot};
+use crate::data::Data;
+use crate::host::{
+    FnEntry, HostExtra, HostProviders, InFlight, Queued, Restart, Settled, Settlement,
+};
+use crate::host_function::{HostError, HostValue, SharedBytes};
 use crate::object::{
     Accessor, AsyncGen, Closure, Combinator, Failure, GenState, Kind, Obj, OrderedMap, PromiseData,
     Thrown,
@@ -25,12 +47,23 @@ use crate::strings::Strings;
 use crate::value::{Id, Value};
 use crate::vm::{Frame, Job, LoadedCodeState, SavedFrame, Vm};
 
-/// Breakdown of heap and VM-table memory allocated by a PsychoScript VM or session, in bytes.
+/// Detailed breakdown of approximate heap and VM-table memory allocated by a PsychoScript VM or
+/// session, in bytes.
 ///
 /// Use [`LiveSession::allocated_bytes`](crate::LiveSession::allocated_bytes) or
 /// [`Session::allocated_bytes`](crate::Session::allocated_bytes) for a single session, or pass a
-/// shared `HashSet<usize>` to `allocated_bytes_dedup` across multiple VMs sharing `BootImage` or
-/// `CompiledModule` bytecode to avoid double-counting shared `Arc` allocations.
+/// fresh `HashSet<usize>` to `allocated_bytes_dedup` across multiple live sessions sharing
+/// `BootImage`, `CompiledModule`, or runtime host globals to avoid double-counting shared `Arc`
+/// allocations.
+///
+/// Results are a close lower-bound approximation; opaque internals are excluded:
+/// - `regress::Regex` compiled automaton tables,
+/// - nested heap buffers inside type-erased `LiveSession::set_data` / `HostCtx::local_fn`
+///   closures (outer `Box<dyn Any>` / `Rc<dyn Fn>` inline sizes are counted via `size_of_val`),
+/// - `hashbrown` trailing SIMD control-group padding bytes,
+/// - excess capacity inside `url::Url` strings and `num_bigint::BigInt` digit vectors,
+/// - opaque `HostFunction` / `DurableFunction` / `Namespace` / `StreamingResponse` internals,
+/// - `try_borrow` / `try_lock` entries that are currently borrowed/locked (counted as `0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocatedBytes {
     /// Heap object chunk slabs (`chunks` capacities * `size_of::<Obj>()`) plus owned `base` slab.
@@ -47,12 +80,12 @@ pub struct AllocatedBytes {
     /// String and atom interner arenas (`bufs`, `grow`, `wtf`, `map`, `atom_str`, `atom_index`,
     /// and owned UTF-8/UTF-16 heap buffers).
     pub atoms: usize,
-    /// VM execution, global, constant, GC mark/free, and loaded-code tables (`cells`, `stack`,
-    /// `frames`, `spare_frames`, `globals`, `global_names`, `global_map`, `consts`, GC mark/free
-    /// vectors, `loaded_code`, etc.).
+    /// VM execution, global, constant, GC mark/free, pending inbox/result, and loaded-code tables
+    /// (`cells`, `stack`, `frames`, `spare_frames`, `globals`, `global_names`, `global_map`,
+    /// `consts`, GC mark/free vectors, `loaded_code`, `inbox`, `result_data`, `lends`, etc.).
     pub vm_tables: usize,
-    /// Host function tables (`host.functions`, live-session roots, and thread-local `LiveSession`
-    /// closures and host data).
+    /// Host function tables, shared host globals/modules (deduped via `seen_shared`), in-flight
+    /// call payloads, live-session roots, and thread-local `LiveSession` closures and host data.
     pub host: usize,
 }
 
@@ -66,6 +99,18 @@ impl AllocatedBytes {
             .saturating_add(self.atoms)
             .saturating_add(self.vm_tables)
             .saturating_add(self.host)
+    }
+}
+
+impl AddAssign for AllocatedBytes {
+    fn add_assign(&mut self, rhs: Self) {
+        self.heap_chunks = self.heap_chunks.saturating_add(rhs.heap_chunks);
+        self.heap_payload = self.heap_payload.saturating_add(rhs.heap_payload);
+        self.protos_owned = self.protos_owned.saturating_add(rhs.protos_owned);
+        self.protos_shared = self.protos_shared.saturating_add(rhs.protos_shared);
+        self.atoms = self.atoms.saturating_add(rhs.atoms);
+        self.vm_tables = self.vm_tables.saturating_add(rhs.vm_tables);
+        self.host = self.host.saturating_add(rhs.host);
     }
 }
 
@@ -85,8 +130,9 @@ fn deque_bytes<T>(d: &VecDeque<T>) -> usize {
     d.capacity().saturating_mul(size_of::<T>())
 }
 
-/// Exact bucket-table allocation estimate for `hashbrown`-backed `HashMap`/`HashSet` with entry
-/// type `T` (`(K, V)` for maps, `K` for sets) and `capacity() == cap`.
+/// Approximate bucket-table allocation for `hashbrown`-backed `HashMap`/`HashSet` with entry type
+/// `T` (`(K, V)` for maps, `K` for sets) and `capacity() == cap` (excluding trailing SIMD control
+/// group padding).
 #[inline]
 pub(crate) fn hash_table_bytes<T>(cap: usize) -> usize {
     if cap == 0 {
@@ -125,15 +171,177 @@ fn arc_str_bytes(s: &Arc<str>, seen_shared: &mut HashSet<usize>) -> usize {
     }
 }
 
-/// Accounts for a non-empty `Arc<[T]>`, deduplicating via `seen_shared` when shared.
-fn arc_slice_bytes<T>(slice: &Arc<[T]>, seen_shared: &mut HashSet<usize>) -> usize {
-    if slice.is_empty() {
+/// Accounts for an `Arc<[T]>` control block + slice payload, deduplicating via `seen_shared` when
+/// shared. Pass `count_empty = false` when skipping empty slices (e.g. shared `vm.no_upvals`
+/// references on closures/frames).
+fn arc_slice_bytes<T>(
+    slice: &Arc<[T]>,
+    seen_shared: &mut HashSet<usize>,
+    count_empty: bool,
+) -> usize {
+    if !count_empty && slice.is_empty() {
         return 0;
     }
     if Arc::strong_count(slice) == 1 || seen_shared.insert(arc_slice_addr(slice)) {
         arc_overhead().saturating_add(slice.len().saturating_mul(size_of::<T>()))
     } else {
         0
+    }
+}
+
+fn shared_bytes_bytes(sb: &SharedBytes, seen_shared: &mut HashSet<usize>) -> usize {
+    if sb.is_unique() || seen_shared.insert(sb.addr()) {
+        arc_overhead()
+            .saturating_add(size_of::<Mutex<Vec<u8>>>())
+            .saturating_add(sb.try_capacity())
+    } else {
+        0
+    }
+}
+
+/// Iteratively accounts for heap allocations inside a [`HostValue`] without recursing on the call
+/// stack, deduplicating shared `TypedArray` buffers via `seen_shared`.
+fn host_value_bytes(root: &HostValue, seen_shared: &mut HashSet<usize>) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&HostValue> = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            HostValue::Undefined
+            | HostValue::Null
+            | HostValue::Bool(_)
+            | HostValue::Number(_)
+            | HostValue::Date(_)
+            | HostValue::Function(_)
+            | HostValue::Durable(_)
+            | HostValue::Namespace(_)
+            | HostValue::Response(_)
+            | HostValue::FunctionMarker
+            | HostValue::Interrupt => {}
+            HostValue::String(s) => {
+                total = total.saturating_add(s.heap_bytes());
+            }
+            HostValue::Array(items) => {
+                total = total.saturating_add(vec_bytes(items));
+                for item in items.iter().flatten() {
+                    stack.push(item);
+                }
+            }
+            HostValue::Object(fields) => {
+                total = total.saturating_add(vec_bytes(fields));
+                for (k, val) in fields {
+                    total = total.saturating_add(k.heap_bytes());
+                    stack.push(val);
+                }
+            }
+            HostValue::Map(entries) => {
+                total = total.saturating_add(vec_bytes(entries));
+                for (k, val) in entries {
+                    stack.push(k);
+                    stack.push(val);
+                }
+            }
+            HostValue::Set(items) => {
+                total = total.saturating_add(vec_bytes(items));
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            HostValue::Error(e) | HostValue::Located(e) => {
+                total = total
+                    .saturating_add(size_of::<HostError>())
+                    .saturating_add(e.name.heap_bytes())
+                    .saturating_add(e.message.heap_bytes())
+                    .saturating_add(vec_bytes(&e.fields));
+                if let Some(cause) = e.cause.as_deref() {
+                    total = total.saturating_add(size_of::<HostValue>());
+                    stack.push(cause);
+                }
+                for (k, val) in &e.fields {
+                    total = total.saturating_add(k.heap_bytes());
+                    stack.push(val);
+                }
+            }
+            HostValue::Failure(f) => {
+                total = total
+                    .saturating_add(f.kind.capacity())
+                    .saturating_add(f.message.heap_bytes())
+                    .saturating_add(vec_bytes(&f.suggestions));
+                for s in &f.suggestions {
+                    total = total.saturating_add(s.heap_bytes());
+                }
+            }
+            HostValue::RegExp { source, flags } => {
+                total = total
+                    .saturating_add(source.heap_bytes())
+                    .saturating_add(flags.capacity());
+            }
+            HostValue::Url(s) => {
+                total = total.saturating_add(s.capacity());
+            }
+            HostValue::SearchParams(list) | HostValue::Headers(list) => {
+                total = total.saturating_add(vec_bytes(list));
+                for (k, val) in list {
+                    total = total
+                        .saturating_add(k.capacity())
+                        .saturating_add(val.capacity());
+                }
+            }
+            HostValue::Bytes(b) | HostValue::Buffer(b) => {
+                total = total.saturating_add(vec_bytes(b));
+            }
+            HostValue::TypedArray(ta) => {
+                total = total.saturating_add(shared_bytes_bytes(&ta.buf, seen_shared));
+            }
+        }
+    }
+    total
+}
+
+/// Iteratively accounts for heap allocations inside a [`Data`] value without recursing on the call
+/// stack.
+fn data_bytes(root: &Data) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&Data> = vec![root];
+    while let Some(d) = stack.pop() {
+        match d {
+            Data::Null | Data::Bool(_) | Data::Number(_) | Data::FunctionMarker => {}
+            Data::String(s) => {
+                total = total.saturating_add(s.heap_bytes());
+            }
+            Data::Array(items) => {
+                total = total.saturating_add(vec_bytes(items));
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Data::Object(fields) => {
+                total = total.saturating_add(vec_bytes(fields));
+                for (k, val) in fields {
+                    total = total.saturating_add(k.heap_bytes());
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn settlement_bytes(s: &Settlement, seen_shared: &mut HashSet<usize>) -> usize {
+    match s {
+        Settlement::Undefined | Settlement::Interrupted => 0,
+        Settlement::Failure(f) => f.heap_bytes(),
+        Settlement::Host(settled) => {
+            let mut bytes = size_of::<Settled>()
+                .saturating_add(settled.label.capacity())
+                .saturating_add(settled.owner.as_ref().map_or(0, String::capacity));
+            match &*settled.result {
+                Ok(v) | Err(v) => {
+                    bytes = bytes.saturating_add(host_value_bytes(v, seen_shared));
+                }
+            }
+            bytes
+        }
+        Settlement::Lost(msg, _) => msg.capacity(),
     }
 }
 
@@ -163,7 +371,7 @@ fn thrown_bytes(t: &Thrown) -> usize {
 fn frame_bytes(f: &Frame, seen_shared: &mut HashSet<usize>) -> usize {
     size_of::<Frame>()
         .saturating_add(f.extra.len().saturating_mul(size_of::<Value>()))
-        .saturating_add(arc_slice_bytes(&f.upvals, seen_shared))
+        .saturating_add(arc_slice_bytes(&f.upvals, seen_shared, false))
 }
 
 fn saved_frame_bytes(sf: &SavedFrame, seen_shared: &mut HashSet<usize>) -> usize {
@@ -215,7 +423,7 @@ fn obj_payload_bytes(
         Kind::Array(items) | Kind::Arguments(items) => vec_bytes(items),
         Kind::Closure(c) => {
             record_internal_proto(&c.proto, internal_protos);
-            size_of::<Closure>().saturating_add(arc_slice_bytes(&c.upvals, seen_shared))
+            size_of::<Closure>().saturating_add(arc_slice_bytes(&c.upvals, seen_shared, false))
         }
         Kind::Bound(b) => size_of::<(Value, Value, Vec<Value>)>().saturating_add(vec_bytes(&b.2)),
         Kind::Error(e) => e.as_deref().map_or(0, |f| {
@@ -235,7 +443,7 @@ fn obj_payload_bytes(
             }
             gen_state_bytes(g, seen_shared)
         }
-        Kind::ListIter { items, .. } => arc_slice_bytes(items, seen_shared),
+        Kind::ListIter { items, .. } => arc_slice_bytes(items, seen_shared, false),
         Kind::HostItems(_) => size_of::<[Value; 3]>(),
         Kind::Combinator(c) => size_of::<Combinator>().saturating_add(vec_bytes(&c.values)),
         Kind::RegExp(r) => size_of::<crate::builtins::regexp::RegExpData>()
@@ -289,8 +497,10 @@ fn obj_payload_bytes(
         Kind::BigInt(n) => match n {
             crate::builtins::bigint::BigNum::Small(_) => 0,
             crate::builtins::bigint::BigNum::Large(b) => {
-                // `BigInt` stores magnitude in `Vec<u32>` digits (4 bytes per 32-bit limb).
-                let limbs = (b.bits() as usize).div_ceil(32);
+                // `num_bigint::BigInt` stores magnitude in `Vec<BigDigit>` (`u32` limbs; 4 bytes
+                // per limb). Excess vector capacity is excluded.
+                let bits = usize::try_from(b.bits()).unwrap_or(usize::MAX);
+                let limbs = bits.div_ceil(32);
                 size_of::<num_bigint::BigInt>().saturating_add(limbs.saturating_mul(4))
             }
         },
@@ -370,7 +580,7 @@ fn loaded_code_bytes(lc: &LoadedCodeState, seen_shared: &mut HashSet<usize>) -> 
     bytes
 }
 
-fn host_bytes(vm: &Vm) -> usize {
+fn host_bytes(vm: &Vm, seen_shared: &mut HashSet<usize>) -> usize {
     let h = &vm.host;
     let mut bytes = vec_bytes(&h.functions)
         .saturating_add(vec_bytes(&h.calls))
@@ -390,29 +600,61 @@ fn host_bytes(vm: &Vm) -> usize {
             (crate::Namespace, Vec<crate::HostString>),
         )>(h.host_namespaces.capacity()));
 
+    // Shared runtime globals & module aliases (`Arc<[...]>`), deduplicated across VMs.
+    if !h.globals.is_empty()
+        && (Arc::strong_count(&h.globals) == 1 || seen_shared.insert(arc_slice_addr(&h.globals)))
+    {
+        bytes = bytes.saturating_add(arc_overhead()).saturating_add(
+            h.globals
+                .len()
+                .saturating_mul(size_of::<(String, HostValue)>()),
+        );
+        for (name, val) in h.globals.iter() {
+            bytes = bytes
+                .saturating_add(name.capacity())
+                .saturating_add(host_value_bytes(val, seen_shared));
+        }
+    }
+    if !h.modules.is_empty()
+        && (Arc::strong_count(&h.modules) == 1 || seen_shared.insert(arc_slice_addr(&h.modules)))
+    {
+        bytes = bytes.saturating_add(arc_overhead()).saturating_add(
+            h.modules
+                .len()
+                .saturating_mul(size_of::<(String, String)>()),
+        );
+        for (spec, target) in h.modules.iter() {
+            bytes = bytes
+                .saturating_add(spec.capacity())
+                .saturating_add(target.capacity());
+        }
+    }
+
     for entry in &h.functions {
         bytes = bytes.saturating_add(fn_entry_bytes(entry));
     }
     for call in &h.calls {
-        bytes = bytes.saturating_add(in_flight_bytes(call));
+        bytes = bytes.saturating_add(in_flight_bytes(call, seen_shared));
     }
     for res in &h.results {
-        bytes = bytes.saturating_add(res.owner.capacity());
+        bytes = bytes
+            .saturating_add(res.owner.capacity())
+            .saturating_add(host_value_bytes(&res.value, seen_shared));
     }
     for restart in &h.restarts {
-        bytes = bytes.saturating_add(restart_bytes(restart));
+        bytes = bytes.saturating_add(restart_bytes(restart, seen_shared));
     }
     for queued in &h.queued {
         match queued {
             Queued::Call(_, _, r, _) => {
                 bytes = bytes
                     .saturating_add(size_of::<Restart>())
-                    .saturating_add(restart_bytes(r));
+                    .saturating_add(restart_bytes(r, seen_shared));
             }
             Queued::Work(_, _, inf) => {
                 bytes = bytes
                     .saturating_add(size_of::<InFlight>())
-                    .saturating_add(in_flight_bytes(inf));
+                    .saturating_add(in_flight_bytes(inf, seen_shared));
             }
         }
     }
@@ -440,8 +682,19 @@ fn host_bytes(vm: &Vm) -> usize {
     if h.providers.is_some() {
         bytes = bytes.saturating_add(size_of::<HostProviders>());
     }
-    if h.extra.is_some() {
+    if let Some(extra) = h.extra.as_deref() {
         bytes = bytes.saturating_add(size_of::<HostExtra>());
+        if !extra.scope_ids.is_empty()
+            && (Arc::strong_count(&extra.scope_ids) == 1
+                || seen_shared.insert(arc_slice_addr(&extra.scope_ids)))
+        {
+            bytes = bytes
+                .saturating_add(arc_overhead())
+                .saturating_add(extra.scope_ids.len().saturating_mul(size_of::<String>()));
+            for s in extra.scope_ids.iter() {
+                bytes = bytes.saturating_add(s.capacity());
+            }
+        }
     }
     if let Some(live) = vm.live.as_deref() {
         bytes = bytes
@@ -451,8 +704,6 @@ fn host_bytes(vm: &Vm) -> usize {
     if vm.pending_block.is_some() {
         bytes = bytes.saturating_add(size_of::<crate::host::PendingBlock>());
     }
-    // Keep ResultRoot size check explicit.
-    let _ = size_of::<ResultRoot>();
     bytes
 }
 
@@ -470,12 +721,15 @@ fn fn_entry_bytes(e: &FnEntry) -> usize {
     b
 }
 
-fn in_flight_bytes(c: &InFlight) -> usize {
+fn in_flight_bytes(c: &InFlight, seen_shared: &mut HashSet<usize>) -> usize {
     let mut b = c
         .label
         .capacity()
         .saturating_add(vec_bytes(&c.args))
         .saturating_add(c.owner.as_ref().map_or(0, String::capacity));
+    for arg in &c.args {
+        b = b.saturating_add(host_value_bytes(arg, seen_shared));
+    }
     if let Some(path) = &c.path {
         b = b.saturating_add(vec_bytes(path));
         for s in path {
@@ -491,12 +745,15 @@ fn in_flight_bytes(c: &InFlight) -> usize {
     b
 }
 
-fn restart_bytes(r: &Restart) -> usize {
+fn restart_bytes(r: &Restart, seen_shared: &mut HashSet<usize>) -> usize {
     let mut b = r
         .label
         .capacity()
         .saturating_add(vec_bytes(&r.args))
         .saturating_add(r.owner.as_ref().map_or(0, String::capacity));
+    for arg in &r.args {
+        b = b.saturating_add(host_value_bytes(arg, seen_shared));
+    }
     if let Some(path) = &r.path {
         b = b.saturating_add(vec_bytes(path));
         for s in path {
@@ -512,8 +769,9 @@ fn restart_bytes(r: &Restart) -> usize {
     b
 }
 
-/// Computes an exact allocation breakdown for `vm`, deduplicating shared `Arc` allocations
-/// (`Arc<ProtoMeta>`, `Arc<FuncProto>`, shared module sources, etc.) against `seen_shared`.
+/// Computes a detailed approximate allocation breakdown for `vm`, deduplicating shared `Arc`
+/// allocations (`Arc<ProtoMeta>`, `Arc<FuncProto>`, shared module sources, shared host
+/// globals/buffers, etc.) against `seen_shared`.
 pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> AllocatedBytes {
     // 1. Heap chunk slabs (owned chunks + Base::Own).
     let heap_chunks = vm.heap.chunk_slab_bytes();
@@ -551,7 +809,7 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         .saturating_add(vec_bytes(&vm.arg_pool))
         .saturating_add(vec_bytes(&vm.concat_parts))
         .saturating_add(vec_bytes(&vm.char_strs))
-        .saturating_add(arc_overhead()) // vm.no_upvals empty Arc<[u32]> header
+        .saturating_add(arc_slice_bytes(&vm.no_upvals, seen_shared, true))
         .saturating_add(arc_str_bytes(&vm.code, seen_shared))
         .saturating_add(deque_bytes(&vm.replay))
         .saturating_add(vec_bytes(&vm.reads.table))
@@ -579,6 +837,9 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     for job in &vm.jobs {
         vm_tables = vm_tables.saturating_add(job_bytes(job));
     }
+    for (_, settlement) in &vm.inbox {
+        vm_tables = vm_tables.saturating_add(settlement_bytes(settlement, seen_shared));
+    }
     for c in &vm.coroutines {
         if let Some(sf) = c.saved.as_deref() {
             record_saved_frame_protos(sf, &mut internal_protos);
@@ -591,6 +852,9 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     if let Some((_, msg)) = &vm.fatal {
         vm_tables = vm_tables.saturating_add(msg.capacity());
     }
+    if let Some(data) = &vm.result_data {
+        vm_tables = vm_tables.saturating_add(data_bytes(data));
+    }
     for v in &vm.arg_pool {
         vm_tables = vm_tables.saturating_add(vec_bytes(v));
     }
@@ -598,6 +862,19 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         vm_tables = vm_tables
             .saturating_add(size_of::<(Value, Thrown)>())
             .saturating_add(t.1.trace.as_ref().map_or(0, String::capacity));
+    }
+    if let Some(req) = &vm.convert_req {
+        let req_bytes = match req {
+            ConvertRequest::One(_, _) => 0,
+            ConvertRequest::List(vals, hints, _) => {
+                vec_bytes(vals).saturating_add(vec_bytes(hints))
+            }
+            ConvertRequest::Read(pairs) => vec_bytes(pairs),
+        };
+        vm_tables = vm_tables.saturating_add(req_bytes);
+    }
+    for (_, sb) in &vm.lends {
+        vm_tables = vm_tables.saturating_add(shared_bytes_bytes(sb, seen_shared));
     }
     if vm.heap_meter.is_some() {
         vm_tables = vm_tables.saturating_add(size_of::<crate::heap::HeapMeter>());
@@ -693,8 +970,8 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     // 5. String and atom interner arenas.
     let atoms = atoms_bytes(&vm.atoms);
 
-    // 6. Host tables + live-session roots and thread-local closures/data.
-    let host = host_bytes(vm);
+    // 6. Host tables + shared host globals/modules + live-session roots and thread-local data.
+    let host = host_bytes(vm, seen_shared);
 
     AllocatedBytes {
         heap_chunks,
@@ -713,7 +990,7 @@ mod tests {
     use std::mem::size_of;
 
     use super::*;
-    use crate::{CompiledModule, Extension, ProgramOptions, Runtime, Val};
+    use crate::{CompiledModule, Extension, HostValue, ProgramOptions, Runtime, Val};
 
     struct BootExt(Vec<CompiledModule>);
 
@@ -763,6 +1040,27 @@ mod tests {
         assert!(db.protos_owned > 0);
         assert!(db.atoms > 0);
         assert!(db.vm_tables > 0);
+
+        // AddAssign sums all fields cleanly.
+        let mut sum = b;
+        sum += db;
+        assert_eq!(sum.heap_chunks, b.heap_chunks + db.heap_chunks);
+        assert_eq!(sum.heap_payload, b.heap_payload + db.heap_payload);
+        assert_eq!(sum.protos_owned, b.protos_owned + db.protos_owned);
+        assert_eq!(sum.protos_shared, b.protos_shared + db.protos_shared);
+        assert_eq!(sum.atoms, b.atoms + db.atoms);
+        assert_eq!(sum.vm_tables, b.vm_tables + db.vm_tables);
+        assert_eq!(sum.host, b.host + db.host);
+        assert_eq!(sum.total(), b.total() + db.total());
+    }
+
+    #[test]
+    fn failed_session_without_active_vm_reports_zero_allocated_bytes() {
+        let rt = Runtime::make();
+        let (failed_session, outcome) = rt.session("function (", &ProgramOptions::new());
+        assert!(outcome.result.is_err());
+        assert_eq!(failed_session.allocated_bytes(), AllocatedBytes::default());
+        assert_eq!(failed_session.allocated_bytes().total(), 0);
     }
 
     #[test]
@@ -1030,6 +1328,26 @@ mod tests {
             "expected host bytes to drop after reclaiming local_fn closures: after={}, reclaimed={}",
             after.host,
             reclaimed.host
+        );
+    }
+
+    #[test]
+    fn host_value_bytes_payload_accounted_in_host_globals() {
+        let rt_plain = Runtime::make();
+        let plain = rt_plain
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("plain");
+        let plain_host = plain.allocated_bytes().host;
+
+        let rt_bytes = Runtime::make()
+            .globals(|_| vec![("blob".to_owned(), HostValue::Bytes(vec![0xAB; 32 * 1024]))]);
+        let s_bytes = rt_bytes
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("bytes session");
+        let with_blob = s_bytes.allocated_bytes().host;
+        assert!(
+            with_blob >= plain_host + 32 * 1024,
+            "expected host bytes to include 32 KiB HostValue::Bytes global: plain={plain_host}, with_blob={with_blob}"
         );
     }
 

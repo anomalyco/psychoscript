@@ -752,14 +752,18 @@ impl LiveSession {
         bytes as usize
     }
 
-    /// Returns an exact breakdown of heap and VM-table bytes allocated by this session.
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session. See [`AllocatedBytes`](crate::AllocatedBytes) for what is included and excluded.
     pub fn allocated_bytes(&self) -> crate::AllocatedBytes {
         self.vm().allocated_bytes()
     }
 
-    /// Returns an exact breakdown of heap and VM-table bytes allocated by this session,
-    /// deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources) against
-    /// `seen_shared` across multiple sessions.
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources,
+    /// shared host globals/buffers) against `seen_shared` across multiple sessions.
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured sessions
+    /// alive until the pass finishes so freed heap addresses are never reused mid-pass.
     pub fn allocated_bytes_dedup(
         &self,
         seen_shared: &mut std::collections::HashSet<usize>,
