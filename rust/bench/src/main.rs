@@ -156,7 +156,7 @@ fn plugin(mut args: impl Iterator<Item = String>) {
             _ => sources.push(arg),
         }
     }
-    let runtime = runtime();
+    let runtime = runtime(false);
     let bindings =
         json!({ "event": { "type": "command", "name": "git.status" }, "state": { "runs": 2 } });
     let options = ProgramOptions::new().bindings(bindings.as_object().cloned().unwrap_or_default());
