@@ -23,6 +23,8 @@ pub use crate::collector::Heap;
 pub type NativeFn = fn(&mut Vm, Value, &[Value], Id) -> Res;
 
 pub const MAX_DEPTH: usize = 10_000;
+/// Maximum retired [`Frame`] boxes retained in `Vm::spare_frames` for fast call reuse.
+pub(crate) const MAX_SPARE_FRAMES: usize = 32;
 pub(crate) const MAX_OBJECTS: usize = 2_000_000;
 pub(crate) const MAX_STRINGS: usize = 4_000_000;
 const MAX_NATIVE_DEPTH: usize = 400;
@@ -2406,6 +2408,21 @@ impl Vm {
         Ok(Value::Undef)
     }
 
+    /// Retires `frame` into `self.spare_frames` up to [`MAX_SPARE_FRAMES`], clearing its upvalue
+    /// slice and extra-argument buffer so dead closures and variadic calls release immediately.
+    #[inline(always)]
+    fn retire_frame(&mut self, mut frame: Box<Frame>) {
+        if self.spare_frames.len() < MAX_SPARE_FRAMES {
+            if !frame.upvals.is_empty() {
+                frame.upvals = self.no_upvals.clone();
+            }
+            if !frame.extra.is_empty() {
+                frame.extra = Box::default();
+            }
+            self.spare_frames.push(frame);
+        }
+    }
+
     /// Pushes the frame of a native frame whose slots start at `base`, and flags it entered.
     #[inline(always)]
     fn push_native_frame(&mut self, op: crate::native::NativeOp, sub: u16, base: usize) {
@@ -3332,7 +3349,7 @@ impl Vm {
                 self.handlers.truncate(frame.hbase as usize);
                 self.host.meter.bytecode = false;
                 let is_base = frame.is_base;
-                self.spare_frames.push(frame);
+                self.retire_frame(frame);
                 Ok(is_base.then_some(Slot::UNDEF))
             }
             crate::native::Step::CallUncounted(argc) => {
@@ -3353,7 +3370,7 @@ impl Vm {
                     self.host.meter.bytecode = false;
                 }
                 let is_base = frame.is_base;
-                self.spare_frames.push(frame);
+                self.retire_frame(frame);
                 if is_base {
                     return Ok(Some(Slot::pack(v)));
                 }
@@ -6401,7 +6418,7 @@ impl Vm {
                             self.stack.truncate(frame.base - 2);
                             self.handlers.truncate(frame.hbase as usize);
                             let is_base = frame.is_base;
-                            self.spare_frames.push(frame);
+                            self.retire_frame(frame);
                             if is_base {
                                 return Ok(Exit::Return(Slot::pack(v)));
                             }
@@ -6432,7 +6449,7 @@ impl Vm {
                                         // place of the program's frame.
                                         self.host.meter.bytecode = false;
                                         let is_base = frame.is_base;
-                                        self.spare_frames.push(frame);
+                                        self.retire_frame(frame);
                                         if let Some(f) = self.frames.last_mut() {
                                             f.is_base = is_base;
                                         }
@@ -6444,7 +6461,7 @@ impl Vm {
                             FrameKind::Generator(g, resume) => {
                                 self.leave_generator(g, None);
                                 let is_base = frame.is_base;
-                                self.spare_frames.push(frame);
+                                self.retire_frame(frame);
                                 if self.is_async_generator(g) {
                                     self.async_generator_finish(g, Ok(v));
                                     return Ok(Exit::Return(Slot::pack(Value::Undef)));
@@ -6457,7 +6474,7 @@ impl Vm {
                             }
                         };
                         let is_base = frame.is_base;
-                        self.spare_frames.push(frame);
+                        self.retire_frame(frame);
                         if is_base {
                             return Ok(Exit::Return(Slot::pack(result)));
                         }
