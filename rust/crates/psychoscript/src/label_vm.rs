@@ -1549,10 +1549,11 @@ impl Vm {
             Some(s) => s,
         };
         let mut pieces = Vec::with_capacity(items.len() * 2);
-        for (i, v) in items.into_iter().enumerate() {
+        for (i, slot) in items.into_iter().enumerate() {
             if i > 0 {
                 pieces.push(sep);
             }
+            let v = slot.get();
             // A hole, null or undefined joins as nothing: a labeled one is an empty part.
             let v = match self.unlabel(&v) {
                 (Value::Uninit | Value::Undef | Value::Null, 0) => self.str_val(""),
