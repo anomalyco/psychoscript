@@ -1326,6 +1326,21 @@ pub enum Kind {
     /// (`label_vm.rs`): as `Labeled` otherwise.
     #[cfg(feature = "labels")]
     LabeledText(Box<LabeledText>),
+    /// A labeled value an operation derived, the derivation hook allowing it, with the operation and what it took
+    /// (`label_vm.rs`, `Decision::origin`): as `Labeled` otherwise.
+    #[cfg(feature = "labels")]
+    LabeledFrom(Box<LabeledFrom>),
+}
+
+/// What `Kind::LabeledFrom` holds: the value, its label set, the operation that made it, and what that took, each
+/// input's value without its labels and its label set (so an input's own origin is no part of it).
+#[cfg(feature = "labels")]
+#[derive(Clone)]
+pub struct LabeledFrom {
+    pub value: Value,
+    pub set: u32,
+    pub op: Box<str>,
+    pub inputs: Box<[(Value, u32)]>,
 }
 
 /// What `Kind::LabeledText` holds: the text, its label set, and its labeled parts, in order and apart.
@@ -1605,6 +1620,8 @@ impl Obj {
             },
             #[cfg(feature = "labels")]
             Kind::LabeledText(t) => Kind::LabeledText(t.clone()),
+            #[cfg(feature = "labels")]
+            Kind::LabeledFrom(f) => Kind::LabeledFrom(f.clone()),
         };
         Ok(Obj {
             proto: self.proto,

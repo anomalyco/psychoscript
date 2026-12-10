@@ -435,6 +435,12 @@ fn obj_payload_bytes(
         #[cfg(feature = "labels")]
         Kind::Labeled { .. } => 0,
         #[cfg(feature = "labels")]
+        Kind::LabeledFrom(f) => {
+            size_of::<crate::object::LabeledFrom>()
+                + f.op.len()
+                + f.inputs.len() * size_of::<(crate::value::Value, u32)>()
+        }
+        #[cfg(feature = "labels")]
         Kind::LabeledText(t) => {
             size_of::<crate::object::LabeledText>()
                 + match &t.parts {

@@ -399,6 +399,7 @@ impl Vm {
             match &self.heap[id as usize].kind {
                 Kind::Labeled { value, set } => return (*value, *set),
                 Kind::LabeledText(t) => return (t.value, t.set),
+                Kind::LabeledFrom(f) => return (f.value, f.set),
                 _ => {}
             }
         }
@@ -451,6 +452,40 @@ impl Vm {
                 let union = parts.iter().fold(0, |u, p| self.union(u, p.set));
                 self.covers(union, set)
             }
+        }
+    }
+
+    /// `v` with the labels of `set`, remembering the operation that derived it and what that took (`LabeledFrom`,
+    /// `Decision::origin`).
+    fn labeled_from(&mut self, v: Value, set: u32, op: &str, inputs: &[Value]) -> Value {
+        let (value, own) = self.unlabel(&v);
+        let set = self.union(own, set);
+        if set == 0 {
+            return value;
+        }
+        let inputs: Box<[(Value, u32)]> = inputs.iter().map(|i| self.unlabel(i)).collect();
+        self.go_live();
+        self.bill_labels();
+        self.charge_heap(crate::heap::ELEMENT_BYTES * inputs.len() as u64 + op.len() as u64);
+        let f = crate::object::LabeledFrom {
+            value,
+            set,
+            op: op.into(),
+            inputs,
+        };
+        Value::Lbl(self.alloc(Obj::new(None, Kind::LabeledFrom(Box::new(f)))))
+    }
+
+    /// What derived `v`, when it remembers it (`labeled_from`): the operation, and what it took.
+    pub(crate) fn origin_of(&self, v: &Value) -> Option<(&str, &[(Value, u32)])> {
+        match v {
+            Value::Lbl(id) if (*id as usize) < self.heap.len() => {
+                match &self.heap[*id as usize].kind {
+                    Kind::LabeledFrom(f) => Some((&f.op, &f.inputs)),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1194,6 +1229,8 @@ impl Vm {
             result: self.see_through(r),
         });
         match answer {
+            // Text keeps where its parts are; anything else, what made it.
+            Ok(Derived::Allow) if parts.is_none() => Ok(self.labeled_from(r, set, op, inputs)),
             Ok(Derived::Allow) => Ok(self.labeled_text(r, set, parts)),
             Ok(Derived::Give(v)) => crate::host::given_from_host(self, v),
             Ok(Derived::Abort(f)) => Err(self.label_abort(f, site)),
