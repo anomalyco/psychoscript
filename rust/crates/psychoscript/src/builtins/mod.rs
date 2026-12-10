@@ -30,7 +30,7 @@ use crate::vm::{NativeFn, Res, Vm};
 /// a short program cost. Its strings come first in every run's (`Strings::fresh`), so its atoms and string ids are
 /// the same in all of them.
 pub(crate) struct Image {
-    pub atoms: crate::strings::Strings,
+    pub atoms: std::sync::Arc<crate::strings::BaseStrings>,
     pub heap: crate::collector::Heap,
     pub realm: crate::vm::Realm,
     pub names: crate::vm::Names,
@@ -41,6 +41,9 @@ pub(crate) struct Image {
 impl Image {
     /// Whether `atoms` started as this image's: its strings and atoms are the first of them.
     pub fn seeds(&self, atoms: &crate::strings::Strings) -> bool {
+        if atoms.has_base(&self.atoms) {
+            return true;
+        }
         let (bufs, count) = self.atoms.counts();
         let (have_bufs, have) = atoms.counts();
         have_bufs >= bufs
@@ -60,7 +63,7 @@ pub(crate) fn image() -> &'static Image {
         );
         vm.setup();
         Image {
-            atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()),
+            atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()).into_base(),
             heap: std::mem::replace(&mut vm.heap, crate::collector::Heap::with_capacity(0)),
             realm: vm.realm.clone(),
             names: vm.names.clone(),
