@@ -1803,13 +1803,14 @@ mod tests {
                 assert_eq!(ctx.get(res, "aLast").unwrap().as_f64(), Some(5.0));
                 assert_eq!(ctx.get(res, "bLast").unwrap().as_f64(), Some(0.0));
                 assert_eq!(ctx.get(res, "cLast").unwrap().as_f64(), Some(0.0));
-                assert_eq!(
-                    ctx.text(ctx.get(res, "m1").unwrap()).as_deref(),
-                    Some("foo_1")
-                );
-                let a = ctx.root(ctx.get(res, "a").unwrap()).expect("root a");
-                let b = ctx.root(ctx.get(res, "b").unwrap()).expect("root b");
-                let c = ctx.root(ctx.get(res, "c").unwrap()).expect("root c");
+                let m1 = ctx.get(res, "m1").unwrap();
+                assert_eq!(ctx.text(m1).as_deref(), Some("foo_1"));
+                let va = ctx.get(res, "a").unwrap();
+                let vb = ctx.get(res, "b").unwrap();
+                let vc = ctx.get(res, "c").unwrap();
+                let a = ctx.root(va).expect("root a");
+                let b = ctx.root(vb).expect("root b");
+                let c = ctx.root(vc).expect("root c");
                 (a, b, c)
             })
             .expect("enter re_cache");
