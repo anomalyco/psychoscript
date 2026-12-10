@@ -715,3 +715,52 @@ fn a_decision_in_a_named_module_names_it() {
         ]
     );
 }
+
+#[test]
+fn a_direct_function_reads_a_labeled_value_as_the_value() {
+    let rt = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(()))
+        .globals(|_| {
+            [
+                (
+                    "known",
+                    HostFunction::new(|args, _| {
+                        args.into_iter()
+                            .next()
+                            .unwrap_or_default()
+                            .labeled(labels(&["from:k"]))
+                    }),
+                ),
+                (
+                    "look",
+                    HostFunction::direct(|ctx, args| {
+                        let (s, o, a) = (args.get(0), args.get(1), args.get(2));
+                        let text = ctx.text(s).map(|t| t.into_owned()).unwrap_or_default();
+                        let member = ctx.get(o, "x")?;
+                        let element = ctx.get_index(a, 1)?;
+                        let mut own = Vec::new();
+                        ctx.for_each_own(o, |_, v| {
+                            own.push(v);
+                            Ok(())
+                        })?;
+                        let keys = ctx.keys(o).len();
+                        let labeled = |v| ctx.labels(v).is_some();
+                        let described = format!(
+                            "{text} {} {} {} {keys} {} {}",
+                            labeled(member),
+                            labeled(element),
+                            ctx.is_array(a),
+                            own.iter().all(|v| labeled(*v)),
+                            labeled(ctx.unlabel(s)),
+                        );
+                        Ok(ctx.string(&described))
+                    }),
+                ),
+            ]
+        });
+    let out = rt.execute(r#"return look(known("text"), known({ x: 1, y: 2 }), known([1, 2]))"#);
+    assert_eq!(
+        out.json().unwrap(),
+        serde_json::json!("text true true true 2 true false")
+    );
+}
