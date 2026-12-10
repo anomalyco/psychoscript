@@ -851,8 +851,114 @@ impl LiveSession {
     /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
     /// promises do not accumulate.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
-        let limits = *self.vm().limits;
-        self.enter_with(&limits, f)
+        if let Some((kind, message)) = &self.vm().fatal {
+            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+        }
+        let probe = 0u8;
+        let vm = self.vm_mut();
+
+        // Resets any per-entry `CpuMeter` state without folding discarded exit totals however the
+        // entry ends, and poisons the VM on an unwind that escapes it so a caught panic cannot
+        // leave a half-unwound VM usable.
+        struct LeanEnterGuard<'v> {
+            vm: &'v mut Vm,
+        }
+        impl Drop for LeanEnterGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(c) = &mut self.vm.cpu {
+                    c.reset();
+                }
+                if std::thread::panicking() {
+                    self.vm.fatal.get_or_insert_with(|| {
+                        (
+                            crate::DiagnosticKind::ExecutionFailure,
+                            "The host panicked during a live session call.".into(),
+                        )
+                    });
+                }
+            }
+        }
+        let guard = LeanEnterGuard { vm };
+
+        let span = if guard.vm.limits.timeout_ms.is_some()
+            || guard.vm.limits.slice_ms.is_some()
+            || guard.vm.limits.clock == crate::Clock::ThreadCpu
+        {
+            let now = Instant::now();
+            guard.vm.start = now;
+            guard.vm.start_cpu_meter();
+            // When only `slice_ms` is set (no `timeout_ms`), defer `ThreadClock::current_now()`
+            // until `slice_over` passes `SLICE_SLACK` so short UI entries avoid thread-CPU
+            // syscalls and per-host-call `Instant::now()` reads.
+            if guard.vm.limits.timeout_ms.is_some()
+                && let Some(c) = &mut guard.vm.cpu
+            {
+                c.enter_at(now);
+            }
+            if guard.vm.limits.slice_ms.is_some() {
+                guard.vm.slice_restart_at(now);
+            }
+            guard.vm.host_span_at(now)
+        } else {
+            None
+        };
+
+        guard.vm.stack_base = &probe as *const u8 as usize;
+        guard.vm.stack_budget = crate::run::RUN_STACK_BUDGET;
+        // Each entry gets the whole step budget, as it gets the whole timeout.
+        guard.vm.start_handover_fuel();
+        if guard.vm.limits.max_steps.is_some() {
+            guard.vm.host.meter.steps = 0;
+            guard.vm.rebudget();
+        }
+
+        let used_before = guard.vm.gc_used();
+        // A panic in the host closure, in queued microtasks drained before exit, or in the
+        // interpreter under them, fails the session instead of unwinding into the host: the VM may
+        // be torn, so it is not used again.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ctx = HostCtx::new(&mut *guard.vm, span);
+            let r = f(&mut ctx);
+            let (vm, span) = ctx.into_parts();
+            vm.end_host_span(span);
+            if vm.fatal.is_none() && vm.has_pending_work() {
+                vm.drain_jobs();
+            }
+            r
+        }));
+        let result = match caught {
+            Ok(r) => r,
+            Err(_) => {
+                const MESSAGE: &str = "The host panicked during a live session call.";
+                guard.vm.fatal.get_or_insert_with(|| {
+                    (crate::DiagnosticKind::ExecutionFailure, MESSAGE.into())
+                });
+                drop(guard);
+                return Err(crate::run::diagnostic(
+                    crate::DiagnosticKind::ExecutionFailure,
+                    MESSAGE.into(),
+                ));
+            }
+        };
+        if guard.vm.fatal.is_none() {
+            guard.vm.gc_live_exit(used_before);
+            guard.vm.heap_enter_end();
+            if !guard.vm.heap.marking
+                && guard.vm.shapes.should_reclaim_on_exit(guard.vm.gc_cycles())
+            {
+                guard.vm.reclaim_dead_shapes();
+            }
+        }
+        #[cfg(feature = "gc-stats")]
+        guard.vm.publish_stats();
+
+        let fatal = guard.vm.fatal.clone();
+        drop(guard);
+
+        if let Some((kind, message)) = fatal {
+            return Err(crate::run::diagnostic(kind, message));
+        }
+        Ok(result)
     }
 
     /// [`LiveSession::enter`] under `limits` for this call only.
