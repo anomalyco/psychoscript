@@ -1899,7 +1899,9 @@ impl Vm {
                     let name = format!("{} {shown}", if setter { "set" } else { "get" });
                     let nv = self.str_val(&name);
                     let nk = self.names.name;
-                    self.heap[fid as usize].props.insert(nk, nv, 0);
+                    self.heap[fid as usize]
+                        .props
+                        .insert(nk, nv, 0, &mut self.shapes);
                 }
                 if let Some(id) = self.literal_target() {
                     self.define_accessor_half(id, a, setter, f, true);
