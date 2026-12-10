@@ -328,3 +328,140 @@ fn the_result_crosses_without_labels_once_allowed() {
     let out = rt.execute(r#"return { a: secret("x") }"#);
     assert_eq!(out.result.unwrap_err().kind.name(), "LabelCut");
 }
+
+/// `tick()`: an idempotent asynchronous call, pending until `open`, then 1.
+#[derive(Clone, Default)]
+struct Tick(Arc<Mutex<(bool, usize, Option<std::task::Waker>)>>);
+
+impl Tick {
+    fn function(&self) -> HostValue {
+        let t = self.clone();
+        HostValue::from(
+            HostFunction::new_async(move |_, _| {
+                let t = t.clone();
+                t.0.lock().unwrap().1 += 1;
+                std::future::poll_fn(move |cx| {
+                    let mut s = t.0.lock().unwrap();
+                    if s.0 {
+                        return std::task::Poll::Ready(Ok(HostValue::from(1.0)));
+                    }
+                    s.2 = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                })
+            })
+            .idempotent(),
+        )
+    }
+
+    fn calls(&self) -> usize {
+        self.0.lock().unwrap().1
+    }
+
+    fn open(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.0 = true;
+        if let Some(w) = s.2.take() {
+            w.wake();
+        }
+    }
+}
+
+fn suspending_runtime(tick: &Tick, sunk: &Sunk, seen: &Seen) -> Runtime {
+    let (s, k, tick) = (seen.clone(), sunk.clone(), tick.clone());
+    Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names, d.location));
+            Ok(())
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "secret",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let name = args[0].as_str().unwrap_or("").to_owned();
+                        HostValue::from(name.clone()).labeled(labels(&[&format!("secret:{name}")]))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock().unwrap().push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+                ("tick", tick.function()),
+            ]
+        })
+}
+
+#[test]
+fn labels_survive_a_suspend_and_resume_from_bytes() {
+    let code = r#"
+        const s = secret("a")
+        const t = `x-${s}`
+        const o = { s, list: [s, 2] }
+        const n = await tick()
+        sink(t)
+        sink(o)
+        sink(o.list[0] + n)
+        if (s) sink("branched")
+        return 1
+    "#;
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let program = rt.program(code, &psychoscript::ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let t = tick.clone();
+        let h = scope.spawn(move || {
+            while t.calls() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    assert!(sunk.lock().unwrap().is_empty());
+    let bytes = psychoscript::to_bytes(&s.state);
+    // A runtime without labels can't resume a state that has them.
+    let plain = Runtime::make().globals(move |_| {
+        [
+            ("secret", HostValue::Undefined),
+            ("sink", HostValue::Undefined),
+            ("tick", HostValue::Undefined),
+        ]
+    });
+    assert!(plain.resume_bytes(&bytes).is_err());
+    tick.open();
+    let fresh = suspending_runtime(&tick, &sunk, &seen);
+    let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk[0].unlabeled().as_str(), Some("x-a"));
+    assert_eq!(names(&sunk[0].all_labels()), ["secret:a"]);
+    assert_eq!(names(&sunk[1].all_labels()), ["secret:a"]);
+    assert_eq!(sunk[2].unlabeled().as_str(), Some("a1"));
+    assert_eq!(names(&sunk[2].all_labels()), ["secret:a"]);
+    assert_eq!(sunk[3].as_str(), Some("branched"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.last().unwrap().0, DecisionKind::Branch);
+    assert_eq!(seen.last().unwrap().2, Some((9, 9)));
+}
