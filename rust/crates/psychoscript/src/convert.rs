@@ -269,9 +269,9 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
     if let Value::Big(_) = v {
         let k = vm.names.to_json;
         let f = vm.get(v, k)?;
-        if vm.is_callable(&f) {
+        if vm.callable_through(&f) {
             let kv = key_value(vm, key);
-            return vm.call(&f, *v, &[kv]);
+            return vm.call_through(&f, *v, &[kv]);
         }
         return Ok(*v);
     }

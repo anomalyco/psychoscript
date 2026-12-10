@@ -1545,3 +1545,20 @@ fn a_labeled_then_or_to_json_is_called() {
         "{seen:?}"
     );
 }
+
+#[test]
+fn a_labeled_value_s_to_json_in_the_result_crosses_its_labels() {
+    let code = r#"const w = known("w", {}); w.o = { toJSON() { return 44 } }; return { p: Promise.resolve(1), a: w.o }"#;
+    let (rt, seen, _) = runtime(&[]);
+    let out = rt.execute(code);
+    assert_eq!(out.json().unwrap(), json!({ "p": 1, "a": 44 }));
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.last().map(|d| (d.0, d.1.clone())),
+        Some((DecisionKind::Result, vec!["from:w".to_owned()]))
+    );
+    // Refused, the result doesn't cross.
+    let (rt, _, _) = runtime(&["from:"]);
+    let out = rt.execute(code);
+    assert_eq!(out.result.unwrap_err().kind.name(), "LabelCut");
+}

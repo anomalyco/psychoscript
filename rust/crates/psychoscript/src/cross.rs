@@ -790,9 +790,10 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Value(val)
             }
             Act::Value(val) => {
-                // A labeled value's `toJSON` is its value's, called on it labeled.
+                // A labeled value's `toJSON` is its value's, called on it labeled; its labels cross with the result
+                // whatever it gives (`Vm::crossed`).
                 #[cfg(feature = "labels")]
-                let target = vm.see_through(val);
+                let target = vm.crossed(val);
                 #[cfg(not(feature = "labels"))]
                 let target = val;
                 if let Value::Obj(_) | Value::Big(_) = target {
