@@ -149,6 +149,14 @@ impl Vm {
         if self.getter_hit.is_some() {
             return Ok(r);
         }
+        // A string's own member, its length or a character, is made of its text (`Runtime::derivations`).
+        if let Value::Str(_) = inner
+            && key > SYM_LAST
+            && (key == self.names.length || self.atoms.index(key).is_some())
+        {
+            let k = self.atom_val(key);
+            return self.derived("get", &[*v, k], r, set);
+        }
         Ok(self.relabel(r, set))
     }
 

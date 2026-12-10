@@ -1595,7 +1595,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
     );
     host.extra = h.extra.clone();
     #[cfg(feature = "labels")]
-    host.set_labels(h.label_hook());
+    host.set_labels(h.label_hook(), h.derivations());
     // A boot run's base starts from the boot image, as the run did.
     if let Some(boot) = vm.host.boot() {
         let (fresh, _, _) = crate::run::init_boot_vm(host, *vm.limits, boot, &program, &atoms)

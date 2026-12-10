@@ -154,7 +154,7 @@ pub(crate) mod code {
     pub const FOR_LOOP_INC: u8 = 47;
 }
 
-const ARITHS: [Arith; 11] = [
+pub(crate) const ARITHS: [Arith; 11] = [
     Arith::Add,
     Arith::Sub,
     Arith::Mul,
