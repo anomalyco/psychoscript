@@ -6,6 +6,7 @@
 //! path that meets one is always past the fast paths: arithmetic on a labeled number is not arithmetic on two
 //! numbers. Where an operation can't carry labels, it fails closed: the hook is asked, or the run throws.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -399,6 +400,7 @@ impl Vm {
             match &self.heap[id as usize].kind {
                 Kind::Labeled { value, set } => return (*value, *set),
                 Kind::LabeledText(t) => return (t.value, t.set),
+                Kind::LabeledFrom(f) => return (f.value, f.set),
                 _ => {}
             }
         }
@@ -451,6 +453,46 @@ impl Vm {
                 let union = parts.iter().fold(0, |u, p| self.union(u, p.set));
                 self.covers(union, set)
             }
+        }
+    }
+
+    /// `v` with the labels of `set`, remembering the operation that derived it and what that took (`LabeledFrom`,
+    /// `Decision::origin`).
+    fn labeled_from(
+        &mut self,
+        v: Value,
+        set: u32,
+        op: Cow<'static, str>,
+        inputs: &[Value],
+    ) -> Value {
+        let (value, own) = self.unlabel(&v);
+        let set = self.union(own, set);
+        if set == 0 {
+            return value;
+        }
+        let inputs = crate::object::FromInputs::of(inputs.iter().map(|i| self.unlabel(i)));
+        self.go_live();
+        self.bill_labels();
+        self.charge_heap(crate::heap::ELEMENT_BYTES * inputs.len() as u64 + op.len() as u64);
+        let f = crate::object::LabeledFrom {
+            value,
+            set,
+            op,
+            inputs,
+        };
+        Value::Lbl(self.alloc(Obj::new(None, Kind::LabeledFrom(Box::new(f)))))
+    }
+
+    /// What derived `v`, when it remembers it (`labeled_from`): the operation, and what it took.
+    pub(crate) fn origin_of(&self, v: &Value) -> Option<(&str, &[(Value, u32)])> {
+        match v {
+            Value::Lbl(id) if (*id as usize) < self.heap.len() => {
+                match &self.heap[*id as usize].kind {
+                    Kind::LabeledFrom(f) => Some((&*f.op, &*f.inputs)),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1142,17 +1184,23 @@ impl Vm {
     /// the derivation hook allows it, or what the hook gives in its place (`Runtime::derivations`). `Err` is what the
     /// hook throws there, or the end of the run.
     #[inline]
-    pub(crate) fn derived(&mut self, op: &str, inputs: &[Value], r: Value, set: u32) -> Res {
+    pub(crate) fn derived(
+        &mut self,
+        op: &'static str,
+        inputs: &[Value],
+        r: Value,
+        set: u32,
+    ) -> Res {
         if !self.derives(set) {
             return Ok(self.relabel(r, set));
         }
-        self.ask_derivation(op, inputs, r, set, None)
+        self.ask_derivation(Cow::Borrowed(op), inputs, r, set, None)
     }
 
     /// `derived` of text joined from labeled parts, which says where they are (`labeled_text`).
     pub(crate) fn derived_text(
         &mut self,
-        op: &str,
+        op: &'static str,
         inputs: &[Value],
         r: Value,
         set: u32,
@@ -1161,14 +1209,14 @@ impl Vm {
         if !self.derives(set) {
             return Ok(self.labeled_text(r, set, parts));
         }
-        self.ask_derivation(op, inputs, r, set, parts)
+        self.ask_derivation(Cow::Borrowed(op), inputs, r, set, parts)
     }
 
     #[cold]
     #[inline(never)]
     fn ask_derivation(
         &mut self,
-        op: &str,
+        op: Cow<'static, str>,
         inputs: &[Value],
         r: Value,
         set: u32,
@@ -1185,7 +1233,7 @@ impl Vm {
             .and_then(|s| self.module_sources().get(s.source() as usize - 1))
             .map(|m| m.name.clone());
         let answer = (derive.hook)(&crate::labels::Derivation {
-            op,
+            op: &op,
             labels: &labels,
             location,
             module: module.as_deref(),
@@ -1194,6 +1242,8 @@ impl Vm {
             result: self.see_through(r),
         });
         match answer {
+            // Text keeps where its parts are; anything else, what made it.
+            Ok(Derived::Allow) if parts.is_none() => Ok(self.labeled_from(r, set, op, inputs)),
             Ok(Derived::Allow) => Ok(self.labeled_text(r, set, parts)),
             Ok(Derived::Give(v)) => crate::host::given_from_host(self, v),
             Ok(Derived::Abort(f)) => Err(self.label_abort(f, site)),
@@ -1542,7 +1592,7 @@ impl Vm {
         let Kind::Array(items) = &self.heap[a as usize].kind else {
             return None;
         };
-        let items = items.clone();
+        let items: Vec<Value> = items.iter().map(|s| s.get()).collect();
         let sep = match inputs.get(1).copied() {
             None | Some(Value::Undef) => self.str_val(","),
             Some(s) => s,
@@ -1762,6 +1812,135 @@ impl Vm {
                     .props
                     .set_value_at(i, v, &self.shapes);
             }
+        }
+        Ok(())
+    }
+
+    /// An object literal spread a labeled value into the object on top (`{ ...v }`): what it makes is made of the
+    /// value, so it carries its labels, as `Object.keys` labels the array it makes. The object is the literal's only, so
+    /// the rest of the literal defines on it through its labels (`Vm::define_target`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn label_literal(&mut self, src: &Value) {
+        let set = self.set_of(src);
+        let v = self.relabel(self.top(), set);
+        if let Some(top) = self.stack.last_mut() {
+            *top = Slot::pack(v);
+        }
+    }
+
+    /// The object of a literal a labeled spread labeled (`label_literal`), on top.
+    #[inline(always)]
+    pub(crate) fn literal_target(&self) -> Option<Id> {
+        match self.top() {
+            Value::Lbl(id) => self.literal_object(id),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn literal_object(&self, id: Id) -> Option<Id> {
+        self.lbl(id).0.as_obj()
+    }
+
+    /// `{ ...v }` of a labeled value, or into a literal a labeled spread labeled before.
+    fn spread_labeled_into_literal(&mut self, src: &Value) -> Result<(), Value> {
+        let id = match self.top() {
+            Value::Obj(id) => id,
+            _ => match self.literal_target() {
+                Some(id) => id,
+                None => return Ok(()),
+            },
+        };
+        self.spread_props(id, src)?;
+        // Its getters are called from a frame, which leaves the object where it is.
+        if !std::mem::take(&mut self.entered) && src.is_lbl() {
+            self.label_literal(src);
+        }
+        Ok(())
+    }
+
+    /// An op of an object literal a labeled spread labeled, or one that spreads or takes apart a labeled value
+    /// (`label_instruction`): as `Vm::run_frames` runs it, on the literal's object, its result labeled.
+    fn labeled_literal_op(&mut self, op: crate::bytecode::Op) -> Result<(), Value> {
+        use crate::bytecode::Op;
+        match op {
+            Op::DefineField(a) => {
+                let v = self.pop();
+                if let Some(id) = self.literal_target() {
+                    self.define(id, a, v);
+                }
+            }
+            Op::DefineElem => {
+                let v = self.pop();
+                let k = self.pop();
+                let a = self.key_of(&k)?;
+                if let Some(id) = self.literal_target() {
+                    self.define(id, a, v);
+                }
+            }
+            Op::DefineAccessor(a, setter) => {
+                let f = self.pop();
+                if let Some(id) = self.literal_target() {
+                    self.define_accessor_half(id, a, setter, f, true);
+                }
+            }
+            Op::DefineAccessorElem(setter) => {
+                let f = self.pop();
+                let k = self.pop();
+                let a = self.key_of(&k)?;
+                // A computed key names the function when the literal runs, as `run_frames` names it.
+                if let Value::Obj(fid) = f {
+                    let shown = match a {
+                        0..=crate::strings::SYM_LAST => crate::ops::symbol_shown(a).to_owned(),
+                        _ => self.key_text(a),
+                    };
+                    let name = format!("{} {shown}", if setter { "set" } else { "get" });
+                    let nv = self.str_val(&name);
+                    let nk = self.names.name;
+                    self.heap[fid as usize].props.insert(nk, nv, 0);
+                }
+                if let Some(id) = self.literal_target() {
+                    self.define_accessor_half(id, a, setter, f, true);
+                }
+            }
+            // The literal is the method's home object itself.
+            Op::SetHome(depth) => {
+                let n = self.stack.len();
+                let f = self.stack[n - 1];
+                let home = Slot::pack(self.see_through(self.stack[n - 1 - depth as usize].get()));
+                if let Some(fid) = f.obj()
+                    && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
+                {
+                    c.home = home;
+                }
+            }
+            Op::ObjectSpread => {
+                let src = self.pop();
+                self.spread_labeled_into_literal(&src)?;
+            }
+            // The rest of a labeled value is made of it: it carries its labels.
+            Op::ObjRest(n) => {
+                let keys: Vec<Value> = self
+                    .stack
+                    .drain(self.stack.len() - n as usize..)
+                    .map(Slot::get)
+                    .collect();
+                let src = self.pop();
+                let mut excluded = Vec::with_capacity(keys.len());
+                for k in &keys {
+                    excluded.push(self.key_of(k)?);
+                }
+                let id = self.new_object();
+                self.rest_props(id, &src, &excluded)?;
+                // Its getters are called from a frame, which pushes the object.
+                if !std::mem::take(&mut self.entered) {
+                    let rest = self.relabel(Value::Obj(id), self.set_of(&src));
+                    self.push(rest);
+                }
+            }
+            _ => return Err(self.label_unsupported("This operation")),
         }
         Ok(())
     }
@@ -2137,6 +2316,13 @@ impl Vm {
                 }
             }
             Op::ArraySpread => self.spread_labeled(&v)?,
+            Op::DefineField(_)
+            | Op::DefineElem
+            | Op::DefineAccessor(..)
+            | Op::DefineAccessorElem(_)
+            | Op::SetHome(_)
+            | Op::ObjectSpread
+            | Op::ObjRest(_) => self.labeled_literal_op(op)?,
             Op::TypeofGlobal(_) | Op::Typeof => {
                 let t = self.typeof_labeled(v)?;
                 self.push(t);
@@ -3113,7 +3299,7 @@ impl Vm {
             true => format!("new {}", self.native_name(id)),
             false => self.native_name(id),
         };
-        self.ask_derivation(&name, inputs, v, set, parts)
+        self.ask_derivation(Cow::Owned(name), inputs, v, set, parts)
     }
 
     /// Makes the native frame a built-in just pushed run in label mode (`NativeOp::Labeled`), its result to carry

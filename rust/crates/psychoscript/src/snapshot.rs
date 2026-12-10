@@ -33,9 +33,10 @@ use crate::{DiagnosticKind, Json, Limits};
 pub const FORMAT: u64 = 4;
 
 /// The format of a state saved by a run with labels on (`label_vm.rs`): only a build with the `labels` feature reads it.
-/// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are.
+/// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are, 7
+/// since a derived value keeps what made it (`lf`).
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 6;
+pub const LABELED_FORMAT: u64 = 7;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -149,7 +150,7 @@ fn holds_labels(vm: &Vm) -> bool {
             .any(|f| labeled_frame(&f.kind))
     };
     vm.heap.iter().any(|o| match &o.kind {
-        Kind::Labeled { .. } | Kind::LabeledText(_) => true,
+        Kind::Labeled { .. } | Kind::LabeledText(_) | Kind::LabeledFrom(_) => true,
         Kind::IterHelper(h) => matches!(h.op, HelperOp::Label(_)),
         Kind::Promise(p) => p.reactions.iter().any(relabels),
         Kind::Generator(
@@ -1264,6 +1265,15 @@ impl Enc<'_> {
                     .map(|p| json!([p.start, p.end, p.set]))
                     .collect();
                 json!(["lt", self.val(&t.value), t.set, parts])
+            }
+            #[cfg(feature = "labels")]
+            Kind::LabeledFrom(f) => {
+                let inputs: Vec<J> = f
+                    .inputs
+                    .iter()
+                    .map(|(v, set)| json!([self.val(v), set]))
+                    .collect();
+                json!(["lf", self.val(&f.value), f.set, &*f.op, inputs])
             }
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
@@ -3163,6 +3173,24 @@ impl Dec<'_> {
                     parts,
                 }))
             }
+            // A derived value with what made it: neither it nor what it took is a labeled value.
+            #[cfg(feature = "labels")]
+            "lf" => {
+                let unlabeled = |v: Value| match v {
+                    Value::Lbl(_) => Err(invalid("a labeled value holds a labeled value.")),
+                    v => Ok(v),
+                };
+                let mut inputs = Vec::new();
+                for i in list(f(4).ok())? {
+                    inputs.push((unlabeled(self.val(at(i, 0)?)?)?, u32_(at(i, 1)?)?));
+                }
+                Kind::LabeledFrom(Box::new(crate::object::LabeledFrom {
+                    value: unlabeled(self.val(f(1)?)?)?,
+                    set: u32_(f(2)?)?,
+                    op: string(f(3)?)?.into(),
+                    inputs: crate::object::FromInputs::of(inputs.into_iter()),
+                }))
+            }
             "bi" => {
                 let digits = string(f(1)?)?;
                 let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
@@ -3560,7 +3588,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 .ok()
                 .and_then(|k| at(k, 0).ok())
                 .and_then(J::as_str)
-                .is_some_and(|tag| tag == "lb" || tag == "lt")
+                .is_some_and(|tag| tag == "lb" || tag == "lt" || tag == "lf")
         };
         let mut labeled = rustc_hash::FxHashSet::default();
         for c in changed {
@@ -3616,7 +3644,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     if dec.labeled.iter().any(|l| {
         !matches!(
             vm.heap[*l as usize].kind,
-            Kind::Labeled { .. } | Kind::LabeledText(_)
+            Kind::Labeled { .. } | Kind::LabeledText(_) | Kind::LabeledFrom(_)
         )
     }) {
         return Err(invalid("a labeled value reference names no labeled value."));
@@ -3811,6 +3839,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 let set = match &o.kind {
                     Kind::Labeled { set, .. } => *set,
                     Kind::LabeledText(t) => t.parts.iter().map(|p| p.set).fold(t.set, u32::max),
+                    Kind::LabeledFrom(f) => f.inputs.iter().map(|i| i.1).fold(f.set, u32::max),
                     Kind::IterHelper(h) => match h.op {
                         crate::builtins::iterator::HelperOp::Label(set) => set,
                         _ => 0,
@@ -3832,6 +3861,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     {
                         return Err(invalid("labeled text's parts don't carry its labels."));
                     }
+                }
+                if let Kind::LabeledFrom(f) = &o.kind
+                    && f.set == 0
+                {
+                    return Err(invalid("a derived value has no labels."));
                 }
             }
             for job in &vm.jobs {
