@@ -679,10 +679,9 @@ impl Vm {
     ) -> Result<Option<Value>, Value> {
         let (inner, set) = self.unlabel(it);
         let next = self.unlabel(&next).0;
-        Ok(match self.iter_step_with(&inner, next)? {
-            Some(v) => Some(self.relabel(v, set)),
-            None => None,
-        })
+        Ok(self
+            .iter_step_with(&inner, next)?
+            .map(|v| self.relabel(v, set)))
     }
 
     /// The elements of a labeled iterable spread into the array literal on top, each with its labels.

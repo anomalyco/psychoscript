@@ -135,14 +135,14 @@ fn branches_ask_the_hook() {
 
 /// Runs `code` and returns what `sink` got: each value's text as JSON (labels off) and its labels, with the hook's
 /// decisions (kind and labels).
-fn sinks(
-    refuse: &'static [&'static str],
-    code: &str,
-) -> (
+/// What `sink` got (each value as JSON, labels off, and its labels), the decisions, and the run's result.
+type Sinks = (
     Vec<(serde_json::Value, Vec<String>)>,
     Vec<(DecisionKind, Vec<String>)>,
     Result<serde_json::Value, String>,
-) {
+);
+
+fn sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
     let (rt, seen, sunk) = runtime(refuse);
     let out = rt.execute(code);
     let result = out
