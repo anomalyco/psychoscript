@@ -108,11 +108,7 @@ impl BootImage {
     pub(crate) fn build(modules: &[CompiledModule]) -> Result<Arc<BootImage>, Diagnostic> {
         let mut atoms = Strings::fresh();
         atoms.gc_limit = usize::MAX;
-        let mut vm = Vm::new(
-            crate::host::RunHost::bare(),
-            Limits::default(),
-            atoms,
-        );
+        let mut vm = Vm::new(crate::host::RunHost::bare(), Limits::default(), atoms);
         vm.setup();
         // Prevent incremental GC from running mid-boot so the cached boot heap is dense and idle.
         vm.gc.obj_limit = usize::MAX;
