@@ -140,13 +140,7 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
         .and_then(|s| s.exports)
         .unwrap_or(Value::Undef);
     let key = if !crate::strings::has_mark(name) {
-        match vm.atoms.lookup(name) {
-            Some(k) => {
-                vm.gc_shade_atom(k);
-                k
-            }
-            None => vm.atoms.intern(name),
-        }
+        vm.atoms.intern(name)
     } else {
         vm.atoms
             .intern(&crate::strings::external_text(name.to_owned()))
@@ -412,6 +406,9 @@ impl<'a> Args<'a> {
     }
 }
 
+/// Sentinel stored in [`HostCtx::atom_cache`] for an unoccupied slot.
+const EMPTY_ATOM_SLOT: crate::strings::Atom = crate::strings::Atom::MAX;
+
 /// Direct-mapped 8-slot index for [`HostCtx`]'s stack-resident ASCII atom cache.
 #[inline]
 fn atom_cache_slot(name: &str) -> usize {
@@ -420,7 +417,8 @@ fn atom_cache_slot(name: &str) -> usize {
         (Some(&a), Some(&b)) => (a, b),
         _ => (0, 0),
     };
-    ((b0 as usize).wrapping_mul(31) ^ (b_last as usize).wrapping_shl(3) ^ bytes.len()) & 7
+    ((b0 as usize).wrapping_mul(31) ^ (b_last as usize) ^ ((b_last as usize) >> 3) ^ bytes.len())
+        & 7
 }
 
 #[inline]
@@ -489,7 +487,7 @@ pub struct HostCtx<'a> {
     vm: &'a mut Vm,
     /// Where the host's time in the call started; the program's time in a call the host makes is the program's.
     span: Option<crate::time::Instant>,
-    /// 8-entry direct-mapped stack cache of ASCII property-key atoms (`NO_ATOM` = empty).
+    /// 8-entry direct-mapped stack cache of ASCII property-key atoms (`EMPTY_ATOM_SLOT` = empty).
     atom_cache: [crate::strings::Atom; 8],
 }
 
@@ -526,7 +524,7 @@ impl<'a> HostCtx<'a> {
         Self {
             vm,
             span,
-            atom_cache: [crate::strings::NO_ATOM; 8],
+            atom_cache: [EMPTY_ATOM_SLOT; 8],
         }
     }
 
@@ -973,18 +971,7 @@ impl<'a> HostCtx<'a> {
                                 let op_obj = &self.vm.heap[op_id as usize];
                                 matches!(op_obj.kind, Kind::Ordinary)
                                     && op_obj.proto().is_none()
-                                    && ((op_obj.flags & crate::object::ACCESSORS == 0
-                                        && (matches!(
-                                            op_obj.props,
-                                            crate::object::Props::Shared(_)
-                                        ) || (self.vm.heap.is_base_shared()
-                                            && self.vm.heap.boot_base().is_none())))
-                                        || op_obj.props.prop(key, &self.vm.shapes).is_none_or(
-                                            |p| {
-                                                p.flags & crate::object::ACCESSOR == 0
-                                                    && !p.slot().is_uninit()
-                                            },
-                                        ))
+                                    && op_obj.props.find(key, &self.vm.shapes).is_none()
                             });
                         if clean_proto {
                             if v.v.may_hold_obj() {
@@ -1975,6 +1962,270 @@ mod tests {
                 ctx.set_index(bytes, 5, Val::num(77.0)).unwrap();
                 assert_eq!(ctx.get_index(bytes, 1).unwrap().as_f64(), Some(99.0));
                 assert!(ctx.get_index(bytes, 5).unwrap().is_undefined());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn host_ctx_set_proto_setter_readonly_frozen_and_gc_marking() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+
+        session
+            .enter(|ctx| {
+                let state = ctx
+                    .eval_module(
+                        r#"
+                        let setterHits = 0;
+                        let setterVal = 0;
+                        Object.defineProperty(Object.prototype, "proto_setter", {
+                            configurable: true,
+                            set(v) { setterHits += 1; setterVal = v; },
+                            get() { return setterVal; },
+                        });
+                        Object.defineProperty(Object.prototype, "proto_ro", {
+                            configurable: true,
+                            value: 10,
+                            writable: false,
+                        });
+                        const plain = { a: 1 };
+                        const jsProbe = {};
+                        let jsRoResult;
+                        try {
+                            jsProbe.proto_ro = 20;
+                            jsRoResult = jsProbe.proto_ro;
+                        } catch (_) {
+                            jsRoResult = -1;
+                        }
+                        const ownRo = {};
+                        Object.defineProperty(ownRo, "k", { value: 5, writable: false });
+                        const frozen = Object.freeze({ x: 1 });
+                        return {
+                            plain,
+                            ownRo,
+                            frozen,
+                            jsRoResult,
+                            hits: () => setterHits,
+                        };
+                        "#,
+                        "set_edge.js",
+                    )
+                    .unwrap();
+
+                let plain = ctx.get(state, "plain").unwrap();
+                let own_ro = ctx.get(state, "ownRo").unwrap();
+                let frozen = ctx.get(state, "frozen").unwrap();
+                let js_ro_result = ctx.get(state, "jsRoResult").unwrap().as_f64().unwrap();
+                let hits_fn = ctx.get(state, "hits").unwrap();
+
+                ctx.set(plain, "a", Val::num(2.0)).unwrap();
+                ctx.set(plain, "b", Val::num(3.0)).unwrap();
+                assert_eq!(ctx.get(plain, "a").unwrap().as_f64(), Some(2.0));
+                assert_eq!(ctx.get(plain, "b").unwrap().as_f64(), Some(3.0));
+
+                // Inherited setter on Object.prototype must fire via the slow path.
+                ctx.set(plain, "proto_setter", Val::num(77.0)).unwrap();
+                assert_eq!(
+                    ctx.call(hits_fn, Val::undefined(), &[]).unwrap().as_f64(),
+                    Some(1.0)
+                );
+                assert_eq!(ctx.get(plain, "proto_setter").unwrap().as_f64(), Some(77.0));
+
+                // Inherited read-only prop on Object.prototype falls back to slow path and matches JS.
+                let host_ro_result = match ctx.set(plain, "proto_ro", Val::num(20.0)) {
+                    Ok(()) => ctx.get(plain, "proto_ro").unwrap().as_f64().unwrap(),
+                    Err(_) => -1.0,
+                };
+                assert_eq!(host_ro_result, js_ro_result);
+
+                // Own read-only property and frozen object must reject writes.
+                assert!(ctx.set(own_ro, "k", Val::num(9.0)).is_err());
+                assert_eq!(ctx.get(own_ro, "k").unwrap().as_f64(), Some(5.0));
+                assert!(ctx.set(frozen, "x", Val::num(9.0)).is_err());
+                assert!(ctx.set(frozen, "y", Val::num(9.0)).is_err());
+                assert_eq!(ctx.get(frozen, "x").unwrap().as_f64(), Some(1.0));
+            })
+            .unwrap();
+
+        // Active GC marking SATB barrier: values & keys written via HostCtx::set while
+        // `vm.heap.marking` is true must survive full GC collection intact.
+        let holder_root = session
+            .enter(|ctx| {
+                let holder = ctx.object();
+                ctx.set(holder, "existing", Val::num(1.0)).unwrap();
+                ctx.root(holder).unwrap()
+            })
+            .unwrap();
+        session.vm_mut().gc_start_for_test();
+        assert!(session.vm().heap.marking);
+        {
+            let vm = session.vm_mut();
+            let mut ctx = HostCtx::new(vm, None);
+            let holder = ctx.get_root(holder_root).unwrap();
+            let child = ctx.object();
+            let payload = ctx.string("survived_marking_payload");
+            ctx.set(child, "msg", payload).unwrap();
+            ctx.set(holder, "existing", child).unwrap();
+            ctx.set(holder, "fresh_marking_key", payload).unwrap();
+        }
+        session.collect_garbage();
+        session
+            .enter(|ctx| {
+                let holder = ctx.get_root(holder_root).unwrap();
+                let child = ctx.get(holder, "existing").unwrap();
+                let msg = ctx.get(child, "msg").unwrap();
+                assert_eq!(ctx.text(msg).as_deref(), Some("survived_marking_payload"));
+                let direct = ctx.get(holder, "fresh_marking_key").unwrap();
+                assert_eq!(
+                    ctx.text(direct).as_deref(),
+                    Some("survived_marking_payload")
+                );
+            })
+            .unwrap();
+        session.unroot(&[holder_root]);
+    }
+
+    #[test]
+    fn host_ctx_atom_cache_survives_mid_ctx_gc_and_mark_collision() {
+        // Verify last-byte mixing separates keys sharing first byte and length.
+        assert_ne!(atom_cache_slot("foo_a"), atom_cache_slot("foo_b"));
+
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        let obj_root = session
+            .enter(|ctx| {
+                let obj = ctx.object();
+                ctx.root(obj).unwrap()
+            })
+            .unwrap();
+
+        let vm = session.vm_mut();
+        let mut ctx = HostCtx::new(vm, None);
+
+        // Warm atom_cache with a transient key on an unrooted object, collect it mid-HostCtx,
+        // and verify subsequent get/set never return a freed/stale atom.
+        let transient = ctx.object();
+        ctx.set(transient, "temp_gc_key_alpha", Val::num(1.0))
+            .unwrap();
+        assert_eq!(
+            ctx.get(transient, "temp_gc_key_alpha").unwrap().as_f64(),
+            Some(1.0)
+        );
+        ctx.vm_mut().gc_collect_full();
+
+        let obj = ctx.get_root(obj_root).unwrap();
+        assert!(ctx.get(obj, "temp_gc_key_alpha").unwrap().is_undefined());
+        ctx.set(obj, "temp_gc_key_alpha", Val::num(42.0)).unwrap();
+        assert_eq!(
+            ctx.get(obj, "temp_gc_key_alpha").unwrap().as_f64(),
+            Some(42.0)
+        );
+
+        // Force a cache-slot collision between an ASCII key and a key containing `MARK`.
+        let mark_key = format!("a{}z", crate::strings::MARK);
+        let mark_slot = atom_cache_slot(&mark_key);
+        let ascii_key = (b'a'..=b'z')
+            .map(|c| format!("x{}", c as char))
+            .find(|s| atom_cache_slot(s) == mark_slot)
+            .expect("ASCII key colliding with mark_key slot");
+
+        ctx.set(obj, &ascii_key, Val::num(7.0)).unwrap();
+        ctx.set(obj, &mark_key, Val::num(11.0)).unwrap();
+        assert_eq!(ctx.get(obj, &ascii_key).unwrap().as_f64(), Some(7.0));
+        assert_eq!(ctx.get(obj, &mark_key).unwrap().as_f64(), Some(11.0));
+        assert_eq!(ctx.get(obj, &ascii_key).unwrap().as_f64(), Some(7.0));
+
+        drop(ctx);
+        session.unroot(&[obj_root]);
+    }
+
+    #[test]
+    fn host_ctx_for_each_own_empty_inline1_shaped_mixed_and_non_ascii() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                fn collect_own<'a>(ctx: &mut HostCtx<'a>, obj: Val<'a>) -> Vec<(String, f64)> {
+                    let mut out = Vec::new();
+                    ctx.for_each_own(obj, |k, v| {
+                        out.push((k.to_owned(), v.as_f64().unwrap()));
+                        Ok(())
+                    })
+                    .unwrap();
+                    out
+                }
+
+                // Empty
+                let empty = ctx.object();
+                assert!(collect_own(ctx, empty).is_empty());
+
+                // Inline1 (enumerable + non-enumerable)
+                let inline1 = ctx.object();
+                ctx.set(inline1, "only", Val::num(1.0)).unwrap();
+                assert_eq!(collect_own(ctx, inline1), vec![("only".to_owned(), 1.0)]);
+
+                let hidden_inline = ctx
+                    .eval_module(
+                        r#"const o = {}; Object.defineProperty(o, "h", { value: 1, enumerable: false }); return o;"#,
+                        "hidden_inline.js",
+                    )
+                    .unwrap();
+                assert!(collect_own(ctx, hidden_inline).is_empty());
+
+                // Shaped* plain ASCII + skipped non-enumerable & symbol
+                let shaped = ctx
+                    .eval_module(
+                        r#"
+                        const o = { first: 1, second: 2, third: 3, [Symbol.toStringTag]: 9 };
+                        Object.defineProperty(o, "secret", { value: 99, enumerable: false });
+                        return o;
+                        "#,
+                        "shaped_ascii.js",
+                    )
+                    .unwrap();
+                assert_eq!(
+                    collect_own(ctx, shaped),
+                    vec![
+                        ("first".to_owned(), 1.0),
+                        ("second".to_owned(), 2.0),
+                        ("third".to_owned(), 3.0),
+                    ]
+                );
+
+                // Shaped* with mixed integer + string keys (must emit ascending indices first)
+                let mixed = ctx
+                    .eval_module(r#"return { b: 1, "2": 2, a: 3, "0": 4 };"#, "mixed.js")
+                    .unwrap();
+                assert_eq!(
+                    collect_own(ctx, mixed),
+                    vec![
+                        ("0".to_owned(), 4.0),
+                        ("2".to_owned(), 2.0),
+                        ("b".to_owned(), 1.0),
+                        ("a".to_owned(), 3.0),
+                    ]
+                );
+
+                // Shaped* with non-ASCII UTF-8 and MARK keys
+                let mark_key = format!("m{}k", crate::strings::MARK);
+                let unicode = ctx.object();
+                ctx.set(unicode, "café", Val::num(1.0)).unwrap();
+                ctx.set(unicode, "日本語", Val::num(2.0)).unwrap();
+                ctx.set(unicode, &mark_key, Val::num(3.0)).unwrap();
+                assert_eq!(
+                    collect_own(ctx, unicode),
+                    vec![
+                        ("café".to_owned(), 1.0),
+                        ("日本語".to_owned(), 2.0),
+                        (mark_key, 3.0),
+                    ]
+                );
             })
             .unwrap();
     }
