@@ -216,6 +216,9 @@ pub(crate) enum NameOf {
 /// The most call sites `LabelState::sites` remembers; past it, it forgets them all.
 const MAX_SITES: usize = 1 << 12;
 
+/// The most bytes one copy-out for the host makes (`Derivation::inputs`, `Derivation::result`): see `Vm::derived_copy`.
+pub(crate) const COPY_BYTES: usize = 8 << 20;
+
 /// What a built-in running in label mode carries, saved and restored around it (`Vm::enter_label_mode`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Mode {
@@ -231,6 +234,8 @@ pub(crate) struct Mode {
     store: bool,
     /// The labels the hook allowed for its conversions so far.
     allowed: u32,
+    /// It runs as `new` of the built-in: its derivation is `new` of its name.
+    constructed: bool,
 }
 
 impl Mode {
@@ -251,6 +256,8 @@ pub(crate) struct Wrapped {
     pub native: Id,
     pub store: bool,
     pub allowed: u32,
+    /// It runs as `new` of the built-in (`Mode::constructed`).
+    pub constructed: bool,
     /// While a step runs: the mode it entered from, to restore.
     outer: Mode,
     /// A step runs in label mode (`Vm::labeled_enter`): a frame wrapped while its step ran (`Vm::go_live`) finishes
@@ -260,6 +267,7 @@ pub(crate) struct Wrapped {
 
 impl Wrapped {
     /// A frame's entry as a snapshot saved it (`outer` is a step's only, never saved).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restored(
         op: crate::native::NativeOp,
         sub: u16,
@@ -268,6 +276,7 @@ impl Wrapped {
         native: Id,
         store: bool,
         allowed: u32,
+        constructed: bool,
     ) -> Self {
         Wrapped {
             op,
@@ -277,6 +286,7 @@ impl Wrapped {
             native,
             store,
             allowed,
+            constructed,
             outer: Mode::default(),
             active: false,
         }
@@ -564,7 +574,15 @@ impl Vm {
             if matches!(op, NativeOp::Labeled | NativeOp::EntryPause) {
                 continue;
             }
-            let w = Wrapped::restored(op, sub, 0, 0, 0, false, 0);
+            // The built-in it runs, below its receiver, and whether as `new` of it: what its derivation is named.
+            let native = self.frames[fi]
+                .base
+                .checked_sub(2)
+                .and_then(|at| self.stack.get(at))
+                .and_then(|s| s.get().as_obj())
+                .unwrap_or(0);
+            let constructed = crate::conversion::constructing(self, fi);
+            let w = Wrapped::restored(op, sub, 0, 0, native, false, 0, constructed);
             if let Some(at) = self.labeled_slot(w) {
                 self.frames[fi].kind = crate::vm::FrameKind::Native(NativeOp::Labeled, at);
             }
@@ -838,6 +856,7 @@ impl Vm {
             native,
             store,
             allowed: 0,
+            constructed: false,
         })
     }
 
@@ -1044,38 +1063,58 @@ impl Vm {
 
     /// A value a derivation took or gave, copied out for the hook (`Derivation::inputs`) without calling the program
     /// or changing the run: what isn't data (a symbol, a bigint) is undefined, a function a marker, an object its own
-    /// enumerable data properties, and what is deeper than 64 levels undefined.
-    pub(crate) fn derived_copy(&self, v: &Value, depth: u32) -> crate::HostValue {
+    /// enumerable data properties. What is deeper than the run's `max_value_depth` (64 at most) is undefined, and so is
+    /// what is past `left` bytes (`COPY_BYTES` for one copy-out), each value counted with its text: a value that shares
+    /// its parts is copied in each place it is, so its copy can be far larger than it.
+    pub(crate) fn derived_copy(&self, v: &Value, depth: u32, left: &mut usize) -> crate::HostValue {
         use crate::HostValue;
-        const DEEPEST: u32 = 64;
+        let Some(rest) = left.checked_sub(std::mem::size_of::<HostValue>()) else {
+            *left = 0;
+            return HostValue::Undefined;
+        };
+        *left = rest;
         match v {
             Value::Undef | Value::Uninit | Value::Sym(_) | Value::Big(_) => HostValue::Undefined,
             Value::Null => HostValue::Null,
             Value::Bool(b) => HostValue::Bool(*b),
             Value::Num(n) => HostValue::Number(*n),
             Value::Token(t) => HostValue::Token(*t),
-            Value::Str(s) => HostValue::String(crate::HostString::from_run_text(self.text(*s))),
+            Value::Str(s) => {
+                let text = self.text(*s);
+                let Some(rest) = left.checked_sub(text.len()) else {
+                    *left = 0;
+                    return HostValue::Undefined;
+                };
+                *left = rest;
+                HostValue::String(crate::HostString::from_run_text(text))
+            }
             Value::Lbl(id) => {
                 let (inner, set) = self.lbl(*id);
-                self.derived_copy(&inner, depth)
+                self.derived_copy(&inner, depth, left)
                     .labeled(self.labels_of(set))
             }
-            Value::Obj(_) if depth >= DEEPEST => HostValue::Undefined,
+            Value::Obj(_)
+                if depth as usize >= self.limits.max_value_depth.map_or(64, |d| d.min(64)) =>
+            {
+                HostValue::Undefined
+            }
             Value::Obj(id) => {
                 let o = &self.heap[*id as usize];
                 if o.is_callable() {
                     return HostValue::FunctionMarker;
                 }
                 if let Kind::Array(items) = &o.kind {
-                    return HostValue::Array(
-                        items
-                            .iter()
-                            .map(|v| match v {
-                                Value::Uninit => None,
-                                v => Some(self.derived_copy(v, depth + 1)),
-                            })
-                            .collect(),
-                    );
+                    let mut out = Vec::new();
+                    for v in items.iter() {
+                        if *left == 0 {
+                            break;
+                        }
+                        out.push(match v {
+                            Value::Uninit => None,
+                            v => Some(self.derived_copy(v, depth + 1, left)),
+                        });
+                    }
+                    return HostValue::Array(out);
                 }
                 let mut fields: Vec<(crate::object::Atom, Value)> = o
                     .props
@@ -1090,17 +1129,15 @@ impl Vm {
                     .collect();
                 // Integer keys first, ascending, as an object's own keys are.
                 fields.sort_by_key(|(k, _)| self.atoms.index(*k).map_or(u64::MAX, u64::from));
-                HostValue::Object(
-                    fields
-                        .into_iter()
-                        .map(|(k, v)| {
-                            (
-                                crate::HostString::from_run_text(self.atoms.text(k)),
-                                self.derived_copy(&v, depth + 1),
-                            )
-                        })
-                        .collect(),
-                )
+                let mut out = Vec::new();
+                for (k, v) in fields {
+                    if *left == 0 {
+                        break;
+                    }
+                    let key = crate::HostString::from_run_text(self.atoms.text(k));
+                    out.push((key, self.derived_copy(&v, depth + 1, left)));
+                }
+                HostValue::Object(out)
             }
         }
     }
@@ -1196,10 +1233,12 @@ impl Vm {
         }
         // A conversion that gives the value back as it is (a template's part that is text, `+` of a number) derives
         // nothing new.
+        // `++` and `--` convert with ToNumeric, which gives a BigInt back as it is too.
         if matches!(
             (code, a),
             (TO_STR, Value::Str(_)) | (TO_NUMBER, Value::Num(_))
-        ) {
+        ) || (code == TO_NUMBER && extra != 2 && matches!(a, Value::Big(_)))
+        {
             return Ok(a0);
         }
         let r = self.op_slow(code, a, b, c, d, extra, extra2)?;
@@ -1382,33 +1421,28 @@ impl Vm {
         let (o, so) = self.unlabel(v);
         let (key, sk) = self.unlabel(k);
         self.decide(DecisionKind::Key, sk, None)?;
-        let r = self.get_elem(&o, &key)?;
+        // A string's own member is made of its text whatever its key is before it converts (`s[0n]`, `s[[0]]`): the
+        // key converts once, here.
+        let (r, own) = match o {
+            Value::Str(_) => {
+                let a = self.key_of(&key)?;
+                (self.get_computed(&o, a, true)?, self.string_own(a))
+            }
+            _ => (self.get_elem(&o, &key)?, false),
+        };
         if self.getter_hit.is_some() {
             return Ok(r);
         }
         let set = self.union(so, sk);
-        if let Value::Str(_) = o
-            && self.string_member(&key)
-        {
+        if own {
             return self.derived("get", &[*v, *k], r, set);
         }
         Ok(self.relabel(r, set))
     }
 
-    /// Whether key `k` of a string is one of its own, which its text decides: `length` or an index.
-    pub(crate) fn string_member(&self, k: &Value) -> bool {
-        match k {
-            Value::Num(n) => *n >= 0.0 && n.fract() == 0.0,
-            Value::Str(s) => {
-                let t = self.text(*s);
-                t == "length"
-                    || self
-                        .atoms
-                        .lookup(t)
-                        .is_some_and(|a| self.atoms.index(a).is_some())
-            }
-            _ => false,
-        }
+    /// Whether key `a` of a string is one of its own, which its text decides: `length` or an index.
+    pub(crate) fn string_own(&self, a: crate::object::Atom) -> bool {
+        a > crate::strings::SYM_LAST && (a == self.names.length || self.atoms.index(a).is_some())
     }
 
     /// An object spread (`{...v}`) or rest pattern of a labeled value: its value's properties, each carrying its
@@ -1423,12 +1457,13 @@ impl Vm {
     ) -> Result<(), Value> {
         let (inner, set) = self.unlabel(v);
         let Value::Obj(src) = inner else {
-            // A labeled string's characters: copied through an object of them, each carrying its labels.
+            // A labeled string's characters: copied through an object of them, each made of its text, as `s[i]` is.
             let chars = self.new_object();
             self.spread_props(chars, &inner)?;
             for (k, x) in self.own_entries(chars) {
                 if !excluded.contains(&k) {
-                    let x = self.relabel(x, set);
+                    let key = self.atom_val(k);
+                    let x = self.derived("get", &[*v, key], x, set)?;
                     self.define(target, k, x);
                 }
             }
@@ -1615,9 +1650,58 @@ impl Vm {
     ) -> Result<Option<Value>, Value> {
         let (inner, set) = self.unlabel(it);
         let next = self.unlabel(&next).0;
-        Ok(self
-            .iter_step_with(&inner, next)?
-            .map(|v| self.relabel(v, set)))
+        match self.iter_step_with(&inner, next)? {
+            Some(v) => self.labeled_item(&inner, v, set).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What iterator `it` of a labeled value gave: with its labels, or, from labeled text, a character made of the
+    /// text, as `s[i]` is (`get`, at its index), once the derivation hook allows it.
+    pub(crate) fn labeled_item(&mut self, it: &Value, v: Value, set: u32) -> Res {
+        if self.derives(set)
+            && let Value::Obj(id) = it
+            && let Kind::StrIter { s, pos } = self.heap[*id as usize].kind
+            && let Value::Str(c) = v
+        {
+            // The iterator has gone past the character it gave, `pos` a byte of the text: its index is in UTF-16 units.
+            let before = (pos as usize).saturating_sub(self.atoms.get(c).len());
+            let at = match self.atoms.is_ascii(s) {
+                true => before,
+                false => self
+                    .atoms
+                    .get(s)
+                    .get(..before)
+                    .map_or(0, |t| crate::strings::units_of(t).len()),
+            };
+            let text = self.relabel(Value::Str(s), set);
+            return self.derived("get", &[text, Value::Num(at as f64)], v, set);
+        }
+        Ok(self.relabel(v, set))
+    }
+
+    /// What iterating labeled `src` gave at once (`items`, in order): each with its labels, or, from labeled text,
+    /// each character made of the text, as `labeled_item` gives it.
+    fn labeled_items(
+        &mut self,
+        src: &Value,
+        items: Vec<Value>,
+        set: u32,
+    ) -> Result<Vec<Value>, Value> {
+        if !(self.derives(set) && matches!(self.unlabel(src).0, Value::Str(_))) {
+            return Ok(items.into_iter().map(|v| self.relabel(v, set)).collect());
+        }
+        let mut at = 0;
+        let mut out = Vec::with_capacity(items.len());
+        for v in items {
+            let len = match v {
+                Value::Str(c) => self.atoms.sref(c).len16(),
+                _ => 0,
+            };
+            out.push(self.derived("get", &[*src, Value::Num(at as f64)], v, set)?);
+            at += len;
+        }
+        Ok(out)
     }
 
     /// An iterator result's labeled `done`: whether the iteration ends is a decision (`DecisionKind::Iterate`), then
@@ -1691,7 +1775,7 @@ impl Vm {
         // How many elements it adds is the labeled value's length.
         self.decide(DecisionKind::Iterate, set, None)?;
         let items = self.iterate_to_vec(&inner)?;
-        let items: Vec<Value> = items.into_iter().map(|v| self.relabel(v, set)).collect();
+        let items = self.labeled_items(src, items, set)?;
         self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
         if let Value::Obj(id) = self.top() {
             self.heap.mark_contained_slice(&items);
@@ -2699,6 +2783,7 @@ impl Vm {
             carry,
             native: id,
             store,
+            constructed: true,
             ..m
         };
         self.convert_ok = false;
@@ -2763,6 +2848,7 @@ impl Vm {
                     mode.native,
                     mode.store,
                     mode.allowed,
+                    mode.constructed,
                 );
                 let Some(at) = self.labeled_slot(w) else {
                     return Err(self.label_unsupported("A built-in this deep in label mode"));
@@ -2816,6 +2902,7 @@ impl Vm {
             native: w.native,
             store: w.store,
             allowed: w.allowed,
+            constructed: w.constructed,
         });
         w.active = true;
         self.set_wrapped(sub, Some(w));
@@ -2860,7 +2947,7 @@ impl Vm {
             Ok(Step::Done(v)) => {
                 self.set_wrapped(sub, None);
                 // What it took went to its steps: the hook gets none.
-                self.native_derived(w.native, false, &[], v, set)
+                self.native_derived(w.native, w.constructed, &[], v, set)
                     .map(Step::Done)
             }
             Ok(Step::DoneEmpty) => {

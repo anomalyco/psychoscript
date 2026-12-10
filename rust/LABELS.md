@@ -93,13 +93,13 @@ let runtime = runtime.derivations(
 | An operator: arithmetic, a comparison, `!`, `typeof`, `in`, `instanceof`, `delete` | as written: `+`, `===`, `<`, `typeof`; a unary `-`, `+`, `~`, `++` or `--` takes one input | its operands (`delete`: the object and the key) |
 | A template literal with text, or with more than one part | `template` | its parts |
 | A template's part that isn't text, a unary `+` of text | `String`, `+` | the value |
-| `s.length`, `s[i]` of a labeled string | `get` | the string and the key |
+| `s.length`, `s[i]` of a labeled string (whatever `i` converts from: `s[0n]`, `s[[0]]`), a character a loop, a spread, destructuring or `yield*` takes from one | `get` | the string and the key, or the index of the character |
 | A built-in's call, or `new` of one | its name as `Decision::detail` gives it (`Math.min`, `String.prototype.trim`), `new Date` | its receiver and arguments; none for one that ran in steps, calling the program (`map`, a `toJSON`) |
 
 Not a derivation: reading a member of a labeled object (the member carries the object's labels), storing, copying or
-iterating a labeled value (`Iterate` decides), a conversion that gives the value back as it is (a template's part
-that is text, `+` of a number), and a built-in another built-in calls (the outer one asks, once, for its result). A
-fused instruction is its operations one after another, each asked about (`a * b + c`: `*`, then `+`), and a
+iterating a labeled value other than text (`Iterate` decides), a conversion that gives the value back as it is (a
+template's part that is text, `+` of a number), and a built-in another built-in calls (the outer one asks, once, for its
+result). A fused instruction is its operations one after another, each asked about (`a * b + c`: `*`, then `+`), and a
 comparison fused with its jump is a derivation, then a branch on what it gave.
 
 | The hook answers | The program |
@@ -110,10 +110,12 @@ comparison fused with its jump is a derivation, then a branch on what it gave.
 | `Err(failure)` | throws it at the operation, where it can catch it |
 
 The hook is asked once the operation has its result (`Derivation::result()`), so an operation that throws on a labeled
-operand throws first (Known gaps). `inputs()` and `result()` copy out on demand, without calling the program: a
-labeled value as `HostValue::Labeled`, a function as `HostValue::FunctionMarker`, an object as its own enumerable
-data properties, a symbol or a bigint as undefined, and what is deeper than 64 levels as undefined. `pick` is asked
-once for each set of labels a run makes, so a derivation without a picked label costs a look-up, and a runtime
+operand throws first (Known gaps). `inputs()` and `result()` copy out on demand, without calling the program: a labeled
+value as `HostValue::Labeled`, a function as `HostValue::FunctionMarker`, an object as its own enumerable data
+properties, a symbol or a bigint as undefined, and what is deeper than `Limits::max_value_depth` (64 at most) as
+undefined. One copy-out makes 8 MiB at most, each value counted with its text: a value that shares its parts is copied
+in each place it is, so past that what is left is undefined (an array or object has what was copied by then). `pick` is
+asked once for each set of labels a run makes, so a derivation without a picked label costs a look-up, and a runtime
 without `derivations` nothing. Which labels are picked is the resuming runtime's, as the hook is.
 
 ## What carries labels

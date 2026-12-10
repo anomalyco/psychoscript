@@ -227,8 +227,9 @@ pub type LabelHook = dyn Fn(&Decision<'_>) -> Result<Verdict, Failure> + Send + 
 pub struct Derivation<'a> {
     /// The operation: an operator as the program writes it (`+`, `*`, `===`, `<`, `!`, `typeof`, `in`, `delete`;
     /// a unary `-`, `+`, `~`, `++` or `--` takes one input), `template` for a template literal's text, `String` for a
-    /// value other than text a template turns into text, `get` for a member of a labeled string (`s.length`, `s[0]`),
-    /// or a built-in by its name, as [`Decision::detail`] gives it (`Math.min`, `String.prototype.trim`).
+    /// value other than text a template turns into text, `get` for a member of a labeled string (`s.length`, `s[0]`,
+    /// a character a spread, destructuring or a loop takes from it), or a built-in by its name, as
+    /// [`Decision::detail`] gives it (`Math.min`, `String.prototype.trim`, `new Date`).
     pub op: &'a str,
     /// The labels the result carries: those of everything it was derived from.
     pub labels: &'a Labels,
@@ -246,15 +247,17 @@ impl Derivation<'_> {
     /// arguments (none for a built-in that ran in steps, calling the program, such as `map`). Each is copied out for
     /// the host without calling the program, a labeled one as [`HostValue::Labeled`], as `rust/LABELS.md` says.
     pub fn inputs(&self) -> Vec<HostValue> {
+        let mut left = crate::label_vm::COPY_BYTES;
         self.inputs
             .iter()
-            .map(|v| self.vm.derived_copy(v, 0))
+            .map(|v| self.vm.derived_copy(v, 0, &mut left))
             .collect()
     }
 
     /// What the operation gave, without the labels it would carry, copied out as the inputs are.
     pub fn result(&self) -> HostValue {
-        self.vm.derived_copy(&self.result, 0)
+        self.vm
+            .derived_copy(&self.result, 0, &mut crate::label_vm::COPY_BYTES.clone())
     }
 }
 

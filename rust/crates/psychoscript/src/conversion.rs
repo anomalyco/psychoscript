@@ -172,6 +172,19 @@ pub(crate) fn arith_code(a: Arith) -> u32 {
     ARITHS.iter().position(|x| *x == a).unwrap_or(0) as u32
 }
 
+/// Whether frame `fi` converts what a built-in's `new` takes (`Vm::convert_native` constructing).
+#[cfg(feature = "labels")]
+pub(crate) fn constructing(vm: &Vm, fi: usize) -> bool {
+    let f = &vm.frames[fi];
+    matches!(
+        f.kind,
+        crate::vm::FrameKind::Native(NativeOp::Convert, NATIVE)
+    ) && matches!(
+        vm.stack.get(f.base + CONSTRUCTING).map(|s| s.get()),
+        Some(Value::Bool(true))
+    )
+}
+
 /// What a replay rewinds: the step budget and the meter.
 pub(crate) type Meter = [i32; 4];
 
@@ -1370,9 +1383,16 @@ fn finish_op(
                 fr.set(vm, LISTING, Value::Bool(false));
                 return run_op(vm, fr);
             }
-            let r = vm
-                .arith(cmp, v, lv)
-                .map_err(|e| vm.at_site(e, crate::bytecode::Site::Key))?;
+            // As `FOR_LOOP_CMP` compares: a labeled index or limit through `labeled_op` (a derivation, then a branch).
+            let r = vm.op_slow(
+                code::FOR_LOOP_CMP,
+                v,
+                lv,
+                Value::Undef,
+                Value::Undef,
+                ac,
+                extra2,
+            )?;
             if vm.truthy(&r) && (extra2 as usize) < vm.frames[caller].func.code.len() {
                 vm.frames[caller].pc = extra2 as usize;
             }
