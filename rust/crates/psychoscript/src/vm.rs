@@ -1025,12 +1025,12 @@ impl Vm {
         pending_bigints: &mut Vec<(usize, num_bigint::BigInt)>,
     ) -> bool {
         let builtins = crate::builtins::image();
-        let shared_base_atoms =
-            if builtins.seeds(&self.atoms) && module_atoms.has_builtins_prefix() {
-                builtins.atoms.atom_str.len() as Atom
-            } else {
-                crate::strings::SYM_LAST + 1
-            };
+        let shared_base_atoms = if builtins.seeds(&self.atoms) && module_atoms.has_builtins_prefix()
+        {
+            builtins.atoms.atom_str.len() as Atom
+        } else {
+            crate::strings::SYM_LAST + 1
+        };
         let mut atom_cache: FxHashMap<Atom, Atom> = FxHashMap::default();
         let mut remap_atom = |vm: &mut Vm, a: Atom| -> Atom {
             if a < shared_base_atoms {

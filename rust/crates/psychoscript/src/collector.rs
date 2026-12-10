@@ -2691,14 +2691,9 @@ impl Vm {
                     let total_len = base_atoms + atom_str.len();
                     let floor = base.atoms.max(base_atoms);
                     let gc = &mut *a.gc;
-                    let done = t.advance(
-                        &mut gc.atom_free,
-                        floor,
-                        total_len,
-                        work,
-                        budget,
-                        |i| i >= base_atoms && atom_str[i - base_atoms] == NO_ATOM,
-                    );
+                    let done = t.advance(&mut gc.atom_free, floor, total_len, work, budget, |i| {
+                        i >= base_atoms && atom_str[i - base_atoms] == NO_ATOM
+                    });
                     if !done {
                         break;
                     }
