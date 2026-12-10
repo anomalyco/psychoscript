@@ -1673,7 +1673,10 @@ mod tests {
         let vm2_b = vm2.allocated_bytes_dedup(&mut seen_b);
         let mod_b = module.retained_bytes_dedup(&mut seen_b);
 
-        assert!(mod_a > mod_b, "shared ProtoMeta and ModuleSource must dedup");
+        assert!(
+            mod_a > mod_b,
+            "shared ProtoMeta and ModuleSource must dedup"
+        );
         assert!(vm1_a.protos_shared < vm1_b.protos_shared);
         assert_eq!(vm2_a.protos_shared, 0);
         assert_eq!(vm2_b.protos_shared, 0);
@@ -1712,7 +1715,10 @@ mod tests {
         let vmc_b = vm_c.allocated_bytes_dedup(&mut seen_cb);
         let comp_b = compiled.retained_bytes_dedup(&mut seen_cb);
 
-        assert!(comp_a > comp_b, "shared FuncProto/ProtoMeta/code must dedup");
+        assert!(
+            comp_a > comp_b,
+            "shared FuncProto/ProtoMeta/code must dedup"
+        );
         assert!(vmc_a.protos_shared < vmc_b.protos_shared);
         assert_eq!(
             comp_a + vmc_a.total(),
@@ -1786,7 +1792,10 @@ mod tests {
 
         assert_eq!(mod_a, 0, "boot_mod already accounted inside Runtime");
         assert_eq!(mod_b, 0, "boot_mod already accounted inside Runtime");
-        assert!(rt_a > rt_b, "BootImage shared protos/sources must dedup with VMs");
+        assert!(
+            rt_a > rt_b,
+            "BootImage shared protos/sources must dedup with VMs"
+        );
         assert!(vm1_a.protos_shared < vm1_b.protos_shared);
         assert_eq!(vm2_a.protos_shared, 0);
         assert_eq!(vm2_b.protos_shared, 0);

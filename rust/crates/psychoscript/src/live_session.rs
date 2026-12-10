@@ -1538,7 +1538,10 @@ mod tests {
 
         session.trim_idle();
         assert_eq!(session.vm().heap.chunk_count(), 1);
-        assert_eq!(session.vm().host.functions.len(), session.vm().snapshot_base.functions);
+        assert_eq!(
+            session.vm().host.functions.len(),
+            session.vm().snapshot_base.functions
+        );
         assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
         assert_eq!(live_store_caps(session.live_id()), (0, 0, 0));
         let oids = session.vm().object_ids.borrow();
