@@ -838,6 +838,17 @@ impl ColorVec {
         false
     }
 
+    /// Like [`try_sweep_uniform_word`], but skips only all-`FREE` (`u64::MAX`) 32-slot words,
+    /// leaving `BLACK` slots for per-slot inspection when retired short-string arenas must evacuate
+    /// surviving strings.
+    #[inline(always)]
+    fn try_skip_free_word(&self, at: usize, end: usize) -> bool {
+        (at & 31) == 0
+            && end.saturating_sub(at) >= SLOTS_PER_WORD
+            && self.len.saturating_sub(at) >= SLOTS_PER_WORD
+            && self.words[at >> 5] == ALL_FREE_WORD
+    }
+
     #[inline]
     fn should_shrink(&self, slot_floor: usize) -> bool {
         should_shrink_vec(&self.words, slot_floor.div_ceil(SLOTS_PER_WORD))
@@ -876,6 +887,9 @@ struct Marks {
     resume_from: u32,
     /// Strings, cells and atoms the barrier reached, which the next step marks: their colours are not the heap's.
     pending: Vec<Ref>,
+    /// Per-cycle bitset of visited `ShapeId`s (`bit = shape.0 - 1`, `<= 64` words = `512 B` max
+    /// for `MAX_SHAPES = 4096`), deduplicating per-shape property-key atom marking.
+    shape_seen: Vec<u64>,
 }
 
 /// A cycle's weak tables and the values waiting for their keys, made when marking reaches the first table.
@@ -1075,13 +1089,14 @@ impl Heap {
         }
     }
 
-    /// Bytes reserved by the heap's GC mark vectors (`color`, `grey`, `pending`).
+    /// Bytes reserved by the heap's GC mark vectors (`color`, `grey`, `pending`, `shape_seen`).
     pub(crate) fn marks_bytes(&self) -> usize {
         self.marks
             .color
             .heap_bytes()
             .saturating_add(crate::mem_stats::vec_bytes(&self.marks.grey))
             .saturating_add(crate::mem_stats::vec_bytes(&self.marks.pending))
+            .saturating_add(crate::mem_stats::vec_bytes(&self.marks.shape_seen))
     }
 
     #[inline(always)]
@@ -1433,6 +1448,14 @@ pub struct Gc {
     made: Option<Vec<Id>>,
     /// Number of completed GC cycles (incremented each time a sweep returns to `Phase::Idle`).
     cycles: u64,
+    /// Cached `(protos.len(), consts.len(), templates.len())` watermark for incremental bytecode
+    /// root indexing (`code_root_strs` / `code_root_objs`).
+    code_cache_lens: (usize, usize, usize),
+    /// Deduplicated non-base `StrId`s referenced by loaded bytecode (`protos`, `consts`,
+    /// `templates`), built incrementally as bytecode tables append and cleared on `Full` trim.
+    code_root_strs: Vec<StrId>,
+    /// Deduplicated heap object `Id`s (e.g. BigInt constants) referenced by loaded bytecode.
+    code_root_objs: Vec<Id>,
 }
 
 /// The cycle's last stage when the sweep left the heap much larger than the run needs (`Vm::gc_sparse`): it frees
@@ -1488,7 +1511,9 @@ impl Gc {
     pub(crate) fn table_bytes(&self) -> usize {
         let mut bytes = crate::mem_stats::vec_bytes(&self.free)
             .saturating_add(crate::mem_stats::vec_bytes(&self.cell_free))
-            .saturating_add(self.cell_color.heap_bytes());
+            .saturating_add(self.cell_color.heap_bytes())
+            .saturating_add(crate::mem_stats::vec_bytes(&self.code_root_strs))
+            .saturating_add(crate::mem_stats::vec_bytes(&self.code_root_objs));
         if let Some(t) = self.trim.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of::<Trim>())
@@ -1528,6 +1553,9 @@ impl Gc {
             weak: None,
             made: None,
             cycles: 0,
+            code_cache_lens: (0, 0, 0),
+            code_root_strs: Vec::new(),
+            code_root_objs: Vec::new(),
         }
     }
 
@@ -1630,6 +1658,9 @@ pub struct StrGc {
     grow_live: Vec<bool>,
     /// Retired short-string buffers: their surviving strings are copied out at the sweep.
     retired: Vec<bool>,
+    /// Whether any entry in `retired` is `true` for the active cycle (gates 32-slot `ALL_BLACK_WORD`
+    /// string sweep fast path).
+    has_retired: bool,
     pub(crate) grow_free: Vec<usize>,
     /// Freed indices in `Strings::wtf`, whose entries hold an empty `Box<[u16]>`.
     pub(crate) wtf_free: Vec<u32>,
@@ -1653,6 +1684,7 @@ impl StrGc {
             atom_sweep: (0, 0),
             grow_live: Vec::new(),
             retired: Vec::new(),
+            has_retired: false,
             grow_free: Vec::new(),
             wtf_free: Vec::new(),
             aux_trim_mode: GcShrinkMode::Compute,
@@ -1866,6 +1898,7 @@ impl Strings {
         gc.grow_live.clear();
         gc.grow_live.resize(self.grow.len(), false);
         gc.retired.resize(self.grow.len(), false);
+        let mut has_retired = gc.retired.iter().any(|&r| r);
         let snap_delta = base.saturating_sub(base_bufs).min(self.bufs.len());
         for b in &self.bufs[..snap_delta] {
             if let Some(g) = b.grow_index()
@@ -1887,9 +1920,11 @@ impl Strings {
                     self.grow[idx].shrink_to_fit();
                 } else {
                     self.gc.retired[idx] = true;
+                    has_retired = true;
                 }
             }
         }
+        self.gc.has_retired = has_retired;
     }
 
     /// Frees atom `a` if its string was not reached, before the string itself is swept. Returns the work done.
@@ -2051,6 +2086,9 @@ struct Marker<'v> {
     grow_live: Vec<bool>,
     weak: Option<Box<Weak>>,
     work: usize,
+    /// Immutable shared base prefix (`0..shared_base`) already marked `BLACK` by `mark_prefix_black`
+    /// at `gc_start()`, or `0` when the base is owned (`!heap.is_base_shared()`).
+    shared_base: u32,
 }
 
 impl Marker<'_> {
@@ -2058,6 +2096,9 @@ impl Marker<'_> {
         self.work += 1;
         match r {
             Ref::Obj(id) => {
+                if id < self.shared_base {
+                    return;
+                }
                 let m = &mut self.marks;
                 if m.color.transition_white(id as usize, GREY) {
                     m.grey.push(id);
@@ -2071,6 +2112,21 @@ impl Marker<'_> {
                 }
             }
             Ref::Shape(shape) => {
+                if shape.is_empty() {
+                    return;
+                }
+                let idx = shape.0 as usize - 1;
+                let word = idx >> 6;
+                let mask = 1u64 << (idx & 63);
+                if let Some(w) = self.marks.shape_seen.get_mut(word) {
+                    if (*w & mask) != 0 {
+                        return;
+                    }
+                    *w |= mask;
+                } else {
+                    self.marks.shape_seen.resize(word + 1, 0);
+                    self.marks.shape_seen[word] = mask;
+                }
                 let vm = self.vm;
                 let slots = vm.shapes.slots(shape);
                 self.work += slots.len();
@@ -2158,7 +2214,7 @@ impl Marker<'_> {
             let len = crate::reach::bulk_len_of::<WEAK>(o, &vm.shapes);
             let to = from + if stress() { STRESS_CHUNK } else { CHUNK };
             self.work += to.min(len).saturating_sub(from);
-            crate::reach::bulk_of::<WEAK>(o, &vm.shapes, from, to, &mut |r| self.mark(r));
+            crate::reach::gc_bulk_of::<WEAK>(o, &vm.shapes, from, to, &mut |r| self.mark(r));
             if to < len {
                 debug_assert!(to <= u32::MAX as usize);
                 self.marks.resume_id = id;
@@ -2288,7 +2344,15 @@ impl Marker<'_> {
     }
 
     fn roots(&mut self) {
-        crate::reach::roots(self.vm, &mut |r| self.mark(r));
+        let vm = self.vm;
+        for &s in &vm.gc.code_root_strs {
+            self.work += 1;
+            self.mark_str(s);
+        }
+        for &id in &vm.gc.code_root_objs {
+            self.mark(Ref::Obj(id));
+        }
+        crate::reach::roots_non_code(vm, &mut |r| self.mark(r));
     }
 }
 
@@ -2928,6 +2992,13 @@ impl Vm {
             self.arg_pool.clear();
             self.arg_pool.shrink_to(0);
             self.regexp_cache = None;
+            self.heap.marks.shape_seen.clear();
+            self.heap.marks.shape_seen.shrink_to(0);
+            self.gc.code_cache_lens = (0, 0, 0);
+            self.gc.code_root_strs.clear();
+            self.gc.code_root_strs.shrink_to(0);
+            self.gc.code_root_objs.clear();
+            self.gc.code_root_objs.shrink_to(0);
         } else {
             let arg_inner_floor = mode.arg_pool_inner_floor();
             shrink_vec_direct(&mut self.spare_frames, crate::vm::MAX_SPARE_FRAMES);
@@ -4011,6 +4082,8 @@ impl Vm {
             self.snapshot_base.bufs,
             self.gc.shrink_mode == GcShrinkMode::Full,
         );
+        self.heap.marks.shape_seen.clear();
+        self.refresh_code_root_cache();
         self.heap.marking = true;
         let base = self.snapshot_base.heap.min(self.heap.len());
         if self.heap.is_base_shared() {
@@ -4085,8 +4158,75 @@ impl Vm {
         self.atoms.gc.atom_sweep = (atom_floor, self.atoms.atoms_len());
     }
 
+    /// Incrementally indexes newly appended tails of `vm.protos`, `vm.consts`, and `vm.templates`
+    /// into `Gc::code_root_strs` / `Gc::code_root_objs` so `gc_start()` skips re-decoding loaded
+    /// module bytecode on every cycle. Resets cleanly if any table shrank.
+    fn refresh_code_root_cache(&mut self) {
+        let lens = (
+            self.protos.len(),
+            self.consts.len(),
+            self.templates_ref().len(),
+        );
+        if self.gc.code_cache_lens == lens {
+            return;
+        }
+        if self.gc.code_cache_lens.0 > lens.0
+            || self.gc.code_cache_lens.1 > lens.1
+            || self.gc.code_cache_lens.2 > lens.2
+        {
+            self.gc.code_cache_lens = (0, 0, 0);
+            self.gc.code_root_strs.clear();
+            self.gc.code_root_objs.clear();
+        }
+        let from = self.gc.code_cache_lens;
+        let base_bufs = self.atoms.base_bufs as usize;
+        let mut strs = std::mem::take(&mut self.gc.code_root_strs);
+        let mut objs = std::mem::take(&mut self.gc.code_root_objs);
+        let prev_strs = strs.len();
+        let prev_objs = objs.len();
+        {
+            let vm: &Vm = self;
+            crate::reach::roots_code_from(vm, from, &mut |r| match r {
+                Ref::Str(s) => {
+                    if (s as usize) >= base_bufs {
+                        strs.push(s);
+                    }
+                }
+                Ref::Atom(a) => {
+                    if let Some(s) = vm.atoms.atom_str_get(a)
+                        && s != NO_ATOM
+                        && (s as usize) >= base_bufs
+                    {
+                        strs.push(s);
+                    }
+                }
+                Ref::Obj(id) => objs.push(id),
+                Ref::Cell(_) | Ref::Shape(_) => {}
+            });
+        }
+        if strs.len() > prev_strs {
+            strs.sort_unstable();
+            strs.dedup();
+        }
+        if objs.len() > prev_objs {
+            objs.sort_unstable();
+            objs.dedup();
+        }
+        self.gc.code_root_strs = strs;
+        self.gc.code_root_objs = objs;
+        self.gc.code_cache_lens = lens;
+    }
+
     /// Runs `f` with the colours taken out of the VM, then puts them back.
     fn with_marker<R>(&mut self, f: impl FnOnce(&mut Marker) -> R) -> R {
+        let shared_base = if self.heap.is_base_shared() {
+            self.heap
+                .base_len()
+                .min(self.snapshot_base.heap)
+                .min(self.heap.len()) as u32
+        } else {
+            0
+        };
         let marks = std::mem::take(&mut self.heap.marks);
         let cells = std::mem::take(&mut self.gc.cell_color);
         let strs = std::mem::take(&mut self.atoms.gc.color);
@@ -4100,6 +4240,7 @@ impl Vm {
             grow_live,
             weak,
             work: 0,
+            shared_base,
         };
         let r = f(&mut m);
         let Marker {
@@ -4239,9 +4380,27 @@ impl Vm {
         }
         self.gc.cell_sweep.0 = at;
         let (mut at, end) = self.atoms.gc.sweep;
-        while at < end && work < budget {
-            work += self.atoms.sweep_str(at);
-            at += 1;
+        if at < end && work < budget {
+            let base_bufs = self.atoms.base_bufs as usize;
+            let d_end = end - base_bufs;
+            let has_retired = self.atoms.gc.has_retired;
+            while at < end && work < budget {
+                if work + SLOTS_PER_WORD <= budget {
+                    let d = at - base_bufs;
+                    let skipped = if !has_retired {
+                        self.atoms.gc.color.try_sweep_uniform_word(d, d_end)
+                    } else {
+                        self.atoms.gc.color.try_skip_free_word(d, d_end)
+                    };
+                    if skipped {
+                        at += SLOTS_PER_WORD;
+                        work += SLOTS_PER_WORD;
+                        continue;
+                    }
+                }
+                work += self.atoms.sweep_str(at);
+                at += 1;
+            }
             self.atoms.gc.sweep.0 = at;
         }
         self.gc.live -=
@@ -7669,6 +7828,11 @@ mod tests {
             sw.set(i, BLACK);
         }
         sw.set(80, WHITE); // mixed word: must not fast-path
+        assert!(!sw.try_skip_free_word(0, 100)); // all-BLACK must not skip
+        assert!(!sw.try_skip_free_word(33, 100)); // unaligned
+        assert!(!sw.try_skip_free_word(32, 63)); // short end
+        assert!(sw.try_skip_free_word(32, 100)); // all-FREE skips
+        assert!(!sw.try_skip_free_word(64, 100)); // mixed word
         assert!(!sw.try_sweep_uniform_word(1, 100)); // unaligned
         assert!(!sw.try_sweep_uniform_word(0, 31)); // short end
         assert!(sw.try_sweep_uniform_word(0, 100));
@@ -8054,6 +8218,154 @@ mod tests {
         assert_eq!(vm.atoms.get(empty_keep), "");
 
         for _ in 0..(kept_full.len() + kept_idle.len() + 2) {
+            vm.pop();
+        }
+    }
+
+    #[test]
+    fn shape_seen_dedup_code_root_cache_and_string_word_sweep() {
+        // 1. Per-cycle `shape_seen` dedup, `Heap::marks_bytes()` accounting, multi-chunk shaped
+        //    tracing (4 props > `STRESS_CHUNK`), and `gc_trim_idle()` shrink-to-0.
+        let mut vm = test_vm();
+        let proto = vm.realm.object_proto;
+        let ka = vm.atoms.intern("shape_dedup_a");
+        let kb = vm.atoms.intern("shape_dedup_b");
+        let kc = vm.atoms.intern("shape_dedup_c");
+        let kd = vm.atoms.intern("shape_dedup_d");
+        let mut ids = Vec::new();
+        for i in 0..8usize {
+            let id = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
+            let v = Value::Num(i as f64);
+            let s = vm.atoms.alloc_str(&format!("shape_val_{i}"));
+            vm.heap[id as usize]
+                .props
+                .push_new(ka, v, 0, &mut vm.shapes);
+            vm.heap[id as usize]
+                .props
+                .push_new(kb, v, 0, &mut vm.shapes);
+            vm.heap[id as usize]
+                .props
+                .push_new(kc, v, 0, &mut vm.shapes);
+            vm.heap[id as usize]
+                .props
+                .push_new(kd, Value::Str(s), 0, &mut vm.shapes);
+            vm.push(Value::Obj(id));
+            ids.push((id, s));
+        }
+        let shape = vm.heap[ids[0].0 as usize].props.shape_id().expect("shaped");
+        for &(id, _) in &ids {
+            assert_eq!(vm.heap[id as usize].props.shape_id(), Some(shape));
+        }
+        finish_cycle(&mut vm);
+        let bit_idx = shape.0 as usize - 1;
+        assert!(
+            (vm.heap.marks.shape_seen[bit_idx >> 6] & (1u64 << (bit_idx & 63))) != 0,
+            "visited shape bit must be set in shape_seen"
+        );
+        assert!(vm.heap.marks_bytes() >= crate::mem_stats::vec_bytes(&vm.heap.marks.shape_seen));
+        assert_eq!(vm.atoms.lookup("shape_dedup_a"), Some(ka));
+        assert_eq!(vm.atoms.lookup("shape_dedup_b"), Some(kb));
+        assert_eq!(vm.atoms.lookup("shape_dedup_c"), Some(kc));
+        assert_eq!(vm.atoms.lookup("shape_dedup_d"), Some(kd));
+        for (i, &(_, s)) in ids.iter().enumerate() {
+            assert_eq!(vm.atoms.get(s), format!("shape_val_{i}"));
+        }
+
+        vm.gc_trim_idle();
+        assert_eq!(vm.heap.marks.shape_seen.len(), 0);
+        assert_eq!(vm.heap.marks.shape_seen.capacity(), 0);
+        assert_eq!(vm.atoms.lookup("shape_dedup_a"), Some(ka));
+        assert_eq!(vm.atoms.lookup("shape_dedup_d"), Some(kd));
+        for _ in 0..ids.len() {
+            vm.pop();
+        }
+
+        // 2. Append-only loaded-bytecode root cache on `Gc`: incremental indexing, `table_bytes()`
+        //    accounting, reuse across cycles, and `Full` trim shrink-to-0 + clean rebuild.
+        let rt = crate::Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &crate::ProgramOptions::new())
+            .expect("live session");
+        session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module(
+                        r#"
+                        const big = 1234567890123456789012345678901234567890n;
+                        const tag = (parts) => parts.raw[0];
+                        const obj = { code_root_key: "code_root_lit_" + tag`tpl_raw_piece` };
+                        return { get() { return [obj.code_root_key, big]; } };
+                        "#,
+                        "code_cache_mod.js",
+                    )
+                    .expect("eval module");
+                ctx.set_global("__mod", v).expect("set global");
+            })
+            .expect("enter mod");
+        {
+            let vm = session.vm_mut();
+            finish_cycle(vm);
+            let expected_lens = (vm.protos.len(), vm.consts.len(), vm.templates_ref().len());
+            assert_eq!(vm.gc.code_cache_lens, expected_lens);
+            assert!(!vm.gc.code_root_strs.is_empty());
+            assert!(!vm.gc.code_root_objs.is_empty());
+            assert!(
+                vm.gc.table_bytes()
+                    >= crate::mem_stats::vec_bytes(&vm.gc.code_root_strs)
+                        + crate::mem_stats::vec_bytes(&vm.gc.code_root_objs)
+            );
+            finish_cycle(vm);
+            assert_eq!(vm.gc.code_cache_lens, expected_lens);
+
+            vm.gc_trim_idle();
+            assert_eq!(vm.gc.code_cache_lens, (0, 0, 0));
+            assert_eq!(vm.gc.code_root_strs.capacity(), 0);
+            assert_eq!(vm.gc.code_root_objs.capacity(), 0);
+
+            finish_cycle(vm);
+            assert_eq!(vm.gc.code_cache_lens, expected_lens);
+        }
+        let ok = session
+            .enter(|ctx| {
+                let out = ctx
+                    .eval_module(
+                        r#"const r = __mod.get(); return r[0] === "code_root_lit_tpl_raw_piece" && r[1] === 1234567890123456789012345678901234567890n;"#,
+                        "verify_code_cache.js",
+                    )
+                    .expect("verify");
+                out.as_bool()
+            })
+            .expect("enter verify");
+        assert_eq!(ok, Some(true));
+
+        // 3. String 32-slot uniform word sweep: bulk `ALL_BLACK_WORD` sweep when `!has_retired`,
+        //    and retired-arena evacuation + `ALL_FREE_WORD` skip when `has_retired`.
+        let mut vm = test_vm();
+        let mut live_strs = Vec::new();
+        for i in 0..96usize {
+            let text = format!("uniform_word_live_str_{i:03}");
+            let s = vm.atoms.alloc_str(&text);
+            vm.push(Value::Str(s));
+            live_strs.push((s, text));
+        }
+        finish_cycle(&mut vm);
+        assert!(!vm.atoms.gc.has_retired);
+        for (id, text) in &live_strs {
+            assert_eq!(vm.atoms.get(*id), text.as_str());
+        }
+        for _ in 0..64 {
+            let _ = vm.atoms.alloc_str("dead_free_word_filler");
+        }
+        finish_cycle(&mut vm);
+        let survivor = vm.atoms.alloc_str("retired_survivor_word_sweep");
+        vm.push(Value::Str(survivor));
+        vm.gc_collect_full();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        assert_eq!(vm.atoms.get(survivor), "retired_survivor_word_sweep");
+        for (id, text) in &live_strs {
+            assert_eq!(vm.atoms.get(*id), text.as_str());
+        }
+        for _ in 0..(live_strs.len() + 1) {
             vm.pop();
         }
     }
