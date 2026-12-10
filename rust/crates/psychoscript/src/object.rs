@@ -554,14 +554,17 @@ impl OrderedMap {
     pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
         self.entries
             .iter()
-            .filter_map(|&(k, v)| (!k.is_tombstone()).then(|| (k.get(), v.get())))
+            .filter(|&&(k, _)| !k.is_tombstone())
+            .map(|&(k, v)| (k.get(), v.get()))
     }
 
     /// The live entries in insertion order, with their logical positions.
     pub fn positioned(&self) -> impl Iterator<Item = (u64, Value, Value)> + '_ {
-        self.entries.iter().enumerate().filter_map(|(i, &(k, v))| {
-            (!k.is_tombstone()).then(|| (self.position(i), k.get(), v.get()))
-        })
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(k, _))| !k.is_tombstone())
+            .map(|(i, &(k, v))| (self.position(i), k.get(), v.get()))
     }
 
     /// The logical position the next inserted entry gets.
@@ -864,7 +867,8 @@ impl OrderedSet {
     pub fn iter(&self) -> impl Iterator<Item = Value> + '_ {
         self.entries
             .iter()
-            .filter_map(|&k| (!k.is_tombstone()).then(|| k.get()))
+            .filter(|&&k| !k.is_tombstone())
+            .map(|&k| k.get())
     }
 
     /// The live entries in insertion order, with their logical positions.
@@ -872,7 +876,8 @@ impl OrderedSet {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(i, &k)| (!k.is_tombstone()).then(|| (self.position(i), k.get())))
+            .filter(|&(_, &k)| !k.is_tombstone())
+            .map(|(i, &k)| (self.position(i), k.get()))
     }
 
     /// The logical position the next inserted entry gets.
