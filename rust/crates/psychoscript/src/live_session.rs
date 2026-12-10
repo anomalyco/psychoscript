@@ -1930,12 +1930,12 @@ mod tests {
                 assert_eq!(ctx.array_len(dense), Some(3));
 
                 let sparse = ctx
-                    .eval_module("const a = []; a[1000000] = 1; return a;", "sparse.js")
+                    .eval_module("const a = []; a[10000000] = 1; return a;", "sparse.js")
                     .expect("sparse");
                 assert_eq!(ctx.array_len(sparse), None);
                 assert_eq!(
                     ctx.get(sparse, "length").unwrap().as_f64(),
-                    Some(1_000_001.0)
+                    Some(10_000_001.0)
                 );
             })
             .expect("enter fill");
