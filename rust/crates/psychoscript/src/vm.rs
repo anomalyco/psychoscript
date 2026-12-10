@@ -3542,6 +3542,11 @@ impl Vm {
     fn call_op_settling(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
         let Some(id) = self.stack[fpos].obj() else {
+            // A labeled function, once the hook allows its call (`label_vm.rs`), settles as its value does.
+            #[cfg(feature = "labels")]
+            if self.stack[fpos].is_lbl() && self.callee_labeled(fpos)? {
+                return self.call_op_settling(argc);
+            }
             return self.call_op(argc);
         };
         match &self.heap[id as usize].kind {

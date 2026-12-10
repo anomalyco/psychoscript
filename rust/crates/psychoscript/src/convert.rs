@@ -287,7 +287,7 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
     {
         let k = vm.names.to_json;
         let f = vm.get_obj(*id, k);
-        if vm.is_callable(&f) {
+        if vm.callable_through(&f) {
             // The native walk calls only Date's and URL's own; any other makes it start over as the internal walk.
             if let Some(mode) = mode
                 && !native_to_json(vm, &f)
@@ -296,7 +296,7 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
                 return Ok(Value::Undef);
             }
             let kv = key_value(vm, key);
-            return vm.call(&f, *v, &[kv]);
+            return vm.call_through(&f, *v, &[kv]);
         }
     }
     Ok(*v)
@@ -945,7 +945,7 @@ fn call_to_json(
     out: &mut String,
     f: Value,
 ) -> Result<Option<crate::native::Step>, Value> {
-    if !vm.is_callable(&f) {
+    if !vm.callable_through(&f) {
         return Ok(None);
     }
     let kv = walk_key(vm, fr);

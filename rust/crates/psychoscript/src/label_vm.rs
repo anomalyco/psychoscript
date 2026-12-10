@@ -938,19 +938,20 @@ impl Vm {
             // The run ends: no handler takes it (`Vm::fatal`), and the outcome is the failure, located at the decision.
             Ok(Verdict::Abort(f)) => {
                 let kind = crate::DiagnosticKind::named(&f.kind);
+                let message = f.message.to_string();
+                let e = self.label_failure(f, site);
                 if self.fatal.is_none() {
-                    self.fatal = Some((kind.clone(), f.message.to_string()));
+                    self.fatal = Some((kind, message));
+                    // As an uncaught refusal would reach the host: its message, the stack where the decision was, its
+                    // location and suggestions.
+                    let code = self.code.clone();
+                    let d = crate::run::diagnose_plain(self, &e, &code);
                     if let Some(l) = self.labels.as_deref() {
-                        *l.aborted.borrow_mut() = Some(crate::Diagnostic {
-                            kind,
-                            message: f.message.clone(),
-                            location,
-                            suggestions: f.suggestions.clone(),
-                        });
+                        *l.aborted.borrow_mut() = Some(d);
                     }
                     self.stop_soon();
                 }
-                Err(self.label_failure(f, site))
+                Err(e)
             }
             Err(f) => Err(self.label_failure(f, site)),
         }
@@ -1294,7 +1295,7 @@ impl Vm {
         let then = match self.has_program_getter(id, key) {
             true => Value::Undef,
             false => match self.get_obj(id, key) {
-                then if self.is_callable(&then) => then,
+                then if self.callable_through(&then) => then,
                 _ => return self.fulfill(p, v),
             },
         };

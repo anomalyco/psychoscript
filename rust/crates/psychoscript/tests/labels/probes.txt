@@ -433,3 +433,11 @@ plain	const o = known("k", {}); try { o.self = o; sink("stored") } catch (e) { s
 plain	const o = known("k", {}); try { o["self"] = o; sink("stored") } catch (e) { sink(e.message) }
 plain	const a = known("k", []); try { a[0] = a; sink("stored") } catch (e) { sink(e.message) }
 plain	const w = known("w", {}); w.p = Promise.reject(new Error("e")); try { sink(JSON.stringify({ a: w.p })) } catch (e) { sink(e.message) } return 1
+# the second review's third round: a labeled then or toJSON
+labeled	const w = known("w", {}); w.t = { fn(res) { res(42) }, get then() { return this.fn } }; sink(await w.t)
+unlabeled-after-ask	const w = known("w", {}); w.f = (res) => res(42); const t = { then: w.f }; sink(await t)
+labeled	const w = known("w", {}); w.f = (res) => res(42); w.t = { then: w.f }; sink(await w.t)
+labeled	const w = known("w", {}); w.o = { fn() { return 42 }, get toJSON() { return this.fn } }; sink(JSON.stringify({ a: w.o }))
+unlabeled-after-ask	const w = known("w", {}); w.f = () => 42; sink(JSON.stringify({ a: { toJSON: w.f } }))
+no-sink	const w = known("w", {}); w.f = () => 42; return { a: { toJSON: w.f } }
+no-sink	const w = known("w", {}); w.f = () => 42; return { a: { toJSON: w.f }, p: Promise.resolve(1) }

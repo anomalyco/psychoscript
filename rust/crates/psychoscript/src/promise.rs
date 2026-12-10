@@ -108,7 +108,7 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         Input::Returned(r) if kind == THENABLE_GET => {
             let then = r.get();
             let res = target;
-            if vm.is_callable(&then) {
+            if vm.callable_through(&then) {
                 fr.set_index(vm, SETTLE_KIND, THENABLE);
                 let (this, rej) = (fr.slot(vm, SETTLE_THIS), fr.slot(vm, SETTLE_B));
                 return Ok(fr.catching_list(
@@ -294,7 +294,7 @@ impl Vm {
             } else {
                 self.get_obj(id, then_key)
             };
-            if self.is_callable(&then) {
+            if self.callable_through(&then) {
                 self.jobs.push_back(Job::Thenable {
                     promise: p,
                     thenable: v,

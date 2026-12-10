@@ -236,7 +236,7 @@ impl FastWalk {
         } else {
             vm.get(cur, tj)?
         };
-        if vm.is_callable(&to_json) {
+        if vm.callable_through(&to_json) {
             return Ok(match builtin_to_json(vm, id, &to_json) {
                 Some(j) => Visited::Done(Some(j)),
                 None => Visited::Walk,
@@ -458,7 +458,7 @@ fn thenable(vm: &mut Vm, v: &Value) -> bool {
         return true;
     }
     let t = vm.get_obj(*id, then);
-    vm.is_callable(&t)
+    vm.callable_through(&t)
 }
 
 /// Makes a walk over `roots` as a heap object.
@@ -798,7 +798,7 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 if let Value::Obj(_) | Value::Big(_) = target {
                     let tj = vm.names.to_json;
                     let f = vm.get(&target, tj)?;
-                    if vm.is_callable(&f) {
+                    if vm.callable_through(&f) {
                         let key = c.stack.last().expect("visit").key;
                         return Ok(Pause::Call([f, val, key]));
                     }

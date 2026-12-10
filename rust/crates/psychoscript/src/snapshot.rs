@@ -155,6 +155,11 @@ fn holds_labels(vm: &Vm) -> bool {
         Kind::Generator(
             crate::object::GenState::Suspended(s) | crate::object::GenState::Running(s),
         ) => saved_labeled(s),
+        Kind::AsyncGenerator(g) => matches!(
+            &g.state,
+            crate::object::GenState::Suspended(s) | crate::object::GenState::Running(s)
+                if saved_labeled(s)
+        ),
         _ => false,
     }) || vm
         .jobs

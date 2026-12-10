@@ -108,7 +108,7 @@ itself; refused, the failure is thrown there.
 | `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
 | `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, with `k` labeled | `Key` |
 | `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key | `MapKey` |
-| Calling or `new`-ing a labeled function, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then` | `Callee` |
+| Calling or `new`-ing a labeled function, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |
 | `sort` of labeled values, or with a comparator that returns one | `Sort` |
 | A built-in with no label semantics given a labeled value, `console.*` with one anywhere in what it writes or in a counter's or timer's label, a labeled callback given to `replace`, `replaceAll`, `JSON.stringify` or `JSON.parse` | `Builtin` (`detail` names it) |
@@ -167,7 +167,7 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
 | Program | Without the feature | Feature, labels off | Labels on, nothing labeled |
 |---|---:|---:|---:|
 | numeric-loop | +0.000% | +1.34% | +1.46% |
-| closure-recursion | -0.003% | +0.85% | +1.19% |
+| closure-recursion | -0.002% | +0.85% | +1.19% |
 | array-callbacks | -0.000% | +4.46% | +4.99% |
 | promise-fan-out | -0.004% | +0.80% | +1.46% |
 | tool-fan-out | -0.010% | +0.90% | +2.65% |

@@ -2194,6 +2194,29 @@ impl Vm {
         })
     }
 
+    /// Whether `f` can be called: with labels, a labeled function too (`toJSON`, `then`), whose call asks the hook
+    /// (`DecisionKind::Callee`).
+    #[inline(always)]
+    pub(crate) fn callable_through(&self, f: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if f.is_lbl() {
+            return self.is_callable(&self.see_through(*f));
+        }
+        self.is_callable(f)
+    }
+
+    /// `call` of what `callable_through` said can be called: a labeled function once the hook allows it.
+    #[inline]
+    pub(crate) fn call_through(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        #[cfg(feature = "labels")]
+        if f.is_lbl() {
+            let (inner, set) = self.unlabel(f);
+            self.decide(crate::labels::DecisionKind::Callee, set, None)?;
+            return self.call(&inner, this, args);
+        }
+        self.call(f, this, args)
+    }
+
     /// `truthy` of a flag a built-in keeps (a property descriptor's, a decoder's option): with labels, a labeled one
     /// asks the hook first where the built-in keeps what it is given (`Vm::truthy_kept_labeled`).
     #[inline(always)]

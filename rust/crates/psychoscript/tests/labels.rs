@@ -1255,6 +1255,12 @@ fn an_abort_ends_the_run_where_the_decision_was() {
     assert_eq!(e.kind.name(), "PlanCut");
     assert_eq!(e.location, Some((2, 1)));
     assert_eq!(e.suggestions.len(), 1);
+    // Its message is the failure's as an uncaught refusal's is, with the stack where the decision was.
+    let message = e.message.to_string();
+    assert!(
+        message.contains("cut here") && message.contains("at <program>:2:1"),
+        "{message}"
+    );
     // An abort while the unhandled rejections are reported is the run's outcome too.
     let out = abort(DecisionKind::Result).execute("const p = Promise.reject(secret()); return 1");
     assert_eq!(out.result.unwrap_err().kind.name(), "PlanCut");
@@ -1445,4 +1451,97 @@ fn a_state_without_labels_can_t_hold_what_only_labels_make() {
     forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
     let e = rt.resume(&forged).err().unwrap();
     assert!(e.message.contains("twice"), "{}", e.message);
+}
+
+#[test]
+fn a_deleted_built_in_and_the_collector_leave_the_label_tables_whole() {
+    let (rt, _, _) = runtime(&[]);
+    let rt = rt.limits(psychoscript::Limits {
+        max_heap_bytes: Some(1024 * 1024),
+        ..psychoscript::Limits::default()
+    });
+    let (mut session, top) = rt.session(
+        r#"const s = known("k", 1); return { get() { return s } }"#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    let out = session.eval_module(
+        r#"
+        const h = new Headers()
+        const m = "getSet" + "Cookie"
+        delete Headers.prototype[m]
+        for (let i = 0; i < 40000; i++) { const o = { ["dyn_gc_key_" + i]: "val_" + i } }
+        "#,
+        "mod1.js",
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let state = session.save().unwrap();
+    let (rt, _, _) = runtime(&[]);
+    let mut restored = rt.restore_session(&state).unwrap();
+    assert_eq!(restored.call("get", &[]).json().unwrap(), json!(1));
+}
+
+#[test]
+fn a_state_without_labels_can_t_hide_a_labeled_frame_in_an_async_generator() {
+    let state = suspended(
+        "async function* g() { yield 1; yield 2 } const it = g(); await it.next(); const n = await tick(); return n",
+    );
+    assert!(state.0["state"].get("labels").is_none());
+    let mut forged = state.clone();
+    // The generator's own frame, in the async generator's state, made a frame running in label mode.
+    let found = replace_first(
+        &mut forged.0["state"],
+        &|j| {
+            j.as_array().is_some_and(|a| a.len() > 7)
+                && j[7].get(0).and_then(serde_json::Value::as_str) == Some("g")
+        },
+        &|j| {
+            let mut f = j.clone();
+            f[0] = json!(0);
+            f[1] = json!(0);
+            f[7] = json!(["x", 22, 0]);
+            f
+        },
+    );
+    assert!(found);
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let e = rt.resume(&forged).err().unwrap();
+    assert!(e.message.contains("labels"), "{}", e.message);
+}
+
+#[test]
+fn a_labeled_then_or_to_json_is_called() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const w = known("w", {})
+        w.t = { fn(res) { res(42) }, get then() { return this.fn } }
+        sink(await w.t)
+        w.f = (res) => res(43)
+        sink(await { then: w.f })
+        w.u = { then: w.f }
+        sink(await w.u)
+        w.o = { fn() { return 44 }, get toJSON() { return this.fn } }
+        sink(JSON.stringify({ a: w.o }))
+        w.g = () => 45
+        sink(JSON.stringify({ a: { toJSON: w.g } }))
+        return { a: { toJSON: w.g }, p: Promise.resolve(1) }
+        "#,
+    );
+    assert_eq!(result, Ok(json!({ "a": 45, "p": 1 })));
+    let w = vec!["from:w".to_owned()];
+    assert_eq!(sunk[0], (json!(42), w.clone()));
+    assert_eq!(sunk[1].0, json!(43));
+    assert_eq!(sunk[2], (json!(43), w.clone()));
+    assert_eq!(sunk[3], (json!(r#"{"a":44}"#), w));
+    assert_eq!(sunk[4].0, json!(r#"{"a":45}"#));
+    // Calling each labeled function asks first.
+    assert!(
+        seen.iter()
+            .all(|(k, _)| matches!(k, DecisionKind::Callee | DecisionKind::Result)),
+        "{seen:?}"
+    );
 }

@@ -902,6 +902,12 @@ pub(crate) fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
     diagnose_uncaught(vm, e, code, "")
 }
 
+/// The diagnostic for an uncaught value, as `diagnose` makes it but without asking about its labels.
+#[cfg(feature = "labels")]
+pub(crate) fn diagnose_plain(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
+    diagnose_with(vm, e, code, "")
+}
+
 /// The diagnostic for an uncaught value, its message after `prefix`.
 fn diagnose_with(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic {
     let (kind, message, location, suggestions) = diagnose_text(vm, e, code);

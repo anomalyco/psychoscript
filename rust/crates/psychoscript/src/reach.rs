@@ -121,6 +121,46 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for (p, _) in &vm.inbox {
         t.id(*p);
     }
+    // The built-ins the run's labels class, and the atoms they are named by (`label_vm.rs`): one the program deleted
+    // stays, so the table never names an object or an atom the collector freed or made again.
+    #[cfg(feature = "labels")]
+    if let Some(l) = vm.labels.as_deref() {
+        for id in l.classes.borrow().keys() {
+            t.id(*id);
+        }
+        for name in l.names.borrow().values() {
+            match name {
+                crate::label_vm::NameOf::Global(a) | crate::label_vm::NameOf::Member(_, a) => {
+                    t.atom(*a)
+                }
+                crate::label_vm::NameOf::Of(g, _, k) => {
+                    t.atom(*g);
+                    t.atom(*k);
+                }
+                crate::label_vm::NameOf::Text(_) => {}
+            }
+        }
+    }
+    // The built-ins the run's labels class, and the atoms they are named by (`label_vm.rs`): one the program deleted
+    // stays, so the table never names an object or an atom the collector freed or made again.
+    #[cfg(feature = "labels")]
+    if let Some(l) = vm.labels.as_deref() {
+        for id in l.classes.borrow().keys() {
+            t.id(*id);
+        }
+        for name in l.names.borrow().values() {
+            match name {
+                crate::label_vm::NameOf::Global(a) | crate::label_vm::NameOf::Member(_, a) => {
+                    t.atom(*a)
+                }
+                crate::label_vm::NameOf::Of(g, _, k) => {
+                    t.atom(*g);
+                    t.atom(*k);
+                }
+                crate::label_vm::NameOf::Text(_) => {}
+            }
+        }
+    }
     for c in &vm.coroutines {
         if let Some(s) = &c.saved {
             t.saved(s);
