@@ -265,6 +265,10 @@ impl Vm {
         if !self.is_pending(p) {
             return;
         }
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = v {
+            return self.resolve_labeled(p, v);
+        }
         if let Value::Obj(id) = v {
             if id == p {
                 let e = self.type_error("Chaining cycle detected for promise #<Promise>");
@@ -536,6 +540,15 @@ impl Vm {
                 if self.outcome.is_none() {
                     self.outcome = Some(outcome);
                 }
+                Ok(())
+            }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, set } => {
+                let outcome = match outcome {
+                    Ok(v) => Ok(self.relabel(v, set)),
+                    Err(e) => Err(self.relabel(e, set)),
+                };
+                self.settle(target, outcome);
                 Ok(())
             }
         }

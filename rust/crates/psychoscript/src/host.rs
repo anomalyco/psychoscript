@@ -2348,9 +2348,7 @@ fn from_host(
         HostValue::Map(_) | HostValue::Set(_) => collection_from_host(vm, v, label, place, depth),
         HostValue::Error(e) | HostValue::Located(e) => error_from_host(vm, e, label, depth),
         #[cfg(feature = "labels")]
-        HostValue::Labeled(inner, labels) => {
-            labeled_from_host(vm, inner, labels, label, place, depth)
-        }
+        HostValue::Labeled(l) => labeled_from_host(vm, l.value(), l.labels(), label, place, depth),
         _ => leaf_from_host(vm, v, label, place, depth),
     }
 }
@@ -2642,7 +2640,7 @@ fn leaf_from_host(
         | HostValue::Error(_)
         | HostValue::Located(_) => Value::Undef,
         #[cfg(feature = "labels")]
-        HostValue::Labeled(..) => Value::Undef,
+        HostValue::Labeled(_) => Value::Undef,
     })
 }
 

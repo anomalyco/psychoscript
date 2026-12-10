@@ -231,6 +231,12 @@ impl Vm {
     /// A native's result, failed instead when it reached a program accessor it cannot call.
     #[inline]
     pub(crate) fn checked_native(&mut self, r: Res) -> Res {
+        // A built-in not in label mode that read a labeled value fails rather than drop its labels (`label_vm.rs`).
+        if_labels! {
+            if let Some(e) = self.take_label_fault() {
+                return Err(e);
+            }
+        }
         match self.reads.fault.take() {
             None => r,
             Some(key) => Err(self.unreachable_accessor(key)),

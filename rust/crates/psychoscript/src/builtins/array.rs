@@ -1313,6 +1313,13 @@ pub(crate) fn each_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
         Input::Start => {}
         Input::Returned(r) => {
             let i = fr.index(vm, EACH_I);
+            // A callback's labeled answer decides where `some`, `every` and the `find` methods stop (`label_vm.rs`).
+            #[cfg(feature = "labels")]
+            let r = if mode >= SOME && r.is_lbl() {
+                Slot::pack(vm.callback_decides(r.get(), each_name(mode))?)
+            } else {
+                r
+            };
             if mode != FOR_EACH
                 && let Some(done) = each_visit(vm, fr, mode, i, r)
             {
@@ -1423,6 +1430,19 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
         FIND | FIND_LAST => vm.truthy(&r.get()).then(|| fr.get(vm, EACH_V)),
         FIND_INDEX | FIND_LAST_INDEX => vm.truthy(&r.get()).then_some(Value::Num(i as f64)),
         _ => None,
+    }
+}
+
+/// The built-in an `each` frame of `mode` runs, for a decision's detail.
+#[cfg(feature = "labels")]
+fn each_name(mode: usize) -> &'static str {
+    match mode {
+        SOME => "Array.prototype.some",
+        EVERY => "Array.prototype.every",
+        FIND => "Array.prototype.find",
+        FIND_INDEX => "Array.prototype.findIndex",
+        FIND_LAST => "Array.prototype.findLast",
+        _ => "Array.prototype.findLastIndex",
     }
 }
 

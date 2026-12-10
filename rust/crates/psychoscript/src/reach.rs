@@ -369,6 +369,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     self.id(*c);
                 }
             }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, .. } => self.id(*target),
         }
     }
 
@@ -460,6 +462,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                         }
                     }
                     HelperOp::Wrap | HelperOp::Take(_) | HelperOp::Drop(_) => {}
+                    #[cfg(feature = "labels")]
+                    HelperOp::Label(_) => {}
                 }
             }
             Kind::Url(u) => self.id(u.params),

@@ -137,10 +137,18 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
     let key = vm
         .atoms
         .intern(&crate::strings::external_text(name.to_owned()));
+    // The host calls the session's functions: labeled ones too, as the values they are (`label_vm.rs`).
+    #[cfg(feature = "labels")]
+    let exports = vm.unlabel(&exports).0;
     let read = match exports {
         Value::Obj(_) => vm.op_read(&exports, key),
         _ => Ok(Read::Value(Value::Undef)),
     };
+    #[cfg(feature = "labels")]
+    let read = read.map(|r| match r {
+        Read::Value(f) => Read::Value(vm.unlabel(&f).0),
+        r => r,
+    });
     let target = match read {
         Ok(Read::Value(f)) if vm.is_callable(&f) => Ok(f),
         Ok(Read::Value(_)) => {

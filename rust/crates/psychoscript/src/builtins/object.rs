@@ -1138,6 +1138,13 @@ pub(crate) fn invoke_step(
 
 fn function_apply(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     function_receiver(vm, &this, "apply")?;
+    // A labeled argument list: how many arguments there are is its labels' (`label_vm.rs`).
+    if_labels! {
+        if arg(args, 1).is_lbl() {
+            let list = vm.apply_list_labeled(arg(args, 1))?;
+            return invoke(vm, callee, this, arg(args, 0), &list);
+        }
+    }
     let list = match arg(args, 1) {
         Value::Undef | Value::Null => Vec::new(),
         Value::Obj(id) if !vm.is_namespace(id) => {
@@ -1164,6 +1171,9 @@ pub fn array_like(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     }
     let lk = vm.names.length;
     let len = vm.get_obj(*id, lk);
+    if_labels! {
+        let len = vm.count_labeled(len, "Function.prototype.apply")?;
+    }
     let n = crate::value::to_integer(vm.number_of(&len)?)
         .clamp(0.0, crate::ops::MAX_ARRAY_LEN as f64) as usize;
     let mut out = Vec::with_capacity(n);
@@ -1686,6 +1696,10 @@ fn json_stringify(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
         let items = items.clone();
         let mut allow = Vec::new();
         for i in items {
+            // A labeled key picks a property: the text carries its labels (`label_vm.rs`).
+            if_labels! {
+                let i = vm.seen(i);
+            }
             if matches!(i, Value::Str(_) | Value::Num(_)) {
                 let a = vm.key_of(&i)?;
                 if !allow.contains(&a) {
@@ -1725,6 +1739,10 @@ fn console_state(vm: &mut Vm) -> &mut ConsoleState {
 
 /// Logs `prefix` and `message`, each of the message's lines indented by the groups open.
 fn push_log(vm: &mut Vm, prefix: &str, message: &str) -> Res {
+    // A message made from labeled values is written once the hook allows it.
+    if_labels! {
+        vm.log_check()?;
+    }
     let indent = vm.console.as_ref().map_or("", |c| c.indent.as_str());
     let mut line = String::from(prefix);
     if indent.is_empty() {

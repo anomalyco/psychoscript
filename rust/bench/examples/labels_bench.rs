@@ -45,7 +45,7 @@ fn main() {
     });
     let runtime = match mode.as_str() {
         "off" => runtime,
-        "on" | "labeled" => runtime.labels(|_| Ok(())),
+        "on" | "labeled" => runtime.labels(|_| Ok(psychoscript::Verdict::Allow)),
         other => panic!("usage: labels_bench off|on|labeled (got {other:?})"),
     };
     let out = runtime.execute(PROGRAM);

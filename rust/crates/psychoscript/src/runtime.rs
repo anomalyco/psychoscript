@@ -590,13 +590,17 @@ impl Runtime {
     /// Turns on value labels (Rust only, the `labels` feature, see `rust/LABELS.md`): a host function's result may
     /// carry labels ([`HostValue::Labeled`]), what the program computes from a labeled value carries its labels, a host
     /// function gets its arguments with theirs, and `hook` answers each control-flow decision a labeled value would
-    /// make: `Ok` lets it go on, a [`Failure`](crate::Failure) is thrown there, located, as a host function's would be.
+    /// make: a [`Verdict`](crate::Verdict) lets it go on (or ends the run), a [`Failure`](crate::Failure) is thrown
+    /// there, located, as a host function's would be.
     /// Off by default: a run makes no labeled value, and a host value with labels fails its crossing. On, a run that
     /// never holds a labeled value runs its built-ins as with labels off.
     #[cfg(feature = "labels")]
     pub fn labels(
         mut self,
-        hook: impl Fn(&crate::Decision<'_>) -> Result<(), crate::Failure> + Send + Sync + 'static,
+        hook: impl Fn(&crate::Decision<'_>) -> Result<crate::Verdict, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Arc::make_mut(&mut self.setup).labels = Some(Arc::new(hook));
         self

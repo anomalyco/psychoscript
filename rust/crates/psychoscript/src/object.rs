@@ -826,6 +826,10 @@ pub enum FastMath {
     LabelHost,
     #[cfg(feature = "labels")]
     LabelHook,
+    #[cfg(feature = "labels")]
+    LabelRegExp,
+    #[cfg(feature = "labels")]
+    LabelAssign,
 }
 
 #[cfg(feature = "labels")]
@@ -834,6 +838,27 @@ impl FastMath {
     #[inline(always)]
     pub fn is_label(self) -> bool {
         self as u8 >= FastMath::LabelPure as u8
+    }
+
+    /// The label class of a code (`as u8`), as a snapshot saves it.
+    pub fn label_class(code: u8) -> Option<FastMath> {
+        use FastMath::*;
+        [
+            LabelPure,
+            LabelPureNoCallback,
+            LabelStore,
+            LabelInvoke,
+            LabelMapKey,
+            LabelIterate,
+            LabelSort,
+            LabelLog,
+            LabelHost,
+            LabelHook,
+            LabelRegExp,
+            LabelAssign,
+        ]
+        .into_iter()
+        .find(|c| *c as u8 == code)
     }
 }
 

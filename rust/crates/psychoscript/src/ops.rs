@@ -2160,6 +2160,13 @@ impl Vm {
     pub fn map_key(&mut self, v: &Value) -> MapKey {
         match v {
             Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
+            // A labeled key is its value's (`label_vm.rs`): a built-in reading it carries its labels.
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let (inner, set) = self.unlabel(v);
+                self.label_seen(set);
+                self.map_key(&inner)
+            }
             // Only a string's key can be missing.
             _ => self.lookup_map_key(v).unwrap_or(MapKey::Undef),
         }
@@ -2167,7 +2174,15 @@ impl Vm {
 
     /// A Map or Set key as its entry keeps it: a string as its atom's own string, so the entry keeps the atom, and
     /// with it the key's hash, alive.
-    pub fn map_entry_key(&self, key: MapKey, k: Value) -> Value {
+    pub fn map_entry_key(&mut self, key: MapKey, k: Value) -> Value {
+        // A labeled key is kept with its labels: iterating the Map or Set gives it labeled.
+        if_labels! {
+            if let Value::Lbl(_) = k {
+                let (inner, set) = self.unlabel(&k);
+                let e = self.map_entry_key(key, inner);
+                return self.relabel(e, set);
+            }
+        }
         match key {
             MapKey::Str(a) => self.atom_val(a),
             _ => k,
@@ -2775,6 +2790,10 @@ impl Vm {
         };
         let (dk, vk) = (self.names.done, self.names.value);
         let d = self.get_calling(*rid, dk)?;
+        // A labeled `done` decides when the iteration ends (`label_vm.rs`).
+        if_labels! {
+            let d = self.done_labeled(d)?;
+        }
         let done = self.truthy(&d);
         Ok((self.get_calling(*rid, vk)?, done))
     }
@@ -2784,6 +2803,11 @@ impl Vm {
     /// frame, which writes the instruction's iterator record in `slot` itself: the caller sees `Vm::entered`.
     #[inline(never)]
     pub fn get_async_iterator(&mut self, v: &Value, ctx: u8, slot: u32) -> Res {
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.open_async_labeled(v, ctx, slot);
+            }
+        }
         if let Value::Obj(id) = v {
             // A program getter is called from the frame, which opens with what it gives.
             if self.has_program_getter(*id, SYM_ASYNC_ITERATOR) {
@@ -3160,6 +3184,9 @@ impl Vm {
                 };
                 let done = self.names.done;
                 let d = self.get_calling(rid, done)?;
+                if_labels! {
+                    let d = self.done_labeled(d)?;
+                }
                 if self.truthy(&d) {
                     return Ok(None);
                 }

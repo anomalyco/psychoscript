@@ -1866,9 +1866,13 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
         return;
     }
     match v {
+        // A labeled value shows as its value; `console` asks the hook before it writes the text (`Vm::log_check`).
         #[cfg(feature = "labels")]
         Value::Lbl(_) => {
-            let (inner, _) = vm.unlabel(v);
+            let (inner, set) = vm.unlabel(v);
+            if vm.in_label_mode() {
+                vm.label_seen(set);
+            }
             format_inner(vm, out, &inner, seen)
         }
         Value::Undef => out.push_str("undefined"),

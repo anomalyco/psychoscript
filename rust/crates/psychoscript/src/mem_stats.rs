@@ -221,11 +221,11 @@ fn host_value_bytes(root: &HostValue, seen_shared: &mut HashSet<usize>) -> usize
                 total = total.saturating_add(s.heap_bytes());
             }
             #[cfg(feature = "labels")]
-            HostValue::Labeled(inner, labels) => {
+            HostValue::Labeled(l) => {
                 total = total
-                    .saturating_add(size_of::<HostValue>())
-                    .saturating_add(labels.len() * size_of::<crate::Label>());
-                stack.push(inner);
+                    .saturating_add(size_of::<crate::LabeledValue>())
+                    .saturating_add(l.labels().len() * size_of::<crate::Label>());
+                stack.push(l.value());
             }
             HostValue::Array(items) => {
                 total = total.saturating_add(vec_bytes(items));

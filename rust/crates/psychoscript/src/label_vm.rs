@@ -12,35 +12,75 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::host_function::Failure;
-use crate::labels::{Decision, DecisionKind, LabelHook, Labels};
+use crate::labels::{Decision, DecisionKind, LabelHook, Labels, Verdict};
 use crate::object::{Kind, Obj};
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
 
+/// A label set of the run's table: its labels, or the union of two sets made before it, kept as that pair so a run
+/// that adds labels to a value one at a time holds each union in constant space (`Table::union`).
+enum Set {
+    Flat(Labels),
+    Union(u32, u32),
+}
+
+/// Unions of sets this small are made flat, and so deduplicated.
+const FLAT_UNION: usize = 8;
+/// The most unions the table remembers, to answer one asked again; past it, it forgets them all.
+const MAX_UNIONS: usize = 1 << 16;
+/// The most sets a run makes: past it, the run ends as out of memory (`Vm::bill_labels`).
+const MAX_SETS: usize = 1 << 24;
+
 /// The interned label sets of a run: set 0 is the empty one.
-#[derive(Default)]
 struct Table {
-    sets: Vec<Labels>,
+    sets: Vec<Set>,
     index: FxHashMap<Labels, u32>,
     unions: FxHashMap<(u32, u32), u32>,
+    /// What its sets take, in the heap's size model, and what of it the heap meter hasn't been charged yet.
+    bytes: u64,
+    unbilled: u64,
 }
 
 impl Table {
     fn new() -> Self {
-        let mut t = Table::default();
-        t.sets.push(Labels::default());
+        let mut t = Table {
+            sets: Vec::new(),
+            index: FxHashMap::default(),
+            unions: FxHashMap::default(),
+            bytes: 0,
+            unbilled: 0,
+        };
+        t.sets.push(Set::Flat(Labels::default()));
         t.index.insert(Labels::default(), 0);
         t
+    }
+
+    fn push(&mut self, set: Set) -> u32 {
+        let bytes = match &set {
+            Set::Flat(l) => 48 + 24 * l.len() as u64,
+            Set::Union(..) => 16,
+        };
+        self.bytes += bytes;
+        self.unbilled += bytes;
+        let i = self.sets.len() as u32;
+        self.sets.push(set);
+        i
     }
 
     fn intern(&mut self, labels: &Labels) -> u32 {
         if let Some(&i) = self.index.get(labels) {
             return i;
         }
-        let i = self.sets.len() as u32;
-        self.sets.push(labels.clone());
+        let i = self.push(Set::Flat(labels.clone()));
         self.index.insert(labels.clone(), i);
         i
+    }
+
+    fn small(&self, set: u32) -> Option<&Labels> {
+        match self.sets.get(set as usize) {
+            Some(Set::Flat(l)) if l.len() <= FLAT_UNION => Some(l),
+            _ => None,
+        }
     }
 
     fn union(&mut self, a: u32, b: u32) -> u32 {
@@ -54,14 +94,54 @@ impl Table {
         if let Some(&u) = self.unions.get(&key) {
             return u;
         }
-        let both = self.get(a).union(self.get(b));
-        let u = self.intern(&both);
+        let u = match (self.small(a), self.small(b)) {
+            (Some(x), Some(y)) if x.len() + y.len() <= FLAT_UNION => {
+                let both = x.union(y);
+                self.intern(&both)
+            }
+            _ => self.push(Set::Union(key.0, key.1)),
+        };
+        if self.unions.len() >= MAX_UNIONS {
+            self.unions.clear();
+        }
         self.unions.insert(key, u);
         u
     }
 
-    fn get(&self, set: u32) -> &Labels {
-        self.sets.get(set as usize).unwrap_or(&self.sets[0])
+    /// The labels of `set`, its unions walked.
+    fn get(&self, set: u32) -> Labels {
+        match self.sets.get(set as usize) {
+            Some(Set::Flat(l)) => l.clone(),
+            Some(Set::Union(..)) => {
+                let mut all: Vec<crate::labels::Label> = Vec::new();
+                let mut seen = rustc_hash::FxHashSet::default();
+                let mut stack = vec![set];
+                while let Some(s) = stack.pop() {
+                    if !seen.insert(s) {
+                        continue;
+                    }
+                    match self.sets.get(s as usize) {
+                        Some(Set::Flat(l)) => all.extend(l.iter().cloned()),
+                        Some(Set::Union(x, y)) => {
+                            stack.push(*x);
+                            stack.push(*y);
+                        }
+                        None => {}
+                    }
+                }
+                Labels::new(all)
+            }
+            None => Labels::default(),
+        }
+    }
+
+    /// Whether every label of `set` is in `of`.
+    fn covers(&self, of: u32, set: u32) -> bool {
+        if set == 0 || set == of {
+            return true;
+        }
+        let of = self.get(of);
+        self.get(set).iter().all(|l| of.contains(l.as_str()))
     }
 }
 
@@ -69,11 +149,14 @@ impl Table {
 pub(crate) struct LabelState {
     pub(crate) hook: Arc<LabelHook>,
     table: RefCell<Table>,
-    /// The labels the built-in running in label mode met, for its result (see `Vm::call_labeled`).
-    acc: Cell<u32>,
+    /// What the built-in running in label mode carries (see `Vm::call_labeled`).
+    mode: Cell<Mode>,
     /// How many built-ins are running in label mode: outside them, a conversion that meets a labeled value fails
     /// closed instead of collecting its labels.
     depth: Cell<u32>,
+    /// The labels a built-in not in label mode read without carrying them (one already running when the run's
+    /// first labeled value appeared, or one made while it ran): it fails when it returns (`Vm::checked_native`).
+    fault: Cell<u32>,
     /// The labeled value an instruction's conversion met, for `Vm::label_resume` to finish the instruction with.
     signal: Cell<Option<Value>>,
     /// The labels the program's result held as it crossed to the host, for the hook's `DecisionKind::Result`.
@@ -85,14 +168,75 @@ pub(crate) struct LabelState {
     /// Whether the run has held a labeled value: until it does, its built-ins run as they do with labels off
     /// (`Vm::flag_natives`), so turning labels on costs a run that never sees one nothing.
     pub(crate) live: Cell<bool>,
+    /// Each built-in's label class, given when it was made (`Vm::classify_natives`).
+    pub(crate) classes: RefCell<FxHashMap<Id, FastMath>>,
 }
 
-/// A built-in's native frame in label mode: the step it runs and the labels its result carries so far.
+/// What a built-in running in label mode carries, saved and restored around it (`Vm::enter_label_mode`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Mode {
+    /// The labels it met where it read a labeled value: its result carries them.
+    acc: u32,
+    /// The labels of its receiver and arguments as it took them: program code it calls gets them on its receiver and
+    /// arguments, and a callback of a labeled array, Map or Set gets them on each element it is given.
+    carry: u32,
+    /// The built-in, for a decision's detail.
+    native: Id,
+    /// It changes state its labels can't reach (its receiver's slots, a typed array's bytes, an array's length): a
+    /// labeled value it converts asks the hook first (`DecisionKind::Builtin`).
+    store: bool,
+    /// The labels the hook allowed for its conversions so far.
+    allowed: u32,
+}
+
+impl Mode {
+    /// The labels met.
+    pub(crate) fn met(&self) -> u32 {
+        self.acc
+    }
+}
+
+/// A built-in's native frame in label mode: the step it runs, the labels its result carries so far, and what each
+/// step runs with (`Mode`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wrapped {
     pub op: crate::native::NativeOp,
     pub sub: u16,
     pub set: u32,
+    pub carry: u32,
+    pub native: Id,
+    pub store: bool,
+    pub allowed: u32,
+    /// While a step runs: the mode it entered from, to restore.
+    outer: Mode,
+    /// A step runs in label mode (`Vm::labeled_enter`): a frame wrapped while its step ran (`Vm::go_live`) finishes
+    /// that step outside it.
+    active: bool,
+}
+
+impl Wrapped {
+    /// A frame's entry as a snapshot saved it (`outer` is a step's only, never saved).
+    pub(crate) fn restored(
+        op: crate::native::NativeOp,
+        sub: u16,
+        set: u32,
+        carry: u32,
+        native: Id,
+        store: bool,
+        allowed: u32,
+    ) -> Self {
+        Wrapped {
+            op,
+            sub,
+            set,
+            carry,
+            native,
+            store,
+            allowed,
+            outer: Mode::default(),
+            active: false,
+        }
+    }
 }
 
 /// The error a conversion outside a label-mode built-in returns for a labeled value: never a program value, caught
@@ -105,13 +249,15 @@ impl LabelState {
         LabelState {
             hook,
             table: RefCell::new(Table::new()),
-            acc: Cell::new(0),
+            mode: Cell::new(Mode::default()),
             depth: Cell::new(0),
+            fault: Cell::new(0),
             signal: Cell::new(None),
             crossed: Cell::new(0),
             frames: RefCell::new(Vec::new()),
             pending: Cell::new(None),
             live: Cell::new(false),
+            classes: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -130,23 +276,51 @@ impl LabelState {
     }
 
     pub(crate) fn labels(&self, set: u32) -> Labels {
-        self.table.borrow().get(set).clone()
+        self.table.borrow().get(set)
     }
 
-    /// Every interned set, in order, for a snapshot.
-    pub(crate) fn sets(&self) -> Vec<Labels> {
-        self.table.borrow().sets.clone()
+    /// Whether every label of `set` is in `of`.
+    pub(crate) fn covers(&self, of: u32, set: u32) -> bool {
+        self.table.borrow().covers(of, set)
     }
 
-    /// Restores the interned sets a snapshot saved, in order.
-    pub(crate) fn restore_sets(&self, sets: Vec<Labels>) {
+    /// What the label sets take in the heap's size model.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.table.borrow().bytes
+    }
+
+    /// The interned sets, in order, for a snapshot: each its labels, or the two sets it is the union of.
+    pub(crate) fn saved_sets(&self) -> Vec<Result<Labels, (u32, u32)>> {
+        self.table
+            .borrow()
+            .sets
+            .iter()
+            .map(|s| match s {
+                Set::Flat(l) => Ok(l.clone()),
+                Set::Union(a, b) => Err((*a, *b)),
+            })
+            .collect()
+    }
+
+    /// Restores the interned sets a snapshot saved (`saved_sets`): `false` when a union names a set not made before it.
+    pub(crate) fn restore_sets(&self, sets: Vec<Result<Labels, (u32, u32)>>) -> bool {
         let mut t = Table::new();
-        for s in sets.iter().skip(1) {
+        for s in sets.into_iter().skip(1) {
             let i = t.sets.len() as u32;
-            t.sets.push(s.clone());
-            t.index.entry(s.clone()).or_insert(i);
+            match s {
+                Ok(l) => {
+                    t.index.entry(l.clone()).or_insert(i);
+                    t.push(Set::Flat(l));
+                }
+                Err((a, b)) if a < i && b < i => {
+                    t.push(Set::Union(a, b));
+                }
+                Err(_) => return false,
+            }
         }
+        t.unbilled = 0;
         *self.table.borrow_mut() = t;
+        true
     }
 }
 
@@ -222,11 +396,38 @@ impl Vm {
         if own == 0 {
             self.go_live();
         }
+        self.bill_labels();
         Value::Lbl(self.alloc(Obj::new(None, Kind::Labeled { value: inner, set })))
     }
 
-    /// The run's first labeled value: from now on its built-ins take their label classes (`flag_natives`). One
-    /// already running finishes as it began, and fails closed on a labeled value it converts.
+    /// Charges the heap meter with the label sets made since it last did (`Table::unbilled`): a run's labels count
+    /// toward `Limits::max_heap_bytes`. Past the most sets a run makes, it ends as out of memory.
+    #[inline]
+    fn bill_labels(&mut self) {
+        let Some(l) = self.labels.as_deref() else {
+            return;
+        };
+        let (n, full) = {
+            let mut t = l.table.borrow_mut();
+            (std::mem::take(&mut t.unbilled), t.sets.len() > MAX_SETS)
+        };
+        if n > 0 {
+            self.charge_heap(n);
+        }
+        if full {
+            self.out_of_memory();
+        }
+    }
+
+    /// What the run's label sets take, for `heap::measure`.
+    pub(crate) fn label_bytes(&self) -> u64 {
+        self.labels.as_deref().map_or(0, LabelState::bytes)
+    }
+
+    /// The run's first labeled value: from now on its built-ins take their label classes (`flag_natives`), and the
+    /// native frames already on the stack (a callback built-in whose callback made it) run in label mode from their
+    /// next step. A built-in running on the native stack itself fails closed on a labeled value it reads
+    /// (`LabelState::fault`).
     #[inline]
     fn go_live(&mut self) {
         if let Some(l) = &self.labels
@@ -234,15 +435,70 @@ impl Vm {
         {
             l.live.set(true);
             self.flag_natives();
+            self.wrap_running_frames();
         }
     }
 
-    /// A built-in running in label mode met a labeled value of `set` where it reads it: its result carries `set`.
+    #[cold]
+    #[inline(never)]
+    fn wrap_running_frames(&mut self) {
+        for fi in 0..self.frames.len() {
+            let crate::vm::FrameKind::Native(op, sub) = self.frames[fi].kind else {
+                continue;
+            };
+            if matches!(op, NativeOp::Labeled | NativeOp::EntryPause) {
+                continue;
+            }
+            let w = Wrapped::restored(op, sub, 0, 0, 0, false, 0);
+            if let Some(at) = self.labeled_slot(w) {
+                self.frames[fi].kind = crate::vm::FrameKind::Native(NativeOp::Labeled, at);
+            }
+        }
+    }
+
+    /// A free entry for a labeled frame, `None` past the most a run keeps at once.
+    fn labeled_slot(&self, w: Wrapped) -> Option<u16> {
+        let l = self.labels.as_deref()?;
+        let mut frames = l.frames.borrow_mut();
+        let at = match frames.iter().position(Option::is_none) {
+            Some(at) => at,
+            None if frames.len() <= u16::MAX as usize => {
+                frames.push(None);
+                frames.len() - 1
+            }
+            None => return None,
+        };
+        frames[at] = Some(w);
+        u16::try_from(at).ok()
+    }
+
+    /// A built-in met a labeled value of `set` where it reads it: in label mode its result carries `set`; a built-in
+    /// not in label mode fails when it returns (`LabelState::fault`).
     #[inline]
     pub(crate) fn label_seen(&self, set: u32) {
-        if let Some(l) = &self.labels {
-            l.acc.set(l.union(l.acc.get(), set));
+        if set == 0 {
+            return;
         }
+        if let Some(l) = &self.labels {
+            if l.depth.get() > 0 {
+                let mut m = l.mode.get();
+                m.acc = l.union(m.acc, set);
+                l.mode.set(m);
+            } else {
+                l.fault.set(l.union(l.fault.get(), set));
+            }
+        }
+    }
+
+    /// The failure of a built-in that read labeled values outside label mode (`label_seen`), taken.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_label_fault(&mut self) -> Option<Value> {
+        let l = self.labels.as_deref()?;
+        if l.fault.replace(0) == 0 {
+            return None;
+        }
+        Some(self.label_unsupported("This built-in"))
     }
 
     /// `v` without its labels as the program's result crosses to the host as data: they are collected for the hook's
@@ -265,14 +521,43 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn result_crossing(&mut self) -> Result<(), Value> {
-        let set = match &self.labels {
-            Some(l) => l.crossed.replace(0),
-            None => 0,
-        };
-        self.decide(DecisionKind::Result, set, None)
+        let set = self.take_crossed();
+        self.decide(DecisionKind::Result, set, None).map(|_| ())
     }
 
-    /// `v` without its labels, which a built-in running in label mode reads: they go to its result (`label_seen`).
+    /// The labels the result held as it crossed, taken: a call that failed after its result crossed leaves none for the
+    /// next one.
+    pub(crate) fn take_crossed(&self) -> u32 {
+        match &self.labels {
+            Some(l) => l.crossed.replace(0),
+            None => 0,
+        }
+    }
+
+    /// A failure or a warning made of a value the run didn't catch, as the host gets it: its text, with the labels of
+    /// what it was made from collected as it is written (as `console` writes, `Vm::log_check`). With some, the hook
+    /// decides (`DecisionKind::Result`, `detail` `uncaught`); a refusal is what reaches the host instead.
+    pub(crate) fn diagnose_crossing<T>(
+        &mut self,
+        e: &Value,
+        mut diagnose: impl FnMut(&mut Vm, &Value) -> T,
+    ) -> T {
+        let outer = self.enter_label_mode(0, 0, false);
+        let (inner, set) = self.unlabel(e);
+        self.label_seen(set);
+        let d = diagnose(self, &inner);
+        let met = self.leave_label_mode(outer).met();
+        if met == 0 {
+            return d;
+        }
+        match self.decide(DecisionKind::Result, met, Some("uncaught")) {
+            Ok(_) => d,
+            Err(refused) => diagnose(self, &refused),
+        }
+    }
+
+    /// `v` without its labels, which a built-in reads: in label mode they go to its result; outside it the built-in
+    /// fails (`label_seen`).
     #[inline]
     pub(crate) fn seen(&self, v: Value) -> Value {
         match v {
@@ -288,11 +573,41 @@ impl Vm {
     /// A conversion met the labeled value `v`: in a built-in running in label mode, `Ok` with the value without its
     /// labels, which go to the built-in's result; elsewhere it fails closed (`label_signal`).
     #[inline]
-    pub(crate) fn convert_through(&self, v: &Value) -> Result<Value, Value> {
+    pub(crate) fn convert_through(&mut self, v: &Value) -> Result<Value, Value> {
         if self.in_label_mode() {
-            return Ok(self.seen(*v));
+            let (inner, set) = self.unlabel(v);
+            self.allow_store(set)?;
+            self.label_seen(set);
+            return Ok(inner);
         }
         Err(self.label_signal(*v))
+    }
+
+    /// A built-in that changes state its labels can't reach converts a labeled value of `set`: the hook decides
+    /// (`DecisionKind::Builtin`, once for each set in a call), before what it makes of the value is kept.
+    #[inline]
+    fn allow_store(&mut self, set: u32) -> Result<(), Value> {
+        let Some(l) = self.labels.as_deref() else {
+            return Ok(());
+        };
+        let m = l.mode.get();
+        if !m.store || set == 0 || l.covers(m.allowed, set) {
+            return Ok(());
+        }
+        self.decide_store(m, set)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decide_store(&mut self, m: Mode, set: u32) -> Result<(), Value> {
+        let name = self.native_name(m.native);
+        self.decide(DecisionKind::Builtin, set, Some(&name))?;
+        if let Some(l) = self.labels.as_deref() {
+            let mut now = l.mode.get();
+            now.allowed = l.union(now.allowed, set);
+            l.mode.set(now);
+        }
+        Ok(())
     }
 
     /// `truthy` of a labeled value's value, its labels seen (`seen`). Apart, so the functions the dispatch loop
@@ -354,26 +669,60 @@ impl Vm {
         self.labels.as_deref().is_some_and(|l| l.depth.get() > 0)
     }
 
-    /// Enters a built-in running in label mode: the labels it meets are collected from nothing, until `leave_label_mode`
-    /// returns them and restores what the outer one had.
-    pub(crate) fn enter_label_mode(&self) -> u32 {
+    /// Enters a built-in running in label mode (`Mode`): the labels it meets are collected from nothing, until
+    /// `leave_label_mode` gives back its mode and restores the outer one.
+    pub(crate) fn enter_label_mode(&self, carry: u32, native: Id, store: bool) -> Mode {
+        self.enter_mode(Mode {
+            acc: 0,
+            carry,
+            native,
+            store,
+            allowed: 0,
+        })
+    }
+
+    fn enter_mode(&self, m: Mode) -> Mode {
         match &self.labels {
             Some(l) => {
                 l.depth.set(l.depth.get() + 1);
-                l.acc.replace(0)
+                l.mode.replace(m)
             }
-            None => 0,
+            None => Mode::default(),
         }
     }
 
-    pub(crate) fn leave_label_mode(&self, outer: u32) -> u32 {
+    pub(crate) fn leave_label_mode(&self, outer: Mode) -> Mode {
         match &self.labels {
             Some(l) => {
                 l.depth.set(l.depth.get().saturating_sub(1));
-                l.acc.replace(outer)
+                l.mode.replace(outer)
             }
-            None => 0,
+            None => Mode::default(),
         }
+    }
+
+    /// What a built-in running in label mode calls (`Vm::call`: a program function, a getter, a host function) runs
+    /// outside label mode, as the program does, with the built-in's labels on its receiver and arguments
+    /// (`Mode::carry`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn call_from_label_mode(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        // Another built-in runs in its own label mode, and gives back what it is given as it is.
+        if self.is_builtin(f) {
+            return self.call_direct(f, this, args);
+        }
+        let (depth, m) = match self.labels.as_deref() {
+            Some(l) => (l.depth.replace(0), l.mode.replace(Mode::default())),
+            None => (0, Mode::default()),
+        };
+        let this = self.relabel(this, m.carry);
+        let args: Vec<Value> = args.iter().map(|a| self.relabel(*a, m.carry)).collect();
+        let r = self.call(f, this, &args);
+        if let Some(l) = self.labels.as_deref() {
+            l.depth.set(depth);
+            l.mode.set(m);
+        }
+        r
     }
 
     /// A conversion met the labeled value `v` where its labels can't go: `SIGNAL`, for `Vm::handle_throw` to finish the
@@ -392,7 +741,8 @@ impl Vm {
         self.labels.as_deref().and_then(|l| l.signal.take())
     }
 
-    /// Asks the hook about a decision of `kind` on a value of label set `set`: `Err` is the failure to throw.
+    /// Asks the hook about a decision of `kind` on a value of label set `set`: `Err` is the failure to throw, `Some`
+    /// the answer the hook gave (`Decision::answer`).
     #[cold]
     #[inline(never)]
     pub(crate) fn decide(
@@ -400,12 +750,12 @@ impl Vm {
         kind: DecisionKind,
         set: u32,
         detail: Option<&str>,
-    ) -> Result<(), Value> {
+    ) -> Result<Option<bool>, Value> {
         let Some(state) = self.labels.as_deref() else {
-            return Ok(());
+            return Ok(None);
         };
         if set == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let labels = state.labels(set);
         let hook = state.hook.clone();
@@ -426,8 +776,19 @@ impl Vm {
             module: module.as_deref(),
             detail,
         };
+        let takes = decision.takes_answer();
         match hook(&decision) {
-            Ok(()) => Ok(()),
+            Ok(Verdict::Take(answer)) if takes => Ok(Some(answer)),
+            Ok(Verdict::Allow | Verdict::Take(_)) => Ok(None),
+            // The run ends: no handler takes it (`Vm::fatal`).
+            Ok(Verdict::Abort(f)) => {
+                let kind = crate::DiagnosticKind::named(&f.kind);
+                if self.fatal.is_none() {
+                    self.fatal = Some((kind, f.message.to_string()));
+                    self.stop_soon();
+                }
+                Err(self.label_failure(f, site))
+            }
             Err(f) => Err(self.label_failure(f, site)),
         }
     }
@@ -482,7 +843,9 @@ impl Vm {
         let set = self.union(self.union(sa, sb), self.union(sc, sd));
         self.no_program_conversion(&[a, b, c, d])?;
         if matches!(code, JUMP_UNLESS | FOR_LOOP_CMP) {
-            self.decide(DecisionKind::Branch, set, None)?;
+            if let Some(answer) = self.decide(DecisionKind::Branch, set, None)? {
+                return Ok(Value::Bool(answer));
+            }
             return self.op_slow(code, a, b, c, d, extra, extra2);
         }
         let r = self.op_slow(code, a, b, c, d, extra, extra2)?;
@@ -516,8 +879,20 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn branch_labeled(&mut self, v: Value, kind: DecisionKind) -> Result<bool, Value> {
+        self.branch_labeled_at(v, kind, None)
+    }
+
+    /// `branch_labeled` with a detail for the decision: a built-in's name.
+    pub(crate) fn branch_labeled_at(
+        &mut self,
+        v: Value,
+        kind: DecisionKind,
+        detail: Option<&str>,
+    ) -> Result<bool, Value> {
         let (inner, set) = self.unlabel(&v);
-        self.decide(kind, set, None)?;
+        if let Some(answer) = self.decide(kind, set, detail)? {
+            return Ok(answer);
+        }
         Ok(self.truthy(&inner))
     }
 
@@ -526,7 +901,9 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn nullish_labeled(&mut self, v: Value) -> Result<bool, Value> {
         let (inner, set) = self.unlabel(&v);
-        self.decide(DecisionKind::Nullish, set, None)?;
+        if let Some(answer) = self.decide(DecisionKind::Nullish, set, None)? {
+            return Ok(answer);
+        }
         Ok(inner.is_nullish())
     }
 
@@ -536,8 +913,8 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn default_labeled(&mut self) -> Result<bool, Value> {
         let (inner, set) = self.unlabel(&self.top());
-        self.decide(DecisionKind::Nullish, set, None)?;
-        if let Value::Undef = inner {
+        let answer = self.decide(DecisionKind::Nullish, set, None)?;
+        if answer.unwrap_or(matches!(inner, Value::Undef)) {
             self.stack.pop();
             self.stack.push(Slot::UNDEF);
             return Ok(true);
@@ -565,20 +942,12 @@ impl Vm {
         self.relabel(t, set)
     }
 
-    /// The result of `in` or `instanceof` on operands of which one is labeled: labeled with theirs.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn relabel_test(&mut self, r: bool, a: &Value, b: &Value) -> Value {
-        let set = self.union(self.set_of(a), self.set_of(b));
-        self.relabel(Value::Bool(r), set)
-    }
-
     /// Throwing a labeled value: the hook decides, then the value is thrown with its labels.
     #[cold]
     #[inline(never)]
     pub(crate) fn throw_labeled(&mut self, v: Value) -> Result<(), Value> {
         let set = self.set_of(&v);
-        self.decide(DecisionKind::Throw, set, None)
+        self.decide(DecisionKind::Throw, set, None).map(|_| ())
     }
 
     /// A template literal or `String.raw`-free concatenation (`Concat`) whose parts include labeled strings: the text
@@ -640,11 +1009,16 @@ impl Vm {
     ) -> Result<(), Value> {
         let (inner, set) = self.unlabel(v);
         let Value::Obj(src) = inner else {
-            return if excluded.is_empty() {
-                self.spread_props(target, &inner)
-            } else {
-                self.rest_props(target, &inner, excluded)
-            };
+            // A labeled string's characters: copied through an object of them, each carrying its labels.
+            let chars = self.new_object();
+            self.spread_props(chars, &inner)?;
+            for (k, x) in self.own_entries(chars) {
+                if !excluded.contains(&k) {
+                    let x = self.relabel(x, set);
+                    self.define(target, k, x);
+                }
+            }
+            return Ok(());
         };
         if self.heap[src as usize].flags & crate::object::ACCESSORS != 0 {
             return Err(self.label_unsupported("A spread of an object with getters"));
@@ -674,6 +1048,28 @@ impl Vm {
         Ok(inner.as_obj().is_some())
     }
 
+    /// `Vm::call_op` with a labeled callee on the stack: the hook decides, then its value is called. Apart, so
+    /// `call_op` never calls itself.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn call_labeled_callee(&mut self, argc: usize) -> Result<bool, Value> {
+        let fpos = self.stack.len() - argc - 2;
+        if self.callee_labeled(fpos)? {
+            return self.call_op(argc);
+        }
+        self.stack.truncate(fpos);
+        Err(self.not_a_function())
+    }
+
+    /// `Vm::construct_op` with a labeled callee: as `call_labeled_callee`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn construct_labeled_callee(&mut self, argc: usize) -> Result<bool, Value> {
+        let fpos = self.stack.len() - argc - 2;
+        self.callee_labeled(fpos)?;
+        self.construct_op(argc)
+    }
+
     /// The iterator of a labeled value: iterating it is a decision (`DecisionKind::Iterate`), how many times a loop
     /// runs or how long a spread is, but for destructuring, which takes elements by position (a rest element asks in
     /// `Op::IterRest`). Each element it gives carries its labels: the iterator is labeled, and `iter_step_with` labels
@@ -681,12 +1077,100 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn open_labeled(&mut self, v: &Value, ctx: u8) -> Result<(Value, Value), Value> {
+        use crate::bytecode::{ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT};
         let (inner, set) = self.unlabel(v);
-        if ctx != crate::bytecode::ITER_DESTRUCTURE {
+        if ctx != ITER_DESTRUCTURE {
             self.decide(DecisionKind::Iterate, set, None)?;
+        }
+        // `yield*` and `for await` hand the iterator to steps that take no labeled one: an iterator of the value's,
+        // each value it gives labeled.
+        if matches!(ctx, ITER_DELEGATE | ITER_FOR_AWAIT) {
+            let labeled = self.label_iterator(&inner, set)?;
+            return self.open_record(&labeled, ctx);
         }
         let (it, next) = self.open_record(&inner, ctx)?;
         Ok((self.relabel(it, set), next))
+    }
+
+    /// Resolving `p` with a labeled value: a labeled promise or thenable settles it as that one settles, its value or
+    /// reason labeled (`Reaction::Relabel`). Calling a labeled thenable's `then` asks the hook first (`Callee`).
+    pub(crate) fn resolve_labeled(&mut self, p: Id, v: Value) {
+        let (inner, set) = self.unlabel(&v);
+        let Value::Obj(id) = inner else {
+            return self.fulfill(p, v);
+        };
+        if self.as_promise(&inner).is_none() {
+            let key = self.names.then;
+            let thenable = !matches!(self.heap[id as usize].kind, Kind::Namespace(_))
+                && (self.has_program_getter(id, key) || {
+                    let then = self.get_obj(id, key);
+                    self.is_callable(&then)
+                });
+            if !thenable {
+                return self.fulfill(p, v);
+            }
+            if let Err(e) = self.decide(DecisionKind::Callee, set, Some("then")) {
+                return self.reject(p, e);
+            }
+        }
+        let q = self.new_promise();
+        self.resolve_promise(q, inner);
+        self.perform_then(q, crate::vm::Reaction::Relabel { target: p, set });
+    }
+
+    /// The promise `then`, `catch` and `finally` react to, called on a promise reached through labeled values (the
+    /// labels they carry, `Mode::carry`): one that settles as it does, its value or reason with those labels.
+    pub(crate) fn reacting_promise(&mut self, p: Id) -> Id {
+        let carry = self.labels.as_deref().map_or(0, |l| l.mode.get().carry);
+        if carry == 0 {
+            return p;
+        }
+        let q = self.new_promise();
+        self.perform_then(
+            p,
+            crate::vm::Reaction::Relabel {
+                target: q,
+                set: carry,
+            },
+        );
+        q
+    }
+
+    /// An iterator of `inner`'s values, each with the labels of `set` (`HelperOp::Label`).
+    fn label_iterator(&mut self, inner: &Value, set: u32) -> Result<Value, Value> {
+        use crate::bytecode::ITER_FOR_OF;
+        let (it, next) = self.open_record(inner, ITER_FOR_OF)?;
+        // A built-in iterator's record keeps no `next` (`Vm::record_next`): the helper calls the one it has.
+        let next = match next {
+            Value::Undef => {
+                let nk = self.names.next;
+                self.get_calling_value(&it, nk)?
+            }
+            next => next,
+        };
+        Ok(crate::builtins::iterator::label_helper(self, it, next, set))
+    }
+
+    /// `for await` or an async generator's `yield*` over a labeled value, once the hook allows it (`Iterate`): a
+    /// sync iterable's values, each labeled, as an async iterator. A labeled async iterable is not iterated.
+    pub(crate) fn open_async_labeled(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        slot: u32,
+    ) -> Result<Value, Value> {
+        let (inner, set) = self.unlabel(v);
+        self.decide(DecisionKind::Iterate, set, None)?;
+        if let Value::Obj(id) = inner
+            && (self.has_program_getter(id, crate::strings::SYM_ASYNC_ITERATOR)
+                || !self
+                    .get_obj(id, crate::strings::SYM_ASYNC_ITERATOR)
+                    .is_nullish())
+        {
+            return Err(self.label_unsupported("An async iterator"));
+        }
+        let labeled = self.label_iterator(&inner, set)?;
+        self.get_async_iterator(&labeled, ctx, slot)
     }
 
     /// A step of a labeled iterator: its iterator's step, with its labels.
@@ -702,6 +1186,69 @@ impl Vm {
         Ok(self
             .iter_step_with(&inner, next)?
             .map(|v| self.relabel(v, set)))
+    }
+
+    /// An iterator result's labeled `done`: whether the iteration ends is a decision (`DecisionKind::Iterate`), then
+    /// the value decides it.
+    #[inline]
+    pub(crate) fn done_labeled(&mut self, d: Value) -> Result<Value, Value> {
+        if !d.is_lbl() {
+            return Ok(d);
+        }
+        self.done_decides(d)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn done_decides(&mut self, d: Value) -> Result<Value, Value> {
+        let (inner, set) = self.unlabel(&d);
+        self.decide(DecisionKind::Iterate, set, Some("iterator result done"))?;
+        Ok(Value::Bool(self.truthy(&inner)))
+    }
+
+    /// A callback's labeled result that decides where a built-in stops (`some`, `every`, the `find` methods, an
+    /// iterator's `filter`): a branch (`DecisionKind::Branch`, the built-in in `detail`), answered by the hook or by
+    /// the value.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn callback_decides(&mut self, r: Value, what: &str) -> Result<Value, Value> {
+        Ok(Value::Bool(self.branch_labeled_at(
+            r,
+            DecisionKind::Branch,
+            Some(what),
+        )?))
+    }
+
+    /// A labeled count of what a built-in makes (an argument list's `length`): how many is a decision
+    /// (`DecisionKind::Iterate`, the built-in in `detail`); the value without its labels.
+    #[inline]
+    pub(crate) fn count_labeled(&mut self, n: Value, what: &str) -> Result<Value, Value> {
+        if !n.is_lbl() {
+            return Ok(n);
+        }
+        let (inner, set) = self.unlabel(&n);
+        self.decide(DecisionKind::Iterate, set, Some(what))?;
+        Ok(inner)
+    }
+
+    /// `Function.prototype.apply`'s labeled argument list: once the hook allows its length (`DecisionKind::Iterate`),
+    /// its elements, each with its labels.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn apply_list_labeled(&mut self, list: Value) -> Result<Vec<Value>, Value> {
+        let (inner, set) = self.unlabel(&list);
+        self.decide(DecisionKind::Iterate, set, Some("Function.prototype.apply"))?;
+        let items = match inner {
+            Value::Undef | Value::Null => Vec::new(),
+            Value::Obj(id) if !self.is_namespace(id) => {
+                self.reading(|vm| crate::builtins::object::array_like(vm, &Value::Obj(id)))?
+            }
+            _ => {
+                return Err(self
+                    .type_error("Function.prototype.apply expects an array-like argument list."));
+            }
+        };
+        Ok(items.into_iter().map(|v| self.relabel(v, set)).collect())
     }
 
     /// The elements of a labeled iterable spread into the array literal on top, each with its labels.
@@ -780,8 +1327,8 @@ impl Vm {
     }
 
     /// Finishes the instruction at `at` of frame `fi`, which met a labeled operand (`label_pending`): the decision
-    /// it makes asks the hook, then it goes on with the values, its result labeled. Sets where the frame goes on;
-    /// `Err` is what it throws.
+    /// it makes asks the hook, then it goes on with the values, its result labeled. Sets where the frame goes on, and
+    /// says whether that is a jump back; `Err` is what it throws.
     #[cold]
     #[inline(never)]
     pub(crate) fn label_instruction(
@@ -789,7 +1336,7 @@ impl Vm {
         fi: usize,
         at: usize,
         v: Value,
-    ) -> Result<(), Value> {
+    ) -> Result<bool, Value> {
         use crate::bytecode::Op;
         let func = self.frames[fi].func.clone();
         let base = self.frames[fi].base;
@@ -820,18 +1367,41 @@ impl Vm {
                 self.push(t);
             }
             Op::Not => self.not_labeled(v),
-            // `in`, `instanceof`, `===` and `!==` with a labeled operand: a labeled boolean of their values.
+            // `in`, `instanceof`, `===` and `!==` with a labeled operand: a labeled boolean of their values. A labeled
+            // key of `in` decides which property is asked about (`DecisionKind::Key`).
             Op::In | Op::InstanceOf | Op::StrictEq | Op::StrictNe => {
-                let b = self.pop();
-                let a = self.pop();
+                let (b, a) = (self.pop(), self.pop());
+                let ((b, sb), (a, sa)) = (self.unlabel(&b), self.unlabel(&a));
                 let r = match op {
                     // `k in o`: the key under the object.
-                    Op::In => self.has_property(&b, &a)?,
+                    Op::In => {
+                        self.decide(DecisionKind::Key, sa, None)?;
+                        self.has_property(&b, &a)?
+                    }
                     Op::InstanceOf => self.instance_of(&a, &b)?,
                     Op::StrictEq => self.strict_eq(&a, &b),
                     _ => !self.strict_eq(&a, &b),
                 };
-                let r = self.relabel_test(r, &a, &b);
+                let set = self.union(sa, sb);
+                let r = self.relabel(Value::Bool(r), set);
+                self.push(r);
+            }
+            // `delete` through a labeled object, or of a labeled key (`DecisionKind::Key`): its answer carries their
+            // labels.
+            Op::DelProp(a) => {
+                let (o, so) = self.unlabel(&v);
+                let r = self.delete(&o, a)?;
+                let r = self.relabel(Value::Bool(r), so);
+                self.push(r);
+            }
+            Op::DelElem => {
+                let (k, o) = (self.pop(), self.pop());
+                let ((k, sk), (o, so)) = (self.unlabel(&k), self.unlabel(&o));
+                self.decide(DecisionKind::Key, sk, None)?;
+                let a = self.key_of(&k)?;
+                let r = self.delete_computed(&o, a, true)?;
+                let set = self.union(so, sk);
+                let r = self.relabel(Value::Bool(r), set);
                 self.push(r);
             }
             Op::Concat(n) => {
@@ -841,11 +1411,13 @@ impl Vm {
             Op::JumpIfFalse(t) => {
                 if !self.branch_labeled(v, DecisionKind::Branch)? {
                     jump(self, t);
+                    return Ok((t as usize) <= at);
                 }
             }
             Op::JumpIfTrue(t) => {
                 if self.branch_labeled(v, DecisionKind::Branch)? {
                     jump(self, t);
+                    return Ok((t as usize) <= at);
                 }
             }
             Op::JumpIfFalseKeep(t) => {
@@ -925,7 +1497,7 @@ impl Vm {
             }
             _ => return Err(self.label_unsupported("This operation")),
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Finishes the instruction whose conversion met a labeled value and signaled (`label_signal`): a unary operation
@@ -1001,7 +1573,33 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
     use FastMath::*;
     use Holder::*;
     match (holder, name) {
-        (Math, _) | (DateProto, _) | (DateCtor, _) | (RegExpProto, _) => LabelPure,
+        // A Date's setters keep what they are given in the Date, out of its labels' reach.
+        (
+            DateProto,
+            "setTime" | "setMilliseconds" | "setUTCMilliseconds" | "setSeconds" | "setUTCSeconds"
+            | "setMinutes" | "setUTCMinutes" | "setHours" | "setUTCHours" | "setDate"
+            | "setUTCDate" | "setMonth" | "setUTCMonth" | "setFullYear" | "setUTCFullYear",
+        ) => LabelStore,
+        (
+            DateProto,
+            "getTime" | "valueOf" | "toISOString" | "toJSON" | "toString" | "toDateString"
+            | "toTimeString" | "toUTCString" | "toGMTString" | "toLocaleString"
+            | "toLocaleDateString" | "toLocaleTimeString" | "getTimezoneOffset" | "getFullYear"
+            | "getUTCFullYear" | "getMonth" | "getUTCMonth" | "getDate" | "getUTCDate" | "getDay"
+            | "getUTCDay" | "getHours" | "getUTCHours" | "getMinutes" | "getUTCMinutes"
+            | "getSeconds" | "getUTCSeconds" | "getMilliseconds" | "getUTCMilliseconds",
+        ) => LabelPure,
+        (DateCtor, "now" | "parse" | "UTC") => LabelPure,
+        (RegExpProto, "exec" | "test") => LabelRegExp,
+        (RegExpProto, "toString") => LabelPure,
+        (
+            Math,
+            "random" | "max" | "min" | "hypot" | "abs" | "acos" | "acosh" | "asin" | "asinh"
+            | "atan" | "atan2" | "atanh" | "floor" | "ceil" | "round" | "trunc" | "sign" | "sqrt"
+            | "cbrt" | "pow" | "cos" | "cosh" | "sin" | "sinh" | "tan" | "tanh" | "log" | "log2"
+            | "log10" | "log1p" | "exp" | "expm1" | "f16round" | "fround" | "clz32" | "imul"
+            | "sumPrecise",
+        ) => LabelPure,
         (
             StringProto,
             "at" | "charAt" | "charCodeAt" | "codePointAt" | "concat" | "endsWith" | "includes"
@@ -1013,7 +1611,11 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
         ) => LabelPure,
         (StringProto, "replace" | "replaceAll") => LabelPureNoCallback,
         (StringCtor, "fromCharCode" | "fromCodePoint" | "raw") => LabelPure,
-        (NumberProto, _) | (BooleanProto, _) => LabelPure,
+        (
+            NumberProto,
+            "toFixed" | "toPrecision" | "toExponential" | "toString" | "toLocaleString" | "valueOf",
+        )
+        | (BooleanProto, "toString" | "valueOf") => LabelPure,
         (
             NumberCtor,
             "isInteger" | "isFinite" | "isNaN" | "isSafeInteger" | "parseFloat" | "parseInt",
@@ -1024,7 +1626,7 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
             | "decodeURI" | "decodeURIComponent" | "escape" | "unescape" | "atob" | "btoa"
             | "String" | "Number" | "Boolean" | "Array" | "Object",
         ) => LabelPure,
-        (Json, _) => LabelPureNoCallback,
+        (Json, "parse" | "stringify") => LabelPureNoCallback,
         (
             ObjectCtor,
             "keys"
@@ -1041,6 +1643,7 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
             | "isSealed"
             | "isExtensible",
         ) => LabelPure,
+        (ObjectCtor, "assign") => LabelAssign,
         (
             ObjectProto,
             "hasOwnProperty"
@@ -1056,35 +1659,42 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
             ArrayProto,
             "join" | "indexOf" | "lastIndexOf" | "includes" | "at" | "slice" | "concat"
             | "toString" | "flat" | "keys" | "values" | "entries" | "toReversed" | "toSpliced"
-            | "with" | "pop" | "shift" | "reverse" | "copyWithin",
+            | "with" | "pop" | "shift" | "reverse",
         ) => LabelPure,
-        (ArrayProto, "push" | "unshift" | "fill" | "splice") => LabelStore,
+        (ArrayProto, "push" | "unshift" | "fill" | "splice" | "copyWithin") => LabelStore,
         (
             ArrayProto,
             "forEach" | "map" | "filter" | "reduce" | "reduceRight" | "some" | "every" | "find"
             | "findIndex" | "findLast" | "findLastIndex" | "flatMap",
         ) => LabelIterate,
         (ArrayProto, "sort" | "toSorted") => LabelSort,
-        (MapProto | SetProto, "get" | "set" | "has" | "delete" | "add") => LabelMapKey,
+        (
+            MapProto | SetProto,
+            "get" | "set" | "has" | "delete" | "add" | "getOrInsert" | "getOrInsertComputed",
+        ) => LabelMapKey,
         (MapProto | SetProto, "clear" | "keys" | "values" | "entries" | "size") => LabelPure,
         (MapProto | SetProto, "forEach") => LabelIterate,
-        (PromiseCtor, _) | (PromiseProto, _) | (GeneratorProto, _) => LabelStore,
+        (
+            PromiseCtor,
+            "resolve" | "reject" | "all" | "allSettled" | "any" | "race" | "withResolvers" | "try",
+        )
+        | (PromiseProto, "then" | "catch" | "finally")
+        | (GeneratorProto, "next" | "return" | "throw") => LabelStore,
         (FunctionProto, "call" | "apply" | "bind") => LabelInvoke,
         (FunctionProto, "toString") => LabelPure,
-        (Console, _) => LabelLog,
+        (
+            Console,
+            "log" | "info" | "debug" | "warn" | "error" | "dir" | "table" | "assert" | "count"
+            | "countReset" | "group" | "groupCollapsed" | "groupEnd" | "trace" | "time" | "timeLog"
+            | "timeEnd",
+        ) => LabelLog,
         _ => LabelHook,
     }
 }
 
 impl Vm {
-    /// Gives every built-in of the run its label class (`class_of`), so its calls go through `call_labeled`: when
-    /// the run is set up, after a lazy group is made, and when it is restored. A host function crosses its labeled
-    /// arguments itself (`FastMath::LabelHost`).
-    pub(crate) fn flag_natives(&mut self) {
-        if !self.labels.as_deref().is_some_and(|l| l.live.get()) {
-            return;
-        }
-        let mut classes: FxHashMap<Id, FastMath> = FxHashMap::default();
+    /// The built-in holders `class_of` knows, as the realm made them.
+    fn known_holders(&self) -> Vec<(Id, Holder)> {
         let r = &self.realm;
         let mut holders = vec![
             (r.string_proto, Holder::StringProto),
@@ -1119,58 +1729,146 @@ impl Vm {
                 holders.push((*id, holder));
             }
         }
+        holders.retain(|(id, kind)| *id != 0 || *kind == Holder::ObjectProto);
+        holders
+    }
+
+    /// Gives the built-ins just made their label class (`class_of`), from where the realm put them and the names it
+    /// gave them: before the program runs (`made` = `None`, every native there is), and as a lazy group is installed
+    /// (`made`, the ones it made). A program can't move a built-in elsewhere first and change its class, and a native
+    /// made as the program runs (a promise's resolve function) has none: it takes labeled values as they are, and fails
+    /// closed on one it converts.
+    pub(crate) fn classify_natives(&mut self, made: Option<&rustc_hash::FxHashSet<Id>>) {
+        if self.labels.is_none() {
+            return;
+        }
+        // A native's class is by where it is only under its own name: one put elsewhere, or under another name, by
+        // a program (as a restored state may be) asks the hook instead.
+        let named = |vm: &Vm, f: Id, key: crate::object::Atom| match &vm.heap[f as usize].kind {
+            Kind::Native { name, .. } => vm.atoms.text(*name) == vm.atoms.text(key),
+            _ => false,
+        };
+        let mut found: Vec<(Id, FastMath)> = Vec::new();
         // A global's own name first: `String` is also `String.prototype.constructor`.
         for (k, v) in &self.global_map {
             if let Value::Obj(f) = v
-                && matches!(self.heap[*f as usize].kind, Kind::Native { .. })
+                && named(self, *f, *k)
             {
-                classes
-                    .entry(*f)
-                    .or_insert_with(|| class_of(Holder::Global, self.atoms.text(*k)));
+                found.push((*f, class_of(Holder::Global, self.atoms.text(*k))));
             }
         }
-        for (holder, kind) in holders {
-            if holder == 0 && kind != Holder::ObjectProto {
-                continue;
-            }
+        for (holder, kind) in self.known_holders() {
             for p in self.heap[holder as usize].props.items.iter() {
                 if let Value::Obj(f) = p.value()
-                    && matches!(self.heap[f as usize].kind, Kind::Native { .. })
+                    && named(self, f, p.key)
                 {
-                    classes
-                        .entry(f)
-                        .or_insert_with(|| class_of(kind, self.atoms.text(p.key)));
+                    found.push((f, class_of(kind, self.atoms.text(p.key))));
                 }
             }
         }
+        // Every other built-in asks the hook.
         for i in 0..self.heap.len() {
-            let class = match &self.heap[i].kind {
-                Kind::Native { f, fast, .. } if !fast.is_label() => {
-                    if std::ptr::fn_addr_eq(*f, crate::host::host_native as crate::vm::NativeFn) {
-                        FastMath::LabelHost
-                    } else {
-                        classes
-                            .get(&(i as Id))
-                            .copied()
-                            .unwrap_or(FastMath::LabelHook)
-                    }
+            if let Kind::Native { f, .. } = &self.heap[i].kind
+                && !std::ptr::fn_addr_eq(*f, crate::host::host_native as crate::vm::NativeFn)
+            {
+                found.push((i as Id, FastMath::LabelHook));
+            }
+        }
+        if let Some(l) = self.labels.as_deref() {
+            let mut classes = l.classes.borrow_mut();
+            for (f, c) in found {
+                if made.is_none_or(|m| m.contains(&f)) {
+                    classes.entry(f).or_insert(c);
                 }
-                _ => continue,
-            };
+            }
+        }
+        self.flag_natives();
+    }
+
+    /// The natives of the heap, for `classify_natives` after a lazy group is made.
+    pub(crate) fn native_ids(&self) -> rustc_hash::FxHashSet<Id> {
+        (0..self.heap.len())
+            .filter(|i| matches!(self.heap[*i].kind, Kind::Native { .. }))
+            .map(|i| i as Id)
+            .collect()
+    }
+
+    /// Gives every built-in its label class (`classify_natives`), so its calls go through `call_labeled`, once the run
+    /// holds a labeled value (`go_live`): then, as a lazy group is installed, and when it is restored. A host function
+    /// crosses its labeled arguments itself (`FastMath::LabelHost`).
+    pub(crate) fn flag_natives(&mut self) {
+        let Some(l) = self.labels.as_deref() else {
+            return;
+        };
+        if !l.live.get() {
+            return;
+        }
+        let classes = l.classes.borrow();
+        let mut updates = Vec::new();
+        for i in 0..self.heap.len() {
+            if let Kind::Native { f, fast, .. } = &self.heap[i].kind
+                && !fast.is_label()
+            {
+                if std::ptr::fn_addr_eq(*f, crate::host::host_native as crate::vm::NativeFn) {
+                    updates.push((i, FastMath::LabelHost));
+                } else if let Some(c) = classes.get(&(i as Id)) {
+                    updates.push((i, *c));
+                }
+            }
+        }
+        drop(classes);
+        for (i, class) in updates {
             if let Kind::Native { fast, .. } = &mut self.heap[i].kind {
                 *fast = class;
             }
         }
     }
 
+    /// The label classes of the run's built-ins, for a snapshot: by native, each class's code.
+    pub(crate) fn label_classes(&self) -> Vec<(Id, u8)> {
+        let Some(l) = self.labels.as_deref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(Id, u8)> = l
+            .classes
+            .borrow()
+            .iter()
+            .map(|(f, c)| (*f, *c as u8))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Restores the label classes a snapshot saved (`label_classes`): `false` when one is not a native's.
+    pub(crate) fn restore_label_classes(&mut self, saved: &[(Id, u8)]) -> bool {
+        let Some(l) = self.labels.as_deref() else {
+            return saved.is_empty();
+        };
+        let mut classes = FxHashMap::default();
+        for (f, code) in saved {
+            let native = (*f as usize) < self.heap.len()
+                && matches!(self.heap[*f as usize].kind, Kind::Native { .. });
+            let Some(c) = FastMath::label_class(*code) else {
+                return false;
+            };
+            if !native {
+                return false;
+            }
+            classes.insert(*f, c);
+        }
+        *l.classes.borrow_mut() = classes;
+        true
+    }
+
     /// What a built-in's class does with its labeled receiver and arguments (`vals`, the receiver first) before it
-    /// runs: the labels its result carries. It may ask the hook, and replaces what it takes without labels.
+    /// runs: the labels it carries (`Mode::carry`, which its result carries too) and whether it changes state its labels
+    /// can't reach (`Mode::store`). It may ask the hook, and replaces what it takes without labels.
     fn prepare_labeled(
         &mut self,
         class: FastMath,
         id: Id,
         vals: &mut [Value],
-    ) -> Result<u32, Value> {
+    ) -> Result<(u32, bool), Value> {
         let any = |vm: &Vm, vals: &[Value]| vals.iter().any(|v| vm.set_of(v) != 0);
         let unwrap_all = |vm: &mut Vm, vals: &mut [Value]| {
             let mut set = 0;
@@ -1182,7 +1880,7 @@ impl Vm {
             set
         };
         Ok(match class {
-            FastMath::LabelPure => unwrap_all(self, vals),
+            FastMath::LabelPure => (unwrap_all(self, vals), false),
             FastMath::LabelPureNoCallback => {
                 let callback = vals[1..].iter().any(|v| self.is_callable(v));
                 if callback && any(self, vals) {
@@ -1190,40 +1888,70 @@ impl Vm {
                     let set = vals.iter().fold(0, |s, v| self.union(s, self.set_of(v)));
                     self.decide(DecisionKind::Builtin, set, Some(&name))?;
                 }
-                unwrap_all(self, vals)
+                (unwrap_all(self, vals), false)
             }
-            FastMath::LabelStore => unwrap_all(self, &mut vals[..1]),
+            // What it stores keeps its labels; a labeled index or count it converts asks the hook.
+            FastMath::LabelStore => (unwrap_all(self, &mut vals[..1]), true),
+            // `exec` and `test` of a global or sticky RegExp leave where they stopped in its `lastIndex`.
+            FastMath::LabelRegExp => {
+                let moves = matches!(vals[0], Value::Obj(r) if self.regexp_moves(r));
+                if moves {
+                    (unwrap_all(self, &mut vals[..1]), true)
+                } else {
+                    (unwrap_all(self, vals), false)
+                }
+            }
+            // `Object.assign`: a labeled source is copied with its labels on each value it gives; the target takes
+            // them as they are, and a target that converts them (an array's length, a typed array) asks the hook.
+            FastMath::LabelAssign => {
+                let set = unwrap_all(self, &mut vals[..2]);
+                for v in vals[2..].iter_mut() {
+                    if let Value::Lbl(_) = v {
+                        let copy = self.new_object();
+                        self.copy_props_labeled(copy, v, &[])?;
+                        *v = Value::Obj(copy);
+                    }
+                }
+                (set, true)
+            }
             FastMath::LabelInvoke => {
                 let (inner, set) = self.unlabel(&vals[0]);
                 self.decide(DecisionKind::Callee, set, None)?;
                 vals[0] = inner;
-                0
+                (0, false)
             }
             FastMath::LabelMapKey => {
                 let set = unwrap_all(self, &mut vals[..1]);
+                let weak = matches!(vals[0], Value::Obj(c)
+                    if matches!(self.heap[c as usize].kind, Kind::WeakMap(_) | Kind::WeakSet(_)));
                 match vals.get(1).copied() {
                     Some(k) if k.is_lbl() => {
                         let (inner, sk) = self.unlabel(&k);
                         self.decide(DecisionKind::MapKey, sk, None)?;
-                        vals[1] = inner;
-                        // Which entry is reached depends on the key; what is stored under it doesn't.
+                        // Which entry is reached depends on the key: what a read gives carries its labels. A key
+                        // stored keeps them, so iterating the Map or Set gives it labeled.
                         let name = self.native_name(id);
-                        if matches!(name.as_str(), "set" | "add") {
-                            set
+                        let stores = matches!(
+                            name.as_str(),
+                            "set" | "add" | "getOrInsert" | "getOrInsertComputed"
+                        );
+                        if stores && !weak {
+                            (set, false)
                         } else {
-                            self.union(set, sk)
+                            vals[1] = inner;
+                            (self.union(set, sk), false)
                         }
                     }
-                    _ => set,
+                    _ => (set, false),
                 }
             }
             FastMath::LabelIterate => {
                 let (inner, set) = self.unlabel(&vals[0]);
                 if set != 0 {
                     self.decide(DecisionKind::Iterate, set, None)?;
-                    vals[0] = self.relabeled_copy(inner, set);
+                    vals[0] = inner;
                 }
-                set
+                (set, false)
             }
             FastMath::LabelSort => {
                 let (inner, set) = self.unlabel(&vals[0]);
@@ -1238,15 +1966,15 @@ impl Vm {
                 }
                 self.decide(DecisionKind::Sort, all, None)?;
                 vals[0] = inner;
-                set
+                (set, false)
             }
+            // `console`: what it writes is checked as it is formatted (`Vm::log_check`). Whether `assert` writes at all
+            // is a branch on its condition.
             FastMath::LabelLog => {
-                let set = self.deep_set(vals);
-                if set != 0 {
-                    let name = self.native_name(id);
-                    self.decide(DecisionKind::Builtin, set, Some(&format!("console.{name}")))?;
+                if vals.len() > 1 && vals[1].is_lbl() && self.native_name(id) == "assert" {
+                    vals[1] = self.callback_decides(vals[1], "console.assert")?;
                 }
-                0
+                (0, false)
             }
             _ => {
                 if any(self, vals) {
@@ -1254,74 +1982,61 @@ impl Vm {
                     let set = vals.iter().fold(0, |s, v| self.union(s, self.set_of(v)));
                     self.decide(DecisionKind::Builtin, set, Some(&name))?;
                 }
-                unwrap_all(self, vals)
+                // A built-in with no label semantics may change anything it is given.
+                (unwrap_all(self, vals), true)
             }
         })
     }
 
+    /// Whether a RegExp's `exec` moves its `lastIndex`: it is global or sticky.
+    fn regexp_moves(&self, r: Id) -> bool {
+        match &self.heap[r as usize].kind {
+            Kind::RegExp(re) => re.global() || re.sticky(),
+            _ => false,
+        }
+    }
+
+    /// Whether `f` is a built-in, not the program's code or a host function: one a built-in calls gets what it is
+    /// given as it is.
+    fn is_builtin(&self, f: &Value) -> bool {
+        match f {
+            Value::Obj(id) => matches!(self.heap[*id as usize].kind,
+                Kind::Native { f, .. } if !std::ptr::fn_addr_eq(f, crate::host::host_native as crate::vm::NativeFn)),
+            _ => false,
+        }
+    }
+
     /// A built-in's name, for `Decision::detail`.
-    fn native_name(&self, id: Id) -> String {
-        match &self.heap[id as usize].kind {
-            Kind::Native { name, .. } => self.atoms.text(*name).to_owned(),
-            _ => String::new(),
+    pub(crate) fn native_name(&self, id: Id) -> String {
+        if (id as usize) < self.heap.len()
+            && let Kind::Native { name, .. } = &self.heap[id as usize].kind
+        {
+            return self.atoms.text(*name).to_owned();
         }
+        String::new()
     }
 
-    /// An array's copy whose elements carry `set`, for a built-in that calls back with the elements of a labeled
-    /// array; anything else as it is.
-    fn relabeled_copy(&mut self, v: Value, set: u32) -> Value {
-        let Value::Obj(a) = v else { return v };
-        let Kind::Array(items) = &self.heap[a as usize].kind else {
-            return v;
+    /// `console` is about to write a message: one formatted from labeled values (the labels its built-in met) is
+    /// written once the hook allows it (`DecisionKind::Builtin`, `console.<method>`); the message carries no labels.
+    #[inline]
+    pub(crate) fn log_check(&mut self) -> Result<(), Value> {
+        let Some(l) = self.labels.as_deref() else {
+            return Ok(());
         };
-        let items: Vec<Value> = items.clone();
-        let items: Vec<Value> = items
-            .into_iter()
-            .map(|x| match x {
-                Value::Uninit => x,
-                x => self.relabel(x, set),
-            })
-            .collect();
-        self.new_array(items)
-    }
-
-    /// The labels anywhere in `vals`: theirs and those of what they hold, a few levels deep.
-    fn deep_set(&self, vals: &[Value]) -> u32 {
-        let mut set = 0;
-        let mut stack: Vec<(Value, u32)> = vals.iter().map(|v| (*v, 0)).collect();
-        let mut seen = 0usize;
-        while let Some((v, depth)) = stack.pop() {
-            seen += 1;
-            if seen > 100_000 || depth > 64 {
-                break;
-            }
-            match v {
-                Value::Lbl(id) => {
-                    let (inner, s) = self.lbl(id);
-                    set = self.union(set, s);
-                    stack.push((inner, depth + 1));
-                }
-                Value::Obj(id) => match &self.heap[id as usize].kind {
-                    Kind::Array(items) => stack.extend(items.iter().map(|x| (*x, depth + 1))),
-                    Kind::Ordinary => stack.extend(
-                        self.heap[id as usize]
-                            .props
-                            .items
-                            .iter()
-                            .map(|p| (p.value(), depth + 1)),
-                    ),
-                    Kind::Map(m) | Kind::Set(m) => {
-                        for (k, x) in m.iter() {
-                            stack.push((*k, depth + 1));
-                            stack.push((*x, depth + 1));
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
+        if l.depth.get() == 0 {
+            return match self.take_label_fault() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
         }
-        set
+        let m = l.mode.get();
+        if m.acc == 0 {
+            return Ok(());
+        }
+        l.mode.set(Mode { acc: 0, ..m });
+        let name = format!("console.{}", self.native_name(m.native));
+        self.decide(DecisionKind::Builtin, m.acc, Some(&name))
+            .map(|_| ())
     }
 
     /// A built-in's call in a run with labels on, its callee, receiver and arguments on the stack from `fpos` (see
@@ -1343,8 +2058,8 @@ impl Vm {
             return self.call_native_dispatch(f, id, fpos, argc);
         }
         let mut vals: Vec<Value> = self.stack[fpos + 1..].iter().map(|s| s.get()).collect();
-        let set = match self.prepare_labeled(class, id, &mut vals) {
-            Ok(set) => set,
+        let (carry, store) = match self.prepare_labeled(class, id, &mut vals) {
+            Ok(p) => p,
             Err(e) => {
                 self.stack.truncate(fpos);
                 return Err(e);
@@ -1353,10 +2068,10 @@ impl Vm {
         for (i, v) in vals.iter().enumerate() {
             self.stack[fpos + 1 + i] = Slot::pack(*v);
         }
-        let outer = self.enter_label_mode();
+        let outer = self.enter_label_mode(carry, id, store);
         let r = self.call_native_dispatch(f, id, fpos, argc);
-        let met = self.leave_label_mode(outer);
-        let set = self.union(set, met);
+        let m = self.leave_label_mode(outer);
+        let set = self.union(carry, m.acc);
         match r {
             Ok(false) => {
                 if set != 0 {
@@ -1367,7 +2082,15 @@ impl Vm {
                 Ok(false)
             }
             Ok(true) => {
-                self.wrap_frame(set)?;
+                self.wrap_frame(
+                    set,
+                    Mode {
+                        carry,
+                        native: id,
+                        store,
+                        ..m
+                    },
+                )?;
                 Ok(true)
             }
             Err(e) => Err(e),
@@ -1388,8 +2111,8 @@ impl Vm {
         let mut vals = Vec::with_capacity(args.len() + 1);
         vals.push(this);
         vals.extend_from_slice(args);
-        let set = if class == FastMath::LabelHost {
-            0
+        let (carry, store) = if class == FastMath::LabelHost {
+            (0, false)
         } else {
             self.prepare_labeled(class, id, &mut vals)?
         };
@@ -1399,14 +2122,22 @@ impl Vm {
         self.native_depth += 1;
         self.host.meter.counted = false;
         self.reads.fault = None;
-        let outer = self.enter_label_mode();
+        let outer = self.enter_label_mode(carry, id, store);
         let r = f(self, vals[0], &vals[1..], id);
+        let m = self.leave_label_mode(outer);
         let r = self.checked_native(r);
-        let met = self.leave_label_mode(outer);
-        let set = self.union(set, met);
+        let set = self.union(carry, m.acc);
         // The frame it pushed runs in label mode step by step, never while the program runs.
         if self.entered {
-            let r = match self.wrap_frame(set) {
+            let r = match self.wrap_frame(
+                set,
+                Mode {
+                    carry,
+                    native: id,
+                    store,
+                    ..m
+                },
+            ) {
                 Ok(()) => self.drive_entered(false),
                 Err(e) => Err(e),
             };
@@ -1431,24 +2162,30 @@ impl Vm {
         let mut vals = Vec::with_capacity(args.len() + 1);
         vals.push(Value::Undef);
         vals.extend(args);
-        let set = self.prepare_labeled(class, id, &mut vals)?;
+        let (carry, store) = self.prepare_labeled(class, id, &mut vals)?;
         let args = &vals[1..];
         self.host.meter.counted = false;
         self.convert_ok = true;
         self.reads.fault = None;
-        let outer = self.enter_label_mode();
+        let outer = self.enter_label_mode(carry, id, store);
         let r = f(self, Value::Uninit, args, id);
+        let m = self.leave_label_mode(outer);
         let r = self.checked_native(r);
-        let met = self.leave_label_mode(outer);
-        let set = self.union(set, met);
+        let set = self.union(carry, m.acc);
+        let mode = Mode {
+            carry,
+            native: id,
+            store,
+            ..m
+        };
         self.convert_ok = false;
         if self.convert_req.is_some() {
             self.convert_native(id, Value::Uninit, args, false, true)?;
-            self.wrap_frame(set)?;
+            self.wrap_frame(set, mode)?;
             return Ok(true);
         }
         if std::mem::take(&mut self.entered) {
-            self.wrap_frame(set)?;
+            self.wrap_frame(set, mode)?;
             return Ok(true);
         }
         self.host.meter.bytecode = false;
@@ -1458,8 +2195,9 @@ impl Vm {
     }
 
     /// Makes the native frame a built-in just pushed run in label mode (`NativeOp::Labeled`), its result to carry
-    /// `set` and the labels its steps meet. A frame of another kind can't carry labels: with some to carry, it fails.
-    pub(crate) fn wrap_frame(&mut self, set: u32) -> Result<(), Value> {
+    /// `set` and the labels its steps meet, each step in `mode`. A frame of another kind can't carry labels: with some
+    /// to carry, it fails.
+    pub(crate) fn wrap_frame(&mut self, set: u32, mode: Mode) -> Result<(), Value> {
         let Some(state) = self.labels.as_deref() else {
             return Ok(());
         };
@@ -1472,20 +2210,16 @@ impl Vm {
                 Ok(())
             }
             Some(crate::vm::FrameKind::Native(op, sub)) => {
-                let w = Wrapped { op, sub, set };
-                let mut frames = state.frames.borrow_mut();
-                let at = match frames.iter().position(Option::is_none) {
-                    Some(at) => {
-                        frames[at] = Some(w);
-                        at
-                    }
-                    None => {
-                        frames.push(Some(w));
-                        frames.len() - 1
-                    }
-                };
-                drop(frames);
-                let Ok(at) = u16::try_from(at) else {
+                let w = Wrapped::restored(
+                    op,
+                    sub,
+                    set,
+                    mode.carry,
+                    mode.native,
+                    mode.store,
+                    mode.allowed,
+                );
+                let Some(at) = self.labeled_slot(w) else {
                     return Err(self.label_unsupported("A built-in this deep in label mode"));
                 };
                 if let Some(f) = self.frames.last_mut() {
@@ -1511,31 +2245,70 @@ impl Vm {
             *slot = w;
         }
     }
+
+    /// A native frame leaves the stack without finishing (a throw unwinding it, a run ending): its entry goes.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drop_labeled_frame(&self, sub: u16) {
+        self.set_wrapped(sub, None);
+    }
 }
 
 impl Vm {
-    /// A `NativeOp::Labeled` frame's step is the step of the op it wraps, in label mode: the op, its sub-op and what
-    /// `labeled_leave` needs. `Vm::native_op` runs it in its place, so the dispatch keeps one call of each step.
+    /// A `NativeOp::Labeled` frame's step is the step of the op it wraps, in label mode: the op and its sub-op.
+    /// `Vm::native_op` runs it in its place, so the dispatch keeps one call of each step; `labeled_after` finishes it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn labeled_enter(&mut self, sub: u16) -> Result<(Wrapped, u32), Value> {
-        let Some(w) = self.wrapped(sub) else {
+    pub(crate) fn labeled_enter(&mut self, sub: u16) -> Result<(NativeOp, u16), Value> {
+        let Some(mut w) = self.wrapped(sub) else {
             return Err(self.label_unsupported("A built-in's frame"));
         };
-        Ok((w, self.enter_label_mode()))
+        w.outer = self.enter_mode(Mode {
+            acc: 0,
+            carry: w.carry,
+            native: w.native,
+            store: w.store,
+            allowed: w.allowed,
+        });
+        w.active = true;
+        self.set_wrapped(sub, Some(w));
+        Ok((w.op, w.sub))
     }
 
-    /// After a labeled frame's step (`labeled_enter`): its result with the labels its built-in met so far.
+    /// After a native frame's step, with labels on: a labeled frame's result carries the labels its built-in met
+    /// (`labeled_enter`), and a program function it calls gets its labels on what it passes (`Mode::carry`). A
+    /// frame not in label mode that read a labeled value fails (`LabelState::fault`).
     #[cold]
     #[inline(never)]
-    pub(crate) fn labeled_leave(
+    pub(crate) fn labeled_after(
         &mut self,
-        sub: u16,
-        (w, outer): (Wrapped, u32),
+        fi: usize,
         r: Result<Step, Value>,
     ) -> Result<Step, Value> {
-        let met = self.leave_label_mode(outer);
+        let crate::vm::FrameKind::Native(NativeOp::Labeled, sub) = self.frames[fi].kind else {
+            return match self.take_label_fault() {
+                Some(e) => Err(e),
+                None => r,
+            };
+        };
+        let Some(w) = self.wrapped(sub) else {
+            return r;
+        };
+        // A frame wrapped while its step ran finishes it outside label mode: what that step read is its labels.
+        let (met, allowed) = if w.active {
+            let m = self.leave_label_mode(w.outer);
+            (m.acc, m.allowed)
+        } else {
+            let fault = self.labels.as_deref().map_or(0, |l| l.fault.replace(0));
+            (fault, w.allowed)
+        };
         let set = self.union(w.set, met);
+        let w = Wrapped {
+            set,
+            allowed,
+            active: false,
+            ..w
+        };
         match r {
             Ok(Step::Done(v)) => {
                 self.set_wrapped(sub, None);
@@ -1545,8 +2318,23 @@ impl Vm {
                 self.set_wrapped(sub, None);
                 Ok(Step::DoneEmpty)
             }
+            Ok(Step::Call(argc) | Step::CallUncounted(argc) | Step::CallSettling(argc)) => {
+                self.set_wrapped(sub, Some(w));
+                let n = self.stack.len();
+                if w.carry != 0 && !self.is_builtin(&self.stack[n - argc - 2].get()) {
+                    for i in n - argc - 1..n {
+                        let v = self.relabel(self.stack[i].get(), w.carry);
+                        self.stack[i] = Slot::pack(v);
+                    }
+                }
+                r
+            }
+            Err(e) => {
+                self.set_wrapped(sub, None);
+                Err(e)
+            }
             r => {
-                self.set_wrapped(sub, Some(Wrapped { set, ..w }));
+                self.set_wrapped(sub, Some(w));
                 r
             }
         }

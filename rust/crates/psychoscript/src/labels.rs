@@ -42,6 +42,12 @@ impl From<&str> for Label {
     }
 }
 
+impl AsRef<str> for Label {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<String> for Label {
     fn from(s: String) -> Self {
         Label::new(s)
@@ -72,8 +78,8 @@ impl Labels {
         self.0.iter()
     }
 
-    pub fn contains(&self, label: &Label) -> bool {
-        self.0.binary_search(label).is_ok()
+    pub fn contains(&self, label: &str) -> bool {
+        self.0.binary_search_by(|l| l.as_str().cmp(label)).is_ok()
     }
 
     /// Whether any label's name starts with `prefix`.
@@ -112,6 +118,15 @@ impl Labels {
     /// The labels `keep` keeps.
     pub fn retain(&self, keep: impl Fn(&Label) -> bool) -> Labels {
         Labels(self.0.iter().filter(|l| keep(l)).cloned().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a Labels {
+    type Item = &'a Label;
+    type IntoIter = std::slice::Iter<'a, Label>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }
 
@@ -171,9 +186,37 @@ pub struct Decision<'a> {
     /// The named module the decision is in (`Session::eval_module`, `HostCtx::eval_module`), whose lines
     /// `location` counts; `None` in the program itself.
     pub module: Option<&'a str>,
-    /// What decides, where the kind alone doesn't say: the built-in's name for [`DecisionKind::Builtin`].
+    /// What decides, where the kind alone doesn't say: the built-in's name for [`DecisionKind::Builtin`] and the
+    /// callback built-ins' branches.
     pub detail: Option<&'a str>,
 }
 
-/// The host's answer to a [`Decision`]: allow it, or a failure the program throws there, which it can catch.
-pub type LabelHook = dyn Fn(&Decision<'_>) -> Result<(), Failure> + Send + Sync;
+impl Decision<'_> {
+    /// Whether [`Verdict::Take`] answers this decision: a [`DecisionKind::Branch`], [`DecisionKind::Logical`] or
+    /// [`DecisionKind::Nullish`] one.
+    pub fn takes_answer(&self) -> bool {
+        matches!(
+            self.kind,
+            DecisionKind::Branch | DecisionKind::Logical | DecisionKind::Nullish
+        )
+    }
+}
+
+/// The hook's verdict on a [`Decision`] it lets the program go on with (a refusal is the hook's `Err`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Verdict {
+    /// The program goes on, deciding by the value.
+    Allow,
+    /// The program goes on as if the deciding value's truthiness were this (for [`DecisionKind::Nullish`], as if the
+    /// value were null or undefined when it is `true`), without reading the value: a host can run the program with
+    /// each answer to preview both ways of a branch on a value it doesn't know yet. Only a decision that
+    /// [`Decision::takes_answer`] takes it; for any other it is `Allow`.
+    Take(bool),
+    /// The run ends here with this failure, which the program can't catch: no `catch` or `finally` runs.
+    Abort(Failure),
+}
+
+/// The host's answer to a [`Decision`]: a [`Verdict`] that lets the program go on (or ends the run), or a failure the
+/// program throws there, which it can catch.
+pub type LabelHook = dyn Fn(&Decision<'_>) -> Result<Verdict, Failure> + Send + Sync;

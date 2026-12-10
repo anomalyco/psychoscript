@@ -47,7 +47,7 @@ fn runtime(labels: bool) -> Runtime {
     let runtime = Runtime::make().globals(|_| [("tools", HostValue::from(reference::tools()))]);
     #[cfg(feature = "labels")]
     if labels {
-        return runtime.labels(|_| Ok(()));
+        return runtime.labels(|_| Ok(psychoscript::Verdict::Allow));
     }
     assert!(
         !labels,

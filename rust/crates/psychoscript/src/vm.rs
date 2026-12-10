@@ -188,6 +188,13 @@ pub enum Reaction {
         done: bool,
         close: Option<Id>,
     },
+    /// Settle the target the same way, if it is still pending, the value or reason with the labels of `set`: a
+    /// labeled promise or thenable's (`Vm::resolve_labeled`).
+    #[cfg(feature = "labels")]
+    Relabel {
+        target: Id,
+        set: u32,
+    },
 }
 
 pub enum Job {
@@ -2209,6 +2216,21 @@ impl Vm {
     /// Calls any callable value from native code and runs it to completion (or its first suspension).
     #[inline(always)]
     pub fn call(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        // What a built-in running in label mode calls runs outside it (`label_vm.rs`).
+        if_labels! {
+            if self.in_label_mode() {
+                return self.call_from_label_mode(f, this, args);
+            }
+        }
+        match self.call_packed(f, this, args) {
+            Ok(v) => Ok(v.get()),
+            Err(e) => Err(e.get()),
+        }
+    }
+
+    /// `call` as it is outside label mode.
+    #[cfg(feature = "labels")]
+    pub(crate) fn call_direct(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
         match self.call_packed(f, this, args) {
             Ok(v) => Ok(v.get()),
             Err(e) => Err(e.get()),
@@ -2938,8 +2960,8 @@ impl Vm {
         let fpos = self.stack.len() - argc - 2;
         let Some(id) = self.stack[fpos].obj() else {
             if_labels! {
-                if self.stack[fpos].is_lbl() && self.callee_labeled(fpos)? {
-                    return self.call_op(argc);
+                if self.stack[fpos].is_lbl() {
+                    return self.call_labeled_callee(argc);
                 }
             }
             self.stack.truncate(fpos);
@@ -3065,7 +3087,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn not_a_function(&mut self) -> Value {
+    pub(crate) fn not_a_function(&mut self) -> Value {
         let name = self.callee_name();
         let e = self.type_error(&format!("{name} is not a function."));
         self.at_site(e, crate::bytecode::Site::Object)
@@ -3076,10 +3098,8 @@ impl Vm {
         let fpos = self.stack.len() - argc - 2;
         let callee = self.stack[fpos].get();
         if_labels! {
-            if let Value::Lbl(_) = callee
-                && self.callee_labeled(fpos)?
-            {
-                return self.construct_op(argc);
+            if let Value::Lbl(_) = callee {
+                return self.construct_labeled_callee(argc);
             }
         }
         if let Value::Obj(id) = callee
@@ -3352,20 +3372,18 @@ impl Vm {
         };
         self.frames[fi].pc = crate::native::RETURNED;
         self.reads.fault = None;
-        // A labeled frame runs the op it wraps, here, so each op's step has this one call (`label_vm.rs`).
+        // A labeled frame runs the op it wraps, here, so each op's step keeps this one call (`label_vm.rs`).
         #[cfg(feature = "labels")]
-        let (op, sub, labeled) = match op {
-            crate::native::NativeOp::Labeled => {
-                let entered = self.labeled_enter(sub)?;
-                (entered.0.op, entered.0.sub, Some((sub, entered)))
-            }
-            op => (op, sub, None),
+        let (op, sub) = match op {
+            crate::native::NativeOp::Labeled => self.labeled_enter(sub)?,
+            op => (op, sub),
         };
         let stepped = crate::native::step(self, op, sub, base, input);
         #[cfg(feature = "labels")]
-        let stepped = match labeled {
-            Some((sub, entered)) => self.labeled_leave(sub, entered, stepped),
-            None => stepped,
+        let stepped = if self.labels.is_some() {
+            self.labeled_after(fi, stepped)
+        } else {
+            stepped
         };
         let stepped = match self.reads.fault.take() {
             None => stepped,
@@ -3609,6 +3627,12 @@ impl Vm {
             let frame = self.frames.pop().expect("frame");
             self.handlers.truncate(frame.hbase as usize);
             self.stack.truncate(frame.base - 2);
+            // A built-in's frame in label mode unwound: its entry goes (`label_vm.rs`).
+            if_labels! {
+                if let FrameKind::Native(crate::native::NativeOp::Labeled, sub) = frame.kind {
+                    self.drop_labeled_frame(sub);
+                }
+            }
             match frame.kind {
                 FrameKind::Async(c) if !fatal => {
                     let result = match self.coroutines[c as usize].promise {
@@ -4721,17 +4745,6 @@ impl Vm {
                     }
                 };
             }
-            // An instruction that met a labeled operand handed it here (`Vm::label_pending`): it is finished out of line
-            // (`label_vm.rs`), which left the frame's `pc` where it goes on.
-            if_labels! {
-                if let Some((at, v)) = self.take_label_pending() {
-                    if let Err(e) = self.label_instruction(fi, at, v) {
-                        pc = at + 1;
-                        throw!(e);
-                    }
-                    continue 'outer;
-                }
-            }
             // An operation whose operand converts by calling the program runs in a convert frame (see
             // `conversion.rs`), which hands its result back as the instruction would.
             macro_rules! conv_op {
@@ -4785,7 +4798,8 @@ impl Vm {
                 }};
             }
 
-            loop {
+            #[allow(unused_labels)]
+            'inner: loop {
                 let op = code[pc];
                 pc += 1;
                 match op {
@@ -5122,7 +5136,7 @@ impl Vm {
                         if_labels! {
                             if v.is_lbl() {
                                 self.label_pending(pc - 1, v);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         let t = if let Value::Uninit = v {
@@ -5650,7 +5664,7 @@ impl Vm {
                         if_labels! {
                             if let Value::Lbl(_) = o {
                                 self.label_pending(pc - 1, o);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         match tri!(self.op_read(&o, a)) {
@@ -5667,10 +5681,23 @@ impl Vm {
                     }
                     Op::DelProp(a) => {
                         let o = self.pop();
+                        if_labels! {
+                            if o.is_lbl() {
+                                self.label_pending(pc - 1, o);
+                                break 'inner;
+                            }
+                        }
                         let r = tri!(self.delete(&o, a));
                         self.push(Value::Bool(r));
                     }
                     Op::DelElem => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
+                                self.label_pending(pc - 1, Value::Undef);
+                                break 'inner;
+                            }
+                        }
                         let k = self.pop();
                         let o = self.pop();
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
@@ -5691,7 +5718,7 @@ impl Vm {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         let o = self.pop();
@@ -5707,7 +5734,7 @@ impl Vm {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         let c = self.pop();
@@ -5856,7 +5883,7 @@ impl Vm {
                             if_labels! {
                                 if let Value::Lbl(_) = src {
                                     self.label_pending(pc - 1, src);
-                                    continue 'outer;
+                                    break 'inner;
                                 }
                             }
                             throw!(self.not_iterable(&src, crate::bytecode::ITER_SPREAD));
@@ -6013,7 +6040,7 @@ impl Vm {
                         } else if a.0 == b.0 {
                             lbl!(a.is_lbl() => {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             } else {
                                 true
                             })
@@ -6022,7 +6049,7 @@ impl Vm {
                         } else {
                             lbl!(a.is_lbl() || b.is_lbl() => {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             } else {
                                 false
                             })
@@ -6089,7 +6116,7 @@ impl Vm {
                         if_labels! {
                             if a.is_lbl() {
                                 self.label_pending(pc - 1, a);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         self.push(Value::Bool(!self.truthy(&a)));
@@ -6123,7 +6150,7 @@ impl Vm {
                         if_labels! {
                             if a.is_lbl() {
                                 self.label_pending(pc - 1, a);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         let t = self.type_of(&a);
@@ -6192,7 +6219,7 @@ impl Vm {
                                 parts.clear();
                                 self.concat_parts = parts;
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         self.stack.truncate(start);
@@ -6356,7 +6383,7 @@ impl Vm {
                         } else {
                             lbl!(v.is_lbl() => {
                                 self.label_pending(pc - 1, v.get());
-                                continue 'outer;
+                                break 'inner;
                             } else {
                                 !self.truthy(&v.get())
                             })
@@ -6437,7 +6464,7 @@ impl Vm {
                         let v = self.pop();
                         let jump = lbl!(v.is_lbl() => {
                             self.label_pending(pc - 1, v);
-                            continue 'outer;
+                            break 'inner;
                         } else {
                             self.truthy(&v)
                         });
@@ -6462,7 +6489,7 @@ impl Vm {
                         } else {
                             lbl!(v.is_lbl() => {
                                 self.label_pending(pc - 1, v.get());
-                                continue 'outer;
+                                break 'inner;
                             } else {
                                 v == Slot::UNDEF || !self.truthy(&v.get())
                             })
@@ -6482,7 +6509,7 @@ impl Vm {
                         } else {
                             lbl!(v.is_lbl() => {
                                 self.label_pending(pc - 1, v.get());
-                                continue 'outer;
+                                break 'inner;
                             } else {
                                 self.truthy(&v.get())
                             })
@@ -6497,7 +6524,7 @@ impl Vm {
                         if_labels! {
                             if self.stack.last().is_some_and(|v| v.is_lbl()) {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         if !self.top().is_nullish() {
@@ -6512,7 +6539,7 @@ impl Vm {
                             if_labels! {
                                 if self.stack.last().is_some_and(|v| v.is_lbl()) {
                                     self.label_pending(pc - 1, Value::Undef);
-                                    continue 'outer;
+                                    break 'inner;
                                 }
                             }
                             pc = t as usize;
@@ -6522,7 +6549,7 @@ impl Vm {
                         if_labels! {
                             if self.stack.last().is_some_and(|v| v.is_lbl()) {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         if self.top().is_nullish() {
@@ -6536,7 +6563,7 @@ impl Vm {
                         if_labels! {
                             if self.stack[n - 2].is_lbl() {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         if self.stack[n - 2].get().is_nullish() {
@@ -6572,7 +6599,7 @@ impl Vm {
                             #[cfg(feature = "labels")]
                             Value::Lbl(_) => {
                                 self.label_pending(pc - 1, arr);
-                                continue 'outer;
+                                break 'inner;
                             }
                             _ => Vec::new(),
                         };
@@ -6604,7 +6631,7 @@ impl Vm {
                             #[cfg(feature = "labels")]
                             Value::Lbl(_) => {
                                 self.label_pending(pc - 1, arr);
-                                continue 'outer;
+                                break 'inner;
                             }
                             _ => Vec::new(),
                         };
@@ -6839,7 +6866,7 @@ impl Vm {
                         if_labels! {
                             if let Value::Lbl(_) = v {
                                 self.label_pending(pc - 1, v);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         // Every `throw` is a new throw, located here.
@@ -7037,7 +7064,7 @@ impl Vm {
                         if_labels! {
                             if it.is_lbl() {
                                 self.label_pending(pc - 1, Value::Undef);
-                                continue 'outer;
+                                break 'inner;
                             }
                         }
                         if let Some(g) = self.suspended_generator(it) {
@@ -7104,6 +7131,28 @@ impl Vm {
                     Op::LocalStore(kind, x, y) => {
                         if !tri!(self.exec_local_op(pc, kind, x, y)) {
                             continue 'outer;
+                        }
+                    }
+                }
+            }
+            // Only an instruction that met a labeled operand leaves the loop (`Vm::label_pending`): it is finished out of
+            // line (`label_vm.rs`), which leaves the frame's `pc` where it goes on. A jump back it took is a back-edge
+            // as any other: it counts toward the step budget, and a suspend may stop there.
+            if_labels! {
+                if let Some((at, v)) = self.take_label_pending() {
+                    match self.label_instruction(fi, at, v) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            pc = self.frames[fi].pc;
+                            tri!(self.tick());
+                            if self.suspend_wanted && resumable && !self.gc_point() {
+                                self.suspended = true;
+                                return Ok(Exit::Suspend);
+                            }
+                        }
+                        Err(e) => {
+                            pc = at + 1;
+                            throw!(e);
                         }
                     }
                 }

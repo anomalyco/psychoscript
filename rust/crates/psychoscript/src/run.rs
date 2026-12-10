@@ -499,7 +499,7 @@ pub(crate) fn init_boot_vm(
     vm.sync_boot_globals(boot.globals.len());
     let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
     if_labels! {
-        vm.flag_natives();
+        vm.classify_natives(None);
     }
     Ok((vm, entry_proto, global_base))
 }
@@ -593,7 +593,7 @@ pub fn start(
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
     if_labels! {
-        vm.flag_natives();
+        vm.classify_natives(None);
     }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
@@ -698,7 +698,7 @@ pub fn start_for_resume(
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
     if_labels! {
-        vm.flag_natives();
+        vm.classify_natives(None);
     }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
@@ -777,7 +777,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
                 Err(e) => Err(diagnose(vm, &e, code)),
             },
         },
-        (None, Some(Err(e))) => Err(diagnose(vm, &e, code)),
+        (None, Some(Err(e))) => Err(diagnose_uncaught(vm, &e, code, "")),
         (None, None) => Err(diagnostic(
             DiagnosticKind::ExecutionFailure,
             "The program did not finish.".into(),
@@ -794,7 +794,10 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             Ok(()) => Ok(d),
             Err(e) => Err(diagnose(vm, &e, code)),
         },
-        r => r,
+        r => {
+            vm.take_crossed();
+            r
+        }
     };
     let warnings = if result.is_ok() {
         warnings(vm, code)
@@ -837,7 +840,7 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
                 Kind::Promise(d) => d.thrown.as_ref().map(|t| Box::new((reason, (**t).clone()))),
                 _ => None,
             };
-            diagnose_with(
+            diagnose_uncaught(
                 vm,
                 &reason,
                 code,
@@ -845,6 +848,16 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
             )
         })
         .collect()
+}
+
+/// The diagnostic for a value the run didn't catch, its message after `prefix`: with labels on, once the hook allows
+/// what it is made from to reach the host (`Vm::diagnose_crossing`).
+fn diagnose_uncaught(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic {
+    #[cfg(feature = "labels")]
+    if vm.labels.is_some() {
+        return vm.diagnose_crossing(e, |vm, e| diagnose_with(vm, e, code, prefix));
+    }
+    diagnose_with(vm, e, code, prefix)
 }
 
 /// The JSON text a diagnostic crosses the reference's boundary as, for the output budget.

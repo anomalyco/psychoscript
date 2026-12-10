@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{
-    Decision, DecisionKind, Failure, HostFunction, HostValue, Label, Labels, Runtime,
+    Decision, DecisionKind, Failure, HostFunction, HostValue, Label, Labels, Runtime, Verdict,
 };
 
 type Seen = Arc<Mutex<Vec<(DecisionKind, Vec<String>, Option<(u32, u32)>)>>>;
@@ -36,7 +36,7 @@ fn runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
                     format!("{:?} on {}", d.kind, names.join(",")),
                 ));
             }
-            Ok(())
+            Ok(Verdict::Allow)
         })
         .globals(move |_| {
             let k = k.clone();
@@ -488,7 +488,10 @@ fn an_uncaught_refusal_fails_the_run_with_its_kind() {
 
 #[test]
 fn a_builtin_without_label_semantics_asks_the_hook() {
-    let (_, seen, result) = sinks(&[], r#"sink(Object.assign({}, known("r", { a: 1 })))"#);
+    let (_, seen, result) = sinks(
+        &[],
+        r#"sink(Object.defineProperty({}, "a", known("r", { value: 1 })))"#,
+    );
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(seen[0].0, DecisionKind::Builtin);
     let (_, seen, _) = sinks(&[], r#"console.log({ a: secret("x") })"#);
@@ -564,7 +567,7 @@ fn suspending_runtime(tick: &Tick, sunk: &Sunk, seen: &Seen) -> Runtime {
         .labels(move |d: &Decision<'_>| {
             let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
             s.lock().unwrap().push((d.kind, names, d.location));
-            Ok(())
+            Ok(Verdict::Allow)
         })
         .globals(move |_| {
             let k = k.clone();
@@ -685,7 +688,7 @@ fn a_decision_in_a_named_module_names_it() {
             s.lock()
                 .unwrap()
                 .push((d.module.map(str::to_owned), d.location));
-            Ok(())
+            Ok(Verdict::Allow)
         })
         .globals(|_| {
             [
@@ -713,7 +716,7 @@ fn a_decision_in_a_named_module_names_it() {
 #[test]
 fn a_direct_function_reads_a_labeled_value_as_the_value() {
     let rt = Runtime::make()
-        .labels(|_: &Decision<'_>| Ok(()))
+        .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
         .globals(|_| {
             [
                 (
