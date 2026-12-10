@@ -711,6 +711,18 @@ impl Heap {
         bytes
     }
 
+    /// Number of objects in the base prefix (`Base::Shared`, `Base::Boot`, or `Base::Own`).
+    #[inline(always)]
+    pub(crate) fn base_len(&self) -> usize {
+        self.base.get().len()
+    }
+
+    /// Whether the base prefix is still immutable and shared (`Base::Shared` or `Base::Boot`).
+    #[inline(always)]
+    pub(crate) fn is_base_shared(&self) -> bool {
+        matches!(self.base, Base::Shared(_) | Base::Boot(_))
+    }
+
     /// Shared `BootImage` base slice when this heap has not yet materialized `Base::Own`.
     pub(crate) fn boot_base(&self) -> Option<&Arc<[Obj]>> {
         match &self.base {
@@ -963,8 +975,16 @@ impl Heap {
         while let Some(&id) = weak.tables.get(at)
             && work < budget
         {
-            let n = match &mut self.slot_mut(id as usize).kind {
-                Kind::WeakMap(m) | Kind::WeakSet(m) if color.get(id as usize) == Some(&BLACK) => {
+            let i = id as usize;
+            // A still-shared base weak table has never been mutated since boot, so every key in it
+            // is a permanent base object (always BLACK); skip `slot_mut` to avoid `own_base()`.
+            if i < self.base_len() && self.is_base_shared() {
+                work += 1;
+                (at, pos) = (at + 1, 0);
+                continue;
+            }
+            let n = match &mut self.slot_mut(i).kind {
+                Kind::WeakMap(m) | Kind::WeakSet(m) if color.get(i) == Some(&BLACK) => {
                     let live = m.live;
                     let n = m.sweep_weak(&mut pos, chunk.min(budget - work), |k| {
                         color.get(k as usize) == Some(&BLACK)
@@ -2206,7 +2226,8 @@ impl Vm {
             GROW_SHRINK_FLOOR,
             0,
             a.wtf.last().is_some_and(|u| u.is_empty()),
-        ) || should_shrink_vec(&gc.wtf_free, GROW_SHRINK_FLOOR) {
+        ) || should_shrink_vec(&gc.wtf_free, GROW_SHRINK_FLOOR)
+        {
             return true;
         }
         if let Some(v) = a.wtf.as_vec()
@@ -2840,13 +2861,9 @@ impl Vm {
                                 &mut shrunk,
                             ),
                             11 => match self.atoms.wtf.as_vec_mut() {
-                                Some(v) => try_shrink_vec(
-                                    v,
-                                    GROW_SHRINK_FLOOR,
-                                    work,
-                                    budget,
-                                    &mut shrunk,
-                                ),
+                                Some(v) => {
+                                    try_shrink_vec(v, GROW_SHRINK_FLOOR, work, budget, &mut shrunk)
+                                }
                                 None => true,
                             },
                             12 => try_shrink_vec(

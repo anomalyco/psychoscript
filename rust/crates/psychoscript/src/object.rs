@@ -96,6 +96,25 @@ impl Items {
         }
     }
 
+    /// Materializes `Items::Own` with room for at least `extra` additional properties in a single
+    /// allocation when copying from `Items::Shared` or `Items::Boot`.
+    #[inline]
+    fn own_with_extra(&mut self, extra: usize) {
+        let shared = match self {
+            Items::Own(items) => {
+                if items.capacity() == 0 {
+                    items.reserve_exact(extra);
+                }
+                return;
+            }
+            Items::Shared(shared) => *shared,
+            Items::Boot(boot) => &boot[..],
+        };
+        let mut owned = Vec::with_capacity(shared.len() + extra);
+        owned.extend_from_slice(shared);
+        *self = Items::Own(owned);
+    }
+
     fn capacity(&self) -> usize {
         match self {
             Items::Own(items) => items.capacity(),
@@ -240,8 +259,7 @@ impl Props {
         let i = self.items.len();
         // The first allocation holds two properties, not the four a vector starts with: most objects are small.
         if self.items.capacity() == 0 {
-            let n = self.items.len();
-            self.items.own().reserve_exact(n.max(2));
+            self.items.own_with_extra(i.max(2));
         }
         self.items.own().push(Prop::new(key, value, flags));
         if let Some(idx) = &mut self.index {

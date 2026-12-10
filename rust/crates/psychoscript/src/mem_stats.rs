@@ -547,7 +547,7 @@ fn proto_meta_bytes(m: &ProtoMeta) -> usize {
 }
 
 fn base_strings_bytes(base: &Arc<BaseStrings>, seen_shared: &mut HashSet<usize>) -> usize {
-    if !seen_shared.insert(arc_addr(base)) {
+    if Arc::ptr_eq(base, &crate::builtins::image().atoms) || !seen_shared.insert(arc_addr(base)) {
         return 0;
     }
     let bufs_bytes = base.bufs.len().saturating_mul(size_of::<StrBuf>());
@@ -1287,7 +1287,8 @@ mod tests {
             b.heap_chunks
         );
         assert!(b.protos_owned > 0);
-        assert!(b.atoms > 0);
+        // Fresh "undefined;" VM shares static `builtins::image().atoms` with zero delta strings.
+        assert_eq!(b.atoms, 0);
         assert!(b.vm_tables > 0);
         assert!(b.host > 0);
 

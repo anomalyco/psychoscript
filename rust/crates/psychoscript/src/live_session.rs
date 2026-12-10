@@ -813,7 +813,7 @@ impl LiveSession {
             .expect("live session always owns a running VM")
     }
 
-    fn vm_mut(&mut self) -> &mut Vm {
+    pub(crate) fn vm_mut(&mut self) -> &mut Vm {
         self.program
             .session_vm()
             .expect("live session always owns a running VM")

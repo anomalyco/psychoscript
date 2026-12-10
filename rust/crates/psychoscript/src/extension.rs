@@ -106,15 +106,18 @@ pub(crate) fn boot_modules_digest(modules: &[CompiledModule]) -> String {
 impl BootImage {
     /// Runs `modules` synchronously in a fresh VM and caches the state they leave behind.
     pub(crate) fn build(modules: &[CompiledModule]) -> Result<Arc<BootImage>, Diagnostic> {
+        let mut atoms = Strings::fresh();
+        atoms.gc_limit = usize::MAX;
         let mut vm = Vm::new(
             crate::host::RunHost::bare(),
             Limits::default(),
-            Strings::fresh(),
+            atoms,
         );
         vm.setup();
         // Prevent incremental GC from running mid-boot so the cached boot heap is dense and idle.
         vm.gc.obj_limit = usize::MAX;
         vm.gc.cell_limit = usize::MAX;
+        vm.atoms.gc_limit = usize::MAX;
         // Deep JS in a boot module needs a valid stack guard, as a run's own driver sets up.
         let probe = 0u8;
         vm.stack_base = &probe as *const u8 as usize;
@@ -424,5 +427,81 @@ mod tests {
             .json()
             .expect("independent run");
         assert_eq!(out2, serde_json::json!([0, true]));
+    }
+
+    #[test]
+    fn boot_weak_map_gc_json_stringify_rollover_and_sealed_arena_keep_boot_shared() {
+        let boot_src = r#"
+            const bootKey = { tag: "k" };
+            const wm = new WeakMap();
+            wm.set(bootKey, { val: 42 });
+            const cfg = { a: 1, b: [2, 3], nested: { c: 4 } };
+            return { bootKey, wm, cfg };
+        "#;
+        let boot_mod = module(boot_src, "boot_shared.js");
+        let rt = crate::Runtime::make().boot_modules([boot_mod]);
+
+        let mut session = rt
+            .live_session(
+                r#"const entry = "entry_lit"; return entry;"#,
+                &crate::ProgramOptions::new(),
+            )
+            .expect("live session");
+
+        // Entry short literals are sealed off so runtime allocations never grow and pin grow[0].
+        assert!(session.vm().heap.boot_base().is_some());
+        assert_eq!(session.vm().atoms.arena, crate::strings::NO_GROW);
+
+        // Full GC (including SweepWeak over boot WeakMap) must not materialize Base::Own.
+        session.collect_garbage();
+        assert!(
+            session.vm().heap.boot_base().is_some(),
+            "full GC with boot WeakMap must keep Base::Boot shared"
+        );
+        let wm_val = session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module("return wm.get(bootKey).val;", "check_wm.js")
+                    .expect("eval wm");
+                v.as_num()
+            })
+            .expect("enter wm");
+        assert_eq!(wm_val, Some(42.0));
+        assert!(session.vm().heap.boot_base().is_some());
+
+        // JSON.stringify on boot objects (including revisits) keeps Base::Boot shared.
+        let s1 = session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module("return JSON.stringify([cfg, cfg]);", "stringify1.js")
+                    .expect("eval stringify1");
+                ctx.text(v).map(|s| s.into_owned())
+            })
+            .expect("enter stringify1");
+        assert_eq!(
+            s1.as_deref(),
+            Some(r#"[{"a":1,"b":[2,3],"nested":{"c":4}},{"a":1,"b":[2,3],"nested":{"c":4}}]"#)
+        );
+        assert!(
+            session.vm().heap.boot_base().is_some(),
+            "JSON.stringify on boot objects must keep Base::Boot shared"
+        );
+
+        // Stamp rollover at json_walks == u32::MAX also keeps Base::Boot shared.
+        session.vm_mut().json_walks = u32::MAX;
+        let s2 = session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module("return JSON.stringify(cfg);", "stringify2.js")
+                    .expect("eval stringify2");
+                ctx.text(v).map(|s| s.into_owned())
+            })
+            .expect("enter stringify2");
+        assert_eq!(s2.as_deref(), Some(r#"{"a":1,"b":[2,3],"nested":{"c":4}}"#));
+        assert_eq!(session.vm().json_walks, 1);
+        assert!(
+            session.vm().heap.boot_base().is_some(),
+            "JSON.stringify rollover at u32::MAX must keep Base::Boot shared"
+        );
     }
 }

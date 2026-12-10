@@ -228,11 +228,7 @@ impl BaseStrings {
         self.atom_str[a as usize]
     }
 
-    #[inline(always)]
-    pub(crate) fn text(&self, a: Atom) -> &str {
-        self.get(self.atom_str[a as usize])
-    }
-
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn lookup(&self, s: &str) -> Option<Atom> {
         self.map.get(s).copied()
@@ -300,8 +296,8 @@ impl LazyWtf {
         let Some(w) = self.0.as_deref() else {
             return 0;
         };
-        let mut bytes = std::mem::size_of::<WtfBuf>()
-            .saturating_add(crate::mem_stats::vec_bytes(&w.0));
+        let mut bytes =
+            std::mem::size_of::<WtfBuf>().saturating_add(crate::mem_stats::vec_bytes(&w.0));
         for units in &w.0 {
             bytes = bytes.saturating_add(units.len().saturating_mul(std::mem::size_of::<u16>()));
         }
@@ -429,6 +425,7 @@ impl Strings {
     /// materializing any `grow`-backed strings, compacting `wtf` slices, clearing `builder` flags,
     /// and merging base + delta intern maps.
     pub(crate) fn into_base(mut self) -> Arc<BaseStrings> {
+        debug_assert!(!self.gc.is_init());
         let total_bufs = self.bufs_len();
         let total_atoms = self.atoms_len();
         let mut bufs = Vec::with_capacity(total_bufs);
@@ -570,6 +567,15 @@ impl Strings {
     pub(crate) fn clear_builder(&mut self, id: StrId) {
         if id >= self.base_bufs {
             self.bufs[(id - self.base_bufs) as usize].builder = false;
+        }
+    }
+
+    /// Shrinks and detaches the active short-string arena so pre-snapshot literals never share a
+    /// buffer with later runtime short strings (which could otherwise pin a retired arena).
+    pub(crate) fn seal_arena(&mut self) {
+        if self.arena != NO_GROW {
+            self.grow[self.arena as usize].shrink_to_fit();
+            self.arena = NO_GROW;
         }
     }
 
@@ -1131,9 +1137,8 @@ impl Strings {
     }
 }
 
-/// Read-only string/atom lookup shared between full [`Strings`] (used during snapshot restore),
-/// immutable [`BaseStrings`], and compact [`ModuleStrings`] (stored in
-/// [`CompiledModule`](crate::CompiledModule)).
+/// Read-only string/atom lookup shared between full [`Strings`] (used during snapshot restore)
+/// and compact [`ModuleStrings`] (stored in [`CompiledModule`](crate::CompiledModule)).
 pub(crate) trait StrTable {
     fn get_str(&self, id: StrId) -> &str;
     fn atom_text(&self, a: Atom) -> &str;
@@ -1156,28 +1161,6 @@ impl StrTable for Strings {
     #[inline]
     fn has_builtins_prefix(&self) -> bool {
         crate::builtins::image().seeds(self)
-    }
-}
-
-impl StrTable for BaseStrings {
-    #[inline]
-    fn get_str(&self, id: StrId) -> &str {
-        self.get(id)
-    }
-
-    #[inline]
-    fn atom_text(&self, a: Atom) -> &str {
-        self.text(a)
-    }
-
-    #[inline]
-    fn has_builtins_prefix(&self) -> bool {
-        let image = crate::builtins::image();
-        std::ptr::eq(self, &*image.atoms)
-            || (self.bufs.len() >= image.atoms.bufs.len()
-                && self.atom_str.len() >= image.atoms.atom_str.len()
-                && self.lookup("length") == Some(image.names.length)
-                && self.lookup("buffer") == Some(image.names.buffer))
     }
 }
 
@@ -1546,6 +1529,9 @@ mod tests {
         s1.set_builder(base_str);
         assert!(!s1.is_builder(base_str));
         s1.clear_builder(base_str);
+
+        // Disable string GC on s1 before testing into_base() (so GC stress mode keeps gc idle).
+        s1.gc_limit = usize::MAX;
 
         // Delta allocations start right after base_bufs / base_atoms without mutating s2.
         let d_short = s1.alloc_str("delta_short");

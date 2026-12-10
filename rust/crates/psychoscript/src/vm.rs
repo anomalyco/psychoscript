@@ -346,7 +346,7 @@ pub struct Vm {
     /// The native `JSON.stringify` walk running now, which stamps the objects it visits (`Obj::visit`), or 0. One
     /// nested in it keeps a set instead.
     pub(crate) json_walk: u32,
-    json_walks: u32,
+    pub(crate) json_walks: u32,
     /// The code of every native frame (see `native.rs`).
     pub(crate) native_proto: Arc<FuncProto>,
     pub(crate) no_upvals: Arc<[u32]>,
@@ -729,6 +729,7 @@ impl Vm {
         for (const_idx, n) in pending_bigints {
             self.consts[const_idx] = self.big_val(n);
         }
+        self.atoms.seal_arena();
         let (gp, next) = (self.realm.generator_proto, self.names.next);
         if let Value::Obj(f) = self.get_obj(gp, next) {
             self.realm.generator_next = f;

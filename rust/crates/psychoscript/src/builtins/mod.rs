@@ -56,10 +56,12 @@ impl Image {
 pub(crate) fn image() -> &'static Image {
     static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
     IMAGE.get_or_init(|| {
+        let mut atoms = crate::strings::Strings::new();
+        atoms.gc_limit = usize::MAX;
         let mut vm = Vm::new_scratch(
             crate::host::RunHost::bare(),
             crate::Limits::default(),
-            crate::strings::Strings::new(),
+            atoms,
         );
         vm.setup();
         Image {
