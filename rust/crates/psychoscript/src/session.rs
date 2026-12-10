@@ -1620,10 +1620,12 @@ mod tests {
 
                 // Own data properties, inherited Object.prototype methods, and getters stay exact.
                 assert_eq!(ctx.get(obj, "a").unwrap().as_f64(), Some(1.0));
-                assert_eq!(ctx.text(ctx.get(obj, "b").unwrap()).as_deref(), Some("ok"));
+                let b_val = ctx.get(obj, "b").unwrap();
+                assert_eq!(ctx.text(b_val).as_deref(), Some("ok"));
                 assert_eq!(ctx.get(null_proto, "x").unwrap().as_f64(), Some(7.0));
                 assert!(ctx.get(null_proto, "toString").unwrap().is_undefined());
-                assert_eq!(ctx.type_of(ctx.get(obj, "toString").unwrap()), "function");
+                let to_str = ctx.get(obj, "toString").unwrap();
+                assert_eq!(ctx.type_of(to_str), "function");
                 assert_eq!(ctx.get(with_getter, "x").unwrap().as_f64(), Some(42.0));
 
                 // HostItems must still invoke its host getter even for never-interned keys.
