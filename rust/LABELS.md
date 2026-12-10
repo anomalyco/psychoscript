@@ -166,15 +166,15 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
 
 | Program | Without the feature | Feature, labels off | Labels on, nothing labeled |
 |---|---:|---:|---:|
-| numeric-loop | +0.000% | +1.34% | +1.46% |
-| closure-recursion | -0.002% | +0.85% | +1.19% |
+| numeric-loop | -0.001% | +1.34% | +1.46% |
+| closure-recursion | -0.003% | +0.86% | +1.19% |
 | array-callbacks | -0.000% | +4.46% | +4.99% |
-| promise-fan-out | -0.004% | +0.80% | +1.46% |
-| tool-fan-out | -0.010% | +0.90% | +2.65% |
-| json-round-trip | -0.000% | +1.45% | +1.49% |
+| promise-fan-out | -0.004% | +0.60% | +1.25% |
+| tool-fan-out | -0.011% | +0.80% | +2.54% |
+| json-round-trip | -0.000% | +1.51% | +1.56% |
 | generator-iteration | -0.003% | +1.02% | +1.37% |
-| string-building | -0.022% | +0.65% | +1.08% |
-| map-set-ops | -0.001% | +0.50% | +0.77% |
+| string-building | -0.022% | +0.70% | +1.13% |
+| map-set-ops | -0.001% | +0.50% | +0.78% |
 
 - Without the feature: the same (`scripts/callgrind-gate.sh`, within its +0.1%).
 - With the feature: the labeled paths are out of line, behind the type checks the fast paths make already. The most
