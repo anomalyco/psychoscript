@@ -1284,14 +1284,16 @@ impl Vm {
         if !items.is_empty() {
             self.heap.mark_contained_slice(&items);
         }
-        let slots: Vec<Slot> = items.into_iter().map(Slot::pack).collect();
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.into_iter().map(Slot::pack));
         self.new_array_slots_inner(slots, false)
     }
 
     /// Creates a new array whose object elements are already marked `contained`.
     #[inline(never)]
     pub(crate) fn new_array_marked(&mut self, items: Vec<Value>) -> Value {
-        let slots: Vec<Slot> = items.into_iter().map(Slot::pack).collect();
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.into_iter().map(Slot::pack));
         self.new_array_slots_inner(slots, false)
     }
 

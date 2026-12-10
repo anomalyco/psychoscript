@@ -683,7 +683,12 @@ impl<'a> HostCtx<'a> {
 
     /// A new array of `items`.
     pub fn array(&mut self, items: &[Val<'a>]) -> Val<'a> {
-        Val::of(self.vm.new_array(items.iter().map(|v| v.v).collect()))
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.iter().map(|v| Slot::pack(v.v)));
+        if !slots.is_empty() {
+            self.vm.heap.mark_contained_slots(&slots);
+        }
+        Val::of(self.vm.new_array_marked_slots(slots))
     }
 
     /// A new empty array with pre-reserved backing capacity for up to `cap` elements (clamped to

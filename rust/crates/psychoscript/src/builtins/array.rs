@@ -300,13 +300,7 @@ impl ForOf for ArrayFromIterable {
 
     fn returned(vm: &mut Vm, fr: Frame, r: Slot) -> Result<Flow, Value> {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
-        if let Some(oid) = r.obj() {
-            vm.heap.mark_contained_id(oid);
-        }
-        #[cfg(feature = "labels")]
-        if r.is_lbl() {
-            vm.heap.mark_contained(r.get());
-        }
+        vm.heap.mark_contained_slot(r);
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
             items.push(r);
         }
@@ -573,13 +567,7 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
     let mut i = fr.index(vm, 4);
     match input {
         Input::Returned(r) => {
-            if let Some(oid) = r.obj() {
-                vm.heap.mark_contained_id(oid);
-            }
-            #[cfg(feature = "labels")]
-            if r.is_lbl() {
-                vm.heap.mark_contained(r.get());
-            }
+            vm.heap.mark_contained_slot(r);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.push(r);
             }
@@ -1429,13 +1417,7 @@ fn each_call(
 fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<Value> {
     match mode {
         MAP => {
-            if let Some(oid) = r.obj() {
-                vm.heap.mark_contained_id(oid);
-            }
-            #[cfg(feature = "labels")]
-            if r.is_lbl() {
-                vm.heap.mark_contained(r.get());
-            }
+            vm.heap.mark_contained_slot(r);
             if let Some(Kind::Array(out)) = fr
                 .slot(vm, EACH_OUT)
                 .obj()
@@ -2079,8 +2061,10 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
             Ok(Step::Done(this))
         }
         _ => {
-            let mut packed: Vec<Slot> = sorted.into_iter().map(Slot::pack).collect();
-            packed.resize(packed.len() + fr.index(vm, SORT_HOLES), Slot::UNINIT);
+            let holes = fr.index(vm, SORT_HOLES);
+            let mut packed = Vec::with_capacity(sorted.len() + holes);
+            packed.extend(sorted.into_iter().map(Slot::pack));
+            packed.resize(packed.len() + holes, Slot::UNINIT);
             if let Some(id) = this.as_obj()
                 && let Kind::Array(items) = &mut vm.heap[id as usize].kind
             {
@@ -2168,7 +2152,8 @@ fn a_sort(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return sort_with(vm, callee, this, list, cmp, holes, SORT_IN_PLACE);
     }
     let sorted = sort_default(vm, list, "sort")?;
-    let mut packed: Vec<Slot> = sorted.into_iter().map(Slot::pack).collect();
+    let mut packed = Vec::with_capacity(sorted.len() + holes);
+    packed.extend(sorted.into_iter().map(Slot::pack));
     packed.resize(packed.len() + holes, Slot::UNINIT);
     if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
         *items = packed;
@@ -2398,9 +2383,8 @@ fn a_copy_within(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 .iter()
                 .any(|s| s.is_uninit())
         {
-            let copy: Vec<Slot> = items(vm, id)[start..start + count].to_vec();
             let out = array_items(vm, id)?;
-            out[target..target + count].copy_from_slice(&copy);
+            out.copy_within(start..start + count, target);
             return Ok(this);
         }
         let (mut from, mut to, direction): (i64, i64, i64) =

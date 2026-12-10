@@ -686,8 +686,9 @@ impl Slot {
     pub const NULL: Slot = Slot(T_NULL << 48);
     pub const UNINIT: Slot = Slot(T_UNINIT << 48);
     /// Internal negative quiet-NaN sentinel for deleted `OrderedMap` / `OrderedSet` entries
-    /// (`0xffff_0000_0000_0001`). Never exposed as a JS `Value`; disjoint from every `f64`,
-    /// canonical `QNAN`, `-Inf`, `Slot::UNINIT`, `T_TOKEN` (48-bit payload), and `T_LBL`.
+    /// (`0xffff_0000_0000_0001`). Never exposed as a JS `Value`; disjoint from every
+    /// packed/canonicalized number produced by `Slot::num` / `Slot::finite`, canonical `QNAN`,
+    /// `-Inf`, `Slot::UNINIT`, `T_TOKEN` (48-bit payload), and `T_LBL`.
     pub const TOMBSTONE: Slot = Slot((T_UNINIT << 48) | 1);
     pub const FALSE: Slot = Slot::bool(false);
     pub const TRUE: Slot = Slot::bool(true);

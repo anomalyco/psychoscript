@@ -531,13 +531,16 @@ impl OrderedMap {
             return None;
         }
         let positions = entries.iter().map(|e| e.0).collect();
+        let mut packed = Vec::with_capacity(entries.len());
+        packed.extend(
+            entries
+                .iter()
+                .map(|&(_, k, v)| (Slot::pack(k), Slot::pack(v))),
+        );
         let mut map = OrderedMap {
             index: keys.into_iter().zip(0..).collect(),
-            live: entries.len(),
-            entries: entries
-                .into_iter()
-                .map(|e| (Slot::pack(e.1), Slot::pack(e.2)))
-                .collect(),
+            live: packed.len(),
+            entries: packed,
             ..OrderedMap::default()
         };
         map.place(positions, end);
@@ -848,10 +851,12 @@ impl OrderedSet {
             return None;
         }
         let positions = entries.iter().map(|e| e.0).collect();
+        let mut packed = Vec::with_capacity(entries.len());
+        packed.extend(entries.iter().map(|&(_, k)| Slot::pack(k)));
         let mut set = OrderedSet {
             index: keys.into_iter().zip(0..).collect(),
-            live: entries.len(),
-            entries: entries.into_iter().map(|e| Slot::pack(e.1)).collect(),
+            live: packed.len(),
+            entries: packed,
             ..OrderedSet::default()
         };
         set.place(positions, end);
@@ -1865,7 +1870,8 @@ mod tests {
             s.add(MapKey::Obj(id), Value::Obj(id));
         }
         let mut at = 0u64;
-        // Advance cursor partway, sweep odd objects, compact, and continue cursor.
+        // Advance cursor partway, sweep 3/4 of objects (leaving 50 live / 150 tombstones) so
+        // `compact_within` genuinely compacts before resuming the cursor.
         let mut seen = Vec::new();
         for _ in 0..50 {
             if let Some(Value::Obj(id)) = s.next_entry(&mut at) {
@@ -1874,14 +1880,34 @@ mod tests {
         }
         assert_eq!(seen, (0..50u32).collect::<Vec<_>>());
         let mut sweep_at = 0u64;
-        while s.sweep_weak(&mut sweep_at, 7, |id| id.is_multiple_of(2)) > 0 {}
-        s.compact_within(usize::MAX);
-        assert_eq!(s.live, 100);
+        while s.sweep_weak(&mut sweep_at, 7, |id| id.is_multiple_of(4)) > 0 {}
+        assert_eq!(s.live, 50);
+        assert_eq!(s.slots().len(), 200);
+        let compacted = s.compact_within(usize::MAX);
+        assert_eq!(compacted, 200);
+        assert_eq!(s.slots().len(), 50);
+        assert!(s.sparse.is_some());
         while let Some(Value::Obj(id)) = s.next_entry(&mut at) {
             seen.push(id);
         }
         let mut expected: Vec<u32> = (0..50).collect();
-        expected.extend((50..200u32).filter(|id| id.is_multiple_of(2)));
+        expected.extend((50..200u32).filter(|id| id.is_multiple_of(4)));
         assert_eq!(seen, expected);
+
+        // Restoring from snapshot entries allocates exact Slot capacity (never retaining oversized
+        // source Vec buffers via stdlib in-place collect).
+        let map_entries: Vec<(u64, Value, Value)> = (0..256u64)
+            .map(|i| (i, Value::Num(i as f64), Value::Num(i as f64)))
+            .collect();
+        let map_keys: Vec<MapKey> = (0..256u64)
+            .map(|i| MapKey::Num((i as f64).to_bits()))
+            .collect();
+        let restored_map = OrderedMap::restore(256, map_entries, map_keys.clone()).unwrap();
+        assert_eq!(restored_map.entries.capacity(), 256);
+
+        let set_entries: Vec<(u64, Value)> =
+            (0..256u64).map(|i| (i, Value::Num(i as f64))).collect();
+        let restored_set = OrderedSet::restore(256, set_entries, map_keys).unwrap();
+        assert_eq!(restored_set.entries.capacity(), 256);
     }
 }

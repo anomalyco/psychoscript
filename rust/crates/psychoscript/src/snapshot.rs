@@ -2739,7 +2739,7 @@ impl Dec<'_> {
         let mut seen = weak.then(rustc_hash::FxHashSet::default);
         for e in at(j, 1)?
             .as_array()
-            .ok_or_else(|| invalid("a map is not a list."))?
+            .ok_or_else(|| invalid("a set is not a list."))?
         {
             let k = self.val(at(e, 1)?)?;
             if weak && !matches!(k, Value::Obj(_)) {
@@ -2760,7 +2760,7 @@ impl Dec<'_> {
         }
         OrderedSet::restore(uint(at(j, 0)?)?, entries, keys)
             .map(Box::new)
-            .ok_or_else(|| invalid("a map's positions are out of order."))
+            .ok_or_else(|| invalid("a set's positions are out of order."))
     }
 
     fn iter_kind(j: &J) -> R<IterKind> {
