@@ -1593,7 +1593,7 @@ impl Vm {
         let Kind::Array(items) = &self.heap[a as usize].kind else {
             return None;
         };
-        let items = items.clone();
+        let items: Vec<Value> = items.iter().map(|s| s.get()).collect();
         let sep = match inputs.get(1).copied() {
             None | Some(Value::Undef) => self.str_val(","),
             Some(s) => s,
