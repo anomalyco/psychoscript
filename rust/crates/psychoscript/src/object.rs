@@ -59,11 +59,6 @@ impl Prop {
     }
 
     #[inline(always)]
-    pub fn set_value(&mut self, value: Value) {
-        self.value = Slot::pack(value);
-    }
-
-    #[inline(always)]
     pub fn set_slot(&mut self, value: Slot) {
         self.value = value;
     }
@@ -238,6 +233,7 @@ pub enum Props {
         shape: crate::shape::ShapeId,
     },
     ShapedVec {
+        #[allow(clippy::box_collection)]
         values: Box<Vec<Slot>>,
         shape: crate::shape::ShapeId,
     },
@@ -576,7 +572,7 @@ impl Props {
     }
 
     /// Converts non-`Dict` storage losslessly into `Props::Dict` with room for `extra` new entries.
-    fn into_dict_with_extra(
+    fn make_dict_with_extra(
         &mut self,
         extra: usize,
         shapes: &crate::shape::ShapeTable,
@@ -662,7 +658,7 @@ impl Props {
                         values[i] = slot;
                         return;
                     }
-                    let d = self.into_dict_with_extra(0, shapes);
+                    let d = self.make_dict_with_extra(0, shapes);
                     d.items[i].set_slot(slot);
                     d.items[i].flags = DEFAULT_FLAGS;
                     return;
@@ -678,7 +674,7 @@ impl Props {
                         values[i] = slot;
                         return;
                     }
-                    let d = self.into_dict_with_extra(0, shapes);
+                    let d = self.make_dict_with_extra(0, shapes);
                     d.items[i].set_slot(slot);
                     d.items[i].flags = DEFAULT_FLAGS;
                     return;
@@ -694,7 +690,7 @@ impl Props {
                         values[i] = slot;
                         return;
                     }
-                    let d = self.into_dict_with_extra(0, shapes);
+                    let d = self.make_dict_with_extra(0, shapes);
                     d.items[i].set_slot(slot);
                     d.items[i].flags = DEFAULT_FLAGS;
                     return;
@@ -710,7 +706,7 @@ impl Props {
                         values[i] = slot;
                         return;
                     }
-                    let d = self.into_dict_with_extra(0, shapes);
+                    let d = self.make_dict_with_extra(0, shapes);
                     d.items[i].set_slot(slot);
                     d.items[i].flags = DEFAULT_FLAGS;
                     return;
@@ -718,7 +714,7 @@ impl Props {
             }
             Props::Shared(_) | Props::Boot(_) | Props::Dict(_) => {
                 if let Some(i) = self.find(key, shapes) {
-                    let d = self.into_dict_with_extra(0, shapes);
+                    let d = self.make_dict_with_extra(0, shapes);
                     d.items[i].set_slot(slot);
                     d.items[i].flags = DEFAULT_FLAGS;
                     return;
@@ -814,7 +810,7 @@ impl Props {
                     };
                     return;
                 }
-                self.into_dict_with_extra(2, shapes)
+                self.make_dict_with_extra(2, shapes)
                     .push_new_slot(key, slot, flags);
             }
             Props::Shaped4 { shape, values } => {
@@ -841,7 +837,7 @@ impl Props {
                     };
                     return;
                 }
-                self.into_dict_with_extra(2, shapes)
+                self.make_dict_with_extra(2, shapes)
                     .push_new_slot(key, slot, flags);
             }
             Props::Shaped8 { shape, values } => {
@@ -861,7 +857,7 @@ impl Props {
                     };
                     return;
                 }
-                self.into_dict_with_extra(4, shapes)
+                self.make_dict_with_extra(4, shapes)
                     .push_new_slot(key, slot, flags);
             }
             Props::ShapedVec { shape, values } => {
@@ -870,17 +866,17 @@ impl Props {
                     *shape = next;
                     return;
                 }
-                self.into_dict_with_extra(4, shapes)
+                self.make_dict_with_extra(4, shapes)
                     .push_new_slot(key, slot, flags);
             }
             Props::Shared(d) => {
                 let extra = d.items.len().max(2);
-                self.into_dict_with_extra(extra, shapes)
+                self.make_dict_with_extra(extra, shapes)
                     .push_new_slot(key, slot, flags);
             }
             Props::Boot(b) => {
                 let extra = b.items.len().max(2);
-                self.into_dict_with_extra(extra, shapes)
+                self.make_dict_with_extra(extra, shapes)
                     .push_new_slot(key, slot, flags);
             }
             Props::Dict(d) => d.push_new_slot(key, slot, flags),
@@ -899,7 +895,7 @@ impl Props {
             Props::ShapedVec { values, .. } if !slot.is_uninit() => values[i] = slot,
             Props::Dict(d) => d.items[i].set_slot(slot),
             _ => {
-                self.into_dict_with_extra(0, shapes).items[i].set_slot(slot);
+                self.make_dict_with_extra(0, shapes).items[i].set_slot(slot);
             }
         }
     }
@@ -938,7 +934,7 @@ impl Props {
                 p.flags &= !PENDING_STACK;
             }
             _ => {
-                let p = &mut self.into_dict_with_extra(0, shapes).items[i];
+                let p = &mut self.make_dict_with_extra(0, shapes).items[i];
                 p.set_slot(slot);
                 p.flags &= !PENDING_STACK;
             }
@@ -988,7 +984,7 @@ impl Props {
                 d.items[i].flags = flags;
             }
             _ => {
-                let p = &mut self.into_dict_with_extra(0, shapes).items[i];
+                let p = &mut self.make_dict_with_extra(0, shapes).items[i];
                 p.set_slot(slot);
                 p.flags = flags;
             }
@@ -1007,7 +1003,7 @@ impl Props {
         let Some(i) = self.find(before, shapes) else {
             return self.push_new(key, value, flags, shapes);
         };
-        let d = self.into_dict_with_extra(1, shapes);
+        let d = self.make_dict_with_extra(1, shapes);
         d.items.insert(i, Prop::new(key, value, flags));
         d.rebuild_index();
     }
@@ -1030,19 +1026,19 @@ impl Props {
                 if shapes.find(*shape, key).is_none() {
                     return false;
                 }
-                self.into_dict_with_extra(0, shapes).remove(key)
+                self.make_dict_with_extra(0, shapes).remove(key)
             }
             Props::Shared(d) => {
                 if d.find(key).is_none() {
                     return false;
                 }
-                self.into_dict_with_extra(0, shapes).remove(key)
+                self.make_dict_with_extra(0, shapes).remove(key)
             }
             Props::Boot(b) => {
                 if b.find(key).is_none() {
                     return false;
                 }
-                self.into_dict_with_extra(0, shapes).remove(key)
+                self.make_dict_with_extra(0, shapes).remove(key)
             }
             Props::Dict(d) => d.remove(key),
         }
@@ -1073,7 +1069,7 @@ impl Props {
                 | Props::Shaped8 { .. }
                 | Props::ShapedVec { .. }
         ) {
-            self.into_dict_with_extra(0, shapes);
+            self.make_dict_with_extra(0, shapes);
         }
     }
 
