@@ -1199,7 +1199,7 @@ impl Vm {
             (code, a),
             (TO_STR, Value::Str(_)) | (TO_NUMBER, Value::Num(_))
         ) {
-            return Ok(self.relabel(a, set));
+            return Ok(a0);
         }
         let r = self.op_slow(code, a, b, c, d, extra, extra2)?;
         self.derived(op, inputs, r, set)
