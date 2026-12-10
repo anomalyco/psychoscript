@@ -1740,6 +1740,46 @@ impl Vm {
         if self.is_namespace(id) {
             return self.namespace_names(id).unwrap_or_default();
         }
+        if matches!(
+            self.heap[id as usize].kind,
+            Kind::Ordinary | Kind::Error(_) | Kind::HostItems(_)
+        ) {
+            match &self.heap[id as usize].props {
+                Props::Empty => return Vec::new(),
+                Props::Inline1 { key, flags, .. } => {
+                    return if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
+                        vec![*key]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                Props::Shaped2 { shape, .. }
+                | Props::Shaped4 { shape, .. }
+                | Props::Shaped8 { shape, .. }
+                | Props::ShapedVec { shape, .. } => {
+                    let meta = self.shapes.slots(*shape);
+                    if meta.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut out = Vec::with_capacity(meta.len());
+                    let mut has_int = false;
+                    for &(k, f) in meta {
+                        if f & ENUMERABLE == 0 || k <= SYM_LAST {
+                            continue;
+                        }
+                        if self.atoms.index(k).is_some() {
+                            has_int = true;
+                            break;
+                        }
+                        out.push(k);
+                    }
+                    if !has_int {
+                        return out;
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut out = Vec::new();
         match &self.heap[id as usize].kind {
             Kind::Array(items) | Kind::Arguments(items) => {
@@ -1782,35 +1822,87 @@ impl Vm {
             strs.retain(|k| !lead.contains(k));
             out.extend(lead);
         }
+        if out.is_empty() {
+            return strs;
+        }
         out.extend(strs);
         out
+    }
+
+    #[inline]
+    fn shaped_own_entries(
+        &self,
+        shape: crate::shape::ShapeId,
+        values: &[Slot],
+    ) -> Option<Vec<(Atom, Value)>> {
+        let meta = self.shapes.slots(shape);
+        if meta.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(meta.len());
+        for (&(k, f), &v) in meta.iter().zip(values.iter()) {
+            if f & ENUMERABLE == 0 || k <= SYM_LAST {
+                continue;
+            }
+            if self.atoms.index(k).is_some() {
+                return None;
+            }
+            out.push((k, v.get()));
+        }
+        Some(out)
     }
 
     /// Own enumerable entries of an object in key order.
     pub fn own_entries(&mut self, id: Id) -> Vec<(Atom, Value)> {
         if let Kind::Ordinary | Kind::Error(_) = self.heap[id as usize].kind {
-            let props = &self.heap[id as usize].props;
-            let simple = props
-                .iter(&self.shapes)
-                .all(|p| self.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0);
-            // With labels a property's value has a case more, which the iterator's loop pays for on each one.
-            #[cfg(feature = "labels")]
-            if simple {
-                let mut out = Vec::with_capacity(props.len(&self.shapes));
-                for p in props.iter(&self.shapes) {
-                    if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
-                        out.push((p.key, p.value()));
+            match &self.heap[id as usize].props {
+                Props::Empty => return Vec::new(),
+                Props::Inline1 { key, value, flags } => {
+                    if *flags & ENUMERABLE == 0 || *key <= SYM_LAST {
+                        return Vec::new();
+                    }
+                    if *flags & (ACCESSOR | PENDING_STACK) == 0 && !value.is_uninit() {
+                        return vec![(*key, value.get())];
                     }
                 }
-                return out;
-            }
-            #[cfg(not(feature = "labels"))]
-            if simple {
-                return props
-                    .iter(&self.shapes)
-                    .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
-                    .map(|p| (p.key, p.value()))
-                    .collect();
+                Props::Shaped2 { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
+                        return out;
+                    }
+                }
+                Props::Shaped4 { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
+                        return out;
+                    }
+                }
+                Props::Shaped8 { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
+                        return out;
+                    }
+                }
+                Props::ShapedVec { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, values.as_slice()) {
+                        return out;
+                    }
+                }
+                props => {
+                    let simple = props.iter(&self.shapes).all(|p| {
+                        p.flags & ENUMERABLE == 0
+                            || p.key <= SYM_LAST
+                            || (self.atoms.index(p.key).is_none()
+                                && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                && !p.slot().is_uninit())
+                    });
+                    if simple {
+                        let mut out = Vec::with_capacity(props.len(&self.shapes));
+                        for p in props.iter(&self.shapes) {
+                            if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
+                                out.push((p.key, p.value()));
+                            }
+                        }
+                        return out;
+                    }
+                }
             }
         }
         let keys = self.own_keys(id);
@@ -1918,9 +2010,10 @@ impl Vm {
                 return self.copy_props_labeled(target, v, &[]);
             }
         }
-        if !v.is_nullish() {
-            self.enumerable_source("Object spread", v)?;
+        if v.is_nullish() {
+            return Ok(());
         }
+        self.enumerable_source("Object spread", v)?;
         if self.copies_by_frame(v) {
             return self
                 .copy_by_frame(
@@ -2005,22 +2098,143 @@ impl Vm {
         self.atoms.text(root).to_owned()
     }
 
+    /// Copies own enumerable data properties from an ordinary shaped source object into `target`
+    /// without temporary `Vec` allocations. Returns `false` if the source contains array-index or
+    /// symbol keys (or > 8 properties on a non-empty / excluded target) so the caller falls back to
+    /// the general ECMA-262 ordering path.
+    fn copy_shaped_ordinary(&mut self, target: Id, src_id: Id, excluded: &[Atom]) -> bool {
+        let (shape, is_small) = match &self.heap[src_id as usize].props {
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. } => (*shape, true),
+            Props::ShapedVec { shape, .. } => (*shape, false),
+            _ => return false,
+        };
+        let meta = self.shapes.slots(shape);
+        let n = meta.len();
+        if n == 0 {
+            return true;
+        }
+        // Empty ordinary target with no exclusions: clone the shaped `Props` directly (same
+        // `ShapeId`, zero transitions, zero temporary `Vec`s) when every slot is a plain
+        // default-flags non-index string property.
+        if excluded.is_empty()
+            && target != src_id
+            && target != self.realm.array_proto
+            && target != self.realm.iter_proto
+            && matches!(self.heap[target as usize].kind, Kind::Ordinary)
+            && self.heap[target as usize].props.is_empty()
+            && meta
+                .iter()
+                .all(|&(k, f)| f == DEFAULT_FLAGS && k > SYM_LAST && self.atoms.index(k).is_none())
+        {
+            let cloned = match &self.heap[src_id as usize].props {
+                Props::Shaped2 { shape, values } => Props::Shaped2 {
+                    shape: *shape,
+                    values: values.clone(),
+                },
+                Props::Shaped4 { shape, values } => Props::Shaped4 {
+                    shape: *shape,
+                    values: values.clone(),
+                },
+                Props::Shaped8 { shape, values } => Props::Shaped8 {
+                    shape: *shape,
+                    values: values.clone(),
+                },
+                Props::ShapedVec { shape, values } => Props::ShapedVec {
+                    shape: *shape,
+                    values: values.clone(),
+                },
+                _ => return false,
+            };
+            match &cloned {
+                Props::Shaped2 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                Props::Shaped4 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                Props::Shaped8 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                Props::ShapedVec { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                _ => {}
+            }
+            self.heap[target as usize].props = cloned;
+            return true;
+        }
+        if !is_small {
+            return false;
+        }
+        // Small shaped source (<= 8 props) into a non-empty target or with exclusions: copy via a
+        // 128 B stack buffer to avoid allocating `own_entries` + `own_symbol_entries` `Vec`s.
+        let mut buf: [(Atom, Slot); 8] = [(0, Slot::UNDEF); 8];
+        let mut count = 0usize;
+        let values: &[Slot] = match &self.heap[src_id as usize].props {
+            Props::Shaped2 { values, .. } => &values[..],
+            Props::Shaped4 { values, .. } => &values[..],
+            Props::Shaped8 { values, .. } => &values[..],
+            _ => return false,
+        };
+        for (&(k, f), &v) in meta.iter().zip(values.iter()) {
+            if f & ENUMERABLE == 0 {
+                continue;
+            }
+            if k <= SYM_LAST || self.atoms.index(k).is_some() {
+                return false;
+            }
+            if !excluded.contains(&k) {
+                buf[count] = (k, v);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.heap[target as usize].props.reserve_exact(count);
+            for &(k, v) in &buf[..count] {
+                self.define(target, k, v.get());
+            }
+        }
+        true
+    }
+
     #[inline(never)]
     pub fn copy_props(&mut self, target: Id, src: &Value, excluded: &[Atom]) -> Result<(), Value> {
         match src {
             Value::Obj(id) => {
-                if let Kind::Map(_) | Kind::Set(_) | Kind::Closure(_) | Kind::Native { .. } =
-                    self.heap[*id as usize].kind
-                    && self.heap[*id as usize].props.is_empty()
-                {
+                let src_id = *id;
+                let src_obj = &self.heap[src_id as usize];
+                if src_obj.flags & ACCESSORS != 0 {
+                    self.copy_data_calling(target, src_id, excluded, false)?;
                     return Ok(());
                 }
-                if self.heap[*id as usize].flags & ACCESSORS != 0 {
-                    self.copy_data_calling(target, *id, excluded, false)?;
-                    return Ok(());
+                match &src_obj.kind {
+                    Kind::Map(_) | Kind::Set(_) | Kind::Closure(_) | Kind::Native { .. }
+                        if src_obj.props.is_empty() =>
+                    {
+                        return Ok(());
+                    }
+                    Kind::Ordinary => match &src_obj.props {
+                        Props::Empty => return Ok(()),
+                        Props::Inline1 { key, value, flags } => {
+                            let (key, value, flags) = (*key, *value, *flags);
+                            if flags & ENUMERABLE == 0 {
+                                return Ok(());
+                            }
+                            if flags & (ACCESSOR | PENDING_STACK) == 0 && !value.is_uninit() {
+                                if !excluded.contains(&key) {
+                                    self.define(target, key, value.get());
+                                }
+                                return Ok(());
+                            }
+                        }
+                        Props::Shaped2 { .. }
+                        | Props::Shaped4 { .. }
+                        | Props::Shaped8 { .. }
+                        | Props::ShapedVec { .. } => {
+                            if self.copy_shaped_ordinary(target, src_id, excluded) {
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
-                let mut entries = self.own_entries(*id);
-                entries.extend(self.own_symbol_entries(*id));
+                let mut entries = self.own_entries(src_id);
+                entries.extend(self.own_symbol_entries(src_id));
                 self.heap[target as usize]
                     .props
                     .reserve_exact(entries.len().saturating_sub(excluded.len()));
