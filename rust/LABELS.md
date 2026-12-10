@@ -85,7 +85,7 @@ the operands.
 | `yield*`, `for await` over a labeled iterable | each value labeled |
 | An error whose `name` or `message` is labeled | its text (`String(e)`, `e.stack`, `JSON.stringify`) and the `HostValue::Error` a host gets carry the labels |
 | `structuredClone` | the copy keeps the labels of what it copies |
-| Program code a built-in calls with a labeled receiver or array (a callback of `map`, `forEach`, `sort`, a `toJSON`, `toString` or `valueOf`) | its receiver and arguments carry the labels |
+| Program code a built-in calls (a callback of `map`, `forEach`, `sort`, a `toJSON`, `toString`, `valueOf` or getter, a thenable's `then`) | its receiver and arguments carry the labels of the receiver and arguments the built-in took and of what it has read |
 | `JSON.stringify` around labeled values, at any depth | labeled text |
 | `JSON.parse` of labeled text | a labeled object: what is read from it is labeled |
 | `Number(x)`, `parseInt`, `Math.*`, the `String.prototype` and `Number.prototype` methods, `encodeURIComponent`, `Object.keys/values/entries`, `Array.isArray` | labeled |
@@ -102,7 +102,7 @@ itself; refused, the failure is thrown there.
 | The program does | `DecisionKind` |
 |---|---|
 | `if`, `?:`, a loop test (`while`, `for`, `do`), a `switch` case, a fused comparison and jump | `Branch` |
-| A callback's labeled result that decides where `some`, `every`, the `find` methods or an iterator's `filter`, `some`, `every`, `find` stop, `console.assert`'s condition | `Branch` (`detail` names the built-in) |
+| A callback's labeled result that decides what `filter` keeps or where `some`, `every` and the `find` methods stop (of an array, a typed array or an iterator), a set-like's labeled `has` answer to a `Set` method, `console.assert`'s condition | `Branch` (`detail` names the built-in) |
 | `&&`, `\|\|` | `Logical` |
 | `??`, `?.`, a default value (`(a = 1) => a`, `const { a = 1 } = o`) | `Nullish` |
 | `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
@@ -111,8 +111,8 @@ itself; refused, the failure is thrown there.
 | Calling or `new`-ing a labeled function, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then` | `Callee` |
 | `throw` of a labeled value | `Throw` |
 | `sort` of labeled values, or with a comparator that returns one | `Sort` |
-| A built-in with no label semantics given a labeled value, `console.*` with one anywhere in what it writes | `Builtin` (`detail` names it) |
-| A built-in that keeps what it is given where its labels can't follow (a `Date`'s setters, `copyWithin`, `splice` and `fill` with a labeled count or index, a global or sticky `RegExp`'s `exec` and `test`, an array's `length` or a typed array's element through `Object.assign`) converts a labeled value | `Builtin`, once for each set of labels in a call. Allowed, the value is kept without its labels: the host declassified it |
+| A built-in with no label semantics given a labeled value, `console.*` with one anywhere in what it writes or in a counter's or timer's label, a labeled callback given to `replace`, `replaceAll`, `JSON.stringify` or `JSON.parse` | `Builtin` (`detail` names it) |
+| A built-in that keeps what it is given where its labels can't follow (a `Date`'s setters, `copyWithin`, `splice` and `fill` with a labeled count or index, a global or sticky `RegExp`'s `lastIndex` after `exec`, `test`, `match`, `replace` and the like, a property descriptor's flags, a `TextDecoder`'s options, an array's `length` or a typed array's element through `Object.assign`) converts a labeled value | `Builtin`, once for each set of labels in a call. Allowed, the value is kept without its labels: the host declassified it |
 | The program's result holds labeled values | `Result` |
 | An uncaught error or rejection, or a warning, is made of labeled values | `Result` (`detail` is `uncaught`); refused, the refusal is what reaches the host instead |
 
@@ -130,7 +130,7 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
 - A labeled value a built-in meets inside its arguments, through the VM's conversions (to text, a number, a key, a
   comparison, truthiness), labels the built-in's result, in the call or in each step of its native frame. Program code
   the built-in calls runs as the program does, not in the built-in's label mode, with the labels of the receiver and
-  arguments the built-in took on its own.
+  arguments the built-in took, and of what it has read so far, on its own.
 - A built-in already running when a run's first labeled value appears takes its class from then on; one that read a
   labeled value outside label mode fails when it returns ("This built-in doesn't take a labeled value").
 - Outside a built-in, a conversion that meets a labeled value where no instruction expects one doesn't drop it: the
@@ -138,6 +138,8 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
   object that would call the program (getters in a spread), which would see the value without its labels, and a
   conversion a direct host function asks for through `HostCtx`.
 - `for await` and an async generator's `yield*` iterate a labeled sync iterable; a labeled async iterable fails.
+- An error's labeled object `name` or `message` calls no program code outside a built-in: its text there is empty. A
+  host-items object's `delete` hook that answers a labeled value fails.
 
 ## Snapshots
 
@@ -146,8 +148,9 @@ its saved state: they survive `program.suspend()`, `Session::save`, `to_bytes`/`
 (host configuration) is the resuming runtime's. A state saved with labels on (format 5) refuses to resume in a runtime
 without them. A state saved with labels off has the format of a build without the feature (4), and the build id
 (`build_id`) is the same with and without it, so such a state resumes in either build. Restoring checks what a state
-says about labels: a labeled value holds no labeled value, only a labeled reference names one, and every label set it
-names exists.
+says about labels: a labeled value holds no labeled value, only a labeled reference names one, every label set it
+names exists, a state without labels holds nothing only labels make (a labeled value, a relabeling reaction or
+iterator, a frame running in label mode), and no changed built-in is saved twice.
 
 ## Rust only
 
@@ -161,13 +164,25 @@ conformance recording turns them on, and the parity and recording suites run wit
 
 Instructions retired (callgrind) on the 9 standard programs, against `dev`:
 
-- Without the feature: the same, within 0.01% (`scripts/callgrind-gate.sh`).
-- With the feature and labels off: +0.3% to +6.1%. The most is `array-callbacks`, whose built-ins step a native
-  frame per callback; the labeled paths themselves are out of line, behind type checks the fast paths already make.
-- With labels on and no labeled value in the run: +0.3% to +6.5%. Until a run holds its first labeled value its
-  built-ins run as with labels off; from then on each takes its label class.
+| Program | Without the feature | Feature, labels off | Labels on, nothing labeled |
+|---|---:|---:|---:|
+| numeric-loop | +0.000% | +1.34% | +1.46% |
+| closure-recursion | -0.003% | +0.85% | +1.19% |
+| array-callbacks | -0.000% | +4.46% | +4.99% |
+| promise-fan-out | -0.004% | +0.80% | +1.46% |
+| tool-fan-out | -0.010% | +0.90% | +2.65% |
+| json-round-trip | -0.000% | +1.45% | +1.49% |
+| generator-iteration | -0.003% | +1.02% | +1.37% |
+| string-building | -0.022% | +0.65% | +1.08% |
+| map-set-ops | -0.001% | +0.50% | +0.77% |
+
+- Without the feature: the same (`scripts/callgrind-gate.sh`, within its +0.1%).
+- With the feature: the labeled paths are out of line, behind the type checks the fast paths make already. The most
+  is `array-callbacks`, whose built-ins step a native frame per callback.
+- With labels on: until a run holds its first labeled value its built-ins run as with labels off; what it costs more
+  is giving the built-ins their classes as the run starts, which the shortest programs show.
 - A program that derives everything from two labeled host values (`bench/examples/labels_bench.rs`, 20,000 rounds of
-  templates, arithmetic, `toUpperCase`, objects and `JSON.stringify`): +52% over the same program with plain values.
+  templates, arithmetic, `toUpperCase`, objects and `JSON.stringify`): +55% over the same program with plain values.
 
 `psychoscript-bench --labels` (with its `labels` feature) runs the standard programs with labels on.
 

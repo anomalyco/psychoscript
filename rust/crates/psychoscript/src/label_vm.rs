@@ -163,8 +163,6 @@ pub(crate) struct LabelState {
     pub(crate) crossed: Cell<u32>,
     /// The frames of built-ins called in label mode, by the sub-op of their `NativeOp::Labeled` frame.
     pub(crate) frames: RefCell<Vec<Option<Wrapped>>>,
-    /// The instruction that just met a labeled operand, and the operand it took, for `Vm::label_instruction`.
-    pending: Cell<Option<(usize, Value)>>,
     /// Whether the run has held a labeled value: until it does, its built-ins run as they do with labels off
     /// (`Vm::flag_natives`), so turning labels on costs a run that never sees one nothing.
     pub(crate) live: Cell<bool>,
@@ -278,7 +276,6 @@ impl LabelState {
             signal: Cell::new(None),
             crossed: Cell::new(0),
             frames: RefCell::new(Vec::new()),
-            pending: Cell::new(None),
             live: Cell::new(false),
             classes: RefCell::new(FxHashMap::default()),
             names: RefCell::new(FxHashMap::default()),
@@ -1506,30 +1503,10 @@ impl Vm {
         self.locate(e, &func, pc);
     }
 
-    /// The instruction at `at` met a labeled operand (`v`, when it took it off the stack): the dispatch loop goes on
-    /// in `label_instruction`, so that each instruction's labeled path is a call there rather than its own throw.
-    #[inline]
-    pub(crate) fn label_pending(&self, at: usize, v: Value) {
-        if let Some(l) = &self.labels {
-            l.pending.set(Some((at, v)));
-        }
-    }
-
-    /// What `label_pending` left, taken. Asked at every turn of the dispatch loop's outer loop, where it is almost
-    /// always empty: read before it is cleared.
-    #[inline]
-    pub(crate) fn take_label_pending(&self) -> Option<(usize, Value)> {
-        let l = self.labels.as_deref()?;
-        let pending = l.pending.get();
-        if pending.is_some() {
-            l.pending.set(None);
-        }
-        pending
-    }
-
-    /// Finishes the instruction at `at` of frame `fi`, which met a labeled operand (`label_pending`): the decision
-    /// it makes asks the hook, then it goes on with the values, its result labeled. Sets where the frame goes on, and
-    /// says whether that is a jump back; `Err` is what it throws.
+    /// Finishes the instruction at `at` of frame `fi`, which met a labeled operand (`v`, when it took it off the stack),
+    /// out of the dispatch loop (`Vm::labeled_instruction_at`): the decision it makes asks the hook, then it goes on with
+    /// the values, its result labeled. Sets where the frame goes on, and says whether that is a jump back; `Err` is what
+    /// it throws.
     #[cold]
     #[inline(never)]
     pub(crate) fn label_instruction(

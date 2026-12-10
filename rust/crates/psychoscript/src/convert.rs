@@ -512,8 +512,10 @@ enum Written {
 }
 
 #[allow(clippy::too_many_arguments)]
-// Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
+// Apart in a debug build, to keep the frames of a deep value small; inlined in a release build, where with labels it
+// grows past what the inliner takes on its own.
 #[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(all(feature = "labels", not(debug_assertions)), inline(always))]
 fn write_head(
     vm: &mut Vm,
     out: &mut String,

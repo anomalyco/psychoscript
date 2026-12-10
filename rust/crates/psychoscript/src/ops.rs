@@ -1739,7 +1739,7 @@ impl Vm {
             // With labels a property's value has a case more, which the iterator's loop pays for on each one.
             #[cfg(feature = "labels")]
             if simple {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(props.items.len());
                 for p in &props.items {
                     if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
                         out.push((p.key, p.value()));

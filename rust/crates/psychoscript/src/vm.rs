@@ -4807,8 +4807,7 @@ impl Vm {
                 }};
             }
 
-            #[allow(unused_labels)]
-            'inner: loop {
+            loop {
                 let op = code[pc];
                 pc += 1;
                 match op {
@@ -5144,8 +5143,10 @@ impl Vm {
                         let v = self.globals[g as usize];
                         if_labels! {
                             if v.is_lbl() {
-                                self.label_pending(pc - 1, v);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         let t = if let Value::Uninit = v {
@@ -5677,8 +5678,10 @@ impl Vm {
                         let o = self.pop();
                         if_labels! {
                             if let Value::Lbl(_) = o {
-                                self.label_pending(pc - 1, o);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, o) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         match tri!(self.op_read(&o, a)) {
@@ -5697,8 +5700,10 @@ impl Vm {
                         let o = self.pop();
                         if_labels! {
                             if o.is_lbl() {
-                                self.label_pending(pc - 1, o);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, o) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         let r = tri!(self.delete(&o, a));
@@ -5708,8 +5713,10 @@ impl Vm {
                         if_labels! {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         let k = self.pop();
@@ -5731,8 +5738,10 @@ impl Vm {
                         if_labels! {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         let o = self.pop();
@@ -5747,8 +5756,10 @@ impl Vm {
                         if_labels! {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         let c = self.pop();
@@ -5896,8 +5907,10 @@ impl Vm {
                         if !self.is_iterable(&src) {
                             if_labels! {
                                 if let Value::Lbl(_) = src {
-                                    self.label_pending(pc - 1, src);
-                                    break 'inner;
+                                    if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, src) {
+                                        return exit;
+                                    }
+                                    continue 'outer;
                                 }
                             }
                             throw!(self.not_iterable(&src, crate::bytecode::ITER_SPREAD));
@@ -6067,8 +6080,10 @@ impl Vm {
                             a.f() == b.f()
                         } else if a.0 == b.0 {
                             lbl!(a.is_lbl() => {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             } else {
                                 true
                             })
@@ -6076,8 +6091,10 @@ impl Vm {
                             self.str_eq(a.payload(), b.payload())
                         } else {
                             lbl!(a.is_lbl() || b.is_lbl() => {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             } else {
                                 false
                             })
@@ -6143,8 +6160,10 @@ impl Vm {
                         let a = self.pop();
                         if_labels! {
                             if a.is_lbl() {
-                                self.label_pending(pc - 1, a);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, a) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         self.push(Value::Bool(!self.truthy(&a)));
@@ -6177,8 +6196,10 @@ impl Vm {
                         let a = self.pop();
                         if_labels! {
                             if a.is_lbl() {
-                                self.label_pending(pc - 1, a);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, a) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         let t = self.type_of(&a);
@@ -6246,8 +6267,10 @@ impl Vm {
                             if parts.len() != n as usize {
                                 parts.clear();
                                 self.concat_parts = parts;
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         self.stack.truncate(start);
@@ -6410,8 +6433,10 @@ impl Vm {
                             false
                         } else {
                             lbl!(v.is_lbl() => {
-                                self.label_pending(pc - 1, v.get());
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v.get()) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             } else {
                                 !self.truthy(&v.get())
                             })
@@ -6491,8 +6516,10 @@ impl Vm {
                     Op::JumpIfTrue(t) => {
                         let v = self.pop();
                         let jump = lbl!(v.is_lbl() => {
-                            self.label_pending(pc - 1, v);
-                            break 'inner;
+                            if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v) {
+                                return exit;
+                            }
+                            continue 'outer;
                         } else {
                             self.truthy(&v)
                         });
@@ -6516,8 +6543,10 @@ impl Vm {
                             false
                         } else {
                             lbl!(v.is_lbl() => {
-                                self.label_pending(pc - 1, v.get());
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v.get()) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             } else {
                                 v == Slot::UNDEF || !self.truthy(&v.get())
                             })
@@ -6536,8 +6565,10 @@ impl Vm {
                             false
                         } else {
                             lbl!(v.is_lbl() => {
-                                self.label_pending(pc - 1, v.get());
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v.get()) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             } else {
                                 self.truthy(&v.get())
                             })
@@ -6551,8 +6582,10 @@ impl Vm {
                     Op::JumpIfNotNullishKeep(t) => {
                         if_labels! {
                             if self.stack.last().is_some_and(|v| v.is_lbl()) {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         if !self.top().is_nullish() {
@@ -6566,8 +6599,10 @@ impl Vm {
                             // A default value applies when a labeled value is undefined.
                             if_labels! {
                                 if self.stack.last().is_some_and(|v| v.is_lbl()) {
-                                    self.label_pending(pc - 1, Value::Undef);
-                                    break 'inner;
+                                    if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                        return exit;
+                                    }
+                                    continue 'outer;
                                 }
                             }
                             pc = t as usize;
@@ -6576,8 +6611,10 @@ impl Vm {
                     Op::OptChain(t) => {
                         if_labels! {
                             if self.stack.last().is_some_and(|v| v.is_lbl()) {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         if self.top().is_nullish() {
@@ -6590,8 +6627,10 @@ impl Vm {
                         let n = self.stack.len();
                         if_labels! {
                             if self.stack[n - 2].is_lbl() {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         if self.stack[n - 2].get().is_nullish() {
@@ -6626,8 +6665,12 @@ impl Vm {
                             },
                             #[cfg(feature = "labels")]
                             Value::Lbl(_) => {
-                                self.label_pending(pc - 1, arr);
-                                break 'inner;
+                                if let Some(exit) =
+                                    self.labeled_instruction_at(fi, func, resumable, pc - 1, arr)
+                                {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                             _ => Vec::new(),
                         };
@@ -6658,8 +6701,12 @@ impl Vm {
                             },
                             #[cfg(feature = "labels")]
                             Value::Lbl(_) => {
-                                self.label_pending(pc - 1, arr);
-                                break 'inner;
+                                if let Some(exit) =
+                                    self.labeled_instruction_at(fi, func, resumable, pc - 1, arr)
+                                {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                             _ => Vec::new(),
                         };
@@ -6893,8 +6940,10 @@ impl Vm {
                         let v = self.pop();
                         if_labels! {
                             if let Value::Lbl(_) = v {
-                                self.label_pending(pc - 1, v);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         // Every `throw` is a new throw, located here.
@@ -7091,8 +7140,10 @@ impl Vm {
                         let it = self.stack[base + slot as usize];
                         if_labels! {
                             if it.is_lbl() {
-                                self.label_pending(pc - 1, Value::Undef);
-                                break 'inner;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
                             }
                         }
                         if let Some(g) = self.suspended_generator(it) {
@@ -7163,29 +7214,23 @@ impl Vm {
                     }
                 }
             }
-            // Only an instruction that met a labeled operand leaves the loop (`Vm::label_pending`): it is finished out of
-            // line, which leaves the frame's `pc` where it goes on.
-            if_labels! {
-                if let Some(exit) = self.labeled_instruction_done(fi, func, resumable) {
-                    return exit;
-                }
-            }
         }
     }
 
-    /// Finishes the instruction that met a labeled operand (`label_vm.rs`, `Vm::label_instruction`): `Some` when the
-    /// run stops there. A jump back it took is a back-edge as any other: it counts toward the step budget, and a
-    /// suspend may stop there.
+    /// Finishes the instruction at `at` that met the labeled operand `v` (`label_vm.rs`, `Vm::label_instruction`), out
+    /// of the dispatch loop: `Some` when the run stops there. A jump back it took is a back-edge as any other: it counts
+    /// toward the step budget, and a suspend may stop there.
     #[cfg(feature = "labels")]
     #[cold]
     #[inline(never)]
-    fn labeled_instruction_done(
+    fn labeled_instruction_at(
         &mut self,
         fi: usize,
         func: &FuncProto,
         resumable: bool,
+        at: usize,
+        v: Value,
     ) -> Option<Result<Exit, Value>> {
-        let (at, v) = self.take_label_pending()?;
         let failed = match self.label_instruction(fi, at, v) {
             Ok(false) => return None,
             Ok(true) => match self.tick() {
