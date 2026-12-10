@@ -1053,6 +1053,7 @@ impl Vm {
             Value::Null => HostValue::Null,
             Value::Bool(b) => HostValue::Bool(*b),
             Value::Num(n) => HostValue::Number(*n),
+            Value::Token(t) => HostValue::Token(*t),
             Value::Str(s) => HostValue::String(crate::HostString::from_run_text(self.text(*s))),
             Value::Lbl(id) => {
                 let (inner, set) = self.lbl(*id);
