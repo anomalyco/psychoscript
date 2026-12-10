@@ -866,10 +866,10 @@ impl Strings {
         }
     }
 
-    /// A string of text borrowed from elsewhere, a piece of another string as a rule. A very short
-    /// non-carrier string fits inline in `StrBuf` (`0 B` heap); a medium ASCII one goes at the end
-    /// of the shared short-strings arena.
-    pub fn alloc_str(&mut self, s: &str) -> StrId {
+    /// A string of text borrowed from elsewhere, routing non-carrier strings `<= INLINE_CAP`
+    /// directly into inline `StrBuf` storage (`0 B` heap, without touching `arena`), and longer
+    /// short ASCII strings into `alloc_str`.
+    pub fn alloc_inline_str(&mut self, s: &str) -> StrId {
         if s.len() <= INLINE_CAP {
             if s.is_ascii() {
                 return self.push_entry(StrBuf::from_inline(s, FLAG_ASCII));
@@ -879,6 +879,12 @@ impl Strings {
             }
             return self.alloc(s.to_owned());
         }
+        self.alloc_str(s)
+    }
+
+    /// A string of text borrowed from elsewhere, a piece of another string as a rule. A short ASCII
+    /// one goes at the end of the shared short-strings `arena` so it allocates nothing of its own.
+    pub fn alloc_str(&mut self, s: &str) -> StrId {
         if s.len() >= GROW_MIN || !s.is_ascii() {
             return self.alloc(s.to_owned());
         }
@@ -2384,7 +2390,7 @@ mod tests {
         assert_eq!(s.buf(id_over).owned_heap_bytes(), INLINE_CAP + 1);
         assert!(matches!(s.buf(id_over).repr, StrRepr::Owned { .. }));
 
-        let id_str = s.alloc_str("caf\u{00e9}");
+        let id_str = s.alloc_inline_str("caf\u{00e9}");
         assert_eq!(s.get(id_str), "caf\u{00e9}");
         assert!(!s.is_ascii(id_str));
         assert_eq!(s.buf(id_str).owned_heap_bytes(), 0);
@@ -2396,7 +2402,7 @@ mod tests {
         assert!(matches!(s.buf(id_num).repr, StrRepr::Inline { .. }));
         assert_eq!(s.arena, NO_GROW);
 
-        let id_k = s.alloc_str("k_");
+        let id_k = s.alloc_inline_str("k_");
         let id_cn = s.concat_num(id_k, 123.0, false).expect("inline concat_num");
         assert_eq!(s.get(id_cn), "k_123");
         assert_eq!(s.buf(id_cn).owned_heap_bytes(), 0);

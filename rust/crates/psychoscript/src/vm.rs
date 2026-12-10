@@ -1439,7 +1439,7 @@ impl Vm {
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += 2 * s.len() as u64;
         }
-        Value::Str(self.atoms.alloc_str(s))
+        Value::Str(self.atoms.alloc_inline_str(s))
     }
 
     /// The interned string for a fixed text, without allocating a new one each time.
