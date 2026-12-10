@@ -429,7 +429,7 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
-    /// Per-VM hidden-class (`Shape`) table for `Props::Shaped*` objects and O(1) `ShapeId` ICs.
+    /// Per-VM hidden-class (`Shape`) table for `Props::Shaped*` objects and O(1) slot-index ICs.
     pub(crate) shapes: crate::shape::ShapeTable,
     /// With labels on (`Runtime::labels`), their state (see `label_vm.rs`); `None` otherwise. Last, with the cold
     /// fields.
@@ -4438,15 +4438,6 @@ impl Vm {
         }
     }
 
-    /// High bit set on a packed `AtomicU32` IC word when it holds `(ShapeId << 8) | slot_idx`;
-    /// clear when it holds a raw property index into `Shared`/`Boot`/`Dict` items.
-    const IC_SHAPED_BIT: u32 = 1 << 31;
-
-    #[inline(always)]
-    fn pack_shape_ic(shape: crate::shape::ShapeId, idx: usize) -> u32 {
-        Self::IC_SHAPED_BIT | (shape.0 << 8) | (idx as u32 & 0xff)
-    }
-
     /// A data property's value, unless it is an accessor, a pending stack or a built-in accessor's slot.
     #[inline(always)]
     fn ic_slot_data(s: Slot, flags: u8) -> Option<Slot> {
@@ -4459,13 +4450,19 @@ impl Vm {
         Self::ic_slot_data(p.slot(), p.flags)
     }
 
+    // Inline-cache words (`FuncProto::ic`) may be shared across VMs via `CompiledModule`/`BootImage`
+    // (and saturate at `u16::MAX` for `GetPropLocal`), so each `AtomicU32` stores a plain checked
+    // slot-index hint rather than a VM-local `ShapeId`. Every hit verifies `key` (and flags) directly
+    // against the receiver's own `Shape`/`Prop` in O(1), so cold slot-0 accesses hit immediately and
+    // polymorphic `Shaped`/`Dict` sites at the same offset never thrash `ic.store`.
+
     #[inline(always)]
     fn ic_read_shaped(
         &self,
         shape: crate::shape::ShapeId,
         values: &[Slot],
         key: Atom,
-        raw: u32,
+        hint: usize,
         ic: &std::sync::atomic::AtomicU32,
     ) -> Option<Option<Slot>> {
         use std::sync::atomic::Ordering::Relaxed;
@@ -4473,15 +4470,13 @@ impl Vm {
             return None;
         }
         let desc = self.shapes.get(shape);
-        let hint_idx = (raw & 0xff) as usize;
-        if raw & Self::IC_SHAPED_BIT != 0
-            && let Some(&(k, _)) = desc.slots.get(hint_idx)
+        if let Some(&(k, _)) = desc.slots.get(hint)
             && k == key
         {
-            return Some(Some(values[hint_idx]));
+            return Some(Some(values[hint]));
         }
         let i = desc.find(key)?;
-        ic.store(Self::pack_shape_ic(shape, i), Relaxed);
+        ic.store(i as u32, Relaxed);
         Some(Some(values[i]))
     }
 
@@ -4490,12 +4485,11 @@ impl Vm {
         items: &[crate::object::Prop],
         index: Option<&FxHashMap<Atom, u32>>,
         key: Atom,
-        raw: u32,
+        hint: usize,
         ic: &std::sync::atomic::AtomicU32,
     ) -> Option<Option<Slot>> {
         use std::sync::atomic::Ordering::Relaxed;
-        if raw & Self::IC_SHAPED_BIT == 0
-            && let Some(p) = items.get(raw as usize)
+        if let Some(p) = items.get(hint)
             && p.key == key
         {
             return Some(Self::ic_data(p));
@@ -4516,7 +4510,7 @@ impl Vm {
         &self,
         props: &crate::object::Props,
         key: Atom,
-        raw: u32,
+        hint: usize,
         ic: &std::sync::atomic::AtomicU32,
     ) -> Option<Option<Slot>> {
         match props {
@@ -4533,25 +4527,25 @@ impl Vm {
                 }
             }
             crate::object::Props::Shaped2 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, raw, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
             }
             crate::object::Props::Shaped4 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, raw, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
             }
             crate::object::Props::Shaped8 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, raw, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
             }
             crate::object::Props::ShapedVec { shape, values } => {
-                self.ic_read_shaped(*shape, values, key, raw, ic)
+                self.ic_read_shaped(*shape, values, key, hint, ic)
             }
             crate::object::Props::Shared(d) => {
-                Self::ic_read_slice(&d.items, d.index.as_ref(), key, raw, ic)
+                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
             }
             crate::object::Props::Boot(b) => {
-                Self::ic_read_slice(&b.items, b.index.as_ref(), key, raw, ic)
+                Self::ic_read_slice(&b.items, b.index.as_ref(), key, hint, ic)
             }
             crate::object::Props::Dict(d) => {
-                Self::ic_read_slice(&d.items, d.index.as_ref(), key, raw, ic)
+                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
             }
         }
     }
@@ -4575,8 +4569,8 @@ impl Vm {
             return None;
         }
         let ic = &func.ic_slots()[slot];
-        let raw = ic.load(Relaxed);
-        if let Some(found) = self.ic_read_props(&o.props, key, raw, ic) {
+        let hint = ic.load(Relaxed) as usize;
+        if let Some(found) = self.ic_read_props(&o.props, key, hint, ic) {
             return found;
         }
         let Some(pid) = o.proto() else {
@@ -4586,7 +4580,7 @@ impl Vm {
         if !self.ic_plain(proto, key) {
             return None;
         }
-        if let Some(found) = self.ic_read_props(&proto.props, key, raw, ic) {
+        if let Some(found) = self.ic_read_props(&proto.props, key, hint, ic) {
             return found;
         }
         proto.proto().is_none().then_some(Slot::UNDEF)
@@ -4597,15 +4591,14 @@ impl Vm {
         items: &[crate::object::Prop],
         index: Option<&FxHashMap<Atom, u32>>,
         key: Atom,
-        raw: u32,
+        hint: usize,
         ic: &std::sync::atomic::AtomicU32,
     ) -> Option<usize> {
         use std::sync::atomic::Ordering::Relaxed;
-        let (idx, missed) = if raw & Self::IC_SHAPED_BIT == 0
-            && let Some(p) = items.get(raw as usize)
+        let (idx, missed) = if let Some(p) = items.get(hint)
             && p.key == key
         {
-            (raw as usize, false)
+            (hint, false)
         } else {
             let i = match index {
                 Some(map) => *map.get(&key)? as usize,
@@ -4628,6 +4621,9 @@ impl Vm {
     #[inline(never)]
     fn ic_write(&mut self, func: &FuncProto, slot: usize, id: Id, key: Atom, val: Slot) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        if val.is_uninit() {
+            return false;
+        }
         let o = &self.heap[id as usize];
         if o.flags & (FROZEN | SPARSE) != 0
             || !(matches!(o.kind, Kind::Ordinary)
@@ -4636,7 +4632,7 @@ impl Vm {
             return false;
         }
         let ic = &func.ic_slots()[slot];
-        let raw = ic.load(Relaxed);
+        let hint = ic.load(Relaxed) as usize;
         match &o.props {
             crate::object::Props::Empty => false,
             crate::object::Props::Inline1 {
@@ -4651,11 +4647,9 @@ impl Vm {
                     return false;
                 }
                 self.guard(id, key);
-                if let crate::object::Props::Inline1 { value, .. } =
-                    &mut self.heap[id as usize].props
-                {
-                    *value = val;
-                }
+                self.heap[id as usize]
+                    .props
+                    .set_slot_at(0, val, &self.shapes);
                 true
             }
             crate::object::Props::Shaped2 { shape, .. }
@@ -4667,12 +4661,10 @@ impl Vm {
                     return false;
                 }
                 let desc = self.shapes.get(shape);
-                let hint_idx = (raw & 0xff) as usize;
-                let (idx, flags, missed) = if raw & Self::IC_SHAPED_BIT != 0
-                    && let Some(&(k, f)) = desc.slots.get(hint_idx)
+                let (idx, flags, missed) = if let Some(&(k, f)) = desc.slots.get(hint)
                     && k == key
                 {
-                    (hint_idx, f, false)
+                    (hint, f, false)
                 } else {
                     let Some(i) = desc.find(key) else {
                         return false;
@@ -4683,7 +4675,7 @@ impl Vm {
                     return false;
                 }
                 if missed {
-                    ic.store(Self::pack_shape_ic(shape, idx), Relaxed);
+                    ic.store(idx as u32, Relaxed);
                 }
                 self.guard(id, key);
                 match &mut self.heap[id as usize].props {
@@ -4696,7 +4688,8 @@ impl Vm {
                 true
             }
             crate::object::Props::Shared(d) => {
-                let Some(idx) = Self::ic_write_find_slice(&d.items, d.index.as_ref(), key, raw, ic)
+                let Some(idx) =
+                    Self::ic_write_find_slice(&d.items, d.index.as_ref(), key, hint, ic)
                 else {
                     return false;
                 };
@@ -4707,7 +4700,8 @@ impl Vm {
                 true
             }
             crate::object::Props::Boot(b) => {
-                let Some(idx) = Self::ic_write_find_slice(&b.items, b.index.as_ref(), key, raw, ic)
+                let Some(idx) =
+                    Self::ic_write_find_slice(&b.items, b.index.as_ref(), key, hint, ic)
                 else {
                     return false;
                 };
@@ -4718,14 +4712,18 @@ impl Vm {
                 true
             }
             crate::object::Props::Dict(d) => {
-                let Some(idx) = Self::ic_write_find_slice(&d.items, d.index.as_ref(), key, raw, ic)
+                let Some(idx) =
+                    Self::ic_write_find_slice(&d.items, d.index.as_ref(), key, hint, ic)
                 else {
                     return false;
                 };
                 self.guard(id, key);
-                if let crate::object::Props::Dict(d) = &mut self.heap[id as usize].props {
-                    d.items[idx].set_slot(val);
-                }
+                // Mutating `self.heap[id]` may materialize `Base::Shared` via `Obj::clone_base`,
+                // turning an image `Props::Dict` into `Props::Shared`, so always write through
+                // `set_slot_at` rather than matching only `Props::Dict`.
+                self.heap[id as usize]
+                    .props
+                    .set_slot_at(idx, val, &self.shapes);
                 true
             }
         }
@@ -8932,5 +8930,34 @@ mod string_ic_tests {
         "#;
         let out = crate::Runtime::make().execute(src).json().expect("run");
         assert_eq!(out, serde_json::json!([30, 7, 105, 37, true, 110, 110, 42]));
+    }
+
+    #[test]
+    fn cow_builtin_prototype_first_write_via_ic_write_persists() {
+        // Direct first write to a built-in prototype in a fresh VM (`Base::Shared` image holds
+        // `Props::Dict`, which `own_base` clones into `Props::Shared` on the first mutable index).
+        let out = crate::Runtime::make()
+            .execute(r#"Error.prototype.message = "changed"; return Error.prototype.message;"#)
+            .json()
+            .expect("first write to Error.prototype.message");
+        assert_eq!(out, serde_json::json!("changed"));
+
+        // Also test via a looped function so `Op::SetProp` hits `ic_write` on both the initial
+        // CoW transition and subsequent warmed writes.
+        let out2 = crate::Runtime::make()
+            .execute(
+                r#"
+                function setMsg(p, v) {
+                    p.message = v;
+                    return p.message;
+                }
+                const first = setMsg(Error.prototype, "changed");
+                const second = setMsg(Error.prototype, "again");
+                return [first, second, Error.prototype.message];
+                "#,
+            )
+            .json()
+            .expect("looped write to Error.prototype.message");
+        assert_eq!(out2, serde_json::json!(["changed", "again", "again"]));
     }
 }

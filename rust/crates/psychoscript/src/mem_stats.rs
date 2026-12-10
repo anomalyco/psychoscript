@@ -1387,7 +1387,7 @@ mod tests {
 
         let baseline = session.allocated_bytes();
 
-        // Allocate > 20,000 transient objects (20+ 80 KiB chunks) plus strings and map payloads.
+        // Allocate > 20,000 transient objects (20+ 64 KiB chunks) plus strings and map payloads.
         session
             .enter(|ctx| {
                 ctx.eval_module(

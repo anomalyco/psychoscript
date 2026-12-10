@@ -87,7 +87,7 @@ const MUL: usize = 128;
 const MAX_WORK: usize = 64 * 1024;
 /// What freeing a slot's contents, or giving a string text of its own, costs on top: a call to the allocator.
 const FREE_WORK: usize = 16;
-/// The most heap chunks a step frees after a spike (`Trim`), each a call to the allocator for 80 KiB on 64-bit.
+/// The most heap chunks a step frees after a spike (`Trim`), each a call to the allocator for 64 KiB on 64-bit.
 const TRIM_CHUNKS: usize = 8;
 /// What moving a slot to the rebuilt free list costs (`Trim`): the list is new memory, which the system has to map.
 const MOVE_WORK: usize = 4;
@@ -123,20 +123,20 @@ enum GcShrinkMode {
     #[default]
     Compute,
     /// Standalone `Program` host-wait cycles (`gc_idle`): retain `max(live, IDLE_ROOM) + HEAP_CHUNK` headroom (at
-    /// most 9 chunks / 720 KiB for `live == 0` and 10 chunks / 800 KiB for `1 <= live <= 1,024`), matching the
+    /// most 9 chunks / 576 KiB for `live == 0` and 10 chunks / 640 KiB for `1 <= live <= 1,024`), matching the
     /// `IDLE_ROOM` (8k) / `live / 2` collection trigger with a one-chunk margin so steady single- and two-frame waits
     /// never thrash chunks while 11+ chunk spikes reclaim automatically on idle; auxiliary arenas keep
     /// `ARENA_SHRINK_FLOOR` (4k slots).
     Idle,
     /// `LiveSession::enter` exit cycles (`gc_live_exit`): retain `max(live, LIVE_EXIT_ROOM) + HEAP_CHUNK`
-    /// headroom (2–3 chunks / 160–240 KiB ceiling for `live <= 1,024`), keeping a full 1,024-object (80 KiB) active
+    /// headroom (2–3 chunks / 128–192 KiB ceiling for `live <= 1,024`), keeping a full 1,024-object (64 KiB) active
     /// headroom even after trimming bursts so interactive turns never thrash chunks; auxiliary arenas lower their
     /// shrink floor to `LIVE_EXIT_AUX_SHRINK_FLOOR` (1k slots), small tables use `LIVE_EXIT_SMALL_FLOOR` (16),
     /// cached `arg_pool` vectors use `LIVE_EXIT_ARG_INNER_FLOOR` (32), `from_base` delta interner maps tighten to
     /// `DELTA_MAP_SHRINK_MIN` (64), and `RegExpCache` / `spare_frames` stay warm.
     LiveExit,
     /// Explicit full collection (`gc_collect_full` / `LiveSession::collect_garbage` / `LiveSession::trim_idle`):
-    /// retain `max(live / 2, FULL_ROOM)` headroom so `live <= 683` trims 2+ chunks down to 1 chunk (80 KiB),
+    /// retain `max(live / 2, FULL_ROOM)` headroom so `live <= 683` trims 2+ chunks down to 1 chunk (64 KiB),
     /// `live > 683` keeps 2 chunks without thrashing, and `live <= 1,365` trims 3+ chunks; auxiliary and heap
     /// mark/free vectors lower their shrink floor to `FULL_AUX_SHRINK_FLOOR` (1k slots), small tables release empty
     /// allocations (`0` floor), and `RegExpCache` / `spare_frames` / `arg_pool` are cleared.
@@ -232,7 +232,7 @@ fn stress() -> bool {
     *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1"))
 }
 
-/// Objects to a chunk of the heap: 1,024 of them are 80 KiB (80 B per `Obj` on 64-bit).
+/// Objects to a chunk of the heap: 1,024 of them are 64 KiB (64 B per `Obj` on 64-bit).
 const HEAP_CHUNK_BITS: u32 = 10;
 pub(crate) const HEAP_CHUNK: usize = 1 << HEAP_CHUNK_BITS;
 const HEAP_CHUNK_MASK: usize = HEAP_CHUNK - 1;
@@ -885,7 +885,7 @@ impl Heap {
         std::mem::forget(std::mem::replace(self.slot_mut(i), o));
     }
 
-    /// Number of backing chunks currently allocated by this heap (each full chunk past the first is 80 KiB on 64-bit).
+    /// Number of backing chunks currently allocated by this heap (each full chunk past the first is 64 KiB on 64-bit).
     #[cfg(test)]
     pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -1801,7 +1801,9 @@ impl Marker<'_> {
             }
             Ref::Shape(shape) => {
                 let vm = self.vm;
-                for &(a, _) in vm.shapes.slots(shape) {
+                let slots = vm.shapes.slots(shape);
+                self.work += slots.len();
+                for &(a, _) in slots {
                     if let Some(s) = vm.atoms.atom_str_get(a) {
                         self.mark_str(s);
                     }
@@ -3244,7 +3246,7 @@ impl Vm {
     /// - `Idle` (`gc_idle`): `live + max(live, IDLE_ROOM) + HEAP_CHUNK` (keeps at most 9 chunks for `live == 0` and
     ///   10 chunks for `1 <= live <= 1,024` so steady single- and two-frame host waits never thrash, while trimming 11+
     ///   chunk spikes automatically on idle).
-    /// - `LiveExit` (`gc_live_exit`): `live + max(live, HEAP_CHUNK) + HEAP_CHUNK` (keeps 2–3 chunks / 160–240 KiB
+    /// - `LiveExit` (`gc_live_exit`): `live + max(live, HEAP_CHUNK) + HEAP_CHUNK` (keeps 2–3 chunks / 128–192 KiB
     ///   ceiling for `live <= 1,024` with a full 1,024-object headroom so interactive turns never thrash chunks while
     ///   trimming 4+ chunk bursts automatically on `LiveSession::enter` exit).
     /// - `Full` (`gc_collect_full` / `LiveSession::collect_garbage` / `LiveSession::trim_idle`):
@@ -4017,7 +4019,7 @@ mod tests {
             assert!(!step_once(&mut vm));
         }
 
-        // Transient spike spanning multiple 80 KiB chunks, with nothing rooted.
+        // Transient spike spanning multiple 64 KiB chunks, with nothing rooted.
         for _ in 0..(SPIKE + 128) {
             vm.alloc(Obj::new(None, Kind::Ordinary));
         }
@@ -4182,7 +4184,7 @@ mod tests {
         };
 
         // Small idle VMs and exact boundary: live == 1, 512, 682, and 683 (683 + 341 = 1,024 <= 1,024)
-        // all trim 2 chunks cleanly down to 1 chunk (80 KiB).
+        // all trim 2 chunks cleanly down to 1 chunk (64 KiB).
         for small_live in [1usize, 512, 682, 683] {
             let low_holder = make_live_holder(&mut vm, small_live);
             vm.push(Value::Obj(low_holder));

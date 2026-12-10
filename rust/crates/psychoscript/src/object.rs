@@ -298,7 +298,9 @@ impl Props {
             props.reserve_exact(items.len());
         }
         for p in items {
-            props.push_new(p.key, p.value(), p.flags, shapes);
+            // Route through `define_with_flags` so malformed snapshots with duplicate keys update
+            // in place rather than inserting duplicate `Atom` slots into `ShapeTable`.
+            props.define_with_flags(p.key, p.value(), p.flags, shapes);
         }
         props
     }
@@ -3053,5 +3055,52 @@ mod tests {
             assert_eq!(o.get(20_000 + i, &shapes3).map(num), Some(2.0));
         }
         assert!(shapes3.count() <= crate::shape::MAX_SHAPES);
+        assert_eq!(shapes3.heap_bytes(), shapes3.recompute_heap_bytes());
+
+        // Exceeding MAX_SHAPE_BYTES with deep indexed shapes bounds table bytes and falls back to Dict.
+        let mut shapes4 = crate::shape::ShapeTable::default();
+        let mut hit_byte_cap = false;
+        'outer: for root in 0..300u32 {
+            for branch in 0..16u32 {
+                let mut o = Props::default();
+                o.define_field(100_000 + root, Value::Num(0.0), &mut shapes4);
+                for slot in 0..40u32 {
+                    o.define_field(
+                        200_000 + branch * 64 + slot,
+                        Value::Num(slot as f64),
+                        &mut shapes4,
+                    );
+                }
+                assert_eq!(o.len(&shapes4), 41);
+                if matches!(o, Props::Dict(_)) {
+                    hit_byte_cap = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(
+            hit_byte_cap,
+            "expected deep-shape stress to hit MAX_SHAPE_BYTES and fall back to Dict"
+        );
+        assert!(
+            shapes4.heap_bytes() <= crate::shape::MAX_SHAPE_BYTES + 16 * 1024,
+            "ShapeTable bytes must stay bounded near MAX_SHAPE_BYTES, got {}",
+            shapes4.heap_bytes()
+        );
+        assert_eq!(shapes4.heap_bytes(), shapes4.recompute_heap_bytes());
+
+        // Duplicate keys in Props::from_items (e.g. malformed snapshot) never duplicate Shape slots.
+        let mut shapes5 = crate::shape::ShapeTable::default();
+        let dup = Props::from_items(
+            vec![
+                Prop::new(1, Value::Num(10.0), DEFAULT_FLAGS),
+                Prop::new(2, Value::Num(20.0), DEFAULT_FLAGS),
+                Prop::new(1, Value::Num(99.0), DEFAULT_FLAGS),
+            ],
+            &mut shapes5,
+        );
+        assert_eq!(dup.len(&shapes5), 2);
+        assert_eq!(dup.get(1, &shapes5).map(num), Some(99.0));
+        assert_eq!(dup.get(2, &shapes5).map(num), Some(20.0));
     }
 }

@@ -415,9 +415,12 @@ impl Vm {
         let id = self.new_object();
         let (vk, dk) = (self.names.value, self.names.done);
         self.heap.mark_contained(value);
-        if let Some(shape) = self.shapes.iter_result_shape(vk, dk) {
+        let slot = Slot::pack(value);
+        if !slot.is_uninit()
+            && let Some(shape) = self.shapes.iter_result_shape(vk, dk)
+        {
             self.heap[id as usize].props = Props::Shaped2 {
-                values: Box::new([Slot::pack(value), Slot::pack(Value::Bool(done))]),
+                values: Box::new([slot, Slot::pack(Value::Bool(done))]),
                 shape,
             };
         } else {
