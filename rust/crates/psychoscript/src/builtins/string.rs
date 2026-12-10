@@ -2338,7 +2338,7 @@ mod tests {
                 let Value::Str(low_id) = vm.string_val("builder_lower".to_owned()) else {
                     panic!("expected Str");
                 };
-                let fns: [fn(&mut Vm, Value, &[Value], Id) -> Res; 7] = [
+                let fns: [crate::vm::NativeFn; 7] = [
                     s_trim,
                     s_trim_start,
                     s_trim_end,
