@@ -1263,8 +1263,7 @@ impl Vm {
                 }
                 let mut fields: Vec<(crate::object::Atom, Value)> = o
                     .props
-                    .items
-                    .iter()
+                    .iter(&self.shapes)
                     .filter(|p| {
                         p.key > crate::strings::SYM_LAST
                             && p.flags & crate::object::ENUMERABLE != 0
@@ -1752,10 +1751,16 @@ impl Vm {
             self.rest_props(target, &inner, excluded)?;
         }
         for (k, _) in self.own_entries(src) {
-            if let Some(i) = self.heap[target as usize].props.find(k) {
-                let v = self.heap[target as usize].props.items[i].value();
+            if let Some(i) = self.heap[target as usize].props.find(k, &self.shapes) {
+                let v = self.heap[target as usize]
+                    .props
+                    .get_at(i, &self.shapes)
+                    .unwrap()
+                    .value();
                 let v = self.relabel(v, set);
-                self.heap[target as usize].props.items[i].set_value(v);
+                self.heap[target as usize]
+                    .props
+                    .set_value_at(i, v, &self.shapes);
             }
         }
         Ok(())
@@ -2546,7 +2551,7 @@ impl Vm {
                 }
             }
             for (holder, kind, prefix) in self.known_holders() {
-                for p in self.heap[holder as usize].props.items.iter() {
+                for p in self.heap[holder as usize].props.iter(&self.shapes) {
                     if let Value::Obj(f) = p.value()
                         && named(f, p.key)
                     {
@@ -2563,7 +2568,7 @@ impl Vm {
                 let Value::Obj(g) = v else { continue };
                 let proto = match self.heap[*g as usize]
                     .props
-                    .prop(proto_key)
+                    .prop(proto_key, &self.shapes)
                     .map(|p| p.value())
                 {
                     Some(Value::Obj(p)) if p != *g => Some(p),
@@ -2571,7 +2576,7 @@ impl Vm {
                 };
                 for (holder, of_proto) in [(Some(*g), false), (proto, true)] {
                     let Some(holder) = holder else { continue };
-                    for p in self.heap[holder as usize].props.items.iter() {
+                    for p in self.heap[holder as usize].props.iter(&self.shapes) {
                         if p.flags & crate::object::ACCESSOR == 0
                             && let Value::Obj(f) = p.value()
                             && f != *g

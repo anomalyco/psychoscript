@@ -684,11 +684,24 @@ impl Heap {
         heap
     }
 
+    /// Normalizes the scratch built-ins image heap so `Image` needs no `ShapeTable` and
+    /// `Obj::clone_base` shares `&'static DictProps`.
+    pub(crate) fn freeze_for_image(&mut self, shapes: &crate::shape::ShapeTable) {
+        for chunk in &mut self.chunks {
+            for o in chunk.iter_mut() {
+                o.props.freeze_for_image(shapes);
+            }
+        }
+    }
+
     /// Flattens a boot VM's heap into a frozen `Arc<[Obj]>` for CoW sharing in `BootImage`.
-    pub(crate) fn flatten_for_boot(&self) -> Result<Arc<[Obj]>, &'static str> {
+    pub(crate) fn flatten_for_boot(
+        &self,
+        shapes: &crate::shape::ShapeTable,
+    ) -> Result<Arc<[Obj]>, &'static str> {
         let mut out = Vec::with_capacity(self.len);
         for o in self.iter() {
-            out.push(o.freeze_boot()?);
+            out.push(o.freeze_boot(shapes)?);
         }
         Ok(Arc::from(out))
     }
@@ -713,7 +726,7 @@ impl Heap {
             }
             Base::Boot(objs) => {
                 // `BootImage::heap_objs` was validated and frozen by `flatten_for_boot`, so each
-                // object clones cleanly while keeping `Items::Boot` and `Props::index` in `Arc`.
+                // object clones cleanly while keeping `Props::Boot(Arc<BootProps>)` shared.
                 self.base = Base::Own(
                     objs.iter()
                         .map(|o| {
@@ -1038,7 +1051,7 @@ impl Heap {
                 }
             }
         };
-        crate::reach::children(o, &mut |r| match r {
+        crate::reach::barrier_children(o, &mut |r| match r {
             Ref::Obj(id) => {
                 if m.color.get(id as usize) == Some(&WHITE) {
                     m.color[id as usize] = GREY;
@@ -1784,6 +1797,14 @@ impl Marker<'_> {
                     self.mark_str(s);
                 }
             }
+            Ref::Shape(shape) => {
+                let vm = self.vm;
+                for &(a, _) in vm.shapes.slots(shape) {
+                    if let Some(s) = vm.atoms.atom_str_get(a) {
+                        self.mark_str(s);
+                    }
+                }
+            }
             Ref::Cell(c) => {
                 if let Some(k) = self.cells.get_mut(c as usize)
                     && *k == WHITE
@@ -1865,10 +1886,10 @@ impl Marker<'_> {
                 }
                 crate::reach::head(o, &mut |r| self.mark(r));
             }
-            let len = crate::reach::bulk_len_of::<WEAK>(o);
+            let len = crate::reach::bulk_len_of::<WEAK>(o, &vm.shapes);
             let to = from + if stress() { STRESS_CHUNK } else { CHUNK };
             self.work += to.min(len).saturating_sub(from);
-            crate::reach::bulk_of::<WEAK>(o, from, to, &mut |r| self.mark(r));
+            crate::reach::bulk_of::<WEAK>(o, &vm.shapes, from, to, &mut |r| self.mark(r));
             if to < len {
                 self.marks.resume = Some((id, to));
                 continue;
