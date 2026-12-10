@@ -318,6 +318,7 @@ impl Fnv {
             Value::Sym(s) => (7, s as u64),
             Value::Big(b) => (8, b as u64),
             Value::Uninit => (9, 0),
+            #[cfg(feature = "labels")]
             Value::Lbl(l) => (10, l as u64),
         };
         self.n(tag);
@@ -458,6 +459,7 @@ fn val(v: &Value) -> J {
         Value::Sym(s) => J::from(format!("y{s}")),
         Value::Big(b) => J::from(format!("b{b}")),
         Value::Uninit => J::from("i"),
+        #[cfg(feature = "labels")]
         Value::Lbl(l) => J::from(format!("l{l}")),
     }
 }
@@ -809,8 +811,9 @@ impl Enc<'_> {
                 "loads": loaded.loads,
             });
         }
-        // Only a run with labels on has them (`labels.rs`): its interned label sets, its built-ins' frames in label
+        // Only a run with labels on has them (`label_vm.rs`): its interned label sets, its built-ins' frames in label
         // mode, and the labels its result held.
+        #[cfg(feature = "labels")]
         if let Some(l) = vm.labels.as_deref() {
             state["labels"] = json!({
                 "sets": l.sets().iter().map(labels_json).collect::<Vec<_>>(),
@@ -1023,6 +1026,7 @@ impl Enc<'_> {
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
             Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
+            #[cfg(feature = "labels")]
             Kind::Labeled { value, set } => json!(["lb", val(value), set]),
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
@@ -1332,6 +1336,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
         h.run.clone(),
     );
     host.extra = h.extra.clone();
+    #[cfg(feature = "labels")]
     host.set_labels(h.label_hook());
     // A boot run's base starts from the boot image, as the run did.
     if let Some(boot) = vm.host.boot() {
@@ -1394,6 +1399,7 @@ fn collect_functions(v: &HostValue, out: &mut Vec<HostFunction>) {
                 collect_functions(c, out);
             }
         }
+        #[cfg(feature = "labels")]
         HostValue::Labeled(inner, _) => collect_functions(inner, out),
         _ => {}
     }
@@ -1473,6 +1479,7 @@ fn host_value<'v>(v: &'v HostValue) -> J {
                 next.extend(e.cause.as_deref().map(Next::Value));
                 next.extend(fields(&e.fields));
             }
+            #[cfg(feature = "labels")]
             HostValue::Labeled(inner, labels) => {
                 nodes.push(labels_node(labels));
                 next.push(Next::Value(inner));
@@ -1490,15 +1497,18 @@ fn count_node(tag: &str, n: usize) -> J {
 }
 
 /// A labeled host value's labels, before its value.
+#[cfg(feature = "labels")]
 #[inline(never)]
 fn labels_node(labels: &crate::Labels) -> J {
     json!(["lab", labels_json(labels)])
 }
 
+#[cfg(feature = "labels")]
 pub(crate) fn labels_json(labels: &crate::Labels) -> J {
     J::Array(labels.iter().map(|l| J::from(l.as_str())).collect())
 }
 
+#[cfg(feature = "labels")]
 pub(crate) fn labels_from(j: &J) -> R<crate::Labels> {
     let items = j
         .as_array()
@@ -1553,8 +1563,9 @@ fn scalar_node(v: &HostValue) -> J {
         | HostValue::Object(_)
         | HostValue::Map(_)
         | HostValue::Set(_)
-        | HostValue::Error(_)
-        | HostValue::Labeled(..) => J::Null,
+        | HostValue::Error(_) => J::Null,
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(..) => J::Null,
     }
 }
 
@@ -1788,6 +1799,7 @@ enum Open {
     /// An error, whether its cause is still to come (it comes first), and the key of its next field once read.
     Error(Box<HostError>, bool, Option<crate::HostString>, usize),
     /// A labeled value's labels, and its value once read.
+    #[cfg(feature = "labels")]
     Labeled(crate::Labels, Option<HostValue>),
 }
 
@@ -1796,6 +1808,7 @@ impl Open {
         match self {
             Open::Array(_, n) | Open::Object(_, _, n) | Open::Map(_, _, n) | Open::Set(_, n) => *n,
             Open::Error(_, cause, _, n) => *n + usize::from(*cause),
+            #[cfg(feature = "labels")]
             Open::Labeled(_, v) => usize::from(v.is_none()),
         }
     }
@@ -1849,6 +1862,7 @@ impl Open {
                     *n -= 1;
                 }
             }
+            #[cfg(feature = "labels")]
             Open::Labeled(_, inner) => *inner = Some(v.ok_or_else(hole)?),
         }
         Ok(())
@@ -1861,6 +1875,7 @@ impl Open {
             Open::Map(entries, ..) => HostValue::Map(entries),
             Open::Set(items, _) => HostValue::Set(items),
             Open::Error(e, ..) => HostValue::Error(e),
+            #[cfg(feature = "labels")]
             Open::Labeled(labels, v) => v.unwrap_or_default().labeled(labels),
         }
     }
@@ -1895,6 +1910,7 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
             Some("o") => Some(Open::Object(Vec::new(), None, count(1)?)),
             Some("m") => Some(Open::Map(Vec::new(), None, count(1)?)),
             Some("set") => Some(Open::Set(Vec::new(), count(1)?)),
+            #[cfg(feature = "labels")]
             Some("lab") => Some(Open::Labeled(labels_from(at(node, 1)?)?, None)),
             Some("e") => {
                 let error = HostError {
@@ -2149,6 +2165,7 @@ impl Dec<'_> {
                     }
                     Value::Big(b)
                 }
+                #[cfg(feature = "labels")]
                 t if t.starts_with('l') => {
                     let l = id(t)?;
                     if l as usize >= self.heap_len {
@@ -2676,6 +2693,7 @@ impl Dec<'_> {
                     .ok_or_else(|| invalid("a typed array's kind is unknown."))?,
             })),
             "st" => Kind::Storage(hex_bytes(&string(f(1)?)?)?),
+            #[cfg(feature = "labels")]
             "lb" => Kind::Labeled {
                 value: self.val(f(1)?)?,
                 set: u32_(f(2)?)?,
@@ -3102,7 +3120,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     // The restored state may hold what this runtime made anew for the run, a host global's value.
     vm.heap.mark_all_contained();
-    vm.flag_natives();
+    if_labels! {
+        vm.flag_natives();
+    }
 
     // A boot run's cells start from the boot image's, saved as they are now rather than rebuilt from the image.
     if base.cells > 0 {
@@ -3185,7 +3205,12 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             }))
         }
     };
-    match (st.get("labels"), vm.labels.as_deref()) {
+    #[cfg(feature = "labels")]
+    let labeled = vm.labels.as_deref();
+    #[cfg(not(feature = "labels"))]
+    let labeled: Option<&()> = None;
+    match (st.get("labels"), labeled) {
+        #[cfg(feature = "labels")]
         (Some(j), Some(l)) => {
             let mut sets = Vec::new();
             for s in field_list(j, "sets")? {
@@ -3211,7 +3236,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                         if set as usize >= count {
                             return Err(invalid("a label set is out of range."));
                         }
-                        Some(crate::labels::Wrapped { op, sub, set })
+                        Some(crate::label_vm::Wrapped { op, sub, set })
                     }
                 });
             }

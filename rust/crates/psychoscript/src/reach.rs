@@ -280,7 +280,9 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
     fn val(&mut self, v: &Value) {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(*id) => {}
-            Value::Obj(id) | Value::Big(id) | Value::Lbl(id) => (self.0)(Ref::Obj(*id)),
+            Value::Obj(id) | Value::Big(id) => (self.0)(Ref::Obj(*id)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => (self.0)(Ref::Obj(*id)),
             Value::Str(s) => (self.0)(Ref::Str(*s)),
             _ => {}
         }
@@ -481,6 +483,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 self.id(*sync);
                 self.val(next);
             }
+            #[cfg(feature = "labels")]
             Kind::Labeled { value, .. } => self.val(value),
         }
     }

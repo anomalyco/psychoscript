@@ -874,9 +874,18 @@ fn proto_has_own_property(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Re
     )
 }
 
+/// `tag_of` of a labeled value's value, its labels seen; apart, so `tag_of` doesn't call itself.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn tag_of_labeled(vm: &Vm, v: &Value) -> &'static str {
+    tag_of(vm, &vm.seen(*v))
+}
+
 pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
     match v {
-        Value::Lbl(_) => tag_of(vm, &vm.seen(*v)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => tag_of_labeled(vm, v),
         Value::Undef | Value::Uninit => "Undefined",
         Value::Null => "Null",
         Value::Num(_) => "Number",

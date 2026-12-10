@@ -341,9 +341,11 @@ pub enum HostValue {
     /// What a host function throws (`Err(HostValue::Interrupt)`) to interrupt the whole run, as the reference's
     /// host functions do with `Effect.interrupt`: the run ends with [`Interrupted`](crate::Interrupted).
     Interrupt,
-    /// A value with labels (Rust only, with [`Runtime::labels`](crate::Runtime::labels) on): a host function returns
-    /// one, anywhere in its result, for the program to carry its labels; a labeled value of the program crosses to a
-    /// host function as one, anywhere in its arguments. Make one with [`HostValue::labeled`], which never nests them.
+    /// A value with labels (Rust only, the `labels` feature, with [`Runtime::labels`](crate::Runtime::labels) on): a
+    /// host function returns one, anywhere in its result, for the program to carry its labels; a labeled value of the
+    /// program crosses to a host function as one, anywhere in its arguments. Make one with [`HostValue::labeled`],
+    /// which never nests them.
+    #[cfg(feature = "labels")]
     Labeled(Box<HostValue>, crate::Labels),
 }
 
@@ -391,6 +393,7 @@ impl HostValue {
             }
             HostValue::Function(mut f) => drop_properties(&mut f.properties, levels, deeper),
             HostValue::Durable(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            #[cfg(feature = "labels")]
             HostValue::Labeled(v, _) => v.drop_within(levels - 1, deeper),
             _ => {}
         }
@@ -409,8 +412,7 @@ impl HostValue {
                 | HostValue::Located(_)
                 | HostValue::Function(_)
                 | HostValue::Durable(_)
-                | HostValue::Labeled(..)
-        )
+        ) || self.is_labeled()
     }
 }
 
@@ -463,8 +465,19 @@ impl HostValue {
         }
     }
 
+    /// Whether it is [`HostValue::Labeled`]: never, without the `labels` feature.
+    #[inline(always)]
+    fn is_labeled(&self) -> bool {
+        #[cfg(feature = "labels")]
+        if let HostValue::Labeled(..) = self {
+            return true;
+        }
+        false
+    }
+
     /// The value with `labels` added (see [`HostValue::Labeled`]): its own labels and these, around the value
     /// without them. No labels leave it as it is.
+    #[cfg(feature = "labels")]
     pub fn labeled(self, labels: crate::Labels) -> Self {
         if labels.is_empty() {
             return self;
@@ -476,6 +489,7 @@ impl HostValue {
     }
 
     /// The labels of this value itself, not of what it holds: `None` unless it is [`HostValue::Labeled`].
+    #[cfg(feature = "labels")]
     pub fn labels(&self) -> Option<&crate::Labels> {
         match self {
             HostValue::Labeled(_, labels) => Some(labels),
@@ -484,6 +498,7 @@ impl HostValue {
     }
 
     /// The value without its own labels (those of what it holds stay).
+    #[cfg(feature = "labels")]
     pub fn unlabeled(&self) -> &HostValue {
         match self {
             HostValue::Labeled(v, _) => v,
@@ -492,6 +507,7 @@ impl HostValue {
     }
 
     /// Every label in the value: its own and those of everything it holds.
+    #[cfg(feature = "labels")]
     pub fn all_labels(&self) -> crate::Labels {
         let mut out = crate::Labels::default();
         let mut stack = vec![self];
@@ -522,6 +538,7 @@ impl HostValue {
 
     /// The host's explicit declassification: the value with the labels `remove` picks taken off it and everything it
     /// holds. A value it leaves without labels is plain again.
+    #[cfg(feature = "labels")]
     pub fn declassify(self, remove: impl Fn(&crate::Label) -> bool + Copy) -> HostValue {
         match self {
             HostValue::Labeled(inner, labels) => {
@@ -616,6 +633,7 @@ impl HostValue {
             | HostValue::FunctionMarker
             | HostValue::Interrupt => return None,
             // Its value as JSON: JSON has no labels.
+            #[cfg(feature = "labels")]
             HostValue::Labeled(v, _) => return v.to_json(),
             HostValue::Null => Json::Null,
             HostValue::Bool(b) => Json::Bool(*b),

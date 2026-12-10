@@ -806,18 +806,29 @@ pub enum FastMath {
     Imul,
     /// With labels on, every built-in's class instead (`labels.rs`), which routes its calls through
     /// `Vm::call_labeled`: what it does with labeled arguments. A run with labels off has none of these.
+    #[cfg(feature = "labels")]
     LabelPure,
+    #[cfg(feature = "labels")]
     LabelPureNoCallback,
+    #[cfg(feature = "labels")]
     LabelStore,
+    #[cfg(feature = "labels")]
     LabelInvoke,
+    #[cfg(feature = "labels")]
     LabelMapKey,
+    #[cfg(feature = "labels")]
     LabelIterate,
+    #[cfg(feature = "labels")]
     LabelSort,
+    #[cfg(feature = "labels")]
     LabelLog,
+    #[cfg(feature = "labels")]
     LabelHost,
+    #[cfg(feature = "labels")]
     LabelHook,
 }
 
+#[cfg(feature = "labels")]
 impl FastMath {
     /// Whether it is a label class (see above).
     #[inline(always)]
@@ -915,6 +926,7 @@ pub enum Kind {
     BigInt(crate::builtins::bigint::BigNum),
     /// The value and label set of a `Value::Lbl` (see `labels.rs`), immutable and never reachable as an object. The
     /// value is never labeled itself.
+    #[cfg(feature = "labels")]
     Labeled {
         value: Value,
         set: u32,
@@ -1131,6 +1143,7 @@ impl Obj {
             },
             Kind::Accessor(a) => Kind::Accessor(a.clone()),
             Kind::BigInt(n) => Kind::BigInt(n.clone()),
+            #[cfg(feature = "labels")]
             Kind::Labeled { value, set } => Kind::Labeled {
                 value: *value,
                 set: *set,

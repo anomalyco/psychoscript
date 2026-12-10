@@ -201,6 +201,7 @@ impl FastWalk {
             // A BigInt crosses only through the program's `toJSON`, which the walk calls.
             Value::Big(_) if crate::builtins::bigint::has_to_json(vm) => return Ok(Visited::Walk),
             Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let inner = vm.crossed(*cur);
                 return self.step(vm, &inner, depth);
@@ -406,6 +407,7 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Data> {
         Value::Num(n) => crate::convert::data_number(*n),
         Value::Str(s) => crate::convert::host_data(vm, *s),
         Value::Sym(_) | Value::Obj(_) | Value::Big(_) => Data::Object(Vec::new()),
+        #[cfg(feature = "labels")]
         Value::Lbl(_) => return plain_scalar(vm, &vm.crossed(*v)),
     })
 }
@@ -962,6 +964,7 @@ fn classify(vm: &mut Vm, v: &Value, ancestors: &[Value]) -> Result<Class, Value>
         Value::Null | Value::Str(_) | Value::Bool(_) => return Ok(Class::Data),
         Value::Sym(_) => return Ok(Class::Special),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+        #[cfg(feature = "labels")]
         Value::Lbl(_) => {
             let inner = vm.crossed(*v);
             return classify(vm, &inner, ancestors);

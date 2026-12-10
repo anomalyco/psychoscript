@@ -103,10 +103,6 @@ pub fn describe(v: &HostValue) -> Json {
         HostValue::Function(f) => json!({ "function": f.name() }),
         HostValue::Durable(_) | HostValue::Namespace(_) => json!({ "function": "" }),
         HostValue::FunctionMarker => json!({ "functionMarker": true }),
-        // Rust only (labels are off in every recording).
-        HostValue::Labeled(inner, labels) => json!({
-            "labeled": [describe(inner), labels.iter().map(|l| l.as_str()).collect::<Vec<_>>()]
-        }),
         HostValue::Date(t) if t.is_nan() => json!({ "date": "NaN" }),
         HostValue::Date(t) => json!({ "date": number(*t) }),
         HostValue::RegExp { source, flags } => json!({ "regexp": [text(source), flags] }),
@@ -156,6 +152,9 @@ pub fn describe(v: &HostValue) -> Json {
         HostValue::Object(fields) => json!({
             "object": fields.iter().map(|(k, x)| json!([text(k), describe(x)])).collect::<Vec<_>>()
         }),
+        // Only with psychoscript's `labels` feature, which no recording turns on.
+        #[allow(unreachable_patterns)]
+        _ => json!({ "unrecorded": true }),
     }
 }
 

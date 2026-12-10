@@ -147,10 +147,14 @@ fn to_data_inner(
     key: Key,
     stack: &mut Vec<Id>,
 ) -> Result<Option<Data>, Value> {
-    let v = vm.crossed(*v);
-    let v = apply_to_json(vm, &v, key, None)?;
+    if_labels! {
+        let v = &vm.crossed(*v);
+    }
+    let v = apply_to_json(vm, v, key, None)?;
     let v = crate::builtins::exotic::json_value(vm, &v, true)?;
-    let v = vm.crossed(v);
+    if_labels! {
+        let v = vm.crossed(v);
+    }
     Ok(Some(match &v {
         Value::Null => Data::Null,
         Value::Bool(b) => Data::Bool(*b),
@@ -158,6 +162,7 @@ fn to_data_inner(
         Value::Str(s) => host_data(vm, *s),
         Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(None),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+        #[cfg(feature = "labels")]
         Value::Lbl(_) => return Ok(None),
         Value::Obj(id) => {
             let id = *id;
@@ -489,7 +494,9 @@ fn write_head(
         return Ok(Written::Done(false));
     }
     // A labeled value is written as its value, its labels going to the text.
-    let v = vm.seen(v);
+    if_labels! {
+        let v = vm.seen(v);
+    }
     // Every value is checked, a primitive too: the native walk stops past the run's value depth.
     if stack.len() > mode.max {
         let msg = format!("Value exceeds the maximum depth of {}.", mode.max);
@@ -545,6 +552,7 @@ fn write_head(
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, false)),
         Value::Undef | Value::Uninit => return Ok(Written::Done(false)),
         // `toJSON` gave a labeled value: written as its value.
+        #[cfg(feature = "labels")]
         Value::Lbl(_) => {
             let v = vm.seen(v);
             return write_head(vm, out, key, v, opts, mode, stack, gap);
@@ -1225,13 +1233,18 @@ fn emit(
     indent: &str,
     depth: usize,
 ) -> Result<Stage, Value> {
+    let mut v = fr.get(vm, J_VAL);
     // A labeled value is written as its value, its labels going to the text.
-    let mut v = vm.seen(fr.get(vm, J_VAL));
+    if_labels! {
+        v = vm.seen(v);
+    }
     if crate::builtins::exotic::may_have_json_forms(vm) {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
-        let j = crate::builtins::exotic::json_value(vm, &v, false)?;
-        v = vm.seen(j);
+        v = crate::builtins::exotic::json_value(vm, &v, false)?;
+        if_labels! {
+            v = vm.seen(v);
+        }
         // Headers are JSON of their own in the reference, a record of their entries: neither the replacer nor the
         // walk reaches inside, though a property list still picks among them. They are written on the native walk.
         if headers {
@@ -1249,6 +1262,7 @@ fn emit(
         // `$JsonSpecial` of a value that is not an object: an empty object.
         Value::Sym(_) => out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}")),
         Value::Big(_) => Err(crate::builtins::bigint::json_error(vm, false)),
+        #[cfg(feature = "labels")]
         Value::Lbl(_) => Ok(Stage::After(false)),
         Value::Obj(id) => {
             if vm.heap[id as usize].is_callable() {
@@ -1852,6 +1866,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
         return;
     }
     match v {
+        #[cfg(feature = "labels")]
         Value::Lbl(_) => {
             let (inner, _) = vm.unlabel(v);
             format_inner(vm, out, &inner, seen)

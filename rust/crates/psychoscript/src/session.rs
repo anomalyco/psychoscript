@@ -434,6 +434,7 @@ impl<'a> HostCtx<'a> {
 
     /// The labels of `v` itself, with [`Runtime::labels`](crate::Runtime::labels) on: `None` when it has none. The
     /// other methods read a labeled value as the value itself; its labels are only here.
+    #[cfg(feature = "labels")]
     pub fn labels(&self, v: Val<'a>) -> Option<crate::Labels> {
         match self.vm.set_of(&v.v) {
             0 => None,
@@ -442,6 +443,7 @@ impl<'a> HostCtx<'a> {
     }
 
     /// `v` with `labels` added to its own, for the program to carry; as it is in a run with labels off.
+    #[cfg(feature = "labels")]
     pub fn label(&mut self, v: Val<'a>, labels: &crate::Labels) -> Val<'a> {
         let set = self.vm.intern_labels(labels);
         Val::of(self.vm.relabel(v.v, set))
@@ -449,6 +451,7 @@ impl<'a> HostCtx<'a> {
 
     /// The host's explicit declassification: `v` without its own labels (those of what it holds stay). A direct
     /// function that returns it hands the program the same value, unlabeled.
+    #[cfg(feature = "labels")]
     pub fn unlabel(&self, v: Val<'a>) -> Val<'a> {
         Val::of(self.vm.unlabel(&v.v).0)
     }
@@ -1011,6 +1014,7 @@ impl<'a> HostCtx<'a> {
 /// [`LiveSession::take_unhandled_rejections`](crate::LiveSession::take_unhandled_rejections).
 pub(crate) fn format_val_readonly(vm: &Vm, v: Value) -> String {
     match v {
+        #[cfg(feature = "labels")]
         Value::Lbl(id) => format_val_readonly(vm, vm.lbl(id).0),
         Value::Undef | Value::Uninit => "undefined".to_owned(),
         Value::Null => "null".to_owned(),
@@ -1073,6 +1077,7 @@ fn format_readonly_inner(
         return;
     }
     match v {
+        #[cfg(feature = "labels")]
         Value::Lbl(id) => format_readonly_inner(vm, vm.lbl(id).0, out, seen, depth, max_len),
         Value::Undef | Value::Uninit => out.push_str("undefined"),
         Value::Null => out.push_str("null"),

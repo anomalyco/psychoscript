@@ -1527,7 +1527,9 @@ impl Marker<'_> {
                     *k = BLACK;
                     match self.vm.cells[c as usize].get() {
                         Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
-                        Value::Obj(id) | Value::Big(id) | Value::Lbl(id) => self.mark(Ref::Obj(id)),
+                        Value::Obj(id) | Value::Big(id) => self.mark(Ref::Obj(id)),
+                        #[cfg(feature = "labels")]
+                        Value::Lbl(id) => self.mark(Ref::Obj(id)),
                         Value::Str(s) => self.mark_str(s),
                         _ => {}
                     }
@@ -1636,7 +1638,9 @@ impl Marker<'_> {
     fn mark_val(&mut self, v: Value) {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(id) => self.work += 1,
-            Value::Obj(id) | Value::Big(id) | Value::Lbl(id) => self.mark(Ref::Obj(id)),
+            Value::Obj(id) | Value::Big(id) => self.mark(Ref::Obj(id)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => self.mark(Ref::Obj(id)),
             Value::Str(s) => self.mark(Ref::Str(s)),
             _ => self.work += 1,
         }
@@ -1696,7 +1700,9 @@ impl Marker<'_> {
 
     fn ephemeron(&mut self, k: Value, v: Value) {
         let parks = match v {
-            Value::Obj(_) | Value::Str(_) | Value::Lbl(_) => true,
+            Value::Obj(_) | Value::Str(_) => true,
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => true,
             Value::Big(id) => crate::builtins::bigint::on_heap(id),
             _ => false,
         };
@@ -1840,12 +1846,14 @@ impl Vm {
     pub(crate) fn gc_shade_value(&mut self, v: Value) {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
-            Value::Obj(id) | Value::Big(id) | Value::Lbl(id) => {
+            Value::Obj(id) | Value::Big(id) => {
                 if self.heap.marks.color.get(id as usize) == Some(&WHITE) {
                     self.heap.marks.color[id as usize] = GREY;
                     self.heap.marks.grey.push(id);
                 }
             }
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => self.gc_shade_value(Value::Obj(id)),
             Value::Str(s) => self.atoms.mark_str(s),
             _ => {}
         }
@@ -2691,7 +2699,7 @@ impl Vm {
     pub(crate) fn gc_is_doomed(&self, v: Value) -> bool {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(id) => false,
-            Value::Obj(id) | Value::Big(id) | Value::Lbl(id) => {
+            Value::Obj(id) | Value::Big(id) => {
                 let i = id as usize;
                 if i >= self.heap.len() {
                     return true;
@@ -2711,6 +2719,8 @@ impl Vm {
                     Phase::Sweep => i >= self.gc.obj_sweep.0 && i < self.gc.obj_sweep.1,
                 }
             }
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => self.gc_is_doomed(Value::Obj(id)),
             Value::Str(s) => {
                 let i = s as usize;
                 if i >= self.atoms.bufs.len() {

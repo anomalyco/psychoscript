@@ -46,6 +46,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn get_computed(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
         match v {
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => self.get_labeled(v, key, computed),
             Value::Obj(id) => {
                 if key == self.names.stack {
@@ -128,6 +129,7 @@ impl Vm {
 
     /// A member read through a labeled value: the member of its value, with its labels. A program getter it meets is
     /// called with the labeled value as `this`, so what it reads from it carries them too.
+    #[cfg(feature = "labels")]
     #[cold]
     #[inline(never)]
     fn get_labeled(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
@@ -521,6 +523,7 @@ impl Vm {
                 };
                 return Err(self.nullish_read(t, &k));
             }
+            #[cfg(feature = "labels")]
             (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.get_elem_labeled(v, k),
             _ => {}
         }
@@ -531,6 +534,7 @@ impl Vm {
     #[inline(never)]
     pub fn key_of(&mut self, k: &Value) -> Result<Atom, Value> {
         Ok(match k {
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let inner = self.key_through(k)?;
                 return self.key_of(&inner);
@@ -849,6 +853,7 @@ impl Vm {
             Value::Obj(id) => self.set_obj_computed(*id, key, val, computed),
             // A write through a labeled object reaches the object: what reads it through the labeled value gets its
             // labels.
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let inner = self.unlabel(v).0;
                 self.set_computed(&inner, key, val, computed)
@@ -920,6 +925,7 @@ impl Vm {
                 };
                 Err(self.nullish_read(t, &k))
             }
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let inner = self.unlabel(v).0;
                 self.check_writable(&inner, key)
@@ -1329,9 +1335,11 @@ impl Vm {
         computed: bool,
     ) -> Result<bool, Value> {
         let Value::Obj(id) = v else {
-            if let Value::Lbl(_) = v {
-                let inner = self.unlabel(v).0;
-                return self.delete_computed(&inner, key, computed);
+            if_labels! {
+                if let Value::Lbl(_) = v {
+                    let inner = self.unlabel(v).0;
+                    return self.delete_computed(&inner, key, computed);
+                }
             }
             return self.delete_primitive(v, key);
         };
@@ -1420,9 +1428,11 @@ impl Vm {
     #[inline(never)]
     pub fn has_property(&mut self, o: &Value, k: &Value) -> Result<bool, Value> {
         // Membership on labeled operands: the answer is of their values, labeled by the caller (`Op::In`).
-        if o.is_lbl() || k.is_lbl() {
-            let (o, k) = (self.seen(*o), self.seen(*k));
-            return self.has_property(&o, &k);
+        if_labels! {
+            if o.is_lbl() || k.is_lbl() {
+                let (o, k) = (self.seen(*o), self.seen(*k));
+                return self.has_property(&o, &k);
+            }
         }
         // A small non-negative integer in an array is one of its own elements or nothing, as the reference tests it
         // on the array's items: a hole is not inherited.
@@ -1518,9 +1528,11 @@ impl Vm {
 
     #[inline(never)]
     pub fn instance_of(&mut self, v: &Value, c: &Value) -> Result<bool, Value> {
-        if v.is_lbl() || c.is_lbl() {
-            let (v, c) = (self.seen(*v), self.seen(*c));
-            return self.instance_of(&v, &c);
+        if_labels! {
+            if v.is_lbl() || c.is_lbl() {
+                let (v, c) = (self.seen(*v), self.seen(*c));
+                return self.instance_of(&v, &c);
+            }
         }
         let Value::Obj(cid) = c else {
             return Err(self.type_error("The right-hand side of 'instanceof' is not callable."));
@@ -1808,8 +1820,10 @@ impl Vm {
     /// An object spread of `v` into `target`: null and undefined spread nothing.
     #[inline(never)]
     pub(crate) fn spread_props(&mut self, target: Id, v: &Value) -> Result<(), Value> {
-        if let Value::Lbl(_) = v {
-            return self.copy_props_labeled(target, v, &[]);
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.copy_props_labeled(target, v, &[]);
+            }
         }
         if !v.is_nullish() {
             self.enumerable_source("Object spread", v)?;
@@ -1844,8 +1858,10 @@ impl Vm {
         v: &Value,
         excluded: &[Atom],
     ) -> Result<(), Value> {
-        if let Value::Lbl(_) = v {
-            return self.copy_props_labeled(target, v, excluded);
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.copy_props_labeled(target, v, excluded);
+            }
         }
         self.enumerable_source("Object destructuring", v)?;
         if self.copies_by_frame(v) {
@@ -1866,6 +1882,7 @@ impl Vm {
     pub(crate) fn for_in_source(&mut self, v: &Value) -> Result<(), Value> {
         match v {
             // Which keys a labeled object has decides how often the loop runs.
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let (inner, set) = self.unlabel(v);
                 self.decide(crate::labels::DecisionKind::Iterate, set, None)?;
@@ -1972,7 +1989,8 @@ impl Vm {
         match v {
             // In a built-in running in label mode, its result carries the labels; the instructions that branch ask the
             // hook first (`Vm::branch_labeled`).
-            Value::Lbl(_) => self.truthy(&self.seen(*v)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => self.truthy_labeled(v),
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !self.atoms.get(*s).is_empty(),
@@ -1993,7 +2011,8 @@ impl Vm {
     #[inline]
     pub fn type_of(&self, v: &Value) -> &'static str {
         match v {
-            Value::Lbl(_) => self.type_of(&self.seen(*v)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => self.type_of_labeled(v),
             Value::Undef | Value::Uninit => "undefined",
             Value::Null => "object",
             Value::Bool(_) => "boolean",
@@ -2035,6 +2054,7 @@ impl Vm {
     #[inline(never)]
     pub fn number_of(&mut self, v: &Value) -> Result<f64, Value> {
         Ok(match v {
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let inner = self.convert_through(v)?;
                 return self.number_of(&inner);
@@ -2064,6 +2084,7 @@ impl Vm {
     #[inline(never)]
     pub fn string_of(&mut self, v: &Value) -> Result<StrId, Value> {
         Ok(match v {
+            #[cfg(feature = "labels")]
             Value::Lbl(_) => {
                 let inner = self.convert_through(v)?;
                 return self.string_of(&inner);
@@ -2115,7 +2136,8 @@ impl Vm {
     #[inline]
     pub fn lookup_map_key(&self, v: &Value) -> Option<MapKey> {
         Some(match v {
-            Value::Lbl(_) => return self.lookup_map_key(&self.seen(*v)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => return self.map_key_labeled(v),
             Value::Undef | Value::Uninit => MapKey::Undef,
             Value::Null => MapKey::Null,
             Value::Bool(b) => MapKey::Bool(*b),
@@ -2167,9 +2189,10 @@ impl Vm {
     /// calls `toString` and `valueOf` as bytecode calls them (see `builtins/fuel.rs`).
     pub fn primitive_of(&mut self, v: &Value, hint: Hint) -> Res {
         let Value::Obj(id) = v else {
-            if let Value::Lbl(_) = v {
-                let inner = self.convert_through(v)?;
-                return self.primitive_of(&inner, hint);
+            if_labels! {
+                if let Value::Lbl(_) = v {
+                    return self.primitive_labeled(v, hint);
+                }
             }
             return Ok(*v);
         };
@@ -2286,6 +2309,7 @@ impl Vm {
                 let y = self.atoms.get(*y).to_owned();
                 return self.concat(&x, &y);
             }
+            #[cfg(feature = "labels")]
             (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.labeled_add(a, b),
             _ => {}
         }
@@ -3019,8 +3043,10 @@ impl Vm {
     #[inline(never)]
     pub fn iter_step_with(&mut self, it: &Value, next: Value) -> Result<Option<Value>, Value> {
         let Value::Obj(id) = it else {
-            if let Value::Lbl(_) = it {
-                return self.iter_step_labeled(it, next);
+            if_labels! {
+                if let Value::Lbl(_) = it {
+                    return self.iter_step_labeled(it, next);
+                }
             }
             return Ok(None);
         };
@@ -3146,9 +3172,11 @@ impl Vm {
     #[inline(never)]
     pub fn iter_close(&mut self, it: &Value) -> Result<(), Value> {
         let Value::Obj(id) = it else {
-            if let Value::Lbl(_) = it {
-                let inner = self.unlabel(it).0;
-                return self.iter_close(&inner);
+            if_labels! {
+                if let Value::Lbl(_) = it {
+                    let inner = self.unlabel(it).0;
+                    return self.iter_close(&inner);
+                }
             }
             return Ok(());
         };

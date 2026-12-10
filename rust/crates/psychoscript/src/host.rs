@@ -407,6 +407,7 @@ pub(crate) struct HostProviders {
     pub(crate) clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub(crate) random: Option<Arc<dyn crate::providers::RandomProvider>>,
     /// The hook of `Runtime::labels`, which turns labels on.
+    #[cfg(feature = "labels")]
     pub(crate) labels: Option<Arc<crate::labels::LabelHook>>,
 }
 
@@ -535,6 +536,7 @@ impl RunHost {
             Some(Box::new(HostProviders {
                 clock,
                 random,
+                #[cfg(feature = "labels")]
                 labels: None,
             }))
         } else {
@@ -543,6 +545,7 @@ impl RunHost {
     }
 
     /// Turns labels on for the run with `hook` (`Runtime::labels`); the VM made with this host takes it.
+    #[cfg(feature = "labels")]
     pub(crate) fn set_labels(&mut self, hook: Option<Arc<crate::labels::LabelHook>>) {
         let Some(hook) = hook else { return };
         match &mut self.providers {
@@ -558,6 +561,7 @@ impl RunHost {
     }
 
     /// The hook of `Runtime::labels`, when labels are on.
+    #[cfg(feature = "labels")]
     pub(crate) fn label_hook(&self) -> Option<Arc<crate::labels::LabelHook>> {
         self.providers.as_deref().and_then(|p| p.labels.clone())
     }
@@ -2023,7 +2027,6 @@ fn to_host(
         Ok(Visit::Open(id, copy)) => (id, copy),
         Ok(Visit::Done(out)) => return Ok(out),
         Ok(Visit::Await(id, result)) => return awaited_to_host(vm, id, result, depth, cx),
-        Ok(Visit::Labeled(inner, set)) => return labeled_to_host(vm, inner, set, depth, cx),
         Err(e) => return Err(e),
     };
     cx.seen.push(id);
@@ -2047,22 +2050,17 @@ enum Visit {
     Done(Option<HostValue>),
     Open(Id, Copy),
     Await(Id, Value),
-    /// A labeled value: its value and label set.
-    Labeled(Value, u32),
 }
 
-/// A labeled value copied out: its value's copy with its labels.
+/// A labeled value copied out: its value's copy with its labels. Apart, so the frames of an unlabeled value's levels
+/// stay as they were.
+#[cfg(feature = "labels")]
 #[cold]
 #[inline(never)]
-fn labeled_to_host(
-    vm: &mut Vm,
-    inner: Value,
-    set: u32,
-    depth: usize,
-    cx: &mut ToHost,
-) -> Result<Option<HostValue>, Value> {
+fn labeled_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<Visit, Value> {
+    let (inner, set) = vm.lbl(id);
     let labels = vm.labels_of(set);
-    to_host(vm, &inner, depth, cx).map(|out| out.map(|v| v.labeled(labels)))
+    to_host(vm, &inner, depth, cx).map(|out| Visit::Done(out.map(|v| v.labeled(labels))))
 }
 
 // Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
@@ -2099,10 +2097,8 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
                 format_args!("contains a bigint, which cannot be passed to the host."),
             ));
         }
-        Value::Lbl(id) => {
-            let (inner, set) = vm.lbl(*id);
-            return Ok(Visit::Labeled(inner, set));
-        }
+        #[cfg(feature = "labels")]
+        Value::Lbl(id) => return labeled_to_host(vm, *id, depth, cx),
         Value::Obj(id) => *id,
     };
     if let Some(back) = cx.back.as_deref_mut()
@@ -2351,13 +2347,17 @@ fn from_host(
         HostValue::Object(fields) => object_from_host(vm, fields, label, place, depth),
         HostValue::Map(_) | HostValue::Set(_) => collection_from_host(vm, v, label, place, depth),
         HostValue::Error(e) | HostValue::Located(e) => error_from_host(vm, e, label, depth),
-        HostValue::Labeled(inner, labels) => labeled_from_host(vm, inner, labels, label, place, depth),
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(inner, labels) => {
+            labeled_from_host(vm, inner, labels, label, place, depth)
+        }
         _ => leaf_from_host(vm, v, label, place, depth),
     }
 }
 
 /// A labeled host value: the value, labeled in the run. A run with labels off refuses it, so a host can't lose labels
 /// it means the program to keep.
+#[cfg(feature = "labels")]
 #[cold]
 #[inline(never)]
 fn labeled_from_host(
@@ -2368,15 +2368,15 @@ fn labeled_from_host(
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
-    if !vm.labels_on() {
-        let msg = format!(
-            "{label} produced a labeled value, which a runtime without labels (Runtime::labels) cannot hold."
-        );
-        return Err(vm.type_error(&msg));
+    if vm.labels_on() {
+        let v = from_host(vm, inner, label, place, depth)?;
+        let set = vm.intern_labels(labels);
+        return Ok(vm.relabel(v, set));
     }
-    let v = from_host(vm, inner, label, place, depth)?;
-    let set = vm.intern_labels(labels);
-    Ok(vm.relabel(v, set))
+    let msg = format!(
+        "{label} produced a labeled value, which a runtime without labels (Runtime::labels) cannot hold."
+    );
+    Err(vm.type_error(&msg))
 }
 
 /// `label exceeds the maximum value depth of N.`
@@ -2640,8 +2640,9 @@ fn leaf_from_host(
         | HostValue::Map(_)
         | HostValue::Set(_)
         | HostValue::Error(_)
-        | HostValue::Located(_)
-        | HostValue::Labeled(..) => Value::Undef,
+        | HostValue::Located(_) => Value::Undef,
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(..) => Value::Undef,
     })
 }
 

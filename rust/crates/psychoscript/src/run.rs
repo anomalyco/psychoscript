@@ -498,7 +498,9 @@ pub(crate) fn init_boot_vm(
     }
     vm.sync_boot_globals(boot.globals.len());
     let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
-    vm.flag_natives();
+    if_labels! {
+        vm.flag_natives();
+    }
     Ok((vm, entry_proto, global_base))
 }
 
@@ -544,6 +546,7 @@ pub fn start(
         };
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, global_base) =
@@ -581,14 +584,17 @@ pub fn start(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
-        host.set_labels(setup.labels.clone());
+    #[cfg(feature = "labels")]
+    host.set_labels(setup.labels.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
-    vm.flag_natives();
+    if_labels! {
+        vm.flag_natives();
+    }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(false, setup.measure_heap);
@@ -658,6 +664,7 @@ pub fn start_for_resume(
     if let Some(boot) = boot {
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
@@ -679,7 +686,8 @@ pub fn start_for_resume(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
-        host.set_labels(setup.labels.clone());
+    #[cfg(feature = "labels")]
+    host.set_labels(setup.labels.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
@@ -689,7 +697,9 @@ pub fn start_for_resume(
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
-    vm.flag_natives();
+    if_labels! {
+        vm.flag_natives();
+    }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);
@@ -777,7 +787,8 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
         (_, r) => r,
     };
-    // A result that held labeled values crosses as data without them once the hook allows it (`labels.rs`).
+    // A result that held labeled values crosses as data without them once the hook allows it (`label_vm.rs`).
+    #[cfg(feature = "labels")]
     let result = match result {
         Ok(d) if vm.labels.is_some() => match vm.result_crossing() {
             Ok(()) => Ok(d),
