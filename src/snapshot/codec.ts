@@ -183,6 +183,8 @@ export type DecodeEnv = {
   readonly specs?: ReadonlyArray<ClassSpec> | undefined
   /** What `EncodeEnv.external` named. */
   readonly external?: ((data: Json) => unknown) | undefined
+  /** Given every object a record makes, as it is made. */
+  readonly made?: ((value: object) => void) | undefined
 }
 
 // --- Registries ---
@@ -338,7 +340,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     name: "OrderedTable",
     ctor: OrderedTable,
     fields: ["keys", "values", "cursors", "tombstones", "pruneAt"],
-    skip: ["index"],
+    skip: ["index", "watch"],
     // The index is derived from the keys.
     reset: (table: { keys: Array<unknown>; index: Map<unknown, number> }) => {
       table.index = new Map()
@@ -390,7 +392,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     ctor: Interpreter,
     anchor: "ctx",
     fields: ["logs", "globalScope", "modules", "namespaces", "protector", "consoleState"],
-    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude", "made", "intrinsicGlobals", "intrinsicScope"],
+    skip: ["builtins", "vm", "intrinsics", "hosts", "hostNamespaces", "moduleGlobals", "sources", "prelude", "made", "intrinsicGlobals", "intrinsicScope", "prototypeIndexes"],
   },
 ]
 
@@ -907,7 +909,11 @@ class Encoder {
     for (const key of Object.keys(object)) {
       if (spec.fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
         continue
-      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
+      if (
+        spec.obj &&
+        (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard" || key === "watch")
+      )
+        continue
       throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
     }
     if (spec.ctor === Obj || spec.ctor === Arr) this.checked.add(spec)
@@ -1047,6 +1053,7 @@ class Decoder {
     const record = this.at(id)
     const made = this.make(record, id)
     this.shells[id] = made
+    this.env.made?.(made)
     return made
   }
 

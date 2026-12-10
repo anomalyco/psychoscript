@@ -147,8 +147,12 @@ it kept because a binding in use shares them, and how many groups were loaded ba
 with nothing newly idle costs about as much as listing the binding names. `session.bindings()` returns a summary (`lastCell`, `lastUsedCell`,
 `loaded`, `storeKey`, and a `sizeHint` counted a bounded way into nested values) without running getters or reading
 `store`; `lastUsedCell` is the latest cell that read or wrote a binding as it ran, through earlier cells' closures too.
-A session snapshot's `header.session.storeKeys` lists every store key it references, and a suspended one's
-`header.session.runIds` the run ids of its cells.
+A group loaded back from `store` that nothing changed since unloads again under the same key, without being encoded
+or passed to `put`; until then `bindings()` gives it that `storeKey` and snapshot headers list it, so a host keeps the
+bytes. Only plain data (objects, arrays, Maps, Sets, Dates, primitives) is watched for writes; a group holding program
+functions, closures or binary data is encoded again. Built-ins and host globals it refers to (`{ f: Math.max }`) don't
+count: a group saves them by name whatever their state, and the session snapshot saves their changes. A session snapshot's `header.session.storeKeys` lists every store key it references or
+keeps that way, and a suspended one's `header.session.runIds` the run ids of its cells.
 Available on both `psychoscript` and `psychoscript/effect`; may change without compatibility guarantees.
 
 ## Host functions

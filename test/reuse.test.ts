@@ -384,7 +384,7 @@ test("reuse: false makes the built-ins for every run", async () => {
 
 test("each field of a runtime and its VM is either built-ins, checked by clean, or the run's, made again for each run", () => {
   // Kept for the next run: changing anything they hold makes the runtime not clean (`changed`, the protector).
-  const builtIns = ["builtins", "prelude", "protector", "made", "intrinsicGlobals", "intrinsicScope"]
+  const builtIns = ["builtins", "prelude", "protector", "prototypeIndexes", "made", "intrinsicGlobals", "intrinsicScope"]
   // Made again by `reset` and `attach` for every run.
   const perRun = ["logs", "vm", "intrinsics", "hosts", "hostNamespaces", "sources", "globalScope", "modules", "moduleGlobals", "namespaces", "consoleState"]
   const ctx = new Interpreter<unknown>({ builtins: createBuiltins() })

@@ -126,7 +126,10 @@ export type Header = {
     readonly suspended?: true
     /** The run ids of the suspended cells, on a suspended session snapshot. */
     readonly runIds?: ReadonlyArray<string>
-    /** Every `SessionStore` key the snapshot references, so a host can keep those blobs without reading the records. */
+    /**
+     * Every `SessionStore` key the snapshot references, and those of groups loaded back unchanged, which a later unload
+     * reuses, so a host can keep those blobs without reading the records.
+     */
     readonly storeKeys?: ReadonlyArray<string>
   }
 }

@@ -34,7 +34,7 @@ import {
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
-import { Arr, ArrayBufferObj, Bytes, DataViewObj, MapObj, Obj, SetObj, type Value } from "./objects.js"
+import { Arr, ArrayBufferObj, Bytes, DataViewObj, MapObj, Obj, SetObj, type Value, Watch } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
 import { type Completion, Interruption } from "./signals.js"
@@ -64,7 +64,7 @@ export type UnloadResult = {
   readonly unloaded: ReadonlyArray<string>
   /** Requested bindings kept in memory because they share state with a non-target loaded binding or mutated built-in. */
   readonly skipped: ReadonlyArray<string>
-  /** Store keys written during this unload call. */
+  /** The store keys of the groups this call unloaded. A group loaded back and unchanged since keeps its key, with no `put`. */
   readonly keys: ReadonlyArray<string>
 }
 
@@ -109,7 +109,10 @@ export type SessionBinding = {
   readonly lastUsedCell: number
   /** Whether the binding's value is currently resident in memory (`false` while unloaded to `store`). */
   readonly loaded: boolean
-  /** Opaque `SessionStore` key when `loaded` is `false`. */
+  /**
+   * The opaque `SessionStore` key holding the binding's value: while it is unloaded, and once loaded back for as long as
+   * nothing in its group changes, since unloading the group again reuses the key without encoding it or calling `put`.
+   */
   readonly storeKey?: string
 }
 
@@ -152,6 +155,10 @@ export class CellSession<R = never> {
   // `trim()`'s memory of each binding's last use when it last considered it, and of the bindings that kept groups in.
   private readonly trimmed = new Map<string, number>()
   private trimPinners = new Set<string>()
+  // The groups loaded back from `store` and maybe unchanged since, by binding name. `bindings()`, `save()` and
+  // `suspend()` forget the changed ones, and `trim()` those whose binding moved on (releasing the old value) in the walk
+  // over bindings it makes anyway, so a cell itself never checks them.
+  private readonly loaded = new Map<string, LoadedGroup>()
 
   private constructor(
     setup: Setup<R>,
@@ -764,6 +771,7 @@ export class CellSession<R = never> {
         nextSource: this.nextSource,
         pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
         runIds: [...new Set(live.map((cell) => cell.runId))],
+        loadedKeys: this.loadedKeys(),
       },
     })
     if (saved instanceof SuspendError) {
@@ -794,9 +802,9 @@ export class CellSession<R = never> {
       const skipped = [...plan.skipped]
       const unloaded: Array<string> = []
       const keys: Array<string> = []
-      const index = plan.islands.length > 0 ? islandIndex(this.ctx.vm, this.bindingsMap, this.orphans) : undefined
+      const index = this.lazyIndex()
       for (const island of plan.islands) {
-        const stored = await this.storeIsland(island, index!)
+        const stored = await this.storeIsland(island, index)
         if (stored === undefined) {
           skipped.push(...island)
           continue
@@ -822,6 +830,7 @@ export class CellSession<R = never> {
       const idle: Array<string> = []
       const fresh: Array<string> = []
       for (const [name, binding] of this.bindingsMap) {
+        if (this.loaded.size > 0) this.forgetIfMovedOn(name, binding)
         if (binding.cell.v === HOLE || binding.cell.v instanceof UnloadedCell) continue
         const used = lastUsed(binding)
         if (!all && used > this.nextSource - idleCells) continue
@@ -844,10 +853,10 @@ export class CellSession<R = never> {
       const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, idle)
       this.trimPinners = new Set(plan.pinned.flatMap((group) => [...group.by]))
       const islands = all ? plan.islands : plan.islands.filter((island) => sizeOfGroup(island) >= minBytes)
-      const index = islands.length > 0 ? islandIndex(this.ctx.vm, this.bindingsMap, this.orphans) : undefined
+      const index = this.lazyIndex()
       const unloaded: Array<{ readonly names: ReadonlyArray<string>; readonly bytes: number }> = []
       for (const names of islands) {
-        const stored = await this.storeIsland(names, index!)
+        const stored = await this.storeIsland(names, index)
         if (stored !== undefined) unloaded.push({ names, bytes: stored.bytes })
       }
       if (unloaded.length > 0) this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
@@ -887,14 +896,24 @@ export class CellSession<R = never> {
 
   private async storeIsland(
     island: ReadonlyArray<string>,
-    index: IslandIndex,
+    index: () => IslandIndex,
   ): Promise<{ readonly key: string; readonly bytes: number } | undefined> {
+    const group = this.loaded.get(island[0]!)
+    if (
+      group !== undefined &&
+      group.names.length === island.length &&
+      island.every((name) => this.loaded.get(name) === group) &&
+      unchanged(group, this.bindingsMap)
+    ) {
+      this.unloadAs(group.names, group.key)
+      return { key: group.key, bytes: group.bytes }
+    }
     const bytes = captureIsland(this.ctx.vm, {
       island,
       bindings: this.bindingsMap,
       orphans: this.orphans,
       sources: this.sources,
-      index,
+      index: index(),
     })
     if (bytes === undefined) return undefined
     const putResult = this.store!.put(bytes)
@@ -902,14 +921,46 @@ export class CellSession<R = never> {
     if (typeof key !== "string" || key.length === 0) {
       throw new SuspendError({ message: "SessionStore.put() must return a non-empty string key.", running: [] })
     }
-    const token = new UnloadedCell(key, [...island])
-    for (const name of island) {
+    this.unloadAs(island, key)
+    return { key, bytes: bytes.byteLength }
+  }
+
+  private unloadAs(names: ReadonlyArray<string>, key: string): void {
+    const token = new UnloadedCell(key, [...names])
+    for (const name of names) {
       const entry = this.bindingsMap.get(name)!
       entry.summary = summarize(entry.cell.v as Value)
       entry.cell.v = token
+      this.loaded.delete(name)
     }
-    this.ctx.vm.unloadedCount += island.length
-    return { key, bytes: bytes.byteLength }
+    this.ctx.vm.unloadedCount += names.length
+  }
+
+  private lazyIndex(): () => IslandIndex {
+    let index: IslandIndex | undefined
+    return () => (index ??= islandIndex(this.ctx.vm, this.bindingsMap, this.orphans))
+  }
+
+  // Forgets `name`'s loaded-back group once its binding no longer holds what was loaded, releasing that value.
+  private forgetIfMovedOn(name: string, binding: SavedCellBinding): void {
+    const group = this.loaded.get(name)
+    if (group === undefined) return
+    const at = group.names.indexOf(name)
+    if (group.bindings[at] === binding && Object.is(binding.cell.v, group.values[at])) return
+    for (const other of group.names) if (this.loaded.get(other) === group) this.loaded.delete(other)
+  }
+
+  // Forgets the groups loaded back from `store` that changed since, and returns the rest by binding name.
+  private unchangedGroups(): ReadonlyMap<string, LoadedGroup> {
+    for (const group of new Set(this.loaded.values())) {
+      if (unchanged(group, this.bindingsMap)) continue
+      for (const name of group.names) if (this.loaded.get(name) === group) this.loaded.delete(name)
+    }
+    return this.loaded
+  }
+
+  private loadedKeys(): Set<string> {
+    return new Set([...this.unchangedGroups().values()].map((group) => group.key))
   }
 
   /** Serializes this session's idle state to a snapshot. Fails with `SuspendError` while busy or over `maxBytes`. */
@@ -951,6 +1002,7 @@ export class CellSession<R = never> {
           orphans: this.orphans,
           sources: this.sources,
           nextSource: this.nextSource,
+          loadedKeys: this.loadedKeys(),
         },
       }).snapshot
     } catch (error) {
@@ -978,6 +1030,7 @@ export class CellSession<R = never> {
 
   /** Bounded summary of initialized top-level bindings. Never invokes getters or reads `store`. */
   bindings(): ReadonlyArray<SessionBinding> {
+    const loaded = this.unchangedGroups()
     const entries: Array<SessionBinding> = []
     for (const [name, binding] of this.bindingsMap) {
       if (binding.cell.v === HOLE) continue
@@ -1003,6 +1056,7 @@ export class CellSession<R = never> {
         lastCell: binding.lastCell,
         lastUsedCell: lastUsed(binding),
         loaded: true,
+        ...(loaded.has(name) ? { storeKey: loaded.get(name)!.key } : {}),
       })
     }
     return entries
@@ -1019,6 +1073,7 @@ export class CellSession<R = never> {
       }
       // If another fault already populated this island, avoid overwriting newer mutations.
       if (!unloaded.names.some((name) => this.bindingsMap.get(name)?.cell.v === unloaded)) return
+      const watch = new Watch()
       const values = restoreIsland(this.ctx.vm, bytes, {
         expected: unloaded.names,
         bindings: this.bindingsMap,
@@ -1026,16 +1081,24 @@ export class CellSession<R = never> {
         sources: this.sources,
         parse: parseSavedSource,
         interruption: () => new Interruption(),
+        watch,
       })
       this.reloads++
-      for (let i = 0; i < unloaded.names.length; i++) {
-        const entry = this.bindingsMap.get(unloaded.names[i]!)!
-        if (entry.cell.v !== unloaded) continue
+      const entries = unloaded.names.map((name) => this.bindingsMap.get(name)!)
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!
+        if (entry.cell.v !== unloaded) {
+          watch.clean = false
+          continue
+        }
         this.ctx.vm.unloadedCount--
         entry.cell.v = values[i]
         delete entry.summary
         entry.lastCell = Math.max(entry.lastCell, currentCell)
       }
+      if (!watch.clean) return
+      const group = { key: unloaded.key, names: unloaded.names, bindings: entries, values, bytes: bytes.byteLength, watch }
+      for (const name of unloaded.names) this.loaded.set(name, group)
     }
     const result = this.store!.get(unloaded.key)
     if (!(result instanceof Promise)) return apply(result)
@@ -1073,6 +1136,25 @@ const lastUsed = (binding: SavedCellBinding): number =>
   Math.max(binding.lastUsedCell ?? binding.lastCell, binding.cell.used)
 
 type PrepareOutcome = LiveCell | Result | { readonly fault: Promise<void> }
+
+// A group loaded back from `store`: its key and size there, and its bindings and their values as loaded.
+type LoadedGroup = {
+  readonly key: string
+  readonly names: ReadonlyArray<string>
+  readonly bindings: ReadonlyArray<SavedCellBinding>
+  readonly values: ReadonlyArray<unknown>
+  readonly bytes: number
+  readonly watch: Watch
+}
+
+// Whether the group is still what its key holds: no write to its objects, and each binding still the one loaded, with
+// the value it was loaded with.
+const unchanged = (group: LoadedGroup, bindings: ReadonlyMap<string, SavedCellBinding>): boolean =>
+  group.watch.clean &&
+  group.names.every((name, at) => {
+    const binding = bindings.get(name)
+    return binding === group.bindings[at] && Object.is(binding.cell.v, group.values[at])
+  })
 
 const raceAbort = (promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> => {
   promise.catch(() => {})

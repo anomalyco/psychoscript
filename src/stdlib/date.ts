@@ -1,6 +1,6 @@
 import { constructor, type Method, methods, prototypeFrom, receiver } from "../runtime/native.js"
 import { rangeError } from "../runtime/model.js"
-import { DateObj, Obj, coerceToNumber, coerceToString, type Value } from "../runtime/objects.js"
+import { changed, DateObj, Obj, coerceToNumber, coerceToString, type Value } from "../runtime/objects.js"
 import { withPrimitives } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { dateTimeFormatOptions, formatLocale } from "./locale.js"
@@ -136,6 +136,7 @@ export const dateGlobal = <R>(ctx: Interpreter<R>) => {
             const hosted = new Date(time!)
             // Every setter but setTime and setFullYear leaves an invalid Date untouched and answers NaN.
             if (Number.isNaN(hosted.getTime()) && name !== "setTime" && !name.endsWith("FullYear")) return NaN
+            changed(target)
             target.time = hosted[name](...(values as [number, number, number, number]))
             return target.time
           })

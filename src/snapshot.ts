@@ -1,6 +1,7 @@
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
-import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
+import { Arr, ClassInfo, Fn, Native, Obj, type Watch } from "./runtime/objects.js"
+import { OrderedTable } from "./runtime/table.js"
 import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError, walkGraph } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
@@ -68,6 +69,8 @@ export type CaptureOptions = {
     readonly pending?: Map<string, unknown>
     /** The run ids of the cells in `pending`, written to the header. */
     readonly runIds?: ReadonlyArray<string>
+    /** The keys of groups loaded back from the store and unchanged since, which an unload reuses: header store keys too. */
+    readonly loadedKeys?: Iterable<string>
   }
 }
 
@@ -313,7 +316,7 @@ export const captureVm = (
             session: {
               nextSource: session.nextSource,
               ...(session.pending === undefined ? {} : { suspended: true as const, runIds: session.runIds ?? [] }),
-              storeKeys: [...seenUnloaded!],
+              storeKeys: [...seenUnloaded!, ...(session.loadedKeys ?? [])],
             },
           }),
     },
@@ -490,6 +493,8 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     }
     vm.unloadedCount = unloadedCount
   }
+  // Restored built-ins may have index properties the fast path for holes and appends must see.
+  if (!unchanged(ctx.builtins.Array) || !unchanged(ctx.builtins.Object)) ctx.prototypeIndexes.none = undefined
   return snapshot
 }
 
@@ -1001,6 +1006,11 @@ export const restoreIsland = (
     readonly sources: Map<string, SavedCellSource>
     readonly parse: (code: string, id: string) => Source
     readonly interruption: () => Interruption
+    /**
+     * Watches the restored objects for writes when they are all plain data whose every write marks it (objects, arrays,
+     * Maps, Sets and Dates); otherwise it is left not clean.
+     */
+    readonly watch?: Watch
   },
 ): ReadonlyArray<unknown> => {
   if (vm.intrinsics.size === 0) vm.initIntrinsics()
@@ -1097,6 +1107,13 @@ export const restoreIsland = (
 
   const sources = sourcesOf(vm)
   for (const [id, source] of stagedSources) sources.set(id, source)
+  const watch = options.watch
+  // A malformed record makes it unwatchable, and the decoder reports it.
+  const watchable =
+    watch !== undefined &&
+    rawRecords.every((rec) => typeof rec === "object" && rec !== null && WATCHABLE.has((rec as { t?: string }).t!))
+  if (watch !== undefined && !watchable) watch.clean = false
+  const made: Array<object> = []
   const values = decode(
     { roots: rawRoots, records: rawRecords, ...(rawStrings === undefined ? {} : { strings: rawStrings }) },
     {
@@ -1136,8 +1153,10 @@ export const restoreIsland = (
         }
         return undefined
       },
+      made: watchable ? (value) => made.push(value) : undefined,
     },
   )
+  for (const value of made) if (value instanceof Obj || value instanceof OrderedTable) value.watch = watch
   for (const v of values) {
     if (v === HOLE || v instanceof Cell || v instanceof UnloadedCell) return invalid("invalid island root value.")
   }
@@ -1151,6 +1170,10 @@ export const restoreIsland = (
 }
 
 // --- Helpers ---
+
+// The records of the data whose every write calls `changed` or goes through its `OrderedTable`; an array's items and
+// attributes, a table's entries, and its iteration cursors, which only those writes move.
+const WATCHABLE = new Set(["Obj", "Arr", "MapObj", "SetObj", "DateObj", "OrderedTable", "Position", "Array", "Object"])
 
 // The objects a fresh runtime already has, saved by name and filled in place on restore.
 const anchorsOf = (vm: Vm): ReadonlyArray<readonly [object, string]> => [

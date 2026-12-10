@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Sessions (experimental): a group of plain data (objects, arrays, Maps, Sets, Dates, primitives) loaded back from the
+  store and unchanged since goes back under its old key when `trim()` or `unload()` unloads it again, without being
+  encoded or passed to `put`. While it stays loaded and unchanged, `bindings()` gives it that `storeKey` (with
+  `loaded: true`) and `header.session.storeKeys` lists it, so a host that keeps the blobs those name keeps it. Any
+  write to the group's objects, a new value or declaration for one of its bindings, or a new binding sharing it makes
+  the next unload encode it again. Built-ins and host globals the group refers to are saved by name and don't stop
+  it. Snapshots keep their format.
+
+- Fix: assigning to an array hole or one past the end (`a[1] = 4`) fails, as in JS, when `Object.prototype` has a
+  read-only property at that index. The fast path for holes and appends now runs only while neither `Array.prototype`
+  nor `Object.prototype` has an index property or element; other properties added or removed there don't turn it off.
+
 - Fix: a write inside an object held in a host global array (`seed[0].n = 7`) is saved. Host arrays' elements are
   now named like their properties, so the write marks the element changed; before, a snapshot saved the array by name
   and restoring it brought back the original element.
