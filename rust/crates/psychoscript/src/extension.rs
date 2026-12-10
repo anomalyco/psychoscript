@@ -459,7 +459,7 @@ mod tests {
                 let v = ctx
                     .eval_module("return wm.get(bootKey).val;", "check_wm.js")
                     .expect("eval wm");
-                v.as_num()
+                v.as_f64()
             })
             .expect("enter wm");
         assert_eq!(wm_val, Some(42.0));
