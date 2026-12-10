@@ -146,7 +146,8 @@ enum GcShrinkMode {
     /// `live > 683` keeps 2 chunks without thrashing, and `live <= 1,365` trims 3+ chunks; auxiliary and heap
     /// mark/free vectors lower their shrink floor to `FULL_AUX_SHRINK_FLOOR` (64 slots), `grow`/`wtf` and small
     /// tables release empty allocations (`0` floor), `stack`/`frames` tighten to `32`/`8`, the active short-string
-    /// arena is sealed, and `RegExpCache` / `spare_frames` / `arg_pool` are cleared.
+    /// arena is retired so survivors evacuate and dead buffer bytes drop, and `RegExpCache` / `spare_frames` /
+    /// `arg_pool` are cleared.
     Full,
 }
 
@@ -821,7 +822,10 @@ impl ColorVec {
     /// `WHITE` (`0`) in one `u64` store (leaving all-`FREE` untouched) and returns `true`.
     #[inline(always)]
     fn try_sweep_uniform_word(&mut self, at: usize, end: usize) -> bool {
-        if (at & 31) == 0 && at + SLOTS_PER_WORD <= end && at + SLOTS_PER_WORD <= self.len {
+        if (at & 31) == 0
+            && end.saturating_sub(at) >= SLOTS_PER_WORD
+            && self.len.saturating_sub(at) >= SLOTS_PER_WORD
+        {
             let w = &mut self.words[at >> 5];
             if *w == ALL_BLACK_WORD {
                 *w = 0;
@@ -1846,9 +1850,11 @@ impl Strings {
         }
     }
 
-    /// Starts a cycle: colours for what was made since the last one, and a fresh short-string buffer once it is large.
+    /// Starts a cycle: colours for what was made since the last one, and retires the active short-string buffer once
+    /// it reaches `ARENA_RETIRE` (or whenever it has backing capacity on explicit `GcShrinkMode::Full` cycles so
+    /// surviving short strings are evacuated and dead arena bytes are never pinned across turns).
     /// The fresh runtime's strings, below `base`, are never swept, so their buffers stay.
-    fn start_cycle(&mut self, base: usize) {
+    fn start_cycle(&mut self, base: usize, retire_any_arena: bool) {
         let base_bufs = self.base_bufs as usize;
         let gc = &mut self.gc;
         gc.phase = Phase::Mark;
@@ -1866,9 +1872,20 @@ impl Strings {
             }
         }
         let g = self.arena;
-        if g != NO_GROW && self.grow[g as usize].len() >= ARENA_RETIRE {
-            self.arena = NO_GROW;
-            self.gc.retired[g as usize] = true;
+        if g != NO_GROW {
+            let idx = g as usize;
+            if self.grow[idx].len() >= ARENA_RETIRE
+                || (retire_any_arena && self.grow[idx].capacity() > 0)
+            {
+                self.arena = NO_GROW;
+                if self.gc.grow_live[idx] {
+                    // Permanently pinned by a pre-snapshot string: release trailing slack without
+                    // detaching into an un-reclaimable retired copy loop.
+                    self.grow[idx].shrink_to_fit();
+                } else {
+                    self.gc.retired[idx] = true;
+                }
+            }
         }
     }
 
@@ -2140,6 +2157,7 @@ impl Marker<'_> {
             self.work += to.min(len).saturating_sub(from);
             crate::reach::bulk_of::<WEAK>(o, &vm.shapes, from, to, &mut |r| self.mark(r));
             if to < len {
+                debug_assert!(to <= u32::MAX as usize);
                 self.marks.resume_id = id;
                 self.marks.resume_from = to as u32;
                 continue;
@@ -2670,7 +2688,12 @@ impl Vm {
     #[inline]
     fn grey_floor(&self, mode: GcShrinkMode) -> usize {
         if self.heap.is_base_shared() {
-            mode.small_floor()
+            match mode {
+                GcShrinkMode::Full => 0,
+                GcShrinkMode::Compute | GcShrinkMode::Idle | GcShrinkMode::LiveExit => mode
+                    .small_floor()
+                    .max(self.snapshot_base.heap.saturating_sub(self.heap.base_len())),
+            }
         } else {
             mode.aux_floor().max(self.snapshot_base.heap)
         }
@@ -3801,18 +3824,12 @@ impl Vm {
         if self.gc_busy() {
             return;
         }
-        let has_retired_arena = self.atoms.arena != NO_GROW
-            && self.atoms.grow[self.atoms.arena as usize].len() >= ARENA_RETIRE;
-        if !has_retired_arena {
-            self.atoms.seal_arena();
-        }
         if self.gc.phase != Phase::Idle {
             self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
             self.gc_finish_cycle();
         }
         self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
         self.gc_finish_cycle();
-        self.atoms.seal_arena();
         self.trim_vm_tables_direct(GcShrinkMode::Full);
     }
 
@@ -3825,19 +3842,15 @@ impl Vm {
         if self.atoms.gc.wanted {
             self.gc_poll();
         }
-        let has_retired_arena = self.atoms.arena != NO_GROW
-            && self.atoms.grow[self.atoms.arena as usize].len() >= ARENA_RETIRE;
         if self.gc.phase != Phase::Idle {
-            if !has_retired_arena {
-                self.atoms.seal_arena();
-            }
             self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
             self.gc_finish_cycle();
-            if self.live.as_deref().is_some_and(|l| l.roots_removed) {
+            let has_active_arena = self.atoms.arena != NO_GROW
+                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0;
+            if self.live.as_deref().is_some_and(|l| l.roots_removed) || has_active_arena {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
             }
-            self.atoms.seal_arena();
             // Ensure stages already passed under `Compute`/`Idle`/`LiveExit` floors before the
             // mid-cycle upgrade also settle down to `Full` floors in a single `trim_idle()` call.
             self.gc_trim_idle_tables_only();
@@ -3846,17 +3859,14 @@ impl Vm {
                 self.snapshot_base.heap + self.snapshot_base.cells + self.snapshot_base.bufs;
             let used = self.gc_used();
             let baseline = self.gc.live.max(base_used);
+            let has_active_arena = self.atoms.arena != NO_GROW
+                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0;
             let roots_removed = self.live.as_deref().is_some_and(|l| l.roots_removed);
-            if used > baseline || has_retired_arena || roots_removed {
-                if !has_retired_arena {
-                    self.atoms.seal_arena();
-                }
+            if used > baseline || has_active_arena || roots_removed {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
-                self.atoms.seal_arena();
                 self.trim_vm_tables_direct(GcShrinkMode::Full);
             } else {
-                self.atoms.seal_arena();
                 self.gc_trim_idle_tables_only();
             }
         }
@@ -3988,15 +3998,20 @@ impl Vm {
         // Base cells (`0..base_cells`) sit below `cell_sweep.0`, so reset them to `WHITE` at
         // every cycle start so mutated `BootImage` closure cells re-trace their current values.
         self.gc.cell_color.clear_prefix_white(base_cells);
-        self.atoms.start_cycle(self.snapshot_base.bufs);
+        self.atoms.start_cycle(
+            self.snapshot_base.bufs,
+            self.gc.shrink_mode == GcShrinkMode::Full,
+        );
         self.heap.marking = true;
         let base = self.snapshot_base.heap.min(self.heap.len());
         if self.heap.is_base_shared() {
             // Immutable shared base objects (`Base::Shared` / `Base::Boot`) cannot point to newly
             // allocated dynamic objects, labels, or cells past `snapshot_base.cells`. Mark them
-            // directly `BLACK` without pushing onto `marks.grey` so user `WeakMap`s keyed by
-            // built-in/boot objects mark immediately without parking and `Heap::barrier` stays a
-            // safe no-op if `own_base()` triggers mid-mark.
+            // directly `BLACK` without pushing onto `marks.grey`: user `WeakMap`s keyed by base
+            // objects mark values immediately without parking, shared `BootImage` weak tables only
+            // hold base entries (and any mid-mark insert holds already-reachable/new values while
+            // triggering `own_base()` for the next cycle), and `Heap::barrier` stays a safe no-op
+            // if `own_base()` triggers mid-mark.
             let shared = self.heap.base_len().min(base);
             self.heap.marks.color.mark_prefix_black(shared);
             for id in shared..base {
@@ -7784,8 +7799,6 @@ mod tests {
         let mut vm = test_vm();
         assert!(vm.heap.is_base_shared());
         let proto = vm.realm.object_proto;
-        let k_new = vm.atoms.intern("mid_mark_new");
-        let k_white = vm.atoms.intern("mid_mark_white");
         let k_holder = vm.atoms.intern("holder_global");
         let k_child = vm.atoms.intern("child");
 
@@ -7802,7 +7815,10 @@ mod tests {
         assert_eq!(vm.heap.marks.color.get(proto as usize), Some(BLACK));
         assert_eq!(vm.heap.marks.color.get(child as usize), Some(WHITE));
 
-        // Allocate `dyn_obj` mid-mark (`BLACK`) and mutate `Object.prototype` (`own_base()`).
+        // Intern keys during marking (shading them via `shade_atom`), allocate `dyn_obj` (`BLACK`),
+        // and mutate `Object.prototype` (`own_base()`).
+        let k_new = vm.atoms.intern("mid_mark_new");
+        let k_white = vm.atoms.intern("mid_mark_white");
         let dyn_obj = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
         vm.heap[proto as usize]
             .props
@@ -7815,6 +7831,8 @@ mod tests {
         vm.global_map.remove(&k_holder);
 
         finish_cycle(&mut vm);
+        assert_eq!(vm.atoms.lookup("mid_mark_new"), Some(k_new));
+        assert_eq!(vm.atoms.lookup("mid_mark_white"), Some(k_white));
         assert!(matches!(
             vm.heap[proto as usize].props.get(k_new, &vm.shapes),
             Some(Value::Obj(id)) if id == dyn_obj
@@ -7828,6 +7846,16 @@ mod tests {
 
         // Next full cycle traces `0..base` since `is_base_shared()` is now `false`.
         vm.gc_collect_full();
+        assert_eq!(vm.atoms.lookup("mid_mark_new"), Some(k_new));
+        assert_eq!(vm.atoms.lookup("mid_mark_white"), Some(k_white));
+        assert!(matches!(
+            vm.heap[proto as usize].props.get(k_new, &vm.shapes),
+            Some(Value::Obj(id)) if id == dyn_obj
+        ));
+        assert!(matches!(
+            vm.heap[proto as usize].props.get(k_white, &vm.shapes),
+            Some(Value::Obj(id)) if id == child
+        ));
         assert_ne!(vm.heap.marks.color.get(dyn_obj as usize), Some(FREE));
         assert_ne!(vm.heap.marks.color.get(child as usize), Some(FREE));
     }
@@ -7889,8 +7917,9 @@ mod tests {
         assert!(vm.frames.capacity() <= FULL_FRAMES_SHRINK_FLOOR);
         assert_eq!(vm.heap.marks.grey.capacity(), 0);
 
-        // 2. Live short string inside a sub-`ARENA_RETIRE` arena with slack capacity: `gc_trim_idle`
-        //    seals the arena so `shrink_to_fit()` reclaims trailing buffer slack while keeping text.
+        // 2. Live short string inside a sub-`ARENA_RETIRE` arena with dead bytes and slack capacity:
+        //    `gc_trim_idle` retires the arena, evacuates the survivor to owned text, and drops the
+        //    entire arena buffer cleanly.
         let kept = vm.atoms.alloc_str("live_short_piece");
         vm.push(Value::Str(kept));
         for _ in 0..80 {
@@ -7900,23 +7929,122 @@ mod tests {
         assert_ne!(live_arena, NO_GROW);
         let arena_idx = live_arena as usize;
         vm.atoms.grow[arena_idx].reserve(4096);
-        let cap_before = vm.atoms.grow[arena_idx].capacity();
-        assert!(cap_before >= vm.atoms.grow[arena_idx].len() + 4096);
         assert!(vm.atoms.grow[arena_idx].len() < ARENA_RETIRE);
 
         vm.gc_trim_idle();
         assert_eq!(vm.atoms.arena, NO_GROW);
-        assert!(
-            vm.atoms.grow[arena_idx].capacity() < cap_before,
-            "gc_trim_idle must seal and shrink_to_fit the active short-string arena"
-        );
+        assert_eq!(vm.atoms.grow.capacity(), 0);
         assert_eq!(vm.atoms.get(kept), "live_short_piece");
 
-        // Zero oscillation on settled `Full` state with a live grow buffer.
+        // Zero oscillation on settled `Full` state.
         vm.gc.shrink_mode.upgrade(GcShrinkMode::Full);
         assert!(!vm.needs_aux_trim());
         vm.gc.shrink_mode = GcShrinkMode::Compute;
 
+        // 3. `grey_floor` prevents shrink/regrow oscillation when `snapshot_base.heap > base_len()`
+        //    during Compute/Idle/LiveExit while still releasing to `0` on `Full`.
+        for _ in 0..100 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        vm.snapshot_base = Base::of(&vm);
+        let extra = vm.snapshot_base.heap - vm.heap.base_len();
+        assert!(extra >= 100);
+        assert!(vm.heap.is_base_shared());
+        assert_eq!(vm.grey_floor(GcShrinkMode::Compute), extra);
+        assert_eq!(vm.grey_floor(GcShrinkMode::Idle), extra);
+        assert_eq!(vm.grey_floor(GcShrinkMode::LiveExit), extra);
+        assert_eq!(vm.grey_floor(GcShrinkMode::Full), 0);
+
         vm.pop();
+    }
+
+    #[test]
+    fn full_gc_and_trim_idle_retire_sub_64k_arenas_without_pinning_across_turns() {
+        // 1. 10 consecutive `gc_collect_full()` turns, each allocating ~40 KiB of temporary short
+        //    strings + retaining 1 live short string: survivors evacuate out of the retired arena
+        //    so total `grow` buffer bytes never accumulate (`10 * 40 KiB` would leak if detached
+        //    without retirement).
+        let mut vm = test_vm();
+        let mut kept_full = Vec::new();
+        for turn in 0..10usize {
+            let live_text = format!("turn_full_{turn}");
+            let s = vm.atoms.alloc_str(&live_text);
+            vm.push(Value::Str(s));
+            kept_full.push((s, live_text));
+            for _ in 0..2_560 {
+                let _ = vm.atoms.alloc_str("0123456789abcdef");
+            }
+            assert_ne!(vm.atoms.arena, NO_GROW);
+            assert!(vm.atoms.grow[vm.atoms.arena as usize].len() < ARENA_RETIRE);
+            vm.gc_collect_full();
+            assert_eq!(vm.atoms.arena, NO_GROW);
+        }
+        let grow_bytes_full: usize = vm.atoms.grow.iter().map(String::capacity).sum();
+        assert!(
+            grow_bytes_full < 8 * 1024,
+            "10 full-GC turns must not pin dead short-string arenas, got {grow_bytes_full} B"
+        );
+        assert_eq!(grow_bytes_full, 0);
+        for (id, text) in &kept_full {
+            assert_eq!(vm.atoms.get(*id), text.as_str());
+        }
+
+        // 2. 10 consecutive `gc_trim_idle()` turns under the same ~40 KiB/turn workload.
+        let mut kept_idle = Vec::new();
+        for turn in 0..10usize {
+            let live_text = format!("turn_idle_{turn}");
+            let s = vm.atoms.alloc_str(&live_text);
+            vm.push(Value::Str(s));
+            kept_idle.push((s, live_text));
+            for _ in 0..2_560 {
+                let _ = vm.atoms.alloc_str("fedcba9876543210");
+            }
+            assert_ne!(vm.atoms.arena, NO_GROW);
+            assert!(vm.atoms.grow[vm.atoms.arena as usize].len() < ARENA_RETIRE);
+            vm.gc_trim_idle();
+            assert_eq!(vm.atoms.arena, NO_GROW);
+        }
+        let grow_bytes_idle: usize = vm.atoms.grow.iter().map(String::capacity).sum();
+        assert!(
+            grow_bytes_idle < 8 * 1024,
+            "10 trim_idle turns must not pin dead short-string arenas, got {grow_bytes_idle} B"
+        );
+        assert_eq!(grow_bytes_idle, 0);
+        for (id, text) in &kept_idle {
+            assert_eq!(vm.atoms.get(*id), text.as_str());
+        }
+
+        // 3. Mid-cycle `gc_trim_idle()` with a `>= ARENA_RETIRE` arena and zero unroots must still
+        //    retire and drop the oversized arena in one call.
+        vm.gc_start_for_test();
+        let mid_keep = vm.atoms.alloc_str("mid_cycle_survivor");
+        vm.push(Value::Str(mid_keep));
+        for _ in 0..4_500 {
+            let _ = vm.atoms.alloc_str("0123456789abcdef");
+        }
+        assert_ne!(vm.atoms.arena, NO_GROW);
+        assert!(vm.atoms.grow[vm.atoms.arena as usize].len() >= ARENA_RETIRE);
+        vm.gc_trim_idle();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        let grow_bytes_mid: usize = vm.atoms.grow.iter().map(String::capacity).sum();
+        assert_eq!(grow_bytes_mid, 0);
+        assert_eq!(vm.atoms.get(mid_keep), "mid_cycle_survivor");
+
+        // 4. Empty (`len == 0`) active arena with backing capacity is retired and reclaimed with
+        //    zero leaked `grow` slots.
+        let empty_keep = vm.atoms.alloc_str("");
+        vm.push(Value::Str(empty_keep));
+        assert_ne!(vm.atoms.arena, NO_GROW);
+        assert_eq!(vm.atoms.grow[vm.atoms.arena as usize].len(), 0);
+        assert!(vm.atoms.grow[vm.atoms.arena as usize].capacity() > 0);
+        vm.gc_trim_idle();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        assert_eq!(vm.atoms.grow.len(), 0);
+        assert_eq!(vm.atoms.grow.capacity(), 0);
+        assert_eq!(vm.atoms.get(empty_keep), "");
+
+        for _ in 0..(kept_full.len() + kept_idle.len() + 2) {
+            vm.pop();
+        }
     }
 }
