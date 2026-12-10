@@ -201,6 +201,8 @@ pub fn proto() -> FuncProto {
     }
 }
 
+// With labels the dispatch loop's one call of it grows past what the inliner takes on its own (`Vm::native_op`).
+#[cfg_attr(feature = "labels", inline(always))]
 pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> Result<Step, Value> {
     let frame = Frame(base);
     match op {
