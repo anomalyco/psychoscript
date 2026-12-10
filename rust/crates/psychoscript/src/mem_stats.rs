@@ -2192,9 +2192,17 @@ mod tests {
         let b2_b = vm2.allocated_bytes_dedup(&mut seen_b);
         let mod_b = module.retained_bytes_dedup(&mut seen_b);
 
-        assert_eq!(b1_a.protos_shared, 0);
+        // After `module` populates `seen_shared`, vm1 only counts the static `ProtoMeta::empty()`
+        // shared by `native_proto`; all module `Arc<[Op]>` and `Arc<ProtoMeta>` bytes dedup to 0.
+        assert_eq!(
+            b1_a.protos_shared,
+            proto_meta_bytes(&vm1.vm().native_proto.meta)
+        );
         assert_eq!(b2_a.protos_shared, 0);
-        assert!(b1_b.protos_shared >= proto_code_bytes(&vm1.vm().protos[vm1_pure_idx].code));
+        assert!(
+            b1_b.protos_shared
+                >= b1_a.protos_shared + proto_code_bytes(&vm1.vm().protos[vm1_pure_idx].code)
+        );
         assert_eq!(b2_b.protos_shared, 0);
         assert_eq!(
             mod_a + b1_a.total() + b2_a.total(),
