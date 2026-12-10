@@ -248,6 +248,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         vm,
         natives,
         protos: FxHashMap::default(),
+        has_token: std::cell::Cell::new(false),
     };
     for o in vm.heap.iter() {
         h.n(o.proto.map_or(u64::MAX, u64::from));
@@ -368,6 +369,7 @@ impl Fnv {
             Value::Uninit => (9, 0),
             #[cfg(feature = "labels")]
             Value::Lbl(l) => (10, l as u64),
+            Value::Token(t) => (11, t),
         };
         self.n(tag);
         self.n(n);
@@ -509,18 +511,11 @@ fn val(v: &Value) -> J {
         Value::Obj(o) => J::from(format!("o{o}")),
         Value::Sym(s) => J::from(format!("y{s}")),
         Value::Big(b) => J::from(format!("b{b}")),
+        Value::Token(_) => J::from("tok"),
         Value::Uninit => J::from("i"),
         #[cfg(feature = "labels")]
         Value::Lbl(l) => J::from(format!("l{l}")),
     }
-}
-
-fn slot(s: &Slot) -> J {
-    val(&s.get())
-}
-
-fn vals(items: &[Value]) -> J {
-    J::Array(items.iter().map(val).collect())
 }
 
 /// Encodes a call site: plain `offset` when in `Vm::code` (preserving the existing format),
@@ -577,58 +572,8 @@ fn trace_from(j: Option<&J>, modules: &[Arc<crate::bytecode::ModuleSource>]) -> 
     Ok(Some(text))
 }
 
-fn outcome(o: &Result<Value, Value>) -> J {
-    match o {
-        Ok(v) => json!(["ok", val(v)]),
-        Err(e) => json!(["err", val(e)]),
-    }
-}
-
 fn opt_id(id: Option<Id>) -> J {
     id.map_or(J::Null, J::from)
-}
-
-/// A crossing to the host in progress (`cross::Cross`).
-fn cross(c: &crate::cross::Cross) -> J {
-    use crate::cross::{Step, Waiting};
-    let stack: Vec<J> = c
-        .stack
-        .iter()
-        .map(|v| {
-            let step = match &v.step {
-                Step::Start => json!(["s"]),
-                Step::Array {
-                    target,
-                    out,
-                    len,
-                    i,
-                } => json!(["a", val(target), out, len, i]),
-                Step::Object {
-                    target,
-                    out,
-                    names,
-                    i,
-                } => json!(["o", val(target), out, vals(names), i]),
-            };
-            json!([val(&v.holder), val(&v.key), v.depth, step])
-        })
-        .collect();
-    let waiting = match c.waiting {
-        Waiting::No => 0,
-        Waiting::Root => 1,
-        Waiting::Value => 2,
-        Waiting::Getter => 3,
-    };
-    json!([
-        "x",
-        vals(&c.roots),
-        vals(&c.crossed),
-        stack,
-        vals(&c.ancestors),
-        json!(["result"]),
-        waiting,
-        c.owed
-    ])
 }
 
 // ---------- capture ----------
@@ -646,6 +591,7 @@ struct Enc<'v> {
     vm: &'v Vm,
     natives: &'v Natives,
     protos: FxHashMap<usize, usize>,
+    has_token: std::cell::Cell<bool>,
 }
 
 /// Why a suspend was refused: the calls that block it, or a state that can't be saved.
@@ -684,6 +630,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
             .enumerate()
             .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
             .collect(),
+        has_token: std::cell::Cell::new(false),
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
@@ -775,6 +722,113 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
 }
 
 impl Enc<'_> {
+    fn val(&self, v: &Value) -> J {
+        if matches!(v, Value::Token(_)) {
+            self.has_token.set(true);
+        }
+        val(v)
+    }
+
+    fn slot(&self, s: &Slot) -> J {
+        self.val(&s.get())
+    }
+
+    fn vals(&self, items: &[Value]) -> J {
+        J::Array(items.iter().map(|v| self.val(v)).collect())
+    }
+
+    fn outcome(&self, o: &Result<Value, Value>) -> J {
+        match o {
+            Ok(v) => json!(["ok", self.val(v)]),
+            Err(e) => json!(["err", self.val(e)]),
+        }
+    }
+
+    /// A crossing to the host in progress (`cross::Cross`).
+    fn cross(&self, c: &crate::cross::Cross) -> J {
+        use crate::cross::{Step, Waiting};
+        let stack: Vec<J> = c
+            .stack
+            .iter()
+            .map(|v| {
+                let step = match &v.step {
+                    Step::Start => json!(["s"]),
+                    Step::Array {
+                        target,
+                        out,
+                        len,
+                        i,
+                    } => json!(["a", self.val(target), out, len, i]),
+                    Step::Object {
+                        target,
+                        out,
+                        names,
+                        i,
+                    } => json!(["o", self.val(target), out, self.vals(names), i]),
+                };
+                json!([self.val(&v.holder), self.val(&v.key), v.depth, step])
+            })
+            .collect();
+        let waiting = match c.waiting {
+            Waiting::No => 0,
+            Waiting::Root => 1,
+            Waiting::Value => 2,
+            Waiting::Getter => 3,
+        };
+        json!([
+            "x",
+            self.vals(&c.roots),
+            self.vals(&c.crossed),
+            stack,
+            self.vals(&c.ancestors),
+            json!(["result"]),
+            waiting,
+            c.owed
+        ])
+    }
+
+    /// The live entries with their logical positions, which iterators and native frames hold.
+    fn map(&self, m: &OrderedMap) -> J {
+        let entries: Vec<J> = m
+            .positioned()
+            .map(|(p, k, v)| json!([p, self.val(&k), self.val(&v)]))
+            .collect();
+        json!([m.end(), entries])
+    }
+
+    fn reaction(&self, r: &Reaction) -> J {
+        match r {
+            Reaction::Then {
+                on_ful,
+                on_rej,
+                derived,
+            } => json!(["then", self.val(on_ful), self.val(on_rej), derived]),
+            Reaction::Await(c) => json!(["await", c]),
+            Reaction::Resolve(t) => json!(["resolve", t]),
+            Reaction::Comb { comb, index } => json!(["comb", comb, index]),
+            Reaction::Finally { cleanup, derived } => {
+                json!(["finally", self.val(cleanup), derived])
+            }
+            Reaction::Restore {
+                derived,
+                outcome: o,
+            } => json!(["restore", derived, self.outcome(o)]),
+            Reaction::Program => json!(["program"]),
+            Reaction::Cross(id) => json!(["cross", id]),
+            Reaction::AwaitGen(g) => json!(["awaitgen", g]),
+            Reaction::GenReturn(g) => json!(["genreturn", g]),
+            Reaction::FromSync { made, done, close } => {
+                json!(["fromsync", made, done, opt_id(*close)])
+            }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, set } => json!(["relabel", target, set]),
+        }
+    }
+
+    fn host_value(&self, v: &HostValue) -> J {
+        host_value_checked(v, Some(&self.has_token))
+    }
+
     fn state(&mut self, c: &Capture) -> R<J> {
         let vm = self.vm;
         let base = vm.snapshot_base;
@@ -808,15 +862,21 @@ impl Enc<'_> {
                 })
                 .collect::<Vec<_>>(),
             "atoms": atoms,
-            "cells": vm.cells[base.cells.min(vm.cells.len())..].iter().map(slot).collect::<Vec<_>>(),
+            "cells": vm.cells[base.cells.min(vm.cells.len())..]
+                .iter()
+                .map(|s| self.slot(s))
+                .collect::<Vec<_>>(),
             "changed": changed,
             "heap": rest,
-            "stack": vm.stack.iter().map(slot).collect::<Vec<_>>(),
+            "stack": vm.stack.iter().map(|s| self.slot(s)).collect::<Vec<_>>(),
             "frames": vm.frames.iter().map(|f| self.frame(f)).collect::<R<Vec<_>>>()?,
             "handlers": vm.handlers_ref().iter().map(handler).collect::<Vec<_>>(),
-            "globals": vals(&vm.globals),
+            "globals": self.vals(&vm.globals),
             "code": vm.protos.len(),
-            "globalMap": global_map.iter().map(|(a, v)| json!([a, val(v)])).collect::<Vec<_>>(),
+            "globalMap": global_map
+                .iter()
+                .map(|(a, v)| json!([a, self.val(v)]))
+                .collect::<Vec<_>>(),
             "templates": vm.template_objs_ref().iter().map(|t| opt_id(*t)).collect::<Vec<_>>(),
             "jobs": vm.jobs.iter().map(|j| self.job(j)).collect::<Vec<_>>(),
             "inbox": vm.inbox.iter().map(|(p, s)| self.settlement(*p, s)).collect::<R<Vec<_>>>()?,
@@ -837,14 +897,14 @@ impl Enc<'_> {
         });
         // Only a session's state has one (`session.rs`).
         if let Some(s) = &vm.session {
-            state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
+            state["session"] = json!({ "exports": s.exports.as_ref().map(|v| self.val(v)) });
         }
         // The boot image's own cells, which a boot run's base covers and a resumed run rebuilds from the image.
         if base.cells > 0 {
             state["bootCells"] = json!(
                 vm.cells[..base.cells.min(vm.cells.len())]
                     .iter()
-                    .map(slot)
+                    .map(|s| self.slot(s))
                     .collect::<Vec<_>>()
             );
         }
@@ -908,6 +968,9 @@ impl Enc<'_> {
                     .collect::<Vec<_>>(),
             });
         }
+        if self.has_token.get() {
+            return Err(SnapshotError::new("opaque host tokens cannot be saved in a snapshot."));
+        }
         Ok(state)
     }
 
@@ -923,7 +986,7 @@ impl Enc<'_> {
             let data = encode(&hooks, &root.owner, &root.value)?;
             results.push(json!([
                 root.owner,
-                host_value(&data),
+                self.host_value(&data),
                 root.functions.start,
                 root.functions.end
             ]));
@@ -954,7 +1017,7 @@ impl Enc<'_> {
         namespaces.sort_by(|a, b| a.0.cmp(b.0));
         let mut calls = Vec::new();
         for call in &h.calls {
-            let args = J::Array(call.args.iter().map(host_value).collect());
+            let args = J::Array(call.args.iter().map(|v| self.host_value(v)).collect());
             let start = match &call.kind {
                 CallKind::Idempotent => json!(["again"]),
                 CallKind::Durable(data, ..) => {
@@ -994,9 +1057,19 @@ impl Enc<'_> {
             "results": results,
             "suggestions": suggestions.iter().map(|(id, s)| json!([id, texts(s)])).collect::<Vec<_>>(),
             "promiseLike": opt_id(h.promise_like),
-            "unhandled": h.unhandled.iter().map(|(p, v)| json!([p, val(v)])).collect::<Vec<_>>(),
-            "modules": modules.iter().map(|(k, v)| json!([k, val(v)])).collect::<Vec<_>>(),
-            "namespaces": namespaces.iter().map(|(k, v)| json!([k, val(v)])).collect::<Vec<_>>(),
+            "unhandled": h
+                .unhandled
+                .iter()
+                .map(|(p, v)| json!([p, self.val(v)]))
+                .collect::<Vec<_>>(),
+            "modules": modules
+                .iter()
+                .map(|(k, v)| json!([k, self.val(v)]))
+                .collect::<Vec<_>>(),
+            "namespaces": namespaces
+                .iter()
+                .map(|(k, v)| json!([k, self.val(v)]))
+                .collect::<Vec<_>>(),
             "calls": calls,
         }))
     }
@@ -1006,7 +1079,7 @@ impl Enc<'_> {
             .props
             .items
             .iter()
-            .map(|p| json!([p.key, val(&p.value()), p.flags]))
+            .map(|p| json!([p.key, self.val(&p.value()), p.flags]))
             .collect();
         Ok(json!([
             opt_id(o.proto),
@@ -1019,17 +1092,17 @@ impl Enc<'_> {
     fn kind(&mut self, k: &Kind) -> R<J> {
         Ok(match k {
             Kind::Ordinary => J::from("o"),
-            Kind::Array(items) => json!(["a", vals(items)]),
-            Kind::Arguments(items) => json!(["g", vals(items)]),
+            Kind::Array(items) => json!(["a", self.vals(items)]),
+            Kind::Arguments(items) => json!(["g", self.vals(items)]),
             Kind::Closure(c) => {
                 let proto = self.proto(&c.proto)?;
                 json!([
                     "c",
                     proto,
                     c.upvals.to_vec(),
-                    val(&c.this),
-                    val(&c.home),
-                    val(&c.fields)
+                    self.val(&c.this),
+                    self.val(&c.home),
+                    self.val(&c.fields)
                 ])
             }
             Kind::Native {
@@ -1045,9 +1118,9 @@ impl Enc<'_> {
                         "The run can't be suspended: it holds a native function this build can't name.",
                     ));
                 };
-                json!(["n", i, val(data), name, length, ctor])
+                json!(["n", i, self.val(data), name, length, ctor])
             }
-            Kind::Bound(b) => json!(["b", val(&b.0), val(&b.1), vals(&b.2)]),
+            Kind::Bound(b) => json!(["b", self.val(&b.0), self.val(&b.1), self.vals(&b.2)]),
             Kind::Error(f) => match f {
                 None => json!(["e", J::Null]),
                 // A host's failure keeps that it is one: its kind may be named like the language's.
@@ -1069,16 +1142,16 @@ impl Enc<'_> {
             Kind::Promise(d) => {
                 let state = match &d.state {
                     PromiseState::Pending => json!(["pending"]),
-                    PromiseState::Fulfilled(v) => json!(["ok", val(v)]),
-                    PromiseState::Rejected(e) => json!(["err", val(e)]),
+                    PromiseState::Fulfilled(v) => json!(["ok", self.val(v)]),
+                    PromiseState::Rejected(e) => json!(["err", self.val(e)]),
                 };
-                let reactions: Vec<J> = d.reactions.iter().map(reaction).collect();
+                let reactions: Vec<J> = d.reactions.iter().map(|r| self.reaction(r)).collect();
                 json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
             }
-            Kind::Map(m) => json!(["m", map(m)]),
-            Kind::Set(m) => json!(["s", map(m)]),
-            Kind::WeakMap(m) => json!(["wm", map(m)]),
-            Kind::WeakSet(m) => json!(["ws", map(m)]),
+            Kind::Map(m) => json!(["m", self.map(m)]),
+            Kind::Set(m) => json!(["s", self.map(m)]),
+            Kind::WeakMap(m) => json!(["wm", self.map(m)]),
+            Kind::WeakSet(m) => json!(["ws", self.map(m)]),
             Kind::Generator(g) => json!(["gen", self.gen_state(g)?]),
             Kind::ArrayIter { target, pos, kind } => json!(["ai", target, pos, iter_kind(*kind)]),
             Kind::MapIter { target, pos, kind } => json!(["mi", target, pos, iter_kind(*kind)]),
@@ -1086,12 +1159,12 @@ impl Enc<'_> {
                 json!(["xi", target, pos, iter_kind(*kind)])
             }
             Kind::StrIter { s, pos } => json!(["si", s, pos]),
-            Kind::Cross(c) => cross(c),
-            Kind::ListIter { items, pos } => json!(["li", vals(items), pos]),
+            Kind::Cross(c) => self.cross(c),
+            Kind::ListIter { items, pos } => json!(["li", self.vals(items), pos]),
             Kind::Namespace(ns) => json!(["t", (!ns.is_root()).then_some(ns.parent), ns.name]),
             Kind::HostItems(hooks) => match hooks[2] {
-                Value::Undef => json!(["hi", val(&hooks[0]), val(&hooks[1])]),
-                del => json!(["hi", val(&hooks[0]), val(&hooks[1]), val(&del)]),
+                Value::Undef => json!(["hi", self.val(&hooks[0]), self.val(&hooks[1])]),
+                del => json!(["hi", self.val(&hooks[0]), self.val(&hooks[1]), self.val(&del)]),
             },
             Kind::Resolvers { promise, done } => json!(["r", promise, done]),
             Kind::Combinator(c) => {
@@ -1100,16 +1173,16 @@ impl Enc<'_> {
                     CombKind::AllSettled => 1,
                     CombKind::Any => 2,
                 };
-                json!(["cb", kind, c.promise, vals(&c.values), c.remaining])
+                json!(["cb", kind, c.promise, self.vals(&c.values), c.remaining])
             }
-            Kind::RegExp(r) => json!(["re", r.source, r.flags, num(r.last_index)]),
+            Kind::RegExp(r) => json!(["re", r.source(), r.flags(), num(r.last_index)]),
             Kind::Date(t) => json!(["d", num(*t)]),
             Kind::Bytes(b) => json!(["y", b.store, b.start, b.len, b.buffer, b.elem.code()]),
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
             Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
             #[cfg(feature = "labels")]
-            Kind::Labeled { value, set } => json!(["lb", val(value), set]),
+            Kind::Labeled { value, set } => json!(["lb", self.val(value), set]),
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -1117,14 +1190,14 @@ impl Enc<'_> {
                 use crate::builtins::iterator::{HelperOp, HelperState};
                 let op = match &h.op {
                     HelperOp::Wrap => json!(["wrap"]),
-                    HelperOp::Map(f) => json!(["map", val(f)]),
-                    HelperOp::Filter(f) => json!(["filter", val(f)]),
+                    HelperOp::Map(f) => json!(["map", self.val(f)]),
+                    HelperOp::Filter(f) => json!(["filter", self.val(f)]),
                     HelperOp::Take(n) => json!(["take", num(*n)]),
                     HelperOp::Drop(n) => json!(["drop", num(*n)]),
                     HelperOp::FlatMap(f, inner) => json!([
                         "flatmap",
-                        val(f),
-                        inner.map_or(J::Null, |(a, b)| json!([val(&a), val(&b)]))
+                        self.val(f),
+                        inner.map_or(J::Null, |(a, b)| json!([self.val(&a), self.val(&b)]))
                     ]),
                     #[cfg(feature = "labels")]
                     HelperOp::Label(set) => json!(["label", set]),
@@ -1137,12 +1210,12 @@ impl Enc<'_> {
                 };
                 json!([
                     "ih",
-                    val(&h.iter),
-                    val(&h.next),
+                    self.val(&h.iter),
+                    self.val(&h.next),
                     op,
                     num(h.counter),
                     state,
-                    val(&h.site)
+                    self.val(&h.site)
                 ])
             }
             Kind::Url(u) => json!(["url", u.url.as_str(), u.params]),
@@ -1159,12 +1232,12 @@ impl Enc<'_> {
                 let queue: Vec<J> = a
                     .queue
                     .iter()
-                    .map(|r| json!([r.kind, val(&r.value), r.promise]))
+                    .map(|r| json!([r.kind, self.val(&r.value), r.promise]))
                     .collect();
                 json!(["ag", self.gen_state(&a.state)?, phase, queue])
             }
-            Kind::AsyncFromSync { sync, next } => json!(["afs", sync, val(next)]),
-            Kind::Accessor(a) => json!(["acc", val(&a.get), val(&a.set)]),
+            Kind::AsyncFromSync { sync, next } => json!(["afs", sync, self.val(next)]),
+            Kind::Accessor(a) => json!(["acc", self.val(&a.get), self.val(&a.set)]),
         })
     }
 
@@ -1192,7 +1265,7 @@ impl Enc<'_> {
         };
         let mut out = json!([
             frame,
-            s.stack.iter().map(slot).collect::<Vec<_>>(),
+            s.stack.iter().map(|slot| self.slot(slot)).collect::<Vec<_>>(),
             s.handlers.iter().map(handler).collect::<Vec<_>>(),
             s.started
         ]);
@@ -1239,7 +1312,7 @@ impl Enc<'_> {
             f.base,
             f.upvals.to_vec(),
             f.hbase,
-            vals(&f.extra),
+            self.vals(&f.extra),
             f.argc,
             kind,
             f.is_base,
@@ -1257,12 +1330,12 @@ impl Enc<'_> {
 
     fn job(&self, j: &Job) -> J {
         match j {
-            Job::Reaction(r, o, t) => json!(["r", reaction(r), outcome(o), thrown(t)]),
+            Job::Reaction(r, o, t) => json!(["r", self.reaction(r), self.outcome(o), thrown(t)]),
             Job::Thenable {
                 promise,
                 thenable,
                 then,
-            } => json!(["t", promise, val(thenable), val(then)]),
+            } => json!(["t", promise, self.val(thenable), self.val(then)]),
         }
     }
 
@@ -1307,7 +1380,7 @@ impl Enc<'_> {
                     label,
                     owner,
                     hooked,
-                    host_value(data),
+                    self.host_value(data),
                     call_site(site)
                 ])
             }
@@ -1339,7 +1412,10 @@ fn plain_arg(v: &HostValue) -> bool {
     fns.is_empty()
         && !matches!(
             v,
-            HostValue::Durable(_) | HostValue::Namespace(_) | HostValue::Response(_)
+            HostValue::Durable(_)
+                | HostValue::Namespace(_)
+                | HostValue::Response(_)
+                | HostValue::Token(_)
         )
 }
 
@@ -1352,40 +1428,6 @@ fn iter_kind(k: IterKind) -> u8 {
         IterKind::Keys => 0,
         IterKind::Values => 1,
         IterKind::Entries => 2,
-    }
-}
-
-/// The live entries with their logical positions, which iterators and native frames hold.
-fn map(m: &OrderedMap) -> J {
-    let entries: Vec<J> = m
-        .positioned()
-        .map(|(p, k, v)| json!([p, val(&k), val(&v)]))
-        .collect();
-    json!([m.end(), entries])
-}
-
-fn reaction(r: &Reaction) -> J {
-    match r {
-        Reaction::Then {
-            on_ful,
-            on_rej,
-            derived,
-        } => json!(["then", val(on_ful), val(on_rej), derived]),
-        Reaction::Await(c) => json!(["await", c]),
-        Reaction::Resolve(t) => json!(["resolve", t]),
-        Reaction::Comb { comb, index } => json!(["comb", comb, index]),
-        Reaction::Finally { cleanup, derived } => json!(["finally", val(cleanup), derived]),
-        Reaction::Restore {
-            derived,
-            outcome: o,
-        } => json!(["restore", derived, outcome(o)]),
-        Reaction::Program => json!(["program"]),
-        Reaction::Cross(id) => json!(["cross", id]),
-        Reaction::AwaitGen(g) => json!(["awaitgen", g]),
-        Reaction::GenReturn(g) => json!(["genreturn", g]),
-        Reaction::FromSync { made, done, close } => json!(["fromsync", made, done, opt_id(*close)]),
-        #[cfg(feature = "labels")]
-        Reaction::Relabel { target, set } => json!(["relabel", target, set]),
     }
 }
 
@@ -1437,6 +1479,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
                 .collect(),
             vm: &fresh,
             natives: natives(),
+            has_token: std::cell::Cell::new(false),
         };
         return fresh.heap.iter().map(|o| enc.obj(o)).collect::<R<Vec<_>>>();
     }
@@ -1448,6 +1491,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
         vm: &fresh,
         natives: natives(),
         protos: FxHashMap::default(),
+        has_token: std::cell::Cell::new(false),
     };
     fresh.heap.iter().map(|o| enc.obj(o)).collect()
 }
@@ -1509,7 +1553,12 @@ fn plain(v: &HostValue) -> bool {
 /// follow (an object's and an error's fields each as its key, then its value). It is one level of JSON however deep the
 /// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`), and
 /// it is made without recursing, as a call's result is the host's and may nest at any depth until the program takes it.
-fn host_value<'v>(v: &'v HostValue) -> J {
+#[cfg(test)]
+fn host_value(v: &HostValue) -> J {
+    host_value_checked(v, None)
+}
+
+fn host_value_checked<'v>(v: &'v HostValue, has_token: Option<&std::cell::Cell<bool>>) -> J {
     enum Next<'v> {
         Value(&'v HostValue),
         Key(&'v crate::HostString),
@@ -1570,7 +1619,14 @@ fn host_value<'v>(v: &'v HostValue) -> J {
                 nodes.push(labels_node(l.labels()));
                 next.push(Next::Value(l.value()));
             }
-            _ => nodes.push(scalar_node(v)),
+            _ => {
+                if matches!(v, HostValue::Token(_))
+                    && let Some(flag) = has_token
+                {
+                    flag.set(true);
+                }
+                nodes.push(scalar_node(v));
+            }
         }
         next[first..].reverse();
     }
@@ -1645,6 +1701,7 @@ fn scalar_node(v: &HostValue) -> J {
         HostValue::Buffer(b) => json!(["buf", bytes_hex(b)]),
         HostValue::TypedArray(t) => json!(["ta", t.kind.code(), bytes_hex(&t.to_vec())]),
         HostValue::Response(_) => json!(["resp"]),
+        HostValue::Token(_) => json!(["tok"]),
         HostValue::Array(_)
         | HostValue::Object(_)
         | HostValue::Map(_)
@@ -2773,10 +2830,13 @@ impl Dec<'_> {
                 let flags = string(f(2)?)?;
                 let (regex, flags) = crate::builtins::regexp::compile(&source, &flags)
                     .map_err(|_| invalid("a regular expression does not compile."))?;
-                Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData {
-                    source,
-                    flags,
+                let compiled = Arc::new(crate::builtins::regexp::CompiledRegExp {
+                    source: source.into_boxed_str(),
+                    flags: flags.into_boxed_str(),
                     regex,
+                });
+                Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData {
+                    compiled,
                     last_index: unnum(f(3)?)?,
                 }))
             }

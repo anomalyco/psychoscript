@@ -807,6 +807,7 @@ fn object_get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> 
         Value::Bool(_) => Value::Obj(vm.realm.boolean_proto),
         Value::Big(_) => Value::Obj(vm.bigint_proto()),
         Value::Sym(_) => Value::Obj(vm.realm.symbol_proto),
+        Value::Token(_) => Value::Obj(vm.realm.object_proto),
         v => {
             let d = super::describe_value(vm, &v);
             return Err(vm.type_error(&format!(
@@ -893,6 +894,7 @@ pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
         Value::Bool(_) => "Boolean",
         Value::Sym(_) => "Symbol",
         Value::Big(_) => "BigInt",
+        Value::Token(_) => "Object",
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Array(_) => "Array",
             Kind::Arguments(_) => "Arguments",

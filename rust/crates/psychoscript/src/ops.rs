@@ -115,6 +115,10 @@ impl Vm {
                     v => Ok(v),
                 }
             }
+            Value::Token(_) => {
+                let p = self.realm.object_proto;
+                Ok(self.get_obj(p, key))
+            }
             Value::Undef | Value::Null | Value::Uninit => {
                 let k = self.key_text(key);
                 let t = if let Value::Null = v {
@@ -567,6 +571,7 @@ impl Vm {
                 }
                 return self.key_of(&p);
             }
+            Value::Token(_) => self.atoms.intern_static("[object Object]"),
             Value::Bool(b) => self.atoms.intern(if *b { "true" } else { "false" }),
             Value::Null => self.atoms.intern_static("null"),
             Value::Undef | Value::Uninit => self.atoms.intern_static("undefined"),
@@ -905,6 +910,7 @@ impl Vm {
                 let pair = self.primitive_accessor(v, key).unwrap_or_default();
                 self.accessor_write(pair, *v, key, val)
             }
+            Value::Token(_) => Err(self.not_extensible(key)),
             _ => {
                 let k = self.key_text(key);
                 let t = self.type_of(v);
@@ -1482,6 +1488,12 @@ impl Vm {
             let key = self.key_of(k)?;
             return Ok(self.has_key(*id, key));
         }
+        if let Value::Token(_) = o
+            && !self.is_opaque_operand(k)
+        {
+            let key = self.key_of(k)?;
+            return Ok(self.has_key(self.realm.object_proto, key));
+        }
         if self.is_opaque_operand(o) || self.is_opaque_operand(k) {
             return Err(self.invalid_data("Binary operators require data values."));
         }
@@ -2033,7 +2045,7 @@ impl Vm {
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !self.atoms.get(*s).is_empty(),
             Value::Big(id) => !self.big_is_zero(*id),
-            Value::Obj(_) | Value::Sym(_) => true,
+            Value::Obj(_) | Value::Sym(_) | Value::Token(_) => true,
             Value::Undef | Value::Null | Value::Uninit => false,
         }
     }
@@ -2052,7 +2064,7 @@ impl Vm {
             #[cfg(feature = "labels")]
             Value::Lbl(_) => self.type_of_labeled(v),
             Value::Undef | Value::Uninit => "undefined",
-            Value::Null => "object",
+            Value::Null | Value::Token(_) => "object",
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
             Value::Str(_) => "string",
@@ -2101,7 +2113,7 @@ impl Vm {
             Value::Str(s) => str_to_num(self.atoms.get(*s)),
             Value::Bool(b) => *b as u8 as f64,
             Value::Null => 0.0,
-            Value::Undef | Value::Uninit => f64::NAN,
+            Value::Undef | Value::Uninit | Value::Token(_) => f64::NAN,
             Value::Sym(_) => {
                 return Err(self.type_error("Cannot convert a symbol to a number."));
             }
@@ -2142,6 +2154,7 @@ impl Vm {
             Value::Undef | Value::Uninit => return Ok(self.static_id("undefined")),
             // The reference's ToString of a symbol is its host's `String`, which names it.
             Value::Sym(s) => return Ok(self.static_id(symbol_text(*s))),
+            Value::Token(_) => return Ok(self.static_id("[object Object]")),
             Value::Big(id) => {
                 let s = self.big_text(*id);
                 return Ok(match self.string_val(s) {
@@ -2191,6 +2204,7 @@ impl Vm {
             // The interner gives each BigInt value one object.
             Value::Obj(id) | Value::Big(id) => MapKey::Obj(*id),
             Value::Sym(s) => MapKey::Sym(*s),
+            Value::Token(t) => MapKey::Token(*t),
         })
     }
 

@@ -314,6 +314,15 @@ impl<'a> Val<'a> {
         Self::of(Value::Num(n))
     }
 
+    /// An opaque 48-bit host token packed inline into the NaN-boxed `Slot` (zero heap allocation).
+    ///
+    /// `payload` is masked to its low 48 bits (`0..=(1 << 48) - 1`).
+    #[inline]
+    pub fn token(payload: u64) -> Self {
+        debug_assert!(payload <= crate::value::TOKEN_MASK);
+        Self::of(Value::Token(payload & crate::value::TOKEN_MASK))
+    }
+
     pub fn is_undefined(self) -> bool {
         matches!(self.v, Value::Undef)
     }
@@ -332,6 +341,14 @@ impl<'a> Val<'a> {
     pub fn as_f64(self) -> Option<f64> {
         match self.v {
             Value::Num(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_token(&self) -> Option<u64> {
+        match self.v {
+            Value::Token(payload) => Some(payload),
             _ => None,
         }
     }
@@ -565,6 +582,15 @@ impl<'a> HostCtx<'a> {
         Val::of(Value::Obj(self.vm.new_object()))
     }
 
+    /// A new empty object with pre-reserved capacity for `cap` own properties.
+    pub fn object_with_capacity(&mut self, cap: usize) -> Val<'a> {
+        let id = self.vm.new_object();
+        if cap != 0 {
+            self.vm.heap[id as usize].props.reserve_exact(cap);
+        }
+        Val::of(Value::Obj(id))
+    }
+
     /// A new object with prototype `proto` (an object, or null) whose keys missing from it and its prototypes are
     /// the host's: reading one calls `get` with the object as `this`, the key's text and `computed`, writing one
     /// calls `set` with the key, the value and `computed` (without `set`, a write makes an own property as usual).
@@ -637,6 +663,34 @@ impl<'a> HostCtx<'a> {
     /// A new array of `items`.
     pub fn array(&mut self, items: &[Val<'a>]) -> Val<'a> {
         Val::of(self.vm.new_array(items.iter().map(|v| v.v).collect()))
+    }
+
+    /// A new empty array with pre-reserved backing capacity for `cap` elements.
+    pub fn array_with_capacity(&mut self, cap: usize) -> Val<'a> {
+        Val::of(self.vm.new_array(Vec::with_capacity(cap)))
+    }
+
+    /// Returns the length of a dense JS array in O(1), without interning `"length"` or invoking JS.
+    ///
+    /// Returns `None` for non-arrays, doomed slots, or sparse arrays (`SPARSE` flag set) so callers
+    /// fall back to [`HostCtx::get`] (`"length"`) for full ECMA-262 compliance.
+    #[inline]
+    pub fn array_len(&self, v: Val<'a>) -> Option<usize> {
+        let Value::Obj(id) = self.plain(v) else {
+            return None;
+        };
+        let idx = id as usize;
+        if idx >= self.vm.heap.len() || self.vm.gc_is_doomed(Value::Obj(id)) {
+            return None;
+        }
+        let obj = &self.vm.heap[idx];
+        if obj.flags & crate::object::SPARSE != 0 {
+            return None;
+        }
+        match &obj.kind {
+            Kind::Array(items) => Some(items.len()),
+            _ => None,
+        }
     }
 
     /// `o[name]`, as the program reads it: a getter runs, and a failure is what it throws.
@@ -1113,6 +1167,7 @@ pub(crate) fn format_val_readonly(vm: &Vm, v: Value) -> String {
             out
         }
         Value::Sym(s) => crate::ops::symbol_text(s).to_owned(),
+        Value::Token(_) => "{}".to_owned(),
         Value::Big(id) => {
             let mut out = String::new();
             push_bounded(&mut out, &vm.big_text(id), FORMAT_MAX_LEN);
@@ -1189,6 +1244,7 @@ fn format_readonly_inner(
             out.push('"');
         }
         Value::Sym(s) => push_bounded(out, crate::ops::symbol_text(s), max_len),
+        Value::Token(_) => out.push_str("{}"),
         Value::Big(id) => {
             push_bounded(out, &vm.big_text(id), max_len);
             if out.len() < max_len {
@@ -1287,10 +1343,10 @@ fn format_readonly_inner(
                 }
                 Kind::RegExp(r) => {
                     out.push('/');
-                    push_bounded(out, &crate::strings::host_text(&r.source), max_len);
+                    push_bounded(out, &crate::strings::host_text(r.source()), max_len);
                     if out.len() < max_len {
                         out.push('/');
-                        push_bounded(out, &crate::strings::host_text(&r.flags), max_len);
+                        push_bounded(out, &crate::strings::host_text(r.flags()), max_len);
                     }
                 }
                 Kind::Map(m) => {

@@ -22,6 +22,8 @@ pub enum Value {
     Sym(u32),
     /// A BigInt: a `Kind::BigInt` heap object, which programs never see as an object.
     Big(Id),
+    /// An opaque 48-bit host token packed inline into a NaN-boxed `Slot` (zero heap allocation).
+    Token(u64),
     Uninit,
     /// A labeled value (Rust only, the `labels` feature, see `labels.rs`): a `Kind::Labeled` heap object holding the
     /// value and its labels, which programs never see as an object. Only a run with labels on makes one.
@@ -646,14 +648,18 @@ mod tests {
     }
 }
 
+/// Bitmask for the 48-bit immediate payload of [`Value::Token`].
+pub const TOKEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 const QNAN: u64 = 0x7ff8_0000_0000_0000;
 #[cfg(not(feature = "labels"))]
-const TAGGED: u64 = 0xfff8_0000_0000_0000;
+const TAGGED: u64 = 0xfff7_0000_0000_0000;
 /// With labels, one more tag below the others: a negative NaN that `Slot::num` never makes.
 #[cfg(feature = "labels")]
-const TAGGED: u64 = 0xfff7_0000_0000_0000;
+const TAGGED: u64 = 0xfff6_0000_0000_0000;
 #[cfg(feature = "labels")]
-const T_LBL: u64 = 0xfff7;
+const T_LBL: u64 = 0xfff6;
+const T_TOKEN: u64 = 0xfff7;
 const T_BIG: u64 = 0xfff8;
 const T_UNDEF: u64 = 0xfff9;
 const T_NULL: u64 = 0xfffa;
@@ -757,6 +763,10 @@ impl Slot {
             Value::Obj(o) => Slot(T_OBJ << 48 | o as u64),
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),
             Value::Big(b) => Slot(T_BIG << 48 | b as u64),
+            Value::Token(t) => {
+                debug_assert!(t <= TOKEN_MASK);
+                Slot((T_TOKEN << 48) | (t & TOKEN_MASK))
+            }
             Value::Uninit => Slot::UNINIT,
             #[cfg(feature = "labels")]
             Value::Lbl(l) => Slot(T_LBL << 48 | l as u64),
@@ -777,6 +787,7 @@ impl Slot {
             T_OBJ => Value::Obj(p),
             T_SYM => Value::Sym(p),
             T_BIG => Value::Big(p),
+            T_TOKEN => Value::Token(self.0 & TOKEN_MASK),
             #[cfg(feature = "labels")]
             T_LBL => Value::Lbl(p),
             _ => Value::Uninit,
@@ -844,6 +855,10 @@ mod slot_tests {
             Value::Str(7),
             Value::Obj(u32::MAX),
             Value::Big(3),
+            Value::Token(0),
+            Value::Token(1),
+            Value::Token(0x1234_5678_9abc),
+            Value::Token(TOKEN_MASK),
             #[cfg(feature = "labels")]
             Value::Lbl(9),
         ] {
