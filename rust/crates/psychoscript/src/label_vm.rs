@@ -395,10 +395,15 @@ impl Vm {
             .map(|(offset, line_offset, code)| {
                 crate::run::line_col_with_offset(&code, offset, line_offset)
             });
+        let module = site
+            .filter(|s| !s.is_program())
+            .and_then(|s| self.module_sources().get(s.source() as usize - 1))
+            .map(|m| m.name.clone());
         let decision = Decision {
             kind,
             labels: &labels,
             location,
+            module: module.as_deref(),
             detail,
         };
         match hook(&decision) {

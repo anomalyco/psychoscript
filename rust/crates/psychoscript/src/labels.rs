@@ -168,6 +168,9 @@ pub struct Decision<'a> {
     pub labels: &'a Labels,
     /// The 1-based line and column in the program, as [`Call::location`](crate::Call::location) gives them.
     pub location: Option<(u32, u32)>,
+    /// The named module the decision is in (`Session::eval_module`, `HostCtx::eval_module`), whose lines
+    /// `location` counts; `None` in the program itself.
+    pub module: Option<&'a str>,
     /// What decides, where the kind alone doesn't say: the built-in's name for [`DecisionKind::Builtin`].
     pub detail: Option<&'a str>,
 }

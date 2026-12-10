@@ -680,3 +680,38 @@ fn an_allowed_spread_labels_each_element() {
         "{seen:?}"
     );
 }
+
+#[test]
+fn a_decision_in_a_named_module_names_it() {
+    type Sites = Arc<Mutex<Vec<(Option<String>, Option<(u32, u32)>)>>>;
+    let sites: Sites = Arc::default();
+    let s = sites.clone();
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            s.lock()
+                .unwrap()
+                .push((d.module.map(str::to_owned), d.location));
+            Ok(())
+        })
+        .globals(|_| {
+            [
+                (
+                    "known",
+                    HostFunction::new(|_, _| HostValue::from(1.0).labeled(labels(&["from:m"]))),
+                ),
+                (
+                    "load",
+                    HostFunction::direct(|ctx, _| ctx.eval_module("\n  if (known()) {}", "lib.js")),
+                ),
+            ]
+        });
+    let out = rt.execute("load()\nif (known()) {}");
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(
+        *sites.lock().unwrap(),
+        [
+            (Some("lib.js".to_owned()), Some((2, 3))),
+            (None, Some((2, 1)))
+        ]
+    );
+}

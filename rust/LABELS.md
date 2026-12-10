@@ -52,7 +52,7 @@ doesn't call `Runtime::labels` makes no labeled value; its only cost is the code
 | A host function's result with labels, anywhere in it | `HostValue::Labeled(Box<HostValue>, Labels)`, made with `HostValue::labeled(labels)` (never nested) |
 | Labels on what a host function gets | each labeled value of its arguments arrives as `HostValue::Labeled`, wherever it is; `labels()` (its own), `unlabeled()`, `all_labels()` (its own and everything it holds) |
 | Explicit declassification | `HostValue::declassify(pick)`: the labels `pick` chooses taken off the value and all it holds. A host function the program calls to declassify returns that. For a direct function (`HostFunction::direct`), `HostCtx::labels`, `HostCtx::label` and `HostCtx::unlabel` work on the program's value in place |
-| The decision | `Decision { kind, labels, location, detail }`: `location` is the program's 1-based line and column, as `Call::location` gives it; `detail` names the built-in for `DecisionKind::Builtin` |
+| The decision | `Decision { kind, labels, location, module, detail }`: `location` is the 1-based line and column, as `Call::location` gives it, in the named module `module` (`Session::eval_module`, `HostCtx::eval_module`) or, when that is `None`, the program; `detail` names the built-in for `DecisionKind::Builtin` |
 
 A `Failure` from the hook is thrown where the decision is, as a host function's `Failure` is (`Host.fail`): the
 program can catch it, and uncaught it ends the run with its kind and message. The program's own `try` can swallow it;
