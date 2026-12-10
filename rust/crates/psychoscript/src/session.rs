@@ -124,6 +124,11 @@ impl Session {
             None => crate::AllocatedBytes::default(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn vm_ref(&self) -> Option<&Vm> {
+        self.program.session_vm_ref()
+    }
 }
 
 /// Sets up the call: a frame that calls the function and settles a promise with how it ended (as `Promise.try`
@@ -264,6 +269,10 @@ fn make_module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
 
 // ---------- direct host functions ----------
 
+/// Upper bound on pre-allocated capacity for [`HostCtx::object_with_capacity`] and
+/// [`HostCtx::array_with_capacity`], guarding against allocation overflow aborts.
+const MAX_PREALLOC_CAP: usize = 65_536;
+
 /// A program value a [`HostFunction::direct`](crate::HostFunction::direct) call can use while it runs, and only then:
 /// nothing collects the run's heap during a host call, and a `Val` can't outlive the call it was given to.
 ///
@@ -314,13 +323,23 @@ impl<'a> Val<'a> {
         Self::of(Value::Num(n))
     }
 
+    /// Maximum 48-bit payload storable in an opaque host token (`(1 << 48) - 1`).
+    pub const MAX_TOKEN: u64 = crate::value::TOKEN_MASK;
+
     /// An opaque 48-bit host token packed inline into the NaN-boxed `Slot` (zero heap allocation).
     ///
-    /// `payload` is masked to its low 48 bits (`0..=(1 << 48) - 1`).
+    /// Masks `payload` to its low 48 bits (`payload & TOKEN_MASK`) in both debug and release
+    /// builds; use [`Val::try_token`] to reject out-of-range payloads. Tokens serialize as `{}`
+    /// under `JSON.stringify`, and snapshots reject runs holding reachable tokens.
     #[inline]
     pub fn token(payload: u64) -> Self {
-        debug_assert!(payload <= crate::value::TOKEN_MASK);
         Self::of(Value::Token(payload & crate::value::TOKEN_MASK))
+    }
+
+    /// Checked version of [`Val::token`]: returns `None` if `payload > Val::MAX_TOKEN`.
+    #[inline]
+    pub fn try_token(payload: u64) -> Option<Self> {
+        (payload <= crate::value::TOKEN_MASK).then(|| Self::of(Value::Token(payload)))
     }
 
     pub fn is_undefined(self) -> bool {
@@ -582,8 +601,10 @@ impl<'a> HostCtx<'a> {
         Val::of(Value::Obj(self.vm.new_object()))
     }
 
-    /// A new empty object with pre-reserved capacity for `cap` own properties.
+    /// A new empty object with pre-reserved capacity for up to `cap` own properties (clamped to
+    /// 65,536 to prevent host allocation aborts; the object still grows normally past that).
     pub fn object_with_capacity(&mut self, cap: usize) -> Val<'a> {
+        let cap = cap.min(MAX_PREALLOC_CAP);
         let id = self.vm.new_object();
         if cap != 0 {
             self.vm.heap[id as usize].props.reserve_exact(cap);
@@ -665,9 +686,10 @@ impl<'a> HostCtx<'a> {
         Val::of(self.vm.new_array(items.iter().map(|v| v.v).collect()))
     }
 
-    /// A new empty array with pre-reserved backing capacity for `cap` elements.
+    /// A new empty array with pre-reserved backing capacity for up to `cap` elements (clamped to
+    /// 65,536 to prevent host allocation aborts; the array still grows normally past that).
     pub fn array_with_capacity(&mut self, cap: usize) -> Val<'a> {
-        Val::of(self.vm.new_array(Vec::with_capacity(cap)))
+        Val::of(self.vm.new_array(Vec::with_capacity(cap.min(MAX_PREALLOC_CAP))))
     }
 
     /// Returns the length of a dense JS array in O(1), without interning `"length"` or invoking JS.

@@ -343,7 +343,9 @@ pub enum HostValue {
     /// host functions do with `Effect.interrupt`: the run ends with [`Interrupted`](crate::Interrupted).
     Interrupt,
     /// An opaque 48-bit host token packed inline into the VM's NaN-boxed `Slot` (zero heap
-    /// allocation). Non-durable: snapshots reject runs holding tokens.
+    /// allocation). Only the low 48 bits (`0..=TOKEN_MASK`) are preserved when crossing into the
+    /// VM (higher bits are masked in both debug and release builds). Serializes as `{}` under
+    /// `to_json()` / `JSON.stringify`, and snapshots reject runs holding reachable tokens.
     Token(u64),
     /// A value with labels (Rust only, the `labels` feature, with [`Runtime::labels`](crate::Runtime::labels) on): a
     /// host function returns one, anywhere in its result, for the program to carry its labels; a labeled value of the
@@ -491,6 +493,16 @@ impl HostValue {
             HostValue::Number(n) => Some(*n),
             _ => None,
         }
+    }
+
+    /// Creates an opaque 48-bit host token, masking `payload` to `0..=TOKEN_MASK`.
+    pub fn token(payload: u64) -> Self {
+        HostValue::Token(payload & crate::value::TOKEN_MASK)
+    }
+
+    /// Checked version of [`HostValue::token`]: returns `None` if `payload > TOKEN_MASK`.
+    pub fn try_token(payload: u64) -> Option<Self> {
+        (payload <= crate::value::TOKEN_MASK).then_some(HostValue::Token(payload))
     }
 
     pub fn as_token(&self) -> Option<u64> {

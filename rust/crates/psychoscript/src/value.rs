@@ -669,8 +669,9 @@ const T_OBJ: u64 = 0xfffd;
 const T_SYM: u64 = 0xfffe;
 const T_UNINIT: u64 = 0xffff;
 
-/// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are their own bits, with
-/// every NaN canonicalized; other values live in the negative quiet-NaN space with a 32-bit payload.
+/// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are
+/// their own bits, with every NaN canonicalized; other values live in the negative quiet-NaN space
+/// with a 32-bit payload, except [`Value::Token`], which carries a 48-bit immediate payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Slot(pub u64);
 
@@ -763,10 +764,7 @@ impl Slot {
             Value::Obj(o) => Slot(T_OBJ << 48 | o as u64),
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),
             Value::Big(b) => Slot(T_BIG << 48 | b as u64),
-            Value::Token(t) => {
-                debug_assert!(t <= TOKEN_MASK);
-                Slot((T_TOKEN << 48) | (t & TOKEN_MASK))
-            }
+            Value::Token(t) => Slot((T_TOKEN << 48) | (t & TOKEN_MASK)),
             Value::Uninit => Slot::UNINIT,
             #[cfg(feature = "labels")]
             Value::Lbl(l) => Slot(T_LBL << 48 | l as u64),
@@ -870,6 +868,24 @@ mod slot_tests {
             Value::Bool(true)
         ));
         assert!(matches!(Slot::UNINIT.get(), Value::Uninit));
+        assert!(Slot::pack(Value::Num(f64::NEG_INFINITY)).is_num());
+        assert!(!Slot::pack(Value::Token(0)).is_num());
+        assert!(!Slot::pack(Value::Token(TOKEN_MASK)).is_num());
+        assert!(matches!(
+            Slot::pack(Value::Token(u64::MAX)).get(),
+            Value::Token(TOKEN_MASK)
+        ));
+        #[cfg(feature = "labels")]
+        {
+            let lbl_zero = Slot::pack(Value::Lbl(0));
+            let lbl_max = Slot::pack(Value::Lbl(u32::MAX));
+            let tok_zero = Slot::pack(Value::Token(0));
+            assert!(!lbl_zero.is_num());
+            assert!(lbl_zero.is_lbl());
+            assert!(!tok_zero.is_lbl());
+            assert_ne!(lbl_zero.0, tok_zero.0);
+            assert!(matches!(lbl_max.get(), Value::Lbl(u32::MAX)));
+        }
     }
 
     impl Slot {

@@ -2572,10 +2572,7 @@ fn leaf_from_host(
         HostValue::Null => Value::Null,
         HostValue::Bool(b) => Value::Bool(*b),
         HostValue::Number(n) => Value::Num(*n),
-        HostValue::Token(payload) => {
-            debug_assert!(*payload <= crate::value::TOKEN_MASK);
-            Value::Token(*payload & crate::value::TOKEN_MASK)
-        }
+        HostValue::Token(payload) => Value::Token(*payload & crate::value::TOKEN_MASK),
         HostValue::String(s) => vm.string_val(s.to_run_text()),
         HostValue::Function(f) => {
             // A global host function with `snapshot` hooks saves what it returns; a function inside such a value

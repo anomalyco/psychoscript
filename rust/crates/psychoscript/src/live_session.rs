@@ -1874,6 +1874,50 @@ mod tests {
             })
             .expect("enter after trim");
 
+        // Verify cache eviction past 64 distinct patterns and > 4 KiB pattern bypass.
+        session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        for (let i = 0; i < 70; i++) {
+                            const r = new RegExp("pat_" + i, "g");
+                            if (!r.test("pat_" + i)) throw new Error("match " + i);
+                        }
+                        return true;
+                        "#,
+                        "re_evict.js",
+                    )
+                    .expect("eval re_evict");
+                assert_eq!(res.as_bool(), Some(true));
+            })
+            .expect("enter re_evict");
+        let after_evict = session.vm().regexp_cache.as_deref().expect("cache").len();
+        assert!(after_evict <= 64, "cache exceeded limit: {after_evict}");
+
+        session.trim_idle();
+        assert!(session.vm().regexp_cache.is_none());
+
+        session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        const big = "a".repeat(5000);
+                        const r = new RegExp(big);
+                        return r.test(big);
+                        "#,
+                        "re_big.js",
+                    )
+                    .expect("eval re_big");
+                assert_eq!(res.as_bool(), Some(true));
+            })
+            .expect("enter re_big");
+        assert!(
+            session.vm().regexp_cache.is_none(),
+            "patterns > 4096 bytes must bypass RegExpCache"
+        );
+
         session.unroot(&[root_a, root_b, root_c]);
     }
 
@@ -1951,6 +1995,17 @@ mod tests {
             assert_eq!(items.capacity(), arr_cap);
         }
 
+        // Untrusted / huge capacities clamp safely instead of aborting.
+        session
+            .enter(|ctx| {
+                let o = ctx.object_with_capacity(usize::MAX);
+                let a = ctx.array_with_capacity(usize::MAX);
+                assert_eq!(ctx.array_len(a), Some(0));
+                ctx.set(o, "ok", Val::bool(true)).expect("set clamped");
+                assert_eq!(ctx.get(o, "ok").unwrap().as_bool(), Some(true));
+            })
+            .expect("enter clamped");
+
         session.unroot(&[obj_root, arr_root]);
     }
 
@@ -1958,11 +2013,17 @@ mod tests {
     fn opaque_token_round_trip_js_semantics_gc_safety_and_snapshot_rejection() {
         use crate::{HostFunction, HostValue};
 
-        let payloads = [0u64, 1, 0x1234_5678_9abc, crate::value::TOKEN_MASK];
+        let payloads = [0u64, 1, 0x1234_5678_9abc, crate::TOKEN_MASK];
         for p in payloads {
             let v = Val::token(p);
             assert_eq!(v.as_token(), Some(p));
+            assert_eq!(Val::try_token(p).and_then(|t| t.as_token()), Some(p));
+            assert_eq!(HostValue::try_token(p).and_then(|t| t.as_token()), Some(p));
         }
+        assert!(Val::try_token(crate::TOKEN_MASK + 1).is_none());
+        assert!(HostValue::try_token(crate::TOKEN_MASK + 1).is_none());
+        assert_eq!(Val::token(u64::MAX).as_token(), Some(crate::TOKEN_MASK));
+        assert_eq!(HostValue::token(u64::MAX).as_token(), Some(crate::TOKEN_MASK));
         assert_eq!(Val::undefined().as_token(), None);
         assert_eq!(Val::null().as_token(), None);
         assert_eq!(Val::num(1.0).as_token(), None);
@@ -2017,14 +2078,22 @@ mod tests {
                         if (tokA === tokB || tokA === tokZero) throw new Error("strict eq diff");
                         if (!(tokA !== tokB)) throw new Error("strict ne");
                         if (!(tokA == tokA2)) throw new Error("loose eq same");
-                        if (tokA == tokB || tokA == null || tokA == "[object Object]") {
-                            throw new Error("loose eq diff");
-                        }
+                        if (tokA == tokB || tokA == null) throw new Error("loose eq diff");
+                        if (!(tokA == "[object Object]")) throw new Error("loose eq str");
+                        if (tokA + 1 !== "[object Object]1") throw new Error("tok + 1");
+                        if (!(tokA < "z")) throw new Error("tok < z");
                         if (!Object.is(tokA, tokA2) || Object.is(tokA, tokB)) {
                             throw new Error("Object.is");
                         }
                         if (String(tokA) !== "[object Object]") throw new Error("String()");
                         if (tokA.toString() !== "[object Object]") throw new Error("toString()");
+                        if (!(tokA instanceof Object)) throw new Error("instanceof Object");
+                        if (tokA instanceof Array) throw new Error("instanceof Array");
+                        if (!Object.prototype.isPrototypeOf(tokA)) {
+                            throw new Error("isPrototypeOf");
+                        }
+                        if (Object(tokA) !== tokA) throw new Error("Object(tok)");
+                        if (delete tokA.x !== true) throw new Error("delete tok.x");
                         if (Object.keys(tokA).length !== 0) throw new Error("Object.keys");
                         if (Object.getOwnPropertyNames(tokA).length !== 0) {
                             throw new Error("getOwnPropertyNames");
@@ -2040,9 +2109,58 @@ mod tests {
                             threw = e instanceof TypeError;
                         }
                         if (!threw) throw new Error("write must throw TypeError");
+                        let setterThis = null;
+                        let setterVal = null;
+                        Object.defineProperty(Object.prototype, "__tokAcc", {
+                            configurable: true,
+                            get() { return this; },
+                            set(v) { setterThis = this; setterVal = v; },
+                        });
+                        try {
+                            if (tokA.__tokAcc !== tokA) throw new Error("inherited getter");
+                            tokA.__tokAcc = 123;
+                            if (setterThis !== tokA || setterVal !== 123) {
+                                throw new Error("inherited setter");
+                            }
+                        } finally {
+                            delete Object.prototype.__tokAcc;
+                        }
+                        let cloneThrew = false;
+                        try {
+                            structuredClone(tokA);
+                        } catch (e) {
+                            cloneThrew = e instanceof TypeError
+                                && String(e).includes("DataCloneError");
+                        }
+                        if (!cloneThrew) throw new Error("structuredClone must throw");
+                        const wm = new WeakMap();
+                        const holder = {};
+                        wm.set(holder, tokA);
+                        if (wm.get(holder) !== tokA) throw new Error("WeakMap value");
+                        let wmThrew = false;
+                        try {
+                            wm.set(tokA, 1);
+                        } catch (e) {
+                            wmThrew = e instanceof TypeError
+                                && String(e).includes("opaque host token");
+                        }
+                        if (!wmThrew) throw new Error("WeakMap key must throw");
+                        const ws = new WeakSet();
+                        let wsThrew = false;
+                        try {
+                            ws.add(tokA);
+                        } catch (e) {
+                            wsThrew = e instanceof TypeError
+                                && String(e).includes("opaque host token");
+                        }
+                        if (!wsThrew) throw new Error("WeakSet key must throw");
                         if (JSON.stringify(tokA) !== "{}") throw new Error("JSON.stringify");
                         if (JSON.stringify({ t: tokA }) !== '{"t":{}}') {
                             throw new Error("JSON.stringify nested");
+                        }
+                        const slowJson = JSON.stringify({ t: tokA }, (_k, v) => v, 2);
+                        if (slowJson !== '{\n  "t": {}\n}') {
+                            throw new Error("JSON.stringify slow: " + slowJson);
                         }
                         const m = new Map([[tokA, 77]]);
                         if (m.get(tokA2) !== 77) throw new Error("Map lookup");

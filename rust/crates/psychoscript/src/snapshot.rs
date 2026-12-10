@@ -249,6 +249,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         natives,
         protos: FxHashMap::default(),
         has_token: std::cell::Cell::new(false),
+        scrub_dead: std::cell::Cell::new(false),
     };
     for o in vm.heap.iter() {
         h.n(o.proto.map_or(u64::MAX, u64::from));
@@ -592,6 +593,7 @@ struct Enc<'v> {
     natives: &'v Natives,
     protos: FxHashMap<usize, usize>,
     has_token: std::cell::Cell<bool>,
+    scrub_dead: std::cell::Cell<bool>,
 }
 
 /// Why a suspend was refused: the calls that block it, or a state that can't be saved.
@@ -631,6 +633,7 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
             .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
             .collect(),
         has_token: std::cell::Cell::new(false),
+        scrub_dead: std::cell::Cell::new(false),
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
@@ -724,9 +727,28 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
 impl Enc<'_> {
     fn val(&self, v: &Value) -> J {
         if matches!(v, Value::Token(_)) {
+            if self.scrub_dead.get() {
+                return val(&Value::Undef);
+            }
             self.has_token.set(true);
         }
         val(v)
+    }
+
+    fn cell_slot(&self, ci: usize, s: &Slot, live: Option<&(Vec<bool>, Vec<bool>)>) -> J {
+        let dead = live.is_some_and(|(_, cells)| !cells.get(ci).copied().unwrap_or(false));
+        let prev = self.scrub_dead.replace(dead);
+        let j = self.slot(s);
+        self.scrub_dead.set(prev);
+        j
+    }
+
+    fn heap_obj(&mut self, id: usize, o: &Obj, live: Option<&(Vec<bool>, Vec<bool>)>) -> R<J> {
+        let dead = live.is_some_and(|(objs, _)| !objs.get(id).copied().unwrap_or(false));
+        let prev = self.scrub_dead.replace(dead);
+        let r = self.obj(o);
+        self.scrub_dead.set(prev);
+        r
     }
 
     fn slot(&self, s: &Slot) -> J {
@@ -830,26 +852,45 @@ impl Enc<'_> {
     }
 
     fn state(&mut self, c: &Capture) -> R<J> {
+        let state = self.state_inner(c, None)?;
+        if !self.has_token.get() {
+            return Ok(state);
+        }
+        // Slow path: a token appeared somewhere in the VM; check reachability so discarded
+        // temporary tokens in uncollected garbage do not block `Session::save`.
+        let masks = reachable_masks(self.vm);
+        self.has_token.set(false);
+        let state = self.state_inner(c, Some(&masks))?;
+        if self.has_token.get() {
+            return Err(SnapshotError::new(
+                "opaque host tokens cannot be saved in a snapshot.",
+            ));
+        }
+        Ok(state)
+    }
+
+    fn state_inner(&mut self, c: &Capture, live: Option<&(Vec<bool>, Vec<bool>)>) -> R<J> {
         let vm = self.vm;
         let base = vm.snapshot_base;
         let (texts, atoms) = vm.atoms.save_from(base.bufs, base.atoms);
         let baseline = baseline(vm, c.code, c.typescript)?;
         let mut changed = Vec::new();
         for (id, o) in vm.heap.iter().enumerate().take(base.heap) {
-            let now = self.obj(o)?;
+            let now = self.heap_obj(id, o, live)?;
             let fresh = baseline.get(id);
             if fresh != Some(&now) {
                 changed.push(json!([id, now]));
             }
         }
         let mut rest = Vec::new();
-        for o in vm.heap.iter().skip(base.heap) {
-            rest.push(self.obj(o)?);
+        for (offset, o) in vm.heap.iter().skip(base.heap).enumerate() {
+            rest.push(self.heap_obj(base.heap + offset, o, live)?);
         }
         let mut global_map: Vec<(&u32, &Value)> = vm.global_map.iter().collect();
         global_map.sort_by_key(|(a, _)| **a);
         let host = self.host(c)?;
         let std = &vm.realm.std;
+        let cells_from = base.cells.min(vm.cells.len());
         let mut state = json!({
             "strings": texts
                 .iter()
@@ -862,9 +903,10 @@ impl Enc<'_> {
                 })
                 .collect::<Vec<_>>(),
             "atoms": atoms,
-            "cells": vm.cells[base.cells.min(vm.cells.len())..]
+            "cells": vm.cells[cells_from..]
                 .iter()
-                .map(|s| self.slot(s))
+                .enumerate()
+                .map(|(i, s)| self.cell_slot(cells_from + i, s, live))
                 .collect::<Vec<_>>(),
             "changed": changed,
             "heap": rest,
@@ -902,9 +944,10 @@ impl Enc<'_> {
         // The boot image's own cells, which a boot run's base covers and a resumed run rebuilds from the image.
         if base.cells > 0 {
             state["bootCells"] = json!(
-                vm.cells[..base.cells.min(vm.cells.len())]
+                vm.cells[..cells_from]
                     .iter()
-                    .map(|s| self.slot(s))
+                    .enumerate()
+                    .map(|(i, s)| self.cell_slot(i, s, live))
                     .collect::<Vec<_>>()
             );
         }
@@ -968,11 +1011,6 @@ impl Enc<'_> {
                     .collect::<Vec<_>>(),
             });
         }
-        if self.has_token.get() {
-            return Err(SnapshotError::new(
-                "opaque host tokens cannot be saved in a snapshot.",
-            ));
-        }
         Ok(state)
     }
 
@@ -1019,7 +1057,6 @@ impl Enc<'_> {
         namespaces.sort_by(|a, b| a.0.cmp(b.0));
         let mut calls = Vec::new();
         for call in &h.calls {
-            let args = J::Array(call.args.iter().map(|v| self.host_value(v)).collect());
             let start = match &call.kind {
                 CallKind::Idempotent => json!(["again"]),
                 CallKind::Durable(data, ..) => {
@@ -1037,6 +1074,7 @@ impl Enc<'_> {
                     call.label
                 )));
             }
+            let args = J::Array(call.args.iter().map(|v| self.host_value(v)).collect());
             let mut entry = json!([
                 start,
                 call.promise,
@@ -1422,11 +1460,93 @@ fn plain_arg(v: &HostValue) -> bool {
     fns.is_empty()
         && !matches!(
             v,
-            HostValue::Durable(_)
-                | HostValue::Namespace(_)
-                | HostValue::Response(_)
-                | HostValue::Token(_)
+            HostValue::Durable(_) | HostValue::Namespace(_) | HostValue::Response(_)
         )
+        && !host_has_token(v)
+}
+
+/// Iteratively checks whether `root` or any nested value (including `HostValue::Located`
+/// cause/fields) holds a [`HostValue::Token`].
+fn host_has_token(root: &HostValue) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            HostValue::Token(_) => return true,
+            HostValue::Array(items) => stack.extend(items.iter().flatten()),
+            HostValue::Object(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+            HostValue::Map(entries) => {
+                for (k, v) in entries {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            HostValue::Set(items) => stack.extend(items.iter()),
+            HostValue::Error(e) | HostValue::Located(e) => {
+                if let Some(c) = e.cause.as_deref() {
+                    stack.push(c);
+                }
+                stack.extend(e.fields.iter().map(|(_, v)| v));
+            }
+            HostValue::Function(f) => stack.extend(f.properties.iter().map(|(_, v)| v)),
+            HostValue::Durable(f) => stack.extend(f.properties.iter().map(|(_, v)| v)),
+            #[cfg(feature = "labels")]
+            HostValue::Labeled(l) => stack.push(l.value()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Computes `(live_objs, live_cells)` reachable from `vm`'s roots so unreachable dead heap/cell
+/// slots holding discarded temporary tokens do not falsely block snapshotting.
+fn reachable_masks(vm: &Vm) -> (Vec<bool>, Vec<bool>) {
+    use crate::reach::Ref;
+    let mut objects = vec![false; vm.heap.len()];
+    let mut cells = vec![false; vm.cells.len()];
+    let mut work: Vec<Id> = Vec::new();
+    let mut see = |r: Ref, work: &mut Vec<Id>| match r {
+        Ref::Obj(id) => {
+            if let Some(seen) = objects.get_mut(id as usize)
+                && !*seen
+            {
+                *seen = true;
+                work.push(id);
+            }
+        }
+        Ref::Cell(c) => {
+            if let Some(seen) = cells.get_mut(c as usize)
+                && !*seen
+            {
+                *seen = true;
+                let obj = match vm.cells[c as usize].get() {
+                    Value::Obj(id) => Some(id),
+                    Value::Big(id) if crate::builtins::bigint::on_heap(id) => Some(id),
+                    #[cfg(feature = "labels")]
+                    Value::Lbl(id) => Some(id),
+                    _ => None,
+                };
+                if let Some(id) = obj
+                    && let Some(seen) = objects.get_mut(id as usize)
+                    && !*seen
+                {
+                    *seen = true;
+                    work.push(id);
+                }
+            }
+        }
+        Ref::Str(_) | Ref::Atom(_) => {}
+    };
+    crate::reach::roots(vm, &mut |r| see(r, &mut work));
+    while let Some(id) = work.pop() {
+        let o = &vm.heap[id as usize];
+        let mut found = Vec::new();
+        crate::reach::head(o, &mut |r| found.push(r));
+        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| found.push(r));
+        for r in found {
+            see(r, &mut work);
+        }
+    }
+    (objects, cells)
 }
 
 fn handler(h: &Handler) -> J {
@@ -1490,6 +1610,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
             vm: &fresh,
             natives: natives(),
             has_token: std::cell::Cell::new(false),
+            scrub_dead: std::cell::Cell::new(false),
         };
         return fresh.heap.iter().map(|o| enc.obj(o)).collect::<R<Vec<_>>>();
     }
@@ -1502,6 +1623,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
         natives: natives(),
         protos: FxHashMap::default(),
         has_token: std::cell::Cell::new(false),
+        scrub_dead: std::cell::Cell::new(false),
     };
     fresh.heap.iter().map(|o| enc.obj(o)).collect()
 }
@@ -1623,6 +1745,15 @@ fn host_value_checked<'v>(v: &'v HostValue, has_token: Option<&std::cell::Cell<b
                 nodes.push(error_node(e));
                 next.extend(e.cause.as_deref().map(Next::Value));
                 next.extend(fields(&e.fields));
+            }
+            HostValue::Located(e) => {
+                if let Some(flag) = has_token
+                    && (e.cause.as_deref().is_some_and(host_has_token)
+                        || e.fields.iter().any(|(_, fv)| host_has_token(fv)))
+                {
+                    flag.set(true);
+                }
+                nodes.push(scalar_node(v));
             }
             #[cfg(feature = "labels")]
             HostValue::Labeled(l) => {
@@ -2838,13 +2969,8 @@ impl Dec<'_> {
             "re" => {
                 let source = string(f(1)?)?;
                 let flags = string(f(2)?)?;
-                let (regex, flags) = crate::builtins::regexp::compile(&source, &flags)
+                let compiled = crate::builtins::regexp::compile_cached_restored(vm, &source, &flags)
                     .map_err(|_| invalid("a regular expression does not compile."))?;
-                let compiled = Arc::new(crate::builtins::regexp::CompiledRegExp {
-                    source: source.into_boxed_str(),
-                    flags: flags.into_boxed_str(),
-                    regex,
-                });
                 Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData {
                     compiled,
                     last_index: unnum(f(3)?)?,
@@ -4001,5 +4127,73 @@ mod tests {
             shape: 0,
         };
         assert_eq!(shape, shape_with(|_| {}, &unknown));
+    }
+
+    #[test]
+    fn host_value_located_with_token_sets_has_token_and_plain_arg_rejects_nested() {
+        let located_field = HostValue::Located(Box::new(
+            HostError::named("Error", "boom").with_field("tok", HostValue::Token(7)),
+        ));
+        let flag = std::cell::Cell::new(false);
+        let _ = host_value_checked(&located_field, Some(&flag));
+        assert!(flag.get(), "Located field token must set has_token");
+
+        let located_cause = HostValue::Located(Box::new(
+            HostError::named("Error", "boom").with_cause(HostValue::Token(9)),
+        ));
+        let flag2 = std::cell::Cell::new(false);
+        let _ = host_value_checked(&located_cause, Some(&flag2));
+        assert!(flag2.get(), "Located cause token must set has_token");
+
+        let nested_arg = HostValue::object([("inner", HostValue::array([HostValue::Token(1)]))]);
+        assert!(!plain_arg(&nested_arg));
+        assert!(!plain_arg(&located_field));
+    }
+
+    #[test]
+    fn discarded_temporary_token_does_not_block_session_save_and_restored_regexps_share_compiled() {
+        let rt = crate::Runtime::make().globals(|_| {
+            [(
+                "makeToken",
+                HostFunction::direct(|_, _| Ok(crate::Val::token(0x1234))),
+            )]
+        });
+        let src = r#"
+            let tmp = { t: makeToken() };
+            tmp = null;
+            const r1 = /abc_[0-9]+/g;
+            const r2 = /abc_[0-9]+/g;
+            r1.exec("abc_1 abc_2");
+            return {
+                check() {
+                    return [r1.lastIndex, r2.lastIndex, r1.exec("abc_1 abc_2")[0]];
+                },
+            };
+        "#;
+        let (s, started) = rt.session(src, &crate::ProgramOptions::new());
+        assert!(started.result.is_ok(), "start failed: {started:?}");
+
+        let snap = s
+            .save()
+            .expect("discarded unreachable token must not block save");
+        let bytes = to_bytes(&snap);
+        let decoded = from_bytes(&bytes).expect("from_bytes");
+        let mut restored = rt.restore_session(&decoded).expect("restore_session");
+
+        let vm = restored.vm_ref().expect("restored vm");
+        let regexps: Vec<&crate::builtins::regexp::RegExpData> = vm
+            .heap
+            .iter()
+            .filter_map(|o| match &o.kind {
+                Kind::RegExp(r) if r.source() == "abc_[0-9]+" => Some(r.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(regexps.len(), 2);
+        assert!(Arc::ptr_eq(&regexps[0].compiled, &regexps[1].compiled));
+        assert_ne!(regexps[0].last_index, regexps[1].last_index);
+
+        let out = restored.call("check", &[]);
+        assert_eq!(out.result.unwrap().to_json(), serde_json::json!([5, 0, "abc_2"]));
     }
 }

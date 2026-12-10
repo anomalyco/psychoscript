@@ -20,6 +20,9 @@ use crate::vm::{Res, Vm};
 
 /// Maximum entries retained in a VM's compiled RegExp cache before clearing.
 const REGEXP_CACHE_LIMIT: usize = 64;
+/// Maximum pattern byte length cached in [`RegExpCache`]; larger dynamic patterns bypass the cache
+/// so giant automatons are not pinned across incremental GC cycles.
+const REGEXP_CACHE_MAX_PATTERN_BYTES: usize = 4096;
 
 /// Immutable compiled regular expression shared across [`RegExpData`] instances and the VM cache.
 pub struct CompiledRegExp {
@@ -462,30 +465,61 @@ fn regexp_syntax_error(vm: &mut Vm, err: CompileError, pattern: &str, flags: &st
     }
 }
 
+fn compile_and_cache(
+    cache: &mut Option<Box<RegExpCache>>,
+    pattern: &str,
+    flags: &str,
+    preserve_source: bool,
+) -> Result<Arc<CompiledRegExp>, CompileError> {
+    if pattern.len() <= REGEXP_CACHE_MAX_PATTERN_BYTES
+        && let Some(hit) = cache.as_deref().and_then(|c| c.get(pattern, flags))
+        && (!preserve_source || hit.source.as_ref() == pattern)
+    {
+        return Ok(hit);
+    }
+    let (regex, ordered_flags) = compile(pattern, flags)?;
+    let source = if preserve_source {
+        pattern.into()
+    } else {
+        escape_source(pattern).into_boxed_str()
+    };
+    let compiled = Arc::new(CompiledRegExp {
+        source,
+        flags: ordered_flags.into_boxed_str(),
+        regex,
+    });
+    if pattern.len() <= REGEXP_CACHE_MAX_PATTERN_BYTES {
+        let cache = cache.get_or_insert_default();
+        cache.insert(pattern.into(), flags.into(), Arc::clone(&compiled));
+    }
+    Ok(compiled)
+}
+
 fn compile_cached(
     vm: &mut Vm,
     pattern: &str,
     flags: &str,
 ) -> Result<Arc<CompiledRegExp>, CompileError> {
-    if let Some(hit) = vm
-        .regexp_cache
-        .as_deref()
-        .and_then(|c| c.get(pattern, flags))
-    {
-        return Ok(hit);
-    }
-    let (regex, ordered_flags) = compile(pattern, flags)?;
-    let compiled = Arc::new(CompiledRegExp {
-        source: escape_source(pattern).into_boxed_str(),
-        flags: ordered_flags.into_boxed_str(),
-        regex,
-    });
-    vm.regexp_cache.get_or_insert_default().insert(
-        pattern.into(),
-        flags.into(),
-        Arc::clone(&compiled),
-    );
-    Ok(compiled)
+    compile_and_cache(&mut vm.regexp_cache, pattern, flags, false)
+}
+
+/// Compiles or reuses a cached [`CompiledRegExp`] during snapshot restore, preserving `source`
+/// verbatim while sharing automatons across restored instances.
+pub(crate) fn compile_cached_restored(
+    vm: &mut Vm,
+    source: &str,
+    flags: &str,
+) -> Result<Arc<CompiledRegExp>, CompileError> {
+    compile_and_cache(&mut vm.regexp_cache, source, flags, true)
+}
+
+fn alloc_regexp(vm: &mut Vm, compiled: Arc<CompiledRegExp>) -> Id {
+    let proto = vm.realm.std.regexp;
+    let data = RegExpData {
+        compiled,
+        last_index: 0.0,
+    };
+    vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data))))
 }
 
 /// A new RegExp object, or the program's `SyntaxError` when the pattern or flags are invalid.
@@ -493,15 +527,7 @@ pub fn new_regexp(vm: &mut Vm, pattern: &str, flags: &str) -> Res {
     super::ensure(vm, super::LAZY_REGEXP);
     let compiled = compile_cached(vm, pattern, flags)
         .map_err(|err| regexp_syntax_error(vm, err, pattern, flags))?;
-    let proto = vm.realm.std.regexp;
-    let data = RegExpData {
-        compiled,
-        last_index: 0.0,
-    };
-    Ok(Value::Obj(vm.alloc(Obj::new(
-        Some(proto),
-        Kind::RegExp(Box::new(data)),
-    ))))
+    Ok(Value::Obj(alloc_regexp(vm, compiled)))
 }
 
 /// Evaluates a RegExp literal from interned string ids without cloning `pattern` or `flags` on a
@@ -514,42 +540,16 @@ pub fn new_regexp_ids(vm: &mut Vm, pattern: StrId, flags: StrId) -> Res {
         );
         return new_regexp(vm, &p, &f);
     }
-    let compiled = if let Some(hit) = vm
-        .regexp_cache
-        .as_deref()
-        .and_then(|c| c.get(vm.atoms.get(pattern), vm.atoms.get(flags)))
-    {
-        hit
-    } else {
-        let p_str = vm.atoms.get(pattern);
-        let f_str = vm.atoms.get(flags);
-        let compiled = match compile(p_str, f_str) {
-            Ok((regex, ordered_flags)) => Arc::new(CompiledRegExp {
-                source: escape_source(p_str).into_boxed_str(),
-                flags: ordered_flags.into_boxed_str(),
-                regex,
-            }),
-            Err(err) => {
-                let (p, f) = (p_str.to_owned(), f_str.to_owned());
-                return Err(regexp_syntax_error(vm, err, &p, &f));
-            }
-        };
-        let key_p: Box<str> = p_str.into();
-        let key_f: Box<str> = f_str.into();
-        vm.regexp_cache
-            .get_or_insert_default()
-            .insert(key_p, key_f, Arc::clone(&compiled));
-        compiled
+    let p_str = vm.atoms.get(pattern);
+    let f_str = vm.atoms.get(flags);
+    let compiled = match compile_and_cache(&mut vm.regexp_cache, p_str, f_str, false) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            let (p, f) = (p_str.to_owned(), f_str.to_owned());
+            return Err(regexp_syntax_error(vm, err, &p, &f));
+        }
     };
-    let proto = vm.realm.std.regexp;
-    let data = RegExpData {
-        compiled,
-        last_index: 0.0,
-    };
-    Ok(Value::Obj(vm.alloc(Obj::new(
-        Some(proto),
-        Kind::RegExp(Box::new(data)),
-    ))))
+    Ok(Value::Obj(alloc_regexp(vm, compiled)))
 }
 
 /// Checks a regular expression literal at compile time: its flags and its syntax, which take time by its length.
