@@ -1357,8 +1357,8 @@ impl Vm {
         self.stack.truncate(start);
         let mut set = 0;
         let mut ids = Vec::with_capacity(parts.len());
-        for p in parts.iter().copied() {
-            let (inner, s) = self.unlabel(&p);
+        for p in &parts {
+            let (inner, s) = self.unlabel(p);
             set = self.union(set, s);
             match inner {
                 Value::Str(id) => ids.push(id),

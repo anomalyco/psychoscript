@@ -1916,3 +1916,107 @@ fn which_labels_derivations_ask_about_is_the_resuming_runtime_s() {
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].1, ["from:n"]);
 }
+
+/// Adversarial: derivations in the corners a program can reach them from. Each asks once, where it is: a member of a
+/// labeled string by a computed index, `delete`, a unary `+` of text (not of a number), a compound assignment, a
+/// `switch` case, an operation in a callback a built-in calls and in a getter `JSON.stringify` reads, a union of more
+/// labels than a set holds flat, a value the hook gave with a label it doesn't pick (which then asks nothing).
+#[test]
+fn derivations_ask_from_every_corner() {
+    let (rt, _, sunk, asked) = derive_runtime(|d| {
+        Ok(match d.op {
+            "%" => Derived::Give(HostValue::from(1.0).labeled(labels(&["from:given"]))),
+            _ => Derived::Allow,
+        })
+    });
+    let out = rt.execute(
+        r#"const s = secret("abc")
+        const p = pending("n", 7)
+        const o = pending("o", { a: 1 })
+        sink(s[1])
+        sink(delete o.a)
+        sink(+pending("t", "5"))
+        sink(+p)
+        let x = 1; x += p; sink(x)
+        switch (p) { case 7: sink("seven") }
+        sink([1].map((i) => i + p))
+        sink(JSON.stringify({ get v() { return p * 2 } }))
+        let wide = 0
+        for (let i = 0; i < 10; i++) wide += known("k" + i, 1)
+        sink(wide + p)
+        const g = p % 2
+        sink(g + 1)
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let ops: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+    assert_eq!(
+        ops,
+        [
+            "get",
+            "delete",
+            "+",
+            "+",
+            "===",
+            "+",
+            "*",
+            "JSON.stringify",
+            "+",
+            "%"
+        ]
+    );
+    let asked = asked.lock().unwrap();
+    // The union of eleven labels still asks, with all of them.
+    assert_eq!(asked[8].1.len(), 11);
+    assert!(asked[8].1.contains(&"pending:n".to_owned()));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(names(&sunk.last().unwrap().all_labels()), ["from:given"]);
+}
+
+/// Adversarial: a derivation the hook refuses inside a callback, a getter or a replacer is thrown there and unwinds
+/// through the built-in that called it, to the program's `catch`; one it ends the run at ends it from there too.
+#[test]
+fn a_refused_derivation_inside_a_built_in_unwinds_through_it() {
+    let (rt, _, sunk, _) = derive_runtime(|d| match d.op {
+        "*" => Err(Failure::new("Refused", "no")),
+        "-" => Ok(Derived::Abort(Failure::new("Cut", "cut"))),
+        _ => Ok(Derived::Allow),
+    });
+    let out = rt.execute(
+        r#"const p = pending("n", 7)
+        try { [1, 2].map((i) => i * p) } catch (e) { sink(e.message) }
+        try { JSON.stringify({ get v() { return p * 2 } }) } catch (e) { sink(e.message) }
+        try { JSON.stringify([1], (k, v) => (k === "0" ? p * v : v)) } catch (e) { sink(e.message) }
+        try { [3, 1].sort((a, b) => a - p) } catch (e) { sink("caught") } finally { sink("finally") }
+        "#,
+    );
+    let e = out.result.unwrap_err();
+    assert_eq!(e.kind.name(), "Cut");
+    assert_eq!(e.location.map(|l| l.0), Some(5));
+    let sunk: Vec<serde_json::Value> = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v.to_json().unwrap_or_default())
+        .collect();
+    assert_eq!(sunk, [json!("no"), json!("no"), json!("no")]);
+}
+
+/// Without `Runtime::derivations`, or with labels it doesn't pick, nothing asks and every result carries its labels as
+/// before.
+#[test]
+fn derivations_of_labels_nobody_picked_ask_nothing() {
+    let (rt, _, sunk, asked) =
+        derive_runtime_picking(|l| l.as_str() == "nobody", |_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const p = pending("n", 7); sink(p + 1); sink(typeof p); sink(Math.min(p, 1)); sink(`${secret("a")}-`)"#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(
+        sunk.lock()
+            .unwrap()
+            .iter()
+            .all(|v| !v.all_labels().is_empty())
+    );
+}
