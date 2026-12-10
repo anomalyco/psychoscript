@@ -893,7 +893,7 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
 
 /// The diagnostic for an uncaught value.
 pub(crate) fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
-    diagnose_with(vm, e, code, "")
+    diagnose_uncaught(vm, e, code, "")
 }
 
 /// The diagnostic for an uncaught value, its message after `prefix`.
@@ -960,6 +960,15 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         let stack = match pending {
             true => vm.fix_stack(id, sk),
             false => vm.peek(id, sk),
+        };
+        // A labeled one shows as its text, its labels met (`Vm::diagnose_crossing`).
+        #[cfg(feature = "labels")]
+        let stack = {
+            let (inner, set) = vm.unlabel(&stack);
+            if vm.in_label_mode() {
+                vm.label_seen(set);
+            }
+            inner
         };
         let text = match stack {
             Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),

@@ -721,8 +721,9 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         header["limits"]["maxSteps"] = json!(n);
         header["budget"]["stepsUsed"] = json!(vm.steps_used());
     }
+    // Only a state that holds labels is one a build without them can't read.
     #[cfg(feature = "labels")]
-    let format = if vm.labels.is_some() {
+    let format = if state.get("labels").is_some() {
         LABELED_FORMAT
     } else {
         FORMAT
@@ -834,7 +835,10 @@ impl Enc<'_> {
         // Only a run with labels on has them (`label_vm.rs`): its interned label sets, its built-ins' frames in label
         // mode, and the labels its result held.
         #[cfg(feature = "labels")]
-        if let Some(l) = vm.labels.as_deref() {
+        // A run that never held a labeled value saves what a run with labels off does (`LabelState::live`).
+        if let Some(l) = vm.labels.as_deref()
+            && l.live.get()
+        {
             state["labels"] = json!({
                 "sets": l
                     .saved_sets()
@@ -858,7 +862,10 @@ impl Enc<'_> {
                 "classes": vm
                     .label_classes()
                     .iter()
-                    .map(|(f, c)| json!([f, c]))
+                    .map(|(f, c, name)| match name {
+                        Some(name) => json!([f, c, &**name]),
+                        None => json!([f, c]),
+                    })
                     .collect::<Vec<_>>(),
             });
         }
@@ -3384,9 +3391,13 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             for c in field_list(j, "classes")? {
                 let code = u8::try_from(uint(at(c, 1)?)?)
                     .map_err(|_| invalid("a built-in's label class is unknown."))?;
-                classes.push((u32_(at(c, 0)?)?, code));
+                let name = match c.get(2) {
+                    Some(n) => Some(string(n)?),
+                    None => None,
+                };
+                classes.push((u32_(at(c, 0)?)?, code, name));
             }
-            if !vm.restore_label_classes(&classes) {
+            if !vm.restore_label_classes(classes) {
                 return Err(invalid("a built-in's label class is unknown."));
             }
             vm.flag_natives();
@@ -3396,9 +3407,6 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 "This state was saved by a run with labels on; resume it with a runtime that has them (Runtime::labels).",
             ));
         }
-        // A state saved with labels off: its built-ins' classes by where they are under their own names.
-        #[cfg(feature = "labels")]
-        (None, Some(_)) => vm.classify_natives(None),
         _ => {}
     }
     // Labeled values come only with the labels they were saved with.
@@ -3481,6 +3489,18 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for i in inbox {
         let entry = restore_settlement(vm, &dec, i)?;
         vm.inbox.push_back(entry);
+    }
+    // A state saved with labels off, resumed with them: its built-ins' classes by where they are under their own
+    // names, once the realm is back. A native the program made (a promise's resolve function) has none.
+    #[cfg(feature = "labels")]
+    if st.get("labels").is_none() && vm.labels.is_some() {
+        let lazy: rustc_hash::FxHashSet<Id> = vm.lazy_builtins.iter().copied().collect();
+        let builtins = vm
+            .native_ids()
+            .into_iter()
+            .filter(|i| (*i as usize) < base.heap || lazy.contains(i))
+            .collect();
+        vm.classify_natives(Some(&builtins));
     }
     Ok(())
 }

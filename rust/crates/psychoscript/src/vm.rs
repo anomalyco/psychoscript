@@ -1277,6 +1277,10 @@ impl Vm {
                 if let Some(id) = s.obj() {
                     heap.mark_contained_id(id);
                 }
+                #[cfg(feature = "labels")]
+                if s.is_lbl() {
+                    heap.mark_contained(s.get());
+                }
                 s.get()
             })
             .collect();
@@ -5353,6 +5357,7 @@ impl Vm {
                         let (os, vs) = (self.stack[n - 2], self.stack[n - 1]);
                         if let Some(id) = os.obj()
                             && vs.obj().is_none()
+                            && !vs.is_lbl()
                             && self.ic_write(func, slot as usize, id, a, vs)
                         {
                             self.stack[n - 2] = vs;
@@ -5471,7 +5476,9 @@ impl Vm {
                                     self.stack.truncate(n - 2);
                                     continue;
                                 }
-                                Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
+                                Kind::Array(items)
+                                    if vs.obj().is_none() && !vs.is_lbl() && o.flags == 0 =>
+                                {
                                     if i < items.len() {
                                         if !matches!(items[i], Value::Uninit) {
                                             let v = vs.get();
@@ -5500,7 +5507,7 @@ impl Vm {
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::SET_ELEM, o, k, v, 0, 0);
                         }
-                        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+                        if v.may_hold_obj() && matches!(o, Value::Obj(_)) {
                             let a = tri!(self.key_of(&k));
                             tri!(self.check_assignment_at(&o, a, &v));
                         }
@@ -5532,6 +5539,7 @@ impl Vm {
                                 Kind::Array(items)
                                     if obj.flags == 0
                                         && vs.obj().is_none()
+                                        && !vs.is_lbl()
                                         && i < items.len()
                                         && !matches!(items[i], Value::Uninit) =>
                                 {
@@ -5613,6 +5621,7 @@ impl Vm {
                                     Kind::Array(items)
                                         if obj.flags == 0
                                             && vs.obj().is_none()
+                                            && !vs.is_lbl()
                                             && i < items.len()
                                             && !matches!(items[i], Value::Uninit) =>
                                     {
@@ -5951,10 +5960,24 @@ impl Vm {
                             } else {
                                 self.atom_val(a)
                             };
+                            // A labeled key read through `super` keeps its labels for what it reads (`get_super`).
+                            #[cfg(feature = "labels")]
+                            let v = match code.get(pc) {
+                                Some(Op::GetSuper(_, f)) if f & 2 != 0 && k.is_lbl() => {
+                                    let set = self.set_of(&k);
+                                    self.relabel(v, set)
+                                }
+                                _ => v,
+                            };
                             self.push(v);
                         }
                     }
                     Op::RequireCoercible => {
+                        // A labeled value is destructured as its value is: one that is nullish throws, as reading a
+                        // member of it does (a throw a labeled operand causes is not asked about, `rust/LABELS.md`).
+                        #[cfg(feature = "labels")]
+                        let v = self.see_through(self.top());
+                        #[cfg(not(feature = "labels"))]
                         let v = self.top();
                         if v.is_nullish() {
                             let t = if let Value::Null = v {
@@ -7247,7 +7270,7 @@ impl Vm {
             k = self.write_key(&o, &k)?;
             self.reads.fault = None;
         }
-        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+        if v.may_hold_obj() && matches!(o, Value::Obj(_)) {
             let a = self.key_of(&k)?;
             self.check_assignment_at(&o, a, &v)?;
         }
@@ -7315,7 +7338,7 @@ impl Vm {
         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
             return Ok(ElemOffWrite::Conv { o, k, v, off: 0 });
         }
-        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+        if v.may_hold_obj() && matches!(o, Value::Obj(_)) {
             let a = self.key_of(&k)?;
             self.check_assignment_at(&o, a, &v)?;
         }

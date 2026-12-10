@@ -771,6 +771,14 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Got(val)
             }
             Act::Got(val) => {
+                // A labeled promise is awaited, its labels crossed with the result (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let val = match val {
+                    Value::Lbl(_) if vm.as_promise(&vm.see_through(val)).is_some() => {
+                        vm.crossed(val)
+                    }
+                    val => val,
+                };
                 if matches!(val, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
                 {
                     if std::mem::take(&mut c.owed) {
@@ -782,9 +790,14 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Value(val)
             }
             Act::Value(val) => {
-                if let Value::Obj(_) | Value::Big(_) = val {
+                // A labeled value's `toJSON` is its value's, called on it labeled.
+                #[cfg(feature = "labels")]
+                let target = vm.see_through(val);
+                #[cfg(not(feature = "labels"))]
+                let target = val;
+                if let Value::Obj(_) | Value::Big(_) = target {
                     let tj = vm.names.to_json;
-                    let f = vm.get(&val, tj)?;
+                    let f = vm.get(&target, tj)?;
                     if vm.is_callable(&f) {
                         let key = c.stack.last().expect("visit").key;
                         return Ok(Pause::Call([f, val, key]));
@@ -792,26 +805,31 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 }
                 Act::Classify(val)
             }
-            Act::Classify(val) => match classify(vm, &val, &c.ancestors)? {
-                Class::Undefined => Act::Return(Value::Undef),
-                Class::Data => Act::Return(val),
-                Class::Null => Act::Return(Value::Null),
-                Class::Special => Act::Return(special(vm, &val)?),
-                Class::Set | Class::Object => {
-                    let target = match val {
-                        Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
-                            let items = match &vm.heap[id as usize].kind {
-                                Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
-                                _ => Vec::new(),
-                            };
-                            vm.new_array(items)
-                        }
-                        v => v,
-                    };
-                    c.ancestors.push(target);
-                    enter(vm, c, target)?
+            Act::Classify(val) => {
+                // What a labeled value is made of crosses as its value (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let val = vm.crossed(val);
+                match classify(vm, &val, &c.ancestors)? {
+                    Class::Undefined => Act::Return(Value::Undef),
+                    Class::Data => Act::Return(val),
+                    Class::Null => Act::Return(Value::Null),
+                    Class::Special => Act::Return(special(vm, &val)?),
+                    Class::Set | Class::Object => {
+                        let target = match val {
+                            Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
+                                let items = match &vm.heap[id as usize].kind {
+                                    Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
+                                    _ => Vec::new(),
+                                };
+                                vm.new_array(items)
+                            }
+                            v => v,
+                        };
+                        c.ancestors.push(target);
+                        enter(vm, c, target)?
+                    }
                 }
-            },
+            }
             Act::Return(v) => {
                 c.stack.pop();
                 if c.stack.is_empty() {

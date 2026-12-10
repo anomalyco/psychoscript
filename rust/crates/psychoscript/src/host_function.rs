@@ -525,13 +525,34 @@ impl HostValue {
         }
     }
 
-    /// The value without its own labels (those of what it holds stay).
-    #[cfg(feature = "labels")]
+    /// The value without its own labels (those of what it holds stay): itself, without the `labels` feature.
     pub fn unlabeled(&self) -> &HostValue {
         match self {
+            #[cfg(feature = "labels")]
             HostValue::Labeled(l) => &l.value,
             v => v,
         }
+    }
+
+    /// Whether it or anything it holds is labeled.
+    #[cfg(feature = "labels")]
+    fn holds_labels(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(v) = stack.pop() {
+            match v {
+                HostValue::Labeled(_) => return true,
+                HostValue::Array(items) => stack.extend(items.iter().flatten()),
+                HostValue::Set(items) => stack.extend(items.iter()),
+                HostValue::Object(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+                HostValue::Map(entries) => stack.extend(entries.iter().flat_map(|(k, v)| [k, v])),
+                HostValue::Error(e) | HostValue::Located(e) => {
+                    stack.extend(e.cause.as_deref());
+                    stack.extend(e.fields.iter().map(|(_, v)| v));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Every label in the value: its own and those of everything it holds.
@@ -684,8 +705,17 @@ impl HostValue {
         }
     }
 
-    /// The value as JSON, the way `JSON.stringify` would see it: functions and `undefined` vanish.
+    /// The value as JSON, the way `JSON.stringify` would see it: functions and `undefined` vanish. JSON has no labels:
+    /// a value that holds a labeled one has none until it is declassified ([`HostValue::declassify`]).
     pub fn to_json(&self) -> Option<Json> {
+        #[cfg(feature = "labels")]
+        if self.holds_labels() {
+            return None;
+        }
+        self.json_of()
+    }
+
+    fn json_of(&self) -> Option<Json> {
         // Only arrays, Sets and objects recurse here, in plain loops, so each level's frame stays small however deep
         // the value (see `tests/value_depth.rs`).
         Some(match self {
@@ -693,7 +723,7 @@ impl HostValue {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(match item {
-                        Some(item) => item.to_json().unwrap_or(Json::Null),
+                        Some(item) => item.json_of().unwrap_or(Json::Null),
                         None => Json::Null,
                     });
                 }
@@ -702,14 +732,14 @@ impl HostValue {
             HostValue::Set(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(item.to_json().unwrap_or(Json::Null));
+                    out.push(item.json_of().unwrap_or(Json::Null));
                 }
                 Json::Array(out)
             }
             HostValue::Object(fields) => {
                 let mut out = serde_json::Map::new();
                 for (k, v) in fields {
-                    if let Some(j) = v.to_json() {
+                    if let Some(j) = v.json_of() {
                         out.insert(k.to_string_lossy().into_owned(), j);
                     }
                 }

@@ -405,6 +405,17 @@ impl<'a> HostCtx<'a> {
         Self { vm, span }
     }
 
+    /// A failure as the host gets it. A labeled value met where its labels can't go (`Vm::label_signal`) has no
+    /// instruction here to finish it: the host gets the error it is.
+    fn failure(&mut self, e: Value) -> Val<'a> {
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(crate::label_vm::SIGNAL_ID) = e {
+            self.vm.take_signal();
+            return Val::of(self.vm.label_unsupported("This operation"));
+        }
+        Val::of(e)
+    }
+
     pub(crate) fn into_parts(self) -> (&'a mut Vm, Option<crate::time::Instant>) {
         (self.vm, self.span)
     }
@@ -634,7 +645,7 @@ impl<'a> HostCtx<'a> {
             return Ok(Val::of(self.vm.relabel(v.v, set)));
         }
         let key = self.key(name);
-        let read = self.vm.op_read(&o.v, key).map_err(Val::of)?;
+        let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
         self.read(o, read)
     }
 
@@ -644,14 +655,17 @@ impl<'a> HostCtx<'a> {
         let key = self.key(name);
         self.vm
             .check_assignment_at(&o.v, key, &v.v)
-            .map_err(Val::of)?;
+            .map_err(|e| self.failure(e))?;
         let before = match o.v {
             Value::Obj(id) if self.vm.heap_meter.is_some() => {
                 Some((id, self.vm.heap[id as usize].props.len()))
             }
             _ => None,
         };
-        let setter = self.vm.op_write(&o.v, key, v.v).map_err(Val::of)?;
+        let setter = self
+            .vm
+            .op_write(&o.v, key, v.v)
+            .map_err(|e| self.failure(e))?;
         if let Some((id, before_len)) = before {
             self.vm.charge_props(id, before_len);
         }
@@ -667,7 +681,10 @@ impl<'a> HostCtx<'a> {
             return Ok(Val::of(self.vm.relabel(v.v, set)));
         }
         let key = Value::Num(index as f64);
-        let read = self.vm.op_read_elem(&o.v, &key).map_err(Val::of)?;
+        let read = self
+            .vm
+            .op_read_elem(&o.v, &key)
+            .map_err(|e| self.failure(e))?;
         self.read(o, read)
     }
 
@@ -675,8 +692,13 @@ impl<'a> HostCtx<'a> {
     pub fn set_index(&mut self, o: Val<'a>, index: u32, v: Val<'a>) -> Result<(), Val<'a>> {
         let o = Val::of(self.plain(o));
         let key = Value::Num(index as f64);
-        self.vm.check_assignment(&o.v, &v.v).map_err(Val::of)?;
-        let setter = self.vm.op_write_elem(&o.v, &key, v.v).map_err(Val::of)?;
+        self.vm
+            .check_assignment(&o.v, &v.v)
+            .map_err(|e| self.failure(e))?;
+        let setter = self
+            .vm
+            .op_write_elem(&o.v, &key, v.v)
+            .map_err(|e| self.failure(e))?;
         self.write(o, setter, v)
     }
 
@@ -720,13 +742,13 @@ impl<'a> HostCtx<'a> {
             let res = crate::builtins::array::push_slow(self.vm, id, val.v);
             let res = self.vm.checked_native(res);
             self.vm.reads.fault = prev_fault;
-            res.map_err(Val::of)?;
+            res.map_err(|e| self.failure(e))?;
             return Ok(true);
         }
-        if matches!(val.v, Value::Obj(_)) {
+        if val.v.may_hold_obj() {
             self.vm
                 .reject_circular(id, &val.v, "Array.push result")
-                .map_err(Val::of)?;
+                .map_err(|e| self.failure(e))?;
         }
         if let Kind::Array(items) = &self.vm.heap[id as usize].kind
             && items.len() >= crate::ops::MAX_ARRAY_LEN
@@ -796,7 +818,7 @@ impl<'a> HostCtx<'a> {
             self.vm.call(&f.v, this.v, &heap_args)
         };
         self.span = self.vm.host_span();
-        r.map(Val::of).map_err(Val::of)
+        r.map(Val::of).map_err(|e| self.failure(e))
     }
 
     /// Merges a precompiled [`CompiledModule`] into this live VM and executes it synchronously
@@ -809,7 +831,7 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
-        let entry_idx = self.vm.load_module(module).map_err(Val::of)?;
+        let entry_idx = self.vm.load_module(module).map_err(|e| self.failure(e))?;
         let entry = make_module_entry(self.vm, entry_idx);
         self.call(Val::of(entry), Val::undefined(), &[])
     }
@@ -1036,7 +1058,7 @@ impl<'a> HostCtx<'a> {
                 continue;
             }
             let val = {
-                let read = self.vm.op_read(&o.v, key).map_err(Val::of)?;
+                let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
                 self.read(o, read)?
             };
             let name = crate::strings::host_text(self.vm.atoms.text(key));

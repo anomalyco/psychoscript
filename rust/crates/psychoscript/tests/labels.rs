@@ -9,6 +9,9 @@ use psychoscript::{
     Decision, DecisionKind, Failure, HostFunction, HostValue, Label, Labels, Runtime, Verdict,
 };
 
+#[path = "labels/probes.rs"]
+mod probes;
+
 type Seen = Arc<Mutex<Vec<(DecisionKind, Vec<String>, Option<(u32, u32)>)>>>;
 type Sunk = Arc<Mutex<Vec<HostValue>>>;
 
@@ -774,4 +777,419 @@ fn built_ins_take_their_label_classes_with_the_runs_first_labeled_value() {
         one(r#"sink([1, 2].map((x) => secret("a") + x).join("-"))"#),
         (json!("a1-a2"), vec!["secret:a".to_owned()])
     );
+}
+
+#[test]
+fn a_take_verdict_answers_a_branch_and_abort_ends_the_run() {
+    let take = Runtime::make()
+        .labels(|d: &Decision<'_>| {
+            Ok(match d.kind {
+                DecisionKind::Branch => Verdict::Take(true),
+                _ => Verdict::Allow,
+            })
+        })
+        .globals(|_| {
+            [(
+                "pending",
+                HostValue::from(HostFunction::new(|_, _| {
+                    HostValue::from("").labeled(labels(&["pending:x"]))
+                })),
+            )]
+        });
+    // The empty string is falsy: the hook's answer decides the branch.
+    let out = take.execute(r#"const p = pending(); return p ? "then" : "else""#);
+    assert_eq!(out.json().unwrap(), json!("then"));
+    // Not a branch, so its answer is no answer: the value decides.
+    let out = take.execute(r#"const p = pending(); return [p].length"#);
+    assert_eq!(out.json().unwrap(), json!(1));
+    let abort = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(Verdict::Abort(Failure::new("PlanCut", "cut here"))))
+        .globals(|_| {
+            [(
+                "pending",
+                HostValue::from(HostFunction::new(|_, _| {
+                    HostValue::from("").labeled(labels(&["pending:x"]))
+                })),
+            )]
+        });
+    // No handler takes it.
+    let out = abort.execute(
+        r#"const p = pending(); try { if (p) return 1 } catch (e) { return "caught" } finally { return "finally" }"#,
+    );
+    let e = out.result.unwrap_err();
+    assert_eq!(e.kind.name(), "PlanCut");
+    assert!(e.message.to_string().contains("cut here"), "{}", e.message);
+}
+
+#[test]
+fn a_labeled_value_makes_no_cycle() {
+    for code in [
+        "const o = {}; const w = known('w', {}); w.x = o; try { o.self = w.x; return 'stored' } catch (e) { return e.message }",
+        "const o = {}; const w = known('w', {}); w.x = o; const c = {}; c.a = w.x; try { o.b = c; return 'stored' } catch (e) { return e.message }",
+        "const a = []; const w = known('w', {}); w.x = a; try { a.push(w.x); return 'stored' } catch (e) { return e.message }",
+        "const a = []; const w = known('w', {}); w.x = a; try { a[0] = w.x; return 'stored' } catch (e) { return e.message }",
+        "const a = [1]; const w = known('w', {}); w.x = a; try { a[0] = w.x; return 'stored' } catch (e) { return e.message }",
+        "const o = { p: 1 }; const w = known('w', {}); w.x = o; try { o.p = w.x; return 'stored' } catch (e) { return e.message }",
+        "const o = {}; const w = known('w', {}); w.x = o; try { Object.defineProperty(o, 'q', { value: w.x }); return 'stored' } catch (e) { return e.message }",
+        "const o = {}; const w = known('w', {}); w.x = o; const arr = [w.x]; try { o.arr = arr; return 'stored' } catch (e) { return e.message }",
+    ] {
+        let (rt, _, _) = runtime(&[]);
+        let out = rt.execute(code);
+        let message = out.json().unwrap();
+        assert!(
+            message.as_str().unwrap().contains("circular"),
+            "{code}: {message}"
+        );
+    }
+}
+
+#[test]
+fn the_results_walk_crosses_labeled_values_as_their_values() {
+    let (rt, seen, _) = runtime(&[]);
+    let out = rt.execute(
+        r#"const w = known("q", {}); w.p = Promise.resolve(3); return { p: Promise.resolve(1), a: known("a", [1, 2]), o: known("o", { x: 42 }), q: w.p }"#,
+    );
+    assert_eq!(
+        out.json().unwrap(),
+        json!({ "p": 1, "a": [1, 2], "o": { "x": 42 }, "q": 3 })
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, DecisionKind::Result);
+    assert_eq!(seen[0].1, ["from:a", "from:o", "from:q"]);
+}
+
+#[test]
+fn built_ins_see_through_labeled_arrays_and_objects() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        sink([[1], known("a", [2, 3])].flat())
+        sink([1].flatMap(() => known("a", [2, 3])))
+        const o = known("o", { x: 1 })
+        const c = structuredClone({ a: o })
+        sink(c.a === o)
+        sink(c)
+        sink(new Set([known("a", "x") + "_1", known("b", "y") + "_2"]).size)
+        sink(new Set([known("a", "x") + "_1"]).has(undefined))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from = |n: &str| vec![format!("from:{n}")];
+    assert_eq!(sunk[0], (json!([1, 2, 3]), from("a")));
+    assert_eq!(sunk[1], (json!([2, 3]), from("a")));
+    assert_eq!(sunk[2], (json!(false), from("o")));
+    assert_eq!(sunk[3], (json!({ "a": { "x": 1 } }), from("o")));
+    assert_eq!(sunk[4].0, json!(2));
+    assert_eq!(sunk[5].0, json!(false));
+}
+
+#[test]
+fn yield_star_and_for_await_iterate_labeled_values() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        function* g() { yield* known("r", [1, 2]) }
+        sink([...g()])
+        async function* h() { yield* known("s", "ab") }
+        for await (const v of h()) sink(v)
+        for await (const v of known("t", [3])) sink(v)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from = |n: &str| vec![format!("from:{n}")];
+    assert_eq!(sunk[0], (json!([1, 2]), from("r")));
+    assert_eq!(sunk[1], (json!("a"), from("s")));
+    assert_eq!(sunk[2], (json!("b"), from("s")));
+    assert_eq!(sunk[3], (json!(3), from("t")));
+    assert!(
+        seen.iter().all(|(k, _)| *k == DecisionKind::Iterate),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_labeled_promise_or_thenable_settles_labeled() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const o = known("r", {})
+        o.p = Promise.resolve(1)
+        sink(await o.p)
+        o.p.then((v) => sink(v))
+        await o.p
+        o.then = (res) => res(7)
+        sink(await o)
+        o.q = Promise.reject(new Error("e"))
+        try { await o.q } catch (e) { sink(e.message) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let r = vec!["from:r".to_owned()];
+    assert_eq!(sunk[0], (json!(1), r.clone()));
+    assert_eq!(sunk[1], (json!(1), r.clone()));
+    assert_eq!(sunk[2], (json!(7), r.clone()));
+    assert_eq!(sunk[3], (json!("e"), r));
+    // Calling a labeled thenable's `then` is a call of a labeled function.
+    assert_eq!(seen, [(DecisionKind::Callee, vec!["from:r".to_owned()])]);
+}
+
+#[test]
+fn an_error_made_of_labeled_values_keeps_their_labels() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        const e = new Error("x")
+        e.message = secret("m")
+        sink(e)
+        sink(e.stack)
+        sink(String(e))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let m = vec!["secret:m".to_owned()];
+    assert_eq!(
+        sunk[0],
+        (json!({ "name": "Error", "message": "m" }), m.clone())
+    );
+    assert!(sunk[1].0.as_str().unwrap().starts_with("Error: m\n"));
+    assert_eq!(sunk[1].1, m);
+    assert_eq!(sunk[2], (json!("Error: m"), m));
+    // Uncaught, what it is made of asks before it reaches the host; a refusal reaches it instead.
+    let (rt, seen, _) = runtime(&[]);
+    let out = rt.execute(r#"const e = new Error("x"); e.message = secret("m"); throw e"#);
+    assert!(
+        out.result
+            .unwrap_err()
+            .message
+            .to_string()
+            .starts_with("Error: m")
+    );
+    assert_eq!(seen.lock().unwrap().last().unwrap().0, DecisionKind::Result);
+    let (rt, _, _) = runtime(&["secret:"]);
+    let out = rt.execute(r#"await Promise.reject(new Error("boom " + secret("m")))"#);
+    let e = out.result.unwrap_err();
+    assert_eq!(e.kind.name(), "LabelCut");
+    assert!(!e.message.to_string().contains("boom"), "{}", e.message);
+}
+
+#[test]
+fn a_super_read_with_a_labeled_key_and_destructuring_see_through_it() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        class A {}
+        A.prototype.k = 5
+        class B extends A { m(k) { return super[k] } }
+        sink(new B().m(known("k", "k")))
+        try { const {} = known("n", null); sink("no throw") } catch (e) { sink(e.message) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(5), vec!["from:k".to_owned()]));
+    assert_eq!(sunk[1].0, json!("Cannot destructure null as it is null."));
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:k".to_owned()])]);
+}
+
+#[test]
+fn label_sets_count_toward_the_heap_limit() {
+    let (rt, _, _) = runtime(&[]);
+    let rt = rt.limits(psychoscript::Limits {
+        max_heap_bytes: Some(4 << 20),
+        ..psychoscript::Limits::default()
+    });
+    // Nothing the loop makes stays reachable but its label sets.
+    let out = rt.execute(
+        r#"let v = known("k", 1); for (let i = 0; i < 1000000; i++) v = (v + known("k" + i, 0)) * 0; return 1"#,
+    );
+    let e = out.result.unwrap_err();
+    assert!(
+        e.message.to_string().contains("memory limit"),
+        "{}",
+        e.message
+    );
+}
+
+#[test]
+fn a_session_keeps_its_labels_across_a_save() {
+    let code = r#"
+        const s = secret("a")
+        const held = { s, text: `x-${s}` }
+        return {
+            get() { return held.text },
+            push() { sink(held); return 1 },
+            branch() { return s ? "yes" : "no" },
+            bad() { return { s, b: 1n } },
+            good() { return 2 },
+        }
+    "#;
+    let (rt, seen, _) = runtime(&[]);
+    let (mut session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    // A call that fails after its result crossed leaves nothing for the next one to ask about.
+    assert!(session.call("bad", &[]).result.is_err());
+    let asked = seen.lock().unwrap().len();
+    assert_eq!(session.call("good", &[]).json().unwrap(), json!(2));
+    assert_eq!(seen.lock().unwrap().len(), asked);
+    let state = session.save().unwrap();
+    let bytes = psychoscript::to_bytes(&state);
+    let (rt, seen, sunk) = runtime(&[]);
+    let mut restored = rt
+        .restore_session(&psychoscript::from_bytes(&bytes).unwrap())
+        .unwrap();
+    assert_eq!(restored.call("push", &[]).json().unwrap(), json!(1));
+    assert_eq!(names(&sunk.lock().unwrap()[0].all_labels()), ["secret:a"]);
+    assert_eq!(restored.call("branch", &[]).json().unwrap(), json!("yes"));
+    assert_eq!(restored.call("get", &[]).json().unwrap(), json!("x-a"));
+    let kinds: Vec<DecisionKind> = seen.lock().unwrap().iter().map(|d| d.0).collect();
+    assert_eq!(kinds, [DecisionKind::Branch, DecisionKind::Result]);
+}
+
+#[test]
+fn a_state_without_labels_keeps_the_format_of_a_build_without_them() {
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let program = rt.program(
+        "const n = await tick(); sink(n); return n",
+        &psychoscript::ProgramOptions::new(),
+    );
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let t = tick.clone();
+        let h = scope.spawn(move || {
+            while t.calls() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    assert_eq!(s.state.0["format"], json!(4));
+    assert!(s.state.0["state"].get("labels").is_none());
+    // So a runtime without labels resumes it.
+    tick.open();
+    let plain = Runtime::make().globals({
+        let tick = tick.clone();
+        move |_| {
+            [
+                (
+                    "secret",
+                    HostValue::from(HostFunction::new(|_, _| HostValue::Undefined)),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(|_, _| HostValue::Undefined)),
+                ),
+                ("tick", tick.function()),
+            ]
+        }
+    });
+    let out = match plain.resume(&s.state).unwrap().run_resumable().unwrap() {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+}
+
+#[test]
+fn a_labeled_frame_suspended_in_its_callback_resumes() {
+    let ready = Arc::new(Mutex::new((false, 0usize)));
+    let make = |ready: Arc<Mutex<(bool, usize)>>, sunk: Sunk| {
+        let seen: Seen = Arc::default();
+        Runtime::make()
+            .labels(move |d: &Decision<'_>| {
+                seen.lock().unwrap().push((d.kind, Vec::new(), d.location));
+                Ok(Verdict::Allow)
+            })
+            .globals(move |_| {
+                let (ready, sunk) = (ready.clone(), sunk.clone());
+                [
+                    (
+                        "known",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            let name = args[0].as_str().unwrap_or("").to_owned();
+                            args.get(1)
+                                .cloned()
+                                .unwrap_or_default()
+                                .labeled(labels(&[&format!("from:{name}")]))
+                        })),
+                    ),
+                    (
+                        "ready",
+                        HostValue::from(HostFunction::new(move |_, _| {
+                            let mut r = ready.lock().unwrap();
+                            r.1 += 1;
+                            // Never suspended, the run ends, and the test fails rather than hangs.
+                            HostValue::Bool(r.0 || r.1 > 1_000_000)
+                        })),
+                    ),
+                    (
+                        "sink",
+                        HostValue::from(HostFunction::new(move |args, _| {
+                            sunk.lock()
+                                .unwrap()
+                                .push(args.into_iter().next().unwrap_or_default());
+                            HostValue::Undefined
+                        })),
+                    ),
+                ]
+            })
+    };
+    let sunk: Sunk = Arc::default();
+    let rt = make(ready.clone(), sunk.clone());
+    let program = rt.program(
+        "const r = known('r', [1, 2]).map((x) => { while (!ready()) {} return x * 10 }); sink(r); return 1",
+        &psychoscript::ProgramOptions::new(),
+    );
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let r = ready.clone();
+        let h = scope.spawn(move || {
+            while r.lock().unwrap().1 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    assert!(sunk.lock().unwrap().is_empty());
+    let bytes = psychoscript::to_bytes(&s.state);
+    ready.lock().unwrap().0 = true;
+    let fresh = make(ready.clone(), sunk.clone());
+    let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(
+        sunk[0].clone().declassify(|_| true).to_json(),
+        Some(json!([10, 20]))
+    );
+    assert_eq!(names(&sunk[0].all_labels()), ["from:r"]);
 }

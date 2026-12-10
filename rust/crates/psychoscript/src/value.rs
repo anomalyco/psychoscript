@@ -51,6 +51,13 @@ impl Value {
         }
     }
 
+    /// Whether it may hold an object, for the checks that keep a value from referring to itself: an object, or a
+    /// labeled value, whose value may be one.
+    #[inline(always)]
+    pub fn may_hold_obj(&self) -> bool {
+        matches!(self, Value::Obj(_)) || self.is_lbl()
+    }
+
     /// Whether it is a labeled value (see `labels.rs`): never, without the `labels` feature.
     #[cfg(feature = "labels")]
     #[inline(always)]

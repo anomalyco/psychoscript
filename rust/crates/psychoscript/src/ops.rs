@@ -689,6 +689,8 @@ impl Vm {
             let mut spill = false;
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
                 for v in items {
+                    #[cfg(feature = "labels")]
+                    let v = &self.see_through(*v);
                     if let Value::Obj(child) = *v {
                         if child == container {
                             return true;
@@ -706,8 +708,12 @@ impl Vm {
             }
             if !spill {
                 for p in &o.props.items {
+                    #[cfg(feature = "labels")]
+                    let pv = self.see_through(p.value());
+                    #[cfg(not(feature = "labels"))]
+                    let pv = p.value();
                     if p.flags & ACCESSOR == 0
-                        && let Value::Obj(child) = p.value()
+                        && let Value::Obj(child) = pv
                     {
                         if child == container {
                             return true;
@@ -755,8 +761,12 @@ impl Vm {
                 continue;
             }
             let o = &self.heap[id as usize];
+            #[cfg(feature = "labels")]
+            let obj = |v: Value| self.see_through(v).as_obj();
+            #[cfg(not(feature = "labels"))]
+            let obj = |v: Value| v.as_obj();
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
-                pending.extend(items.iter().filter_map(Value::as_obj));
+                pending.extend(items.iter().filter_map(|v| obj(*v)));
             } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
                 continue;
             }
@@ -765,7 +775,7 @@ impl Vm {
                     .items
                     .iter()
                     .filter(|p| p.flags & ACCESSOR == 0)
-                    .filter_map(|p| p.value().as_obj()),
+                    .filter_map(|p| obj(p.value())),
             );
         }
         false
@@ -783,6 +793,9 @@ impl Vm {
         value: &Value,
         label: &str,
     ) -> Result<(), Value> {
+        // A labeled value refers to what its value does.
+        #[cfg(feature = "labels")]
+        let value = &self.see_through(*value);
         let Value::Obj(start) = value else {
             return Ok(());
         };
@@ -806,7 +819,9 @@ impl Vm {
     /// The circularity check of a member assignment `o[k] = v`.
     #[inline]
     pub fn check_assignment(&mut self, o: &Value, v: &Value) -> Result<(), Value> {
-        if let (Value::Obj(c), Value::Obj(_)) = (o, v) {
+        if let Value::Obj(c) = o
+            && v.may_hold_obj()
+        {
             let label = if matches!(self.heap[*c as usize].kind, Kind::Array(_)) {
                 "Array assignment result"
             } else {
@@ -1706,17 +1721,21 @@ impl Vm {
     pub fn own_entries(&mut self, id: Id) -> Vec<(Atom, Value)> {
         if let Kind::Ordinary | Kind::Error(_) = self.heap[id as usize].kind {
             let props = &self.heap[id as usize].props;
-            let simple = props
-                .items
-                .iter()
-                .all(|p| self.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0);
+            let mut simple = true;
+            for p in &props.items {
+                if self.atoms.index(p.key).is_some() || p.flags & ACCESSOR != 0 {
+                    simple = false;
+                    break;
+                }
+            }
             if simple {
-                return props
-                    .items
-                    .iter()
-                    .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
-                    .map(|p| (p.key, p.value()))
-                    .collect();
+                let mut out = Vec::with_capacity(props.items.len());
+                for p in &props.items {
+                    if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
+                        out.push((p.key, p.value()));
+                    }
+                }
+                return out;
             }
         }
         let keys = self.own_keys(id);

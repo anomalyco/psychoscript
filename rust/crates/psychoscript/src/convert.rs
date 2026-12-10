@@ -201,7 +201,10 @@ fn to_data_inner(
                 }
                 Kind::Error(_) => {
                     let mut map = Vec::new();
-                    let (name, message) = error_parts(vm, id);
+                    // What it is made of crosses as the rest of the result does (`Vm::crossed`).
+                    let (name, message, _set) = error_parts_labeled(vm, id);
+                    #[cfg(feature = "labels")]
+                    vm.crossed_set(_set);
                     map.push((
                         "name".into(),
                         Data::String(HostString::from_run_text(&name)),
@@ -300,21 +303,44 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
 }
 
 pub fn error_parts(vm: &mut Vm, id: Id) -> (String, String) {
+    let (name, message, _set) = error_parts_labeled(vm, id);
+    // Shown in label mode (`console`, `JSON.stringify`, a diagnostic), the labels of what it is made of are met.
+    #[cfg(feature = "labels")]
+    if vm.in_label_mode() {
+        vm.label_seen(_set);
+    }
+    (name, message)
+}
+
+/// An error's name and message, and the labels of the values they are made of (0 without labels).
+pub fn error_parts_labeled(vm: &mut Vm, id: Id) -> (String, String, u32) {
     let (nk, mk) = (vm.names.name, vm.names.message);
-    let name = match vm.peek(id, nk) {
+    let (name, message) = (vm.peek(id, nk), vm.peek(id, mk));
+    #[cfg(feature = "labels")]
+    let ((name, a), (message, b)) = (vm.unlabel(&name), vm.unlabel(&message));
+    #[cfg(feature = "labels")]
+    let set = vm.union(a, b);
+    #[cfg(not(feature = "labels"))]
+    let set = 0;
+    let name = match name {
         Value::Undef => "Error".to_owned(),
         v => vm.quiet_string(&v),
     };
-    let message = match vm.peek(id, mk) {
+    let message = match message {
         Value::Undef => String::new(),
         v => vm.quiet_string(&v),
     };
-    (name, message)
+    (name, message, set)
 }
 
 /// `Error.prototype.toString`.
 pub fn error_to_string(vm: &mut Vm, id: Id) -> String {
     let (name, message) = error_parts(vm, id);
+    error_text(name, message)
+}
+
+/// An error's text of its name and message, as `Error.prototype.toString` makes it.
+pub fn error_text(name: String, message: String) -> String {
     if message.is_empty() {
         return name;
     }
@@ -529,6 +555,11 @@ fn write_head(
         }
     }
     let mut v = apply_to_json(vm, &v, key, Some(mode))?;
+    // `toJSON` gave a labeled value: written as its value, its labels going to the text.
+    #[cfg(feature = "labels")]
+    {
+        v = vm.seen(v);
+    }
     if crate::builtins::exotic::may_have_json_forms(vm) {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
@@ -551,12 +582,9 @@ fn write_head(
         Value::Sym(_) => out.push_str("{}"),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, false)),
         Value::Undef | Value::Uninit => return Ok(Written::Done(false)),
-        // `toJSON` gave a labeled value: written as its value.
+        // Seen through above: a labeled value never holds another.
         #[cfg(feature = "labels")]
-        Value::Lbl(_) => {
-            let v = vm.seen(v);
-            return write_head(vm, out, key, v, opts, mode, stack, gap);
-        }
+        Value::Lbl(_) => unreachable!("a labeled value holds no labeled value"),
         Value::Obj(id) => {
             let id = *id;
             if vm.heap[id as usize].is_callable() {

@@ -760,12 +760,36 @@ impl Heap {
         if let Value::Obj(id) = v {
             self.mark_contained_id(id);
         }
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(id) = v {
+            self.mark_contained_labeled(id);
+        }
+    }
+
+    /// A labeled value stored: it and the object it holds, if it holds one, are contained.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn mark_contained_labeled(&mut self, id: Id) {
+        self.mark_contained_id(id);
+        if let Kind::Labeled {
+            value: Value::Obj(inner),
+            ..
+        } = self[id as usize].kind
+        {
+            self.mark_contained_id(inner);
+        }
     }
 
     #[inline(never)]
     pub(crate) fn mark_contained_slice(&mut self, vals: &[Value]) {
         let base_len = self.base.get().len();
         for v in vals {
+            #[cfg(feature = "labels")]
+            if let Value::Lbl(id) = *v {
+                self.mark_contained_labeled(id);
+                continue;
+            }
             if let Value::Obj(id) = *v
                 && (id as usize) >= base_len
             {

@@ -1311,7 +1311,9 @@ impl Vm {
         key: Atom,
         desc: &Descriptor,
     ) -> Result<(), Value> {
-        if let Some(v @ Value::Obj(_)) = desc.value {
+        if let Some(v) = desc.value
+            && v.may_hold_obj()
+        {
             let label = if matches!(self.heap[id as usize].kind, Kind::Array(_)) {
                 "Array assignment result"
             } else {

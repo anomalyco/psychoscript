@@ -2257,7 +2257,7 @@ fn collection_to_host(
 
 #[inline(never)]
 fn error_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
-    let (name, message) = crate::convert::error_parts(vm, id);
+    let (name, message, _set) = crate::convert::error_parts_labeled(vm, id);
     let name = crate::cross::host_error_name(vm, id, name);
     let mut error = HostError::named(
         HostString::from_run_text(&name),
@@ -2294,7 +2294,14 @@ fn error_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
             error.fields.push((key, item));
         }
     }
-    Ok(HostValue::Error(Box::new(error)))
+    let error = HostValue::Error(Box::new(error));
+    // Made of labeled values, it reaches the host labeled.
+    #[cfg(feature = "labels")]
+    if _set != 0 {
+        let labels = vm.labels_of(_set);
+        return Ok(error.labeled(labels));
+    }
+    Ok(error)
 }
 
 /// A value that holds no others it copies.
