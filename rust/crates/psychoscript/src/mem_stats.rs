@@ -437,7 +437,12 @@ fn obj_payload_bytes(
         #[cfg(feature = "labels")]
         Kind::LabeledText(t) => {
             size_of::<crate::object::LabeledText>()
-                + t.parts.len() * size_of::<crate::object::TextPart>()
+                + match &t.parts {
+                    crate::object::TextParts::One(_) => 0,
+                    crate::object::TextParts::Many(parts) => {
+                        parts.len() * size_of::<crate::object::TextPart>()
+                    }
+                }
         }
         Kind::Ordinary
         | Kind::Native { .. }

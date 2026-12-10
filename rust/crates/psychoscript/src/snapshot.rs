@@ -3061,10 +3061,13 @@ impl Dec<'_> {
                     from = part.end;
                     parts.push(part);
                 }
+                let Some(parts) = crate::object::TextParts::of(parts) else {
+                    return Err(invalid("labeled text has no labeled part."));
+                };
                 Kind::LabeledText(Box::new(crate::object::LabeledText {
                     value: Value::Str(s),
                     set: u32_(f(2)?)?,
-                    parts: parts.into_boxed_slice(),
+                    parts,
                 }))
             }
             "bi" => {

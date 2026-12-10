@@ -1030,7 +1030,39 @@ pub enum Kind {
 pub struct LabeledText {
     pub value: Value,
     pub set: u32,
-    pub parts: Box<[TextPart]>,
+    pub parts: TextParts,
+}
+
+/// The labeled parts of a `LabeledText`: one in place, as most joined text has, or more.
+#[cfg(feature = "labels")]
+#[derive(Clone)]
+pub enum TextParts {
+    One(TextPart),
+    Many(Box<[TextPart]>),
+}
+
+#[cfg(feature = "labels")]
+impl TextParts {
+    /// The parts of a list of them: none for an empty one.
+    pub fn of(parts: Vec<TextPart>) -> Option<TextParts> {
+        match parts.len() {
+            0 => None,
+            1 => parts.first().copied().map(TextParts::One),
+            _ => Some(TextParts::Many(parts.into_boxed_slice())),
+        }
+    }
+}
+
+#[cfg(feature = "labels")]
+impl std::ops::Deref for TextParts {
+    type Target = [TextPart];
+
+    fn deref(&self) -> &[TextPart] {
+        match self {
+            TextParts::One(p) => std::slice::from_ref(p),
+            TextParts::Many(parts) => parts,
+        }
+    }
 }
 
 /// A labeled part of a `LabeledText`: a range of its UTF-16 code units and the label set of what was joined there.
