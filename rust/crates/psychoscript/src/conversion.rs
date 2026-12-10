@@ -180,7 +180,7 @@ pub(crate) fn constructing(vm: &Vm, fi: usize) -> bool {
         f.kind,
         crate::vm::FrameKind::Native(NativeOp::Convert, NATIVE)
     ) && matches!(
-        vm.stack.get(f.base + CONSTRUCTING).map(|s| s.get()),
+        vm.frame_slot(fi, f.base + CONSTRUCTING),
         Some(Value::Bool(true))
     )
 }

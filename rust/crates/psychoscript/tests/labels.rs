@@ -2048,6 +2048,30 @@ fn a_derivation_s_copy_out_has_a_budget_and_a_depth() {
     assert_eq!(asked.lock().unwrap().len(), 2);
     assert_eq!(sunk.lock().unwrap().len(), 2);
 
+    // Holes take their slots, and keys their text: both count.
+    let (rt, _, _, asked) = derive_runtime(|d| {
+        let inputs = d.inputs();
+        let size = serde_json::to_string(&derived_json(&inputs[0]))
+            .unwrap()
+            .len();
+        assert!(size < 16 << 20, "{size}");
+        Ok(Derived::Allow)
+    });
+    let started = std::time::Instant::now();
+    let out = rt.execute(
+        r#"let a = Array(2000)
+        for (let i = 0; i < 18; i++) { const n = Array(2000); n[0] = a; n[1] = a; a = n }
+        sink(a === pending("holes", 1))
+        const k = "k".repeat(1 << 14)
+        let o = { v: 1 }
+        for (let i = 0; i < 18; i++) o = { [k + "a"]: o, [k + "b"]: o }
+        sink(o === pending("keys", 1))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
     let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
     let rt = rt.limits(psychoscript::Limits {
         max_value_depth: Some(2),
@@ -2206,6 +2230,23 @@ fn new_of_a_built_in_that_runs_in_steps_is_new_of_it() {
     assert_eq!(out.result.unwrap(), json!(1001));
     let names: Vec<String> = ops(&asked).into_iter().map(|(op, _)| op).collect();
     assert_eq!(names, ["new Date", "+", "Date.prototype.getTime", "+"]);
+    for (code, op) in [
+        (
+            r#"function* g() { yield pending("p", 1) } return new Set(g()).size"#,
+            "new Set",
+        ),
+        (
+            r#"function* g() { yield [pending("k", 1), 2] } return new Map(g()).size"#,
+            "new Map",
+        ),
+    ] {
+        let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+        let out = rt.execute(code);
+        assert!(out.result.is_ok(), "{code}: {:?}", out.result);
+        let names: Vec<String> = ops(&asked).into_iter().map(|(op, _)| op).collect();
+        assert!(names.contains(&op.to_owned()), "{code}: {names:?}");
+        assert!(!names.iter().any(|n| n == &op[4..]), "{code}: {names:?}");
+    }
 }
 
 /// Adversarial: `++` of a labeled BigInt converts it with ToNumeric, which gives it back as it is: one derivation,

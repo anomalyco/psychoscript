@@ -578,14 +578,51 @@ impl Vm {
             let native = self.frames[fi]
                 .base
                 .checked_sub(2)
-                .and_then(|at| self.stack.get(at))
-                .and_then(|s| s.get().as_obj())
+                .and_then(|at| self.frame_slot(fi, at))
+                .and_then(|v| v.as_obj())
                 .unwrap_or(0);
-            let constructed = crate::conversion::constructing(self, fi);
+            let constructed = self.frame_constructs(fi);
             let w = Wrapped::restored(op, sub, 0, 0, native, false, 0, constructed);
             if let Some(at) = self.labeled_slot(w) {
                 self.frames[fi].kind = crate::vm::FrameKind::Native(NativeOp::Labeled, at);
             }
+        }
+    }
+
+    /// Slot `at` of the stack frame `fi` runs on: the run's, or, below a running generator, the one that generator was
+    /// resumed from and keeps while it runs.
+    pub(crate) fn frame_slot(&self, fi: usize, at: usize) -> Option<Value> {
+        let above = self
+            .frames
+            .get(fi + 1..)?
+            .iter()
+            .find_map(|f| match f.kind {
+                crate::vm::FrameKind::Generator(g, _) => Some(g),
+                _ => None,
+            });
+        let stack = match above {
+            None => &self.stack,
+            Some(g) => match &self.heap[g as usize].kind {
+                Kind::Generator(crate::object::GenState::Running(s)) => &s.stack,
+                Kind::AsyncGenerator(a) => match &a.state {
+                    crate::object::GenState::Running(s) => &s.stack,
+                    _ => return None,
+                },
+                _ => return None,
+            },
+        };
+        stack.get(at).map(|s| s.get())
+    }
+
+    /// Whether native frame `fi` runs `new` of a built-in, as far as the frame says: the steps of `new Map`, `new Set`,
+    /// `new WeakMap` or `new WeakSet` filling it from an iterable, or a conversion for a built-in's `new`.
+    fn frame_constructs(&self, fi: usize) -> bool {
+        match self.frames[fi].kind {
+            crate::vm::FrameKind::Native(NativeOp::FillCollection, _) => true,
+            crate::vm::FrameKind::Native(NativeOp::Collections, sub) => {
+                sub == crate::builtins::sets::WEAK_FILL
+            }
+            _ => crate::conversion::constructing(self, fi),
         }
     }
 
@@ -1110,7 +1147,12 @@ impl Vm {
                             break;
                         }
                         out.push(match v {
-                            Value::Uninit => None,
+                            // A hole counts as the slot it takes.
+                            Value::Uninit => {
+                                *left =
+                                    left.saturating_sub(std::mem::size_of::<Option<HostValue>>());
+                                None
+                            }
                             v => Some(self.derived_copy(v, depth + 1, left)),
                         });
                     }
@@ -1131,10 +1173,16 @@ impl Vm {
                 fields.sort_by_key(|(k, _)| self.atoms.index(*k).map_or(u64::MAX, u64::from));
                 let mut out = Vec::new();
                 for (k, v) in fields {
-                    if *left == 0 {
+                    // A key counts with its text.
+                    let text = self.atoms.text(k);
+                    let Some(rest) = left.checked_sub(
+                        std::mem::size_of::<crate::HostString>().saturating_add(text.len()),
+                    ) else {
+                        *left = 0;
                         break;
-                    }
-                    let key = crate::HostString::from_run_text(self.atoms.text(k));
+                    };
+                    *left = rest;
+                    let key = crate::HostString::from_run_text(text);
                     out.push((key, self.derived_copy(&v, depth + 1, left)));
                 }
                 HostValue::Object(out)
