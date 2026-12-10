@@ -789,6 +789,9 @@ impl Runtime {
     /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
     /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
     ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    ///
     /// Read-only: never builds or initializes an uninitialized boot image cache.
     pub fn retained_bytes_dedup(
         &self,

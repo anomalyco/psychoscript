@@ -36,10 +36,12 @@ fn next_live_id() -> u64 {
     }
 }
 
+/// Advances a non-zero slot generation by 1, returning `(next, wrapped)` where `wrapped` is
+/// `true` when `u32::MAX` wrapped back to `1`.
 #[inline]
-fn next_gen(g: u32) -> u32 {
+fn next_gen(g: u32) -> (u32, bool) {
     let n = g.wrapping_add(1);
-    if n == 0 { 1 } else { n }
+    if n == 0 { (1, true) } else { (n, false) }
 }
 
 // ---------- thread-local store for non-Send closures & typed data ----------
@@ -56,6 +58,9 @@ struct LocalFnSlot {
 struct LiveStore {
     /// Minimum generation assigned to newly pushed slots after tail truncation (ABA guard).
     min_gen: u32,
+    /// Set once any slot generation wraps `u32::MAX -> 1`; disables tail truncation so slots
+    /// keep their full per-slot `2^32 - 1` wrap distance.
+    gen_wrapped: bool,
     fns: Vec<LocalFnSlot>,
     fn_free: Vec<u32>,
     data: FxHashMap<TypeId, Box<dyn Any>>,
@@ -65,6 +70,7 @@ impl Default for LiveStore {
     fn default() -> Self {
         Self {
             min_gen: 1,
+            gen_wrapped: false,
             fns: Vec::new(),
             fn_free: Vec::new(),
             data: FxHashMap::default(),
@@ -74,10 +80,14 @@ impl Default for LiveStore {
 
 impl LiveStore {
     fn needs_fns_tail_trim(&self) -> bool {
-        matches!(self.fns.last(), Some(s) if s.func.is_none() && s.generation > 1)
+        !self.gen_wrapped
+            && matches!(self.fns.last(), Some(s) if s.func.is_none() && s.generation > 1)
     }
 
     fn trim_fns_tail(&mut self) -> usize {
+        if self.gen_wrapped {
+            return 0;
+        }
         let before = self.fns.len();
         while let Some(slot) = self.fns.last()
             && slot.func.is_none()
@@ -230,7 +240,11 @@ pub(crate) fn reclaim_local_fns(reclaimed: &[(u64, u32, u32)]) {
             && entry.generation == generation
             && let Some(func) = entry.func.take()
         {
-            entry.generation = next_gen(entry.generation);
+            let (next, wrapped) = next_gen(entry.generation);
+            entry.generation = next;
+            if wrapped {
+                s.gen_wrapped = true;
+            }
             s.fn_free.push(slot);
             to_drop.push(func);
         }
@@ -349,7 +363,7 @@ fn find_live_store(stores: &LiveStores, live_id: u64) -> Option<&Rc<RefCell<Live
     stores.map.get(&live_id)
 }
 
-pub(crate) fn needs_live_store_trim(live_id: u64, floor: usize) -> bool {
+pub(crate) fn needs_live_store_trim(live_id: u64, floor: usize, trim_tail: bool) -> bool {
     LIVE_STORES
         .try_with(|cell| {
             let Ok(stores) = cell.try_borrow() else {
@@ -361,7 +375,7 @@ pub(crate) fn needs_live_store_trim(live_id: u64, floor: usize) -> bool {
             let Ok(s) = store.try_borrow() else {
                 return false;
             };
-            s.needs_fns_tail_trim()
+            (trim_tail && s.needs_fns_tail_trim())
                 || crate::collector::should_shrink_vec(&s.fns, floor)
                 || crate::collector::should_shrink_vec(&s.fn_free, floor)
         })
@@ -371,6 +385,7 @@ pub(crate) fn needs_live_store_trim(live_id: u64, floor: usize) -> bool {
 pub(crate) fn try_trim_live_store_fns(
     live_id: u64,
     floor: usize,
+    trim_tail: bool,
     work: &mut usize,
     budget: usize,
     shrunk: &mut bool,
@@ -386,7 +401,9 @@ pub(crate) fn try_trim_live_store_fns(
             let Ok(mut s) = store.try_borrow_mut() else {
                 return true;
             };
-            *work = work.saturating_add(s.trim_fns_tail());
+            if trim_tail {
+                *work = work.saturating_add(s.trim_fns_tail());
+            }
             crate::collector::try_shrink_vec(&mut s.fns, floor, work, budget, shrunk)
         })
         .unwrap_or(true)
@@ -482,6 +499,12 @@ pub(crate) struct LiveRoots {
     pub(crate) live_id: u64,
     /// Minimum generation assigned to newly pushed root slots after tail truncation (ABA guard).
     min_gen: u32,
+    /// Set once any root slot generation wraps `u32::MAX -> 1`; disables tail truncation so slots
+    /// keep their full per-slot `2^32 - 1` wrap distance.
+    gen_wrapped: bool,
+    /// Set whenever a live root is removed; cleared at `gc_start` so `trim_idle()` knows when
+    /// newly unrooted graphs need a Mark+Sweep pass even with zero new allocations.
+    pub(crate) roots_removed: bool,
     pinned: Vec<RootSlot>,
     free: Vec<u32>,
     /// Free indices in `vm.host.functions` reclaimed from GC-swept `local_fn` objects.
@@ -495,6 +518,8 @@ impl LiveRoots {
         Self {
             live_id,
             min_gen: 1,
+            gen_wrapped: false,
+            roots_removed: false,
             pinned: Vec::new(),
             free: Vec::new(),
             fn_free: Vec::new(),
@@ -548,16 +573,25 @@ impl LiveRoots {
         };
         if entry.generation == root.generation && entry.val.is_some() {
             entry.val = None;
-            entry.generation = next_gen(entry.generation);
+            let (next, wrapped) = next_gen(entry.generation);
+            entry.generation = next;
+            if wrapped {
+                self.gen_wrapped = true;
+            }
             self.free.push(root.slot);
+            self.roots_removed = true;
         }
     }
 
     fn needs_pinned_tail_trim(&self) -> bool {
-        matches!(self.pinned.last(), Some(s) if s.val.is_none() && s.generation > 1)
+        !self.gen_wrapped
+            && matches!(self.pinned.last(), Some(s) if s.val.is_none() && s.generation > 1)
     }
 
     fn trim_pinned_tail(&mut self) -> usize {
+        if self.gen_wrapped {
+            return 0;
+        }
         let before = self.pinned.len();
         while let Some(slot) = self.pinned.last()
             && slot.val.is_none()
@@ -573,8 +607,8 @@ impl LiveRoots {
         before - after
     }
 
-    pub(crate) fn needs_shrink(&self, floor: usize) -> bool {
-        self.needs_pinned_tail_trim()
+    pub(crate) fn needs_shrink(&self, floor: usize, trim_tail: bool) -> bool {
+        (trim_tail && self.needs_pinned_tail_trim())
             || crate::collector::should_shrink_vec(&self.pinned, floor)
             || crate::collector::should_shrink_vec(&self.free, floor)
             || crate::collector::should_shrink_vec(&self.fn_free, floor)
@@ -583,11 +617,14 @@ impl LiveRoots {
     pub(crate) fn try_shrink_pinned(
         &mut self,
         floor: usize,
+        trim_tail: bool,
         work: &mut usize,
         budget: usize,
         shrunk: &mut bool,
     ) -> bool {
-        *work = work.saturating_add(self.trim_pinned_tail());
+        if trim_tail {
+            *work = work.saturating_add(self.trim_pinned_tail());
+        }
         crate::collector::try_shrink_vec(&mut self.pinned, floor, work, budget, shrunk)
     }
 
@@ -1066,6 +1103,11 @@ impl LiveSession {
     /// Reclaims idle memory down to full-collection floors (heap chunks, auxiliary arenas, VM
     /// execution tables, pinned-root tables, local-function stores, and object-ID maps) without
     /// forcing a redundant double-pass GC cycle when live objects are already settled.
+    ///
+    /// Runs a Mark+Sweep pass when uncollected allocations, a retired short-string arena, or
+    /// newly unrooted [`Root`] handles exist; pure-JS reference drops with zero new allocations
+    /// and zero unroots require [`LiveSession::collect_garbage`]. No-op if the VM is currently
+    /// busy inside a conversion replay or native JSON walk.
     pub fn trim_idle(&mut self) {
         self.vm_mut().gc_trim_idle();
     }
@@ -1375,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn spare_frames_are_capped_and_clear_upvals_and_extra_on_return() {
+    fn spare_frames_are_capped_and_clear_extra_on_return() {
         let rt = Runtime::make();
         let mut session = rt
             .live_session("undefined;", &ProgramOptions::new())
@@ -1392,12 +1434,12 @@ mod tests {
                             captured += 1;
                             return deep(n - 1, 1, 2, 3) + 1;
                         }
-                        return deep(200, 10, 20, 30);
+                        return deep(350, 10, 20, 30);
                         "#,
                         "deep_spare.js",
                     )
                     .expect("deep eval");
-                assert_eq!(res.as_f64(), Some(404.0));
+                assert_eq!(res.as_f64(), Some(704.0));
             })
             .expect("enter");
 
@@ -1414,15 +1456,12 @@ mod tests {
         );
         for frame in &vm.spare_frames {
             assert!(
-                frame.upvals.is_empty(),
-                "retired spare frame must release closure upvals on return"
-            );
-            assert!(
                 frame.extra.is_empty(),
                 "retired spare frame must release extra args on return"
             );
         }
 
+        // `trim_idle()` drops all cached spare frames (releasing any retained `upvals`).
         session.trim_idle();
         assert_eq!(session.vm().spare_frames.len(), 0);
         assert_eq!(session.vm().spare_frames.capacity(), 0);
@@ -1575,5 +1614,154 @@ mod tests {
         session.trim_idle();
         assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
         assert_eq!(live_store_caps(session.live_id()), (0, 0, 0));
+    }
+
+    #[test]
+    fn trim_idle_collects_graph_unrooted_after_settled_gc() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        // Pin a 64 KiB Uint8Array + multi-chunk object graph, settle GC completely, then unroot
+        // with zero new allocations and verify `trim_idle()` collects the newly unreachable graph.
+        let root = session
+            .enter(|ctx| {
+                let payload = ctx
+                    .eval_module(
+                        r#"
+                        const items = [];
+                        for (let i = 0; i < 3000; i++) items.push({ i });
+                        return { buf: new Uint8Array(65536), items };
+                        "#,
+                        "unroot_graph.js",
+                    )
+                    .expect("eval graph");
+                ctx.root(payload).expect("root")
+            })
+            .expect("enter");
+
+        session.collect_garbage();
+        let before = session.allocated_bytes();
+        assert!(before.heap_payload >= 65536);
+        assert!(session.vm().heap.chunk_count() >= 2);
+
+        // Zero new allocations — only unroot and call `trim_idle()`.
+        session.unroot(&[root]);
+        session.trim_idle();
+
+        let after = session.allocated_bytes();
+        assert!(
+            after.heap_payload + 65536 <= before.heap_payload,
+            "trim_idle() must collect unrooted Uint8Array: before={before:?}, after={after:?}"
+        );
+        assert_eq!(session.vm().heap.chunk_count(), 1);
+        assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn trim_idle_invoked_mid_gc_cycle_reaches_full_floors_and_collects_mid_cycle_unroot() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let pinned_buf = session
+            .enter(|ctx| {
+                let buf = ctx
+                    .eval_module("return new Uint8Array(65536);", "mid_buf.js")
+                    .expect("buf");
+                let r = ctx.root(buf).expect("root buf");
+                for _ in 0..2_000 {
+                    let _ = ctx.object();
+                }
+                for i in 0..4_000u32 {
+                    let _ = ctx.string(&format!("mid_str_{i}"));
+                }
+                r
+            })
+            .expect("enter mid spike");
+
+        // Start a `Compute` cycle so `pinned_buf` is marked in the cycle's snapshot, step partway
+        // into the cycle, unroot `pinned_buf` mid-cycle, then call `trim_idle()` once.
+        session.vm_mut().gc_start_for_test();
+        let _ = session.vm_mut().gc_step_one_for_test();
+        assert!(!session.vm().gc_is_idle());
+
+        let before = session.allocated_bytes();
+        session.unroot(&[pinned_buf]);
+        session.trim_idle();
+
+        let after = session.allocated_bytes();
+        assert!(session.vm().gc_is_idle());
+        assert_eq!(session.vm().heap.chunk_count(), 1);
+        assert_eq!(session.vm().spare_frames.capacity(), 0);
+        assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
+        assert!(
+            after.heap_payload + 65536 <= before.heap_payload,
+            "mid-cycle unroot must be collected by trim_idle(): before={before:?}, after={after:?}"
+        );
+        assert!(
+            session.vm().atoms.bufs.capacity() <= 2048,
+            "mid-cycle trim_idle() must lower string arena to Full floor, got {}",
+            session.vm().atoms.bufs.capacity()
+        );
+    }
+
+    #[test]
+    fn generation_wraparound_disables_tail_truncation_and_never_revives_stale_handles() {
+        let mut roots = LiveRoots::new();
+        roots.min_gen = u32::MAX - 1;
+
+        let r1 = roots.insert(Value::Num(1.0)).expect("r1");
+        assert_eq!(r1.slot, 0);
+        assert_eq!(r1.generation, u32::MAX - 1);
+
+        roots.remove(r1);
+        assert!(!roots.gen_wrapped);
+        roots.trim_direct(0);
+        assert_eq!(roots.pinned.len(), 0);
+        assert_eq!(roots.min_gen, u32::MAX);
+
+        let r2 = roots.insert(Value::Num(2.0)).expect("r2");
+        assert_eq!(r2.slot, 0);
+        assert_eq!(r2.generation, u32::MAX);
+        assert!(roots.get(r1).is_none());
+        assert!(roots.get(r2).is_some());
+
+        // Removing at `u32::MAX` wraps generation to `1` and sets `gen_wrapped = true`.
+        roots.remove(r2);
+        assert!(roots.gen_wrapped);
+        assert!(!roots.needs_pinned_tail_trim());
+        roots.trim_direct(0);
+        assert_eq!(
+            roots.pinned.len(),
+            1,
+            "tail truncation must stop once any generation wraps"
+        );
+
+        let r3 = roots.insert(Value::Num(3.0)).expect("r3");
+        assert_eq!(r3.slot, 0);
+        assert_eq!(r3.generation, 1);
+        assert!(roots.get(r1).is_none());
+        assert!(roots.get(r2).is_none());
+        assert!(roots.get(r3).is_some());
+
+        // Verify the same wrap guard on `LiveStore`.
+        let mut store = LiveStore {
+            min_gen: u32::MAX,
+            ..LiveStore::default()
+        };
+        store.fns.push(LocalFnSlot {
+            generation: u32::MAX,
+            func: None,
+        });
+        let (next, wrapped) = next_gen(store.fns[0].generation);
+        assert_eq!((next, wrapped), (1, true));
+        store.fns[0].generation = next;
+        store.gen_wrapped = wrapped;
+        assert!(!store.needs_fns_tail_trim());
+        assert_eq!(store.trim_fns_tail(), 0);
+        assert_eq!(store.fns.len(), 1);
     }
 }

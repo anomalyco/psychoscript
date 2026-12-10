@@ -24,7 +24,7 @@ pub type NativeFn = fn(&mut Vm, Value, &[Value], Id) -> Res;
 
 pub const MAX_DEPTH: usize = 10_000;
 /// Maximum retired [`Frame`] boxes retained in `Vm::spare_frames` for fast call reuse.
-pub(crate) const MAX_SPARE_FRAMES: usize = 32;
+pub(crate) const MAX_SPARE_FRAMES: usize = 256;
 pub(crate) const MAX_OBJECTS: usize = 2_000_000;
 pub(crate) const MAX_STRINGS: usize = 4_000_000;
 const MAX_NATIVE_DEPTH: usize = 400;
@@ -2408,14 +2408,13 @@ impl Vm {
         Ok(Value::Undef)
     }
 
-    /// Retires `frame` into `self.spare_frames` up to [`MAX_SPARE_FRAMES`], clearing its upvalue
-    /// slice and extra-argument buffer so dead closures and variadic calls release immediately.
+    /// Retires `frame` into `self.spare_frames` up to [`MAX_SPARE_FRAMES`], clearing any
+    /// extra-argument buffer immediately while keeping `func` / `upvals` intact so recursive and
+    /// callback-heavy calls reuse them without atomic refcount churn (`Full` GC and `trim_idle()`
+    /// drop all spare frames).
     #[inline(always)]
     fn retire_frame(&mut self, mut frame: Box<Frame>) {
         if self.spare_frames.len() < MAX_SPARE_FRAMES {
-            if !frame.upvals.is_empty() {
-                frame.upvals = self.no_upvals.clone();
-            }
             if !frame.extra.is_empty() {
                 frame.extra = Box::default();
             }

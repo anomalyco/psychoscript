@@ -406,7 +406,7 @@ fn visit_bytes(v: &Visit) -> usize {
 fn obj_payload_bytes(
     o: &Obj,
     seen_shared: &mut HashSet<usize>,
-    internal_protos: &mut FxHashMap<usize, usize>,
+    mut internal_protos: Option<&mut FxHashMap<usize, usize>>,
 ) -> usize {
     let props_bytes = o.props.heap_bytes();
     let kind_bytes = match &o.kind {
@@ -422,7 +422,9 @@ fn obj_payload_bytes(
         | Kind::AsyncFromSync { .. } => 0,
         Kind::Array(items) | Kind::Arguments(items) => vec_bytes(items),
         Kind::Closure(c) => {
-            record_internal_proto(&c.proto, internal_protos);
+            if let Some(counts) = internal_protos.as_deref_mut() {
+                record_internal_proto(&c.proto, counts);
+            }
             size_of::<Closure>().saturating_add(arc_slice_bytes(&c.upvals, seen_shared, false))
         }
         Kind::Bound(b) => size_of::<(Value, Value, Vec<Value>)>().saturating_add(vec_bytes(&b.2)),
@@ -438,8 +440,10 @@ fn obj_payload_bytes(
             size_of::<OrderedMap>().saturating_add(m.heap_bytes())
         }
         Kind::Generator(g) => {
-            if let GenState::Suspended(sf) | GenState::Running(sf) = g {
-                record_saved_frame_protos(sf, internal_protos);
+            if let Some(counts) = internal_protos.as_deref_mut()
+                && let GenState::Suspended(sf) | GenState::Running(sf) = g
+            {
+                record_saved_frame_protos(sf, counts);
             }
             gen_state_bytes(g, seen_shared)
         }
@@ -486,8 +490,10 @@ fn obj_payload_bytes(
             b
         }
         Kind::AsyncGenerator(ag) => {
-            if let GenState::Suspended(sf) | GenState::Running(sf) = &ag.state {
-                record_saved_frame_protos(sf, internal_protos);
+            if let Some(counts) = internal_protos.as_deref_mut()
+                && let GenState::Suspended(sf) | GenState::Running(sf) = &ag.state
+            {
+                record_saved_frame_protos(sf, counts);
             }
             size_of::<AsyncGen>()
                 .saturating_add(gen_state_bytes(&ag.state, seen_shared))
@@ -789,8 +795,8 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     let mut internal_protos: FxHashMap<usize, usize> = FxHashMap::default();
     let mut heap_payload = 0usize;
     for obj in vm.heap.owned_objs() {
-        heap_payload =
-            heap_payload.saturating_add(obj_payload_bytes(obj, seen_shared, &mut internal_protos));
+        let bytes = obj_payload_bytes(obj, seen_shared, Some(&mut internal_protos));
+        heap_payload = heap_payload.saturating_add(bytes);
     }
 
     // 3. VM execution/global/GC tables (also records internal `Arc<FuncProto>` refs on frames
@@ -1104,9 +1110,8 @@ pub(crate) fn boot_image_retained_bytes(
         .saturating_add(boot.bigints.heap_bytes())
         .saturating_add(boot.digest.capacity());
 
-    let mut internal_protos: FxHashMap<usize, usize> = FxHashMap::default();
     for obj in &boot.heap_objs {
-        bytes = bytes.saturating_add(obj_payload_bytes(obj, seen_shared, &mut internal_protos));
+        bytes = bytes.saturating_add(obj_payload_bytes(obj, seen_shared, None));
     }
     for p in &boot.protos {
         bytes = bytes.saturating_add(proto_dedup_bytes(p, seen_shared));
@@ -1803,6 +1808,86 @@ mod tests {
             rt_a + mod_a + vm1_a.total() + vm2_a.total(),
             vm1_b.total() + vm2_b.total() + rt_b + mod_b,
             "Runtime + BootImage + VMs combined total must be order-independent"
+        );
+
+        // Derived Runtime via `Arc::make_mut` owns a distinct `Arc<Setup>` but still shares
+        // `boot_cache`, `BootImage`, `boot_modules`, `modules`, and `scope_ids` with `rt`.
+        let rt_derived = rt.clone().limits(crate::Limits {
+            max_steps: Some(100_000),
+            ..crate::Limits::default()
+        });
+        let derived_after = rt_derived.retained_bytes_dedup(&mut seen_a);
+        assert!(derived_after > 0);
+        assert!(
+            derived_after < cold_bytes,
+            "derived Runtime must dedup shared state: derived={derived_after}, cold={cold_bytes}"
+        );
+
+        // Failing boot module populates `boot_cache` with `Err(Diagnostic)`, accounted safely.
+        let bad_boot = base_rt
+            .compile_module("throw new Error('boot failure details');", "bad_boot.js")
+            .expect("compile bad boot");
+        let rt_err = Runtime::make().boot_modules([bad_boot]);
+        assert!(
+            rt_err
+                .live_session("undefined;", &ProgramOptions::new())
+                .is_err()
+        );
+        let entry = rt_err.setup().boot_cache_entry();
+        assert!(entry.is_some_and(Result::is_err));
+        let mut err_seen = HashSet::new();
+        let err_bytes = rt_err.retained_bytes_dedup(&mut err_seen);
+        assert!(err_bytes > 0);
+        assert_eq!(rt_err.clone().retained_bytes_dedup(&mut err_seen), 0);
+    }
+
+    #[test]
+    fn trim_thread_caches_releases_stringify_scratch_and_is_reentrant_in_to_json() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let ok = session
+            .enter(|ctx| {
+                let trim_fn = ctx
+                    .local_fn("__trim", |_, _| {
+                        crate::trim_thread_caches();
+                        Ok(Val::undefined())
+                    })
+                    .expect("local_fn");
+                ctx.set_global("__trim", trim_fn).expect("set_global");
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        const s = JSON.stringify({
+                            pad: "x".repeat(4096),
+                            nested: {
+                                toJSON() {
+                                    __trim();
+                                    return { ok: 42 };
+                                },
+                            },
+                        });
+                        return s.endsWith('"nested":{"ok":42}}') && s.length > 4096;
+                        "#,
+                        "tojson_reentrant.js",
+                    )
+                    .expect("eval toJSON");
+                res.as_bool()
+            })
+            .expect("enter");
+        assert_eq!(ok, Some(true));
+
+        assert!(
+            crate::convert::scratch_capacity() > 0,
+            "expected JSON.stringify with toJSON to leave cached scratch buffer"
+        );
+        crate::trim_thread_caches();
+        assert_eq!(
+            crate::convert::scratch_capacity(),
+            0,
+            "trim_thread_caches() must release JSON.stringify scratch buffer"
         );
     }
 }

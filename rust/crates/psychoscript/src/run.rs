@@ -72,6 +72,9 @@ impl Compiled {
     /// allocations against `seen_shared` using the same pointer keys as
     /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
     /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
     pub fn retained_bytes_dedup(
         &self,
         seen_shared: &mut std::collections::HashSet<usize>,
@@ -192,6 +195,9 @@ impl CompiledModule {
     /// allocations against `seen_shared` using the same pointer keys as
     /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
     /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
     pub fn retained_bytes_dedup(
         &self,
         seen_shared: &mut std::collections::HashSet<usize>,

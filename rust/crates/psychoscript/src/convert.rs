@@ -912,6 +912,18 @@ pub(crate) fn trim_scratch() {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn scratch_capacity() -> usize {
+    SCRATCH
+        .try_with(|cell| {
+            let s = cell.take();
+            let cap = s.capacity();
+            cell.set(s);
+            cap
+        })
+        .unwrap_or(0)
+}
+
 /// The step of the internal walk: it writes what it can, and keeps what it wrote in its slots before each call of a
 /// `toJSON` or the replacer. A key and its separator are written only once the value under it is known to be written,
 /// so nothing written has to be taken back.

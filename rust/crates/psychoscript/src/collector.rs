@@ -2222,7 +2222,8 @@ impl Vm {
     fn needs_arg_pool_trim(&self, mode: GcShrinkMode) -> bool {
         match mode {
             GcShrinkMode::Full => !self.arg_pool.is_empty() || self.arg_pool.capacity() > 0,
-            GcShrinkMode::Compute | GcShrinkMode::Idle => {
+            GcShrinkMode::Compute => should_shrink_vec(&self.arg_pool, GROW_SHRINK_FLOOR),
+            GcShrinkMode::Idle => {
                 let pool = &self.arg_pool;
                 should_shrink_vec(pool, GROW_SHRINK_FLOOR)
                     || pool.iter().any(|v| v.capacity() > GROW_SHRINK_FLOOR)
@@ -2252,7 +2253,10 @@ impl Vm {
                 *shrunk = true;
                 true
             }
-            GcShrinkMode::Compute | GcShrinkMode::Idle => {
+            GcShrinkMode::Compute => {
+                try_shrink_vec(&mut self.arg_pool, GROW_SHRINK_FLOOR, work, budget, shrunk)
+            }
+            GcShrinkMode::Idle => {
                 for v in &mut self.arg_pool {
                     if v.capacity() > GROW_SHRINK_FLOOR {
                         if *shrunk || (*work > 0 && *work >= budget) {
@@ -2307,18 +2311,22 @@ impl Vm {
     fn needs_vm_table_shrink(&self, mode: GcShrinkMode) -> bool {
         let small_floor = mode.small_floor();
         let (oids_floor, oids_min) = mode.obj_ids_bounds();
+        // Whole-table tail scans (coroutine sort/drop, host.functions/LiveRoots/LiveStore tail
+        // truncation) run only in explicit `Full` mode so `Compute` and incremental `Idle` steps
+        // stay O(1)-checked and pause-bounded.
+        let full = mode == GcShrinkMode::Full;
         if should_shrink_vec(&self.heap.marks.grey, self.grey_floor(mode))
             || should_shrink_vec(&self.heap.marks.pending, small_floor)
             || should_shrink_vec(&self.stack, STACK_SHRINK_FLOOR)
             || should_shrink_vec(&self.frames, FRAMES_SHRINK_FLOOR)
             || self.needs_spare_frames_trim(mode)
             || should_shrink_deque(&self.jobs, small_floor)
-            || self.needs_coroutine_trim()
+            || (full && self.needs_coroutine_trim())
             || should_shrink_vec(&self.coroutines, small_floor)
             || should_shrink_vec(&self.free_coroutines, small_floor)
             || self.needs_arg_pool_trim(mode)
             || should_shrink_vec(&self.concat_parts, small_floor)
-            || self.needs_host_functions_trim()
+            || (full && self.needs_host_functions_trim())
             || should_shrink_vec(&self.host.functions, small_floor)
         {
             return true;
@@ -2330,8 +2338,8 @@ impl Vm {
             return true;
         }
         if let Some(live) = self.live.as_deref()
-            && (live.needs_shrink(small_floor)
-                || crate::live_session::needs_live_store_trim(live.live_id, small_floor))
+            && (live.needs_shrink(small_floor, full)
+                || crate::live_session::needs_live_store_trim(live.live_id, small_floor, full))
         {
             return true;
         }
@@ -2648,6 +2656,7 @@ impl Vm {
                 }
                 AuxTrim::Shrink(k) => {
                     let mode = self.gc.shrink_mode;
+                    let full = mode == GcShrinkMode::Full;
                     let arena_floor = mode.aux_floor();
                     let grey_floor = self.grey_floor(mode);
                     let small_floor = mode.small_floor();
@@ -2811,7 +2820,9 @@ impl Vm {
                                 &mut shrunk,
                             ),
                             24 => {
-                                *work = work.saturating_add(self.trim_free_coroutines());
+                                if full {
+                                    *work = work.saturating_add(self.trim_free_coroutines());
+                                }
                                 try_shrink_vec(
                                     &mut self.coroutines,
                                     small_floor,
@@ -2843,7 +2854,9 @@ impl Vm {
                                 }
                             }
                             29 => {
-                                *work = work.saturating_add(self.trim_host_functions_tail());
+                                if full {
+                                    *work = work.saturating_add(self.trim_host_functions_tail());
+                                }
                                 try_shrink_vec(
                                     &mut self.host.functions,
                                     small_floor,
@@ -2854,7 +2867,13 @@ impl Vm {
                             }
                             30 => {
                                 if let Some(live) = self.live.as_deref_mut() {
-                                    live.try_shrink_pinned(small_floor, work, budget, &mut shrunk)
+                                    live.try_shrink_pinned(
+                                        small_floor,
+                                        full,
+                                        work,
+                                        budget,
+                                        &mut shrunk,
+                                    )
                                 } else {
                                     true
                                 }
@@ -2878,6 +2897,7 @@ impl Vm {
                                     crate::live_session::try_trim_live_store_fns(
                                         live.live_id,
                                         small_floor,
+                                        full,
                                         work,
                                         budget,
                                         &mut shrunk,
@@ -3019,6 +3039,13 @@ impl Vm {
             self.gc_step();
             if self.gc.phase == Phase::Idle {
                 break;
+            }
+        }
+        // Release cached `SavedFrame` buffers on idle free coroutines without disturbing compute
+        // loops or live coroutine indices.
+        for &c in &self.free_coroutines {
+            if let Some(co) = self.coroutines.get_mut(c as usize) {
+                co.saved = None;
             }
         }
         // A step the cycle had asked for is done with it.
@@ -3198,6 +3225,7 @@ impl Vm {
         }
         self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
         self.gc_finish_cycle();
+        self.trim_vm_tables_direct(GcShrinkMode::Full);
     }
 
     /// Reclaims idle memory down to [`GcShrinkMode::Full`] floors without forcing a redundant
@@ -3212,6 +3240,13 @@ impl Vm {
         if self.gc.phase != Phase::Idle {
             self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
             self.gc_finish_cycle();
+            if self.live.as_deref().is_some_and(|l| l.roots_removed) {
+                self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
+                self.gc_finish_cycle();
+            }
+            // Ensure stages already passed under `Compute`/`Idle` floors before the mid-cycle
+            // upgrade also settle down to `Full` floors in a single `trim_idle()` call.
+            self.gc_trim_idle_tables_only();
         } else {
             let base_used =
                 self.snapshot_base.heap + self.snapshot_base.cells + self.snapshot_base.bufs;
@@ -3219,9 +3254,11 @@ impl Vm {
             let baseline = self.gc.live.max(base_used);
             let has_retired_arena = self.atoms.arena != NO_GROW
                 && self.atoms.grow[self.atoms.arena as usize].len() >= ARENA_RETIRE;
-            if used > baseline || has_retired_arena {
+            let roots_removed = self.live.as_deref().is_some_and(|l| l.roots_removed);
+            if used > baseline || has_retired_arena || roots_removed {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
+                self.trim_vm_tables_direct(GcShrinkMode::Full);
             } else {
                 self.gc_trim_idle_tables_only();
             }
@@ -3233,7 +3270,14 @@ impl Vm {
 
     /// Trims already-reclaimed heap chunks, auxiliary arenas, and VM / `LiveSession` tables down
     /// to [`GcShrinkMode::Full`] floors while `Phase::Idle` without running a Mark+Sweep pass.
+    ///
+    /// Invariant: `self.gc.phase == Phase::Idle`, no active `Trim`/`AuxTrim` state exists, and
+    /// every slot marked `FREE` in `marks.color` / `atoms.gc.color` / `gc.cell_color` was already
+    /// reclaimed by an earlier completed sweep.
     fn gc_trim_idle_tables_only(&mut self) {
+        debug_assert!(self.gc.phase == Phase::Idle);
+        debug_assert!(self.gc.trim.is_none());
+        debug_assert!(!self.atoms.gc.is_init() || self.atoms.gc.aux_trim.is_none());
         self.gc.shrink_mode = GcShrinkMode::Full;
         if self.gc_sparse_for(GcShrinkMode::Full) {
             self.start_trim(false);
@@ -3251,11 +3295,13 @@ impl Vm {
                     break;
                 }
             }
-        } else {
-            self.trim_vm_tables_direct(GcShrinkMode::Full);
         }
+        self.trim_vm_tables_direct(GcShrinkMode::Full);
         self.gc.shrink_mode = GcShrinkMode::Compute;
         self.gc_poll();
+        // Match `gc_finish_cycle()`: in stress mode `gc_poll()` immediately re-requests a cycle.
+        self.gc.requested = false;
+        self.gc_clear_suspend_if_idle();
     }
 
     #[cfg(test)]
@@ -3336,6 +3382,9 @@ impl Vm {
         self.gc.obj_limit = 0;
         self.gc.cell_limit = 0;
         self.gc.weak = None;
+        if let Some(live) = self.live.as_deref_mut() {
+            live.roots_removed = false;
+        }
         self.heap.marks.color.resize(self.heap.len(), WHITE);
         self.gc.cell_color.resize(self.cells.len(), WHITE);
         self.atoms.start_cycle(self.snapshot_base.bufs);
@@ -3426,10 +3475,13 @@ impl Vm {
         let (reclaimed_locals, finished_mode) = self.gc_sweep_inner(budget);
         if !reclaimed_locals.is_empty() {
             crate::live_session::reclaim_local_fns(&reclaimed_locals);
-            if let Some(mode) = finished_mode
+            if let Some(GcShrinkMode::Full) = finished_mode
                 && let Some(live) = self.live.as_deref()
             {
-                crate::live_session::trim_live_store_direct(live.live_id, mode.small_floor());
+                crate::live_session::trim_live_store_direct(
+                    live.live_id,
+                    GcShrinkMode::Full.small_floor(),
+                );
             }
         }
     }
