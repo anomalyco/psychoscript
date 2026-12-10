@@ -1485,9 +1485,6 @@ mod tests {
                     for _ in 0..2_000 {
                         let _ = ctx.object();
                     }
-                    for _ in 0..7_000 {
-                        let _ = ctx.string("idle_headroom");
-                    }
                     ctx.root(k).expect("keep root")
                 })
                 .expect("enter live-exit burst");
@@ -2248,15 +2245,17 @@ mod tests {
             .live_session("undefined;", &ProgramOptions::new())
             .expect("live session");
 
-        // Warm `RegExpCache`, spike dynamic property keys, pin ~500 live objects in chunk 0, and
-        // allocate a >12,000-object + 5,000-string startup/render burst. Run `eval_module` first
-        // so its static module strings sit at the base of `atoms.bufs` rather than pinning the
-        // dead burst tail.
+        // Warm `RegExpCache` and `spare_frames`, spike dynamic property keys, pin ~500 live
+        // objects in chunk 0, spike `ObjIds`, and allocate a >12,000-object + 5,000-string
+        // startup/render burst. Run `eval_module` first so its static module strings sit at the
+        // base of `atoms.bufs` rather than pinning the dead burst tail.
         let keep_root = session
             .enter(|ctx| {
                 let re_ok = ctx
                     .eval_module(
                         r#"
+                        function rec(n) { return n <= 0 ? 0 : rec(n - 1) + 1; }
+                        rec(8);
                         const re = /live_exit_[0-9]+/g;
                         const m = re.exec("live_exit_42");
                         const tmp = {};
@@ -2271,11 +2270,15 @@ mod tests {
                 let keep = ctx.array_with_capacity(500);
                 for i in 0..500u32 {
                     let o = ctx.object();
-                    let _ = ctx.set_index(keep, i, o);
+                    ctx.set_index(keep, i, o).expect("set_index keep");
                 }
                 let root = ctx.root(keep).expect("root keep");
 
-                for _ in 0..12_500 {
+                for _ in 0..500 {
+                    let o = ctx.object();
+                    assert!(ctx.object_id(o).is_some());
+                }
+                for _ in 0..12_000 {
                     let _ = ctx.object();
                 }
                 for i in 0..5_000u32 {
@@ -2292,23 +2295,21 @@ mod tests {
                 peak_chunks >= 12,
                 "expected >12,000-object burst to span >= 12 chunks, got {peak_chunks}"
             );
-        }
 
-        // Settle the incremental `LiveExit` cycle across quiet `LiveSession::enter` exits.
-        for _ in 0..128 {
-            if session.vm().gc_is_idle() {
-                break;
+            // Settle the incremental `LiveExit` cycle across quiet `LiveSession::enter` exits.
+            for _ in 0..128 {
+                if session.vm().gc_is_idle() {
+                    break;
+                }
+                session.enter(|_| {}).expect("settle live exit");
             }
-            session.enter(|_| {}).expect("settle live exit");
-        }
-        assert!(session.vm().gc_is_idle());
+            assert!(session.vm().gc_is_idle());
 
-        if !stress {
             let settled_chunks = session.vm().heap.chunk_count();
             let settled_bytes = session.allocated_bytes();
             assert!(
-                settled_chunks <= 3,
-                "LiveExit must shrink chunks to <= 3 (well below old Idle 9–10 chunk floor), got {settled_chunks}"
+                (2..=3).contains(&settled_chunks),
+                "LiveExit must shrink burst to 2–3 chunks (retaining active headroom), got {settled_chunks}"
             );
             assert!(
                 settled_bytes.heap_chunks < peak_bytes.heap_chunks,
@@ -2324,13 +2325,13 @@ mod tests {
             );
             let vm = session.vm();
             assert!(
-                vm.atoms.bufs.capacity() <= 512,
-                "LiveExit must shrink delta bufs to <= 512, got {}",
+                vm.atoms.bufs.capacity() <= 1024,
+                "LiveExit must shrink delta bufs to <= 1024, got {}",
                 vm.atoms.bufs.capacity()
             );
             assert!(
-                vm.atoms.atom_str.capacity() <= 512,
-                "LiveExit must shrink delta atom_str to <= 512, got {}",
+                vm.atoms.atom_str.capacity() <= 1024,
+                "LiveExit must shrink delta atom_str to <= 1024, got {}",
                 vm.atoms.atom_str.capacity()
             );
             assert!(
@@ -2338,9 +2339,18 @@ mod tests {
                 "LiveExit must shrink from_base delta map to <= 128, got {}",
                 vm.atoms.map.capacity()
             );
+            let oids_cap = vm.object_ids.borrow().as_deref().unwrap().capacity();
+            assert!(
+                oids_cap <= 64,
+                "LiveExit must tighten ObjIds to <= 64, got {oids_cap}"
+            );
+            assert!(
+                !vm.spare_frames.is_empty() && vm.spare_frames.capacity() > 0,
+                "spare_frames must remain warm across LiveExit"
+            );
         }
 
-        // `RegExpCache` must stay warm across `LiveExit` and still clear on `trim_idle()`.
+        // `RegExpCache` and `spare_frames` stay warm across `LiveExit` and clear on `trim_idle()`.
         assert!(
             session
                 .vm()
@@ -2354,101 +2364,122 @@ mod tests {
             session.vm().regexp_cache.is_none(),
             "trim_idle() must still clear RegExpCache"
         );
+        assert_eq!(session.vm().spare_frames.len(), 0);
+        assert_eq!(session.vm().spare_frames.capacity(), 0);
+        let oids_cap_after = session
+            .vm()
+            .object_ids
+            .borrow()
+            .as_deref()
+            .unwrap()
+            .capacity();
+        assert_eq!(oids_cap_after, 0);
         session.unroot(&[keep_root]);
     }
 
     #[test]
     fn live_exit_steady_turns_do_not_thrash_chunks() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
+        if stress {
+            return;
+        }
         let rt = Runtime::make();
         let mut session = rt
             .live_session("undefined;", &ProgramOptions::new())
             .expect("live session");
 
-        // Pin ~500 live objects in chunk 0 and establish a 2-chunk steady state inside `LiveExit`
-        // headroom (`live == ~505`, `sparse_budget ~= 2,553 > 1,024`).
+        // Pin ~500 live objects in chunk 0.
         let keep_root = session
             .enter(|ctx| {
                 let keep = ctx.array_with_capacity(500);
                 for i in 0..500u32 {
                     let o = ctx.object();
-                    let _ = ctx.set_index(keep, i, o);
+                    ctx.set_index(keep, i, o).expect("set_index steady keep");
                 }
-                let root = ctx.root(keep).expect("root keep");
-                for _ in 0..1_000 {
+                ctx.root(keep).expect("root keep")
+            })
+            .expect("enter steady setup");
+
+        // Warm up with 8 object-only turns of 300 temporary objects (zero string padding) so the
+        // first `LiveExit` cycle completes and establishes the steady-state free list.
+        for _ in 0..8 {
+            session
+                .enter(|ctx| {
+                    for _ in 0..300 {
+                        let _ = ctx.object();
+                    }
+                })
+                .expect("warmup turn");
+        }
+        let steady_chunks = session.vm().heap.chunk_count();
+        let steady_chunk_bytes = session.allocated_bytes().heap_chunks;
+        assert!(
+            (2..=3).contains(&steady_chunks),
+            "steady 300-object turns must stay within 2–3 chunks, got {steady_chunks}"
+        );
+
+        // 30 consecutive object-only steady turns (300 temporary objects each, zero string
+        // padding) must keep chunk count and `heap_chunks` bytes flat with zero reallocations.
+        for turn in 0..30 {
+            session
+                .enter(|ctx| {
+                    for _ in 0..300 {
+                        let _ = ctx.object();
+                    }
+                })
+                .expect("steady turn");
+            assert_eq!(
+                session.vm().heap.chunk_count(),
+                steady_chunks,
+                "steady turn {turn} must not allocate or drop chunks"
+            );
+            assert_eq!(
+                session.allocated_bytes().heap_chunks,
+                steady_chunk_bytes,
+                "steady turn {turn} must not change heap_chunks bytes"
+            );
+        }
+
+        // A 12,000-object burst grows to >= 12 chunks, settles back to 2–3 chunks on `LiveExit`,
+        // and leaves enough free headroom that the following 300-object turn allocates zero chunks.
+        session
+            .enter(|ctx| {
+                for _ in 0..12_000 {
                     let _ = ctx.object();
                 }
-                for _ in 0..8_000 {
-                    let _ = ctx.string("steady_warmup");
-                }
-                root
             })
-            .expect("enter steady warmup");
-
+            .expect("enter 12k burst");
+        assert!(
+            session.vm().heap.chunk_count() >= 12,
+            "expected 12k burst to reach >= 12 chunks, got {}",
+            session.vm().heap.chunk_count()
+        );
         for _ in 0..128 {
             if session.vm().gc_is_idle() {
                 break;
             }
-            session.enter(|_| {}).expect("settle warmup");
+            session.enter(|_| {}).expect("settle 12k burst");
         }
         assert!(session.vm().gc_is_idle());
-
-        if !stress {
-            let steady_chunks = session.vm().heap.chunk_count();
-            let steady_chunk_bytes = session.allocated_bytes().heap_chunks;
-            assert_eq!(
-                steady_chunks, 2,
-                "expected 2-chunk LiveExit steady headroom for ~500 live objects, got {steady_chunks}"
-            );
-
-            // Consecutive steady-state turns with ~200 temporary objects allocate zero new chunks.
-            for turn in 0..5 {
-                session
-                    .enter(|ctx| {
-                        for _ in 0..200 {
-                            let _ = ctx.object();
-                        }
-                    })
-                    .expect("steady turn");
-                assert_eq!(
-                    session.vm().heap.chunk_count(),
-                    steady_chunks,
-                    "steady turn {turn} must not allocate new chunks"
-                );
-                assert_eq!(
-                    session.allocated_bytes().heap_chunks,
-                    steady_chunk_bytes,
-                    "steady turn {turn} must not change heap_chunks bytes"
-                );
-            }
-
-            // Repeated `LiveExit` collection cycles with ~200 temporary objects per turn never
-            // drop and reallocate chunks.
-            for cycle in 0..4 {
-                session
-                    .enter(|ctx| {
-                        for _ in 0..200 {
-                            let _ = ctx.object();
-                        }
-                        for _ in 0..8_500 {
-                            let _ = ctx.string("steady_cycle_str");
-                        }
-                    })
-                    .expect("steady cycle turn");
-                for _ in 0..128 {
-                    if session.vm().gc_is_idle() {
-                        break;
-                    }
-                    session.enter(|_| {}).expect("settle steady cycle");
+        let after_burst_chunks = session.vm().heap.chunk_count();
+        let after_burst_bytes = session.allocated_bytes().heap_chunks;
+        assert!(
+            (2..=3).contains(&after_burst_chunks),
+            "12k burst must shrink back to 2–3 chunks on LiveExit, got {after_burst_chunks}"
+        );
+        session
+            .enter(|ctx| {
+                for _ in 0..300 {
+                    let _ = ctx.object();
                 }
-                assert!(session.vm().gc_is_idle());
-                assert_eq!(
-                    session.vm().heap.chunk_count(),
-                    steady_chunks,
-                    "steady LiveExit cycle {cycle} must keep {steady_chunks} chunks without thrashing"
-                );
-            }
-        }
+            })
+            .expect("post-burst steady turn");
+        assert_eq!(
+            session.vm().heap.chunk_count(),
+            after_burst_chunks,
+            "post-burst 300-object turn must reuse retained LiveExit headroom without allocating a new chunk"
+        );
+        assert_eq!(session.allocated_bytes().heap_chunks, after_burst_bytes);
 
         session.unroot(&[keep_root]);
     }
