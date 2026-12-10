@@ -417,6 +417,8 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// With labels on (`Runtime::labels`), their state (see `labels.rs`); `None` otherwise. Last, with the cold fields.
+    pub(crate) labels: Option<Box<crate::labels::LabelState>>,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -545,6 +547,9 @@ impl Vm {
             .duration_since(crate::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9e3779b97f4a7c15);
+        let labels = host
+            .label_hook()
+            .map(|hook| Box::new(crate::labels::LabelState::new(hook)));
         Vm {
             // Room for what a fresh runtime makes (about 290 objects) and a small program's own: a waiting run keeps
             // this, so it is not sized for a large one, which grows it.
@@ -632,6 +637,7 @@ impl Vm {
             log_bytes: 0,
             log_dropped: 0,
             line_offset: 0,
+            labels,
         }
     }
 

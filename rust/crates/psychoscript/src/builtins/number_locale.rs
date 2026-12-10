@@ -694,6 +694,7 @@ pub(crate) fn to_locale_string(
         )?;
         let mut options: Vec<Option<Prim>> = NUMBER_OPTIONS.iter().map(|_| None).collect();
         for (at, value) in opted {
+            let value = vm.seen(value);
             options[at] = match value {
                 Value::Undef | Value::Uninit => None,
                 Value::Null => Some(Prim::Null),
@@ -707,6 +708,7 @@ pub(crate) fn to_locale_string(
                     let s = vm.string_of(&value)?;
                     Some(Prim::Obj(vm.text(s).to_owned()))
                 }
+                Value::Lbl(_) => None,
             };
         }
         let request = Request {

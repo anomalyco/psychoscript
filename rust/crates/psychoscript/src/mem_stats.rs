@@ -220,6 +220,12 @@ fn host_value_bytes(root: &HostValue, seen_shared: &mut HashSet<usize>) -> usize
             HostValue::String(s) => {
                 total = total.saturating_add(s.heap_bytes());
             }
+            HostValue::Labeled(inner, labels) => {
+                total = total
+                    .saturating_add(size_of::<HostValue>())
+                    .saturating_add(labels.len() * size_of::<crate::Label>());
+                stack.push(inner);
+            }
             HostValue::Array(items) => {
                 total = total.saturating_add(vec_bytes(items));
                 for item in items.iter().flatten() {
@@ -411,6 +417,7 @@ fn obj_payload_bytes(
     let props_bytes = o.props.heap_bytes();
     let kind_bytes = match &o.kind {
         Kind::Ordinary
+        | Kind::Labeled { .. }
         | Kind::Native { .. }
         | Kind::ArrayIter { .. }
         | Kind::MapIter { .. }

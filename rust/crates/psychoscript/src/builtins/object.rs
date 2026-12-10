@@ -876,6 +876,7 @@ fn proto_has_own_property(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Re
 
 pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
     match v {
+        Value::Lbl(_) => tag_of(vm, &vm.seen(*v)),
         Value::Undef | Value::Uninit => "Undefined",
         Value::Null => "Null",
         Value::Num(_) => "Number",

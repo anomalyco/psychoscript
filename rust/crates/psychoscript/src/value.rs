@@ -23,6 +23,9 @@ pub enum Value {
     /// A BigInt: a `Kind::BigInt` heap object, which programs never see as an object.
     Big(Id),
     Uninit,
+    /// A labeled value (Rust only, see `labels.rs`): a `Kind::Labeled` heap object holding the value and its labels,
+    /// which programs never see as an object. Only a run with labels on makes one.
+    Lbl(Id),
 }
 
 impl Value {
@@ -45,6 +48,12 @@ impl Value {
             Value::Obj(id) => Some(*id),
             _ => None,
         }
+    }
+
+    /// Whether it is a labeled value (see `labels.rs`).
+    #[inline(always)]
+    pub fn is_lbl(&self) -> bool {
+        matches!(self, Value::Lbl(_))
     }
 }
 
@@ -623,7 +632,9 @@ mod tests {
 }
 
 const QNAN: u64 = 0x7ff8_0000_0000_0000;
-const TAGGED: u64 = 0xfff8_0000_0000_0000;
+const TAGGED: u64 = 0xfff7_0000_0000_0000;
+/// A labeled value, the one tag below the others: a negative NaN that `Slot::num` never makes.
+const T_LBL: u64 = 0xfff7;
 const T_BIG: u64 = 0xfff8;
 const T_UNDEF: u64 = 0xfff9;
 const T_NULL: u64 = 0xfffa;
@@ -634,7 +645,7 @@ const T_SYM: u64 = 0xfffe;
 const T_UNINIT: u64 = 0xffff;
 
 /// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are their own bits, with
-/// every NaN canonicalized; other values live in the negative quiet-NaN space with a 32-bit payload.
+/// every NaN canonicalized; other values live in the negative NaN space at and above `TAGGED` with a 32-bit payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Slot(pub u64);
 
@@ -686,6 +697,12 @@ impl Slot {
         self.0 >> 48 == T_STR
     }
 
+    /// Whether it is a labeled value (see `labels.rs`).
+    #[inline(always)]
+    pub fn is_lbl(self) -> bool {
+        self.0 >> 48 == T_LBL
+    }
+
     /// The object this holds.
     #[inline(always)]
     pub fn obj(self) -> Option<Id> {
@@ -715,6 +732,7 @@ impl Slot {
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),
             Value::Big(b) => Slot(T_BIG << 48 | b as u64),
             Value::Uninit => Slot::UNINIT,
+            Value::Lbl(l) => Slot(T_LBL << 48 | l as u64),
         }
     }
 
@@ -732,6 +750,7 @@ impl Slot {
             T_OBJ => Value::Obj(p),
             T_SYM => Value::Sym(p),
             T_BIG => Value::Big(p),
+            T_LBL => Value::Lbl(p),
             _ => Value::Uninit,
         }
     }
@@ -797,6 +816,7 @@ mod slot_tests {
             Value::Str(7),
             Value::Obj(u32::MAX),
             Value::Big(3),
+            Value::Lbl(9),
         ] {
             assert_eq!(format!("{:?}", Slot::pack(v).get()), format!("{v:?}"));
         }

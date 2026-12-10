@@ -318,6 +318,7 @@ impl Fnv {
             Value::Sym(s) => (7, s as u64),
             Value::Big(b) => (8, b as u64),
             Value::Uninit => (9, 0),
+            Value::Lbl(l) => (10, l as u64),
         };
         self.n(tag);
         self.n(n);
@@ -457,6 +458,7 @@ fn val(v: &Value) -> J {
         Value::Sym(s) => J::from(format!("y{s}")),
         Value::Big(b) => J::from(format!("b{b}")),
         Value::Uninit => J::from("i"),
+        Value::Lbl(l) => J::from(format!("l{l}")),
     }
 }
 
@@ -1007,6 +1009,7 @@ impl Enc<'_> {
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
             Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
+            Kind::Labeled { value, set } => json!(["lb", val(value), set]),
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -1454,6 +1457,10 @@ fn host_value<'v>(v: &'v HostValue) -> J {
                 next.extend(e.cause.as_deref().map(Next::Value));
                 next.extend(fields(&e.fields));
             }
+            HostValue::Labeled(inner, labels) => {
+                nodes.push(labels_node(labels));
+                next.push(Next::Value(inner));
+            }
             _ => nodes.push(scalar_node(v)),
         }
         next[first..].reverse();
@@ -1464,6 +1471,27 @@ fn host_value<'v>(v: &'v HostValue) -> J {
 #[inline(never)]
 fn count_node(tag: &str, n: usize) -> J {
     json!([tag, n])
+}
+
+/// A labeled host value's labels, before its value.
+#[inline(never)]
+fn labels_node(labels: &crate::Labels) -> J {
+    json!(["lab", labels_json(labels)])
+}
+
+pub(crate) fn labels_json(labels: &crate::Labels) -> J {
+    J::Array(labels.iter().map(|l| J::from(l.as_str())).collect())
+}
+
+pub(crate) fn labels_from(j: &J) -> R<crate::Labels> {
+    let items = j
+        .as_array()
+        .ok_or_else(|| invalid("a label set is not a list."))?;
+    let mut out = Vec::with_capacity(items.len());
+    for l in items {
+        out.push(crate::Label::new(string(l)?));
+    }
+    Ok(crate::Labels::new(out))
 }
 
 #[inline(never)]
@@ -1509,7 +1537,8 @@ fn scalar_node(v: &HostValue) -> J {
         | HostValue::Object(_)
         | HostValue::Map(_)
         | HostValue::Set(_)
-        | HostValue::Error(_) => J::Null,
+        | HostValue::Error(_)
+        | HostValue::Labeled(..) => J::Null,
     }
 }
 
@@ -1742,6 +1771,8 @@ enum Open {
     Set(Vec<HostValue>, usize),
     /// An error, whether its cause is still to come (it comes first), and the key of its next field once read.
     Error(Box<HostError>, bool, Option<crate::HostString>, usize),
+    /// A labeled value's labels, and its value once read.
+    Labeled(crate::Labels, Option<HostValue>),
 }
 
 impl Open {
@@ -1749,6 +1780,7 @@ impl Open {
         match self {
             Open::Array(_, n) | Open::Object(_, _, n) | Open::Map(_, _, n) | Open::Set(_, n) => *n,
             Open::Error(_, cause, _, n) => *n + usize::from(*cause),
+            Open::Labeled(_, v) => usize::from(v.is_none()),
         }
     }
 
@@ -1801,6 +1833,7 @@ impl Open {
                     *n -= 1;
                 }
             }
+            Open::Labeled(_, inner) => *inner = Some(v.ok_or_else(hole)?),
         }
         Ok(())
     }
@@ -1812,6 +1845,7 @@ impl Open {
             Open::Map(entries, ..) => HostValue::Map(entries),
             Open::Set(items, _) => HostValue::Set(items),
             Open::Error(e, ..) => HostValue::Error(e),
+            Open::Labeled(labels, v) => v.unwrap_or_default().labeled(labels),
         }
     }
 }
@@ -1845,6 +1879,7 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
             Some("o") => Some(Open::Object(Vec::new(), None, count(1)?)),
             Some("m") => Some(Open::Map(Vec::new(), None, count(1)?)),
             Some("set") => Some(Open::Set(Vec::new(), count(1)?)),
+            Some("lab") => Some(Open::Labeled(labels_from(at(node, 1)?)?, None)),
             Some("e") => {
                 let error = HostError {
                     name: text_from(at(node, 1)?)?,
@@ -2097,6 +2132,13 @@ impl Dec<'_> {
                         return Err(invalid("a BigInt reference is out of range."));
                     }
                     Value::Big(b)
+                }
+                t if t.starts_with('l') => {
+                    let l = id(t)?;
+                    if l as usize >= self.heap_len {
+                        return Err(invalid("a labeled value reference is out of range."));
+                    }
+                    Value::Lbl(l)
                 }
                 t if t.starts_with('y') => {
                     let a = id(t)?;
@@ -2618,6 +2660,10 @@ impl Dec<'_> {
                     .ok_or_else(|| invalid("a typed array's kind is unknown."))?,
             })),
             "st" => Kind::Storage(hex_bytes(&string(f(1)?)?)?),
+            "lb" => Kind::Labeled {
+                value: self.val(f(1)?)?,
+                set: u32_(f(2)?)?,
+            },
             "bi" => {
                 let digits = string(f(1)?)?;
                 let magnitude = digits.strip_prefix('-').unwrap_or(&digits);

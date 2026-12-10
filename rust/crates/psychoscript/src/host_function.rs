@@ -341,6 +341,10 @@ pub enum HostValue {
     /// What a host function throws (`Err(HostValue::Interrupt)`) to interrupt the whole run, as the reference's
     /// host functions do with `Effect.interrupt`: the run ends with [`Interrupted`](crate::Interrupted).
     Interrupt,
+    /// A value with labels (Rust only, with [`Runtime::labels`](crate::Runtime::labels) on): a host function returns
+    /// one, anywhere in its result, for the program to carry its labels; a labeled value of the program crosses to a
+    /// host function as one, anywhere in its arguments. Make one with [`HostValue::labeled`], which never nests them.
+    Labeled(Box<HostValue>, crate::Labels),
 }
 
 /// How deep `HostValue::discard` recurses at a time, as `Data::discard`.
@@ -387,6 +391,7 @@ impl HostValue {
             }
             HostValue::Function(mut f) => drop_properties(&mut f.properties, levels, deeper),
             HostValue::Durable(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            HostValue::Labeled(v, _) => v.drop_within(levels - 1, deeper),
             _ => {}
         }
     }
@@ -404,6 +409,7 @@ impl HostValue {
                 | HostValue::Located(_)
                 | HostValue::Function(_)
                 | HostValue::Durable(_)
+                | HostValue::Labeled(..)
         )
     }
 }
@@ -454,6 +460,96 @@ impl HostValue {
         match self {
             HostValue::Number(n) => Some(*n),
             _ => None,
+        }
+    }
+
+    /// The value with `labels` added (see [`HostValue::Labeled`]): its own labels and these, around the value
+    /// without them. No labels leave it as it is.
+    pub fn labeled(self, labels: crate::Labels) -> Self {
+        if labels.is_empty() {
+            return self;
+        }
+        match self {
+            HostValue::Labeled(v, own) => HostValue::Labeled(v, own.union(&labels)),
+            v => HostValue::Labeled(Box::new(v), labels),
+        }
+    }
+
+    /// The labels of this value itself, not of what it holds: `None` unless it is [`HostValue::Labeled`].
+    pub fn labels(&self) -> Option<&crate::Labels> {
+        match self {
+            HostValue::Labeled(_, labels) => Some(labels),
+            _ => None,
+        }
+    }
+
+    /// The value without its own labels (those of what it holds stay).
+    pub fn unlabeled(&self) -> &HostValue {
+        match self {
+            HostValue::Labeled(v, _) => v,
+            v => v,
+        }
+    }
+
+    /// Every label in the value: its own and those of everything it holds.
+    pub fn all_labels(&self) -> crate::Labels {
+        let mut out = crate::Labels::default();
+        let mut stack = vec![self];
+        while let Some(v) = stack.pop() {
+            match v {
+                HostValue::Labeled(inner, labels) => {
+                    out = out.union(labels);
+                    stack.push(inner);
+                }
+                HostValue::Array(items) => stack.extend(items.iter().flatten()),
+                HostValue::Object(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+                HostValue::Map(entries) => {
+                    for (k, v) in entries {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                HostValue::Set(items) => stack.extend(items.iter()),
+                HostValue::Error(e) | HostValue::Located(e) => {
+                    stack.extend(e.cause.as_deref());
+                    stack.extend(e.fields.iter().map(|(_, v)| v));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The host's explicit declassification: the value with the labels `remove` picks taken off it and everything it
+    /// holds. A value it leaves without labels is plain again.
+    pub fn declassify(self, remove: impl Fn(&crate::Label) -> bool + Copy) -> HostValue {
+        match self {
+            HostValue::Labeled(inner, labels) => {
+                let kept = labels.retain(|l| !remove(l));
+                inner.declassify(remove).labeled(kept)
+            }
+            HostValue::Array(items) => HostValue::Array(
+                items
+                    .into_iter()
+                    .map(|i| i.map(|v| v.declassify(remove)))
+                    .collect(),
+            ),
+            HostValue::Object(fields) => HostValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, v.declassify(remove)))
+                    .collect(),
+            ),
+            HostValue::Map(entries) => HostValue::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.declassify(remove), v.declassify(remove)))
+                    .collect(),
+            ),
+            HostValue::Set(items) => {
+                HostValue::Set(items.into_iter().map(|v| v.declassify(remove)).collect())
+            }
+            v => v,
         }
     }
 
@@ -519,6 +615,8 @@ impl HostValue {
             | HostValue::Namespace(_)
             | HostValue::FunctionMarker
             | HostValue::Interrupt => return None,
+            // Its value as JSON: JSON has no labels.
+            HostValue::Labeled(v, _) => return v.to_json(),
             HostValue::Null => Json::Null,
             HostValue::Bool(b) => Json::Bool(*b),
             HostValue::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Json::from(*n as i64),

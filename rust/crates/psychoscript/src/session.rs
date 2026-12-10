@@ -990,6 +990,7 @@ impl<'a> HostCtx<'a> {
 /// [`LiveSession::take_unhandled_rejections`](crate::LiveSession::take_unhandled_rejections).
 pub(crate) fn format_val_readonly(vm: &Vm, v: Value) -> String {
     match v {
+        Value::Lbl(id) => format_val_readonly(vm, vm.lbl(id).0),
         Value::Undef | Value::Uninit => "undefined".to_owned(),
         Value::Null => "null".to_owned(),
         Value::Bool(b) => (if b { "true" } else { "false" }).to_owned(),
@@ -1051,6 +1052,7 @@ fn format_readonly_inner(
         return;
     }
     match v {
+        Value::Lbl(id) => format_readonly_inner(vm, vm.lbl(id).0, out, seen, depth, max_len),
         Value::Undef | Value::Uninit => out.push_str("undefined"),
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),

@@ -893,6 +893,12 @@ pub enum Kind {
     Accessor(Box<Accessor>),
     /// The integer of a `Value::Big`, immutable and never reachable as an object: in place up to 128 bits, boxed beyond (`BigNum`).
     BigInt(crate::builtins::bigint::BigNum),
+    /// The value and label set of a `Value::Lbl` (see `labels.rs`), immutable and never reachable as an object. The
+    /// value is never labeled itself.
+    Labeled {
+        value: Value,
+        set: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -1105,6 +1111,10 @@ impl Obj {
             },
             Kind::Accessor(a) => Kind::Accessor(a.clone()),
             Kind::BigInt(n) => Kind::BigInt(n.clone()),
+            Kind::Labeled { value, set } => Kind::Labeled {
+                value: *value,
+                set: *set,
+            },
         };
         Ok(Obj {
             proto: self.proto,

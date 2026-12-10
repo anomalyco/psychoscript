@@ -294,6 +294,8 @@ pub(crate) struct Setup {
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
     pub clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    /// The hook of `Runtime::labels`, which turns labels on.
+    pub labels: Option<Arc<crate::labels::LabelHook>>,
     pub measure_heap: bool,
     pub offload: bool,
     /// Native stack given to compiling a program or module in place; below the run budget, deeper programs move to a
@@ -316,6 +318,7 @@ impl Default for Setup {
             locale: None,
             clock: None,
             random: None,
+            labels: None,
             measure_heap: false,
             offload: true,
             compile_stack_bytes: crate::run::RUN_STACK_BUDGET,
@@ -584,6 +587,19 @@ impl Runtime {
 
     /// Parses, compiles and runs `code` on the calling thread, blocking on asynchronous host work. An interrupted
     /// run ends with an `ExecutionFailure` saying so; [`Program::run`] tells the two apart.
+    /// Turns on value labels (Rust only, see `rust/LABELS.md`): a host function's result may carry labels
+    /// ([`HostValue::Labeled`]), what the program computes from a labeled value carries its labels, a host function
+    /// gets its arguments with theirs, and `hook` answers each control-flow decision a labeled value would make: `Ok`
+    /// lets it go on, a [`Failure`](crate::Failure) is thrown there, located, as a host function's would be. Off by
+    /// default, and then free: a run makes no labeled value, and a host value with labels fails its crossing.
+    pub fn labels(
+        mut self,
+        hook: impl Fn(&crate::Decision<'_>) -> Result<(), crate::Failure> + Send + Sync + 'static,
+    ) -> Self {
+        Arc::make_mut(&mut self.setup).labels = Some(Arc::new(hook));
+        self
+    }
+
     pub fn execute<'c>(&self, code: impl Into<Code<'c>>) -> Outcome {
         crate::run::execute(self, code.into(), &ProgramOptions::default())
     }

@@ -543,6 +543,7 @@ pub fn start(
         };
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_labels(setup.labels.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, global_base) =
             match init_boot_vm(host, setup.limits, &boot, &program, &atoms) {
@@ -579,6 +580,7 @@ pub fn start(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_labels(setup.labels.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
@@ -654,6 +656,7 @@ pub fn start_for_resume(
     if let Some(boot) = boot {
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_labels(setup.labels.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
             .map_err(crate::snapshot::SnapshotError::new)?;
@@ -674,6 +677,7 @@ pub fn start_for_resume(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_labels(setup.labels.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.

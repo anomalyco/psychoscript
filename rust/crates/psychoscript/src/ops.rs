@@ -46,6 +46,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn get_computed(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
         match v {
+            Value::Lbl(_) => self.get_labeled(v, key, computed),
             Value::Obj(id) => {
                 if key == self.names.stack {
                     let v = self.get_stack(*id);
@@ -123,6 +124,19 @@ impl Vm {
                 Err(self.nullish_read(t, &k))
             }
         }
+    }
+
+    /// A member read through a labeled value: the member of its value, with its labels. A program getter it meets is
+    /// called with the labeled value as `this`, so what it reads from it carries them too.
+    #[cold]
+    #[inline(never)]
+    fn get_labeled(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
+        let (inner, set) = self.unlabel(v);
+        let r = self.get_computed(&inner, key, computed)?;
+        if self.getter_hit.is_some() {
+            return Ok(r);
+        }
+        Ok(self.relabel(r, set))
     }
 
     /// A destructuring pattern's read: a member read, except that a promise's missing key reads as undefined
@@ -516,6 +530,10 @@ impl Vm {
     #[inline(never)]
     pub fn key_of(&mut self, k: &Value) -> Result<Atom, Value> {
         Ok(match k {
+            Value::Lbl(_) => {
+                let inner = self.key_through(k)?;
+                return self.key_of(&inner);
+            }
             Value::Str(s) => self.atoms.intern_id(*s),
             Value::Num(n) => {
                 let s = num_to_string(*n);
@@ -1916,6 +1934,9 @@ impl Vm {
 
     pub fn truthy(&self, v: &Value) -> bool {
         match v {
+            // In a built-in running in label mode, its result carries the labels; the instructions that branch ask the
+            // hook first (`Vm::branch_labeled`).
+            Value::Lbl(_) => self.truthy(&self.seen(*v)),
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !self.atoms.get(*s).is_empty(),
@@ -1936,6 +1957,7 @@ impl Vm {
     #[inline]
     pub fn type_of(&self, v: &Value) -> &'static str {
         match v {
+            Value::Lbl(_) => self.type_of(&self.seen(*v)),
             Value::Undef | Value::Uninit => "undefined",
             Value::Null => "object",
             Value::Bool(_) => "boolean",
@@ -1977,6 +1999,10 @@ impl Vm {
     #[inline(never)]
     pub fn number_of(&mut self, v: &Value) -> Result<f64, Value> {
         Ok(match v {
+            Value::Lbl(_) => {
+                let inner = self.convert_through(v)?;
+                return self.number_of(&inner);
+            }
             Value::Num(n) => *n,
             Value::Str(s) => str_to_num(self.atoms.get(*s)),
             Value::Bool(b) => *b as u8 as f64,
@@ -2002,6 +2028,10 @@ impl Vm {
     #[inline(never)]
     pub fn string_of(&mut self, v: &Value) -> Result<StrId, Value> {
         Ok(match v {
+            Value::Lbl(_) => {
+                let inner = self.convert_through(v)?;
+                return self.string_of(&inner);
+            }
             Value::Str(s) => *s,
             Value::Num(n) => {
                 if *n >= 0.0 && *n < 10.0 && n.fract() == 0.0 {
@@ -2049,6 +2079,7 @@ impl Vm {
     #[inline]
     pub fn lookup_map_key(&self, v: &Value) -> Option<MapKey> {
         Some(match v {
+            Value::Lbl(_) => return self.lookup_map_key(&self.seen(*v)),
             Value::Undef | Value::Uninit => MapKey::Undef,
             Value::Null => MapKey::Null,
             Value::Bool(b) => MapKey::Bool(*b),
@@ -2100,6 +2131,10 @@ impl Vm {
     /// calls `toString` and `valueOf` as bytecode calls them (see `builtins/fuel.rs`).
     pub fn primitive_of(&mut self, v: &Value, hint: Hint) -> Res {
         let Value::Obj(id) = v else {
+            if let Value::Lbl(_) = v {
+                let inner = self.convert_through(v)?;
+                return self.primitive_of(&inner, hint);
+            }
             return Ok(*v);
         };
         // A namespace is not an object to the reference's `$vmToPrimitive`: it stays as it is, for nothing.

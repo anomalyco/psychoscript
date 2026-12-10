@@ -30,6 +30,7 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+mod labels;
 mod live_session;
 pub mod locale;
 mod mem_stats;
@@ -73,6 +74,7 @@ pub use host_function::{
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,
     TypedKind,
 };
+pub use labels::{Decision, DecisionKind, Label, LabelHook, Labels};
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
