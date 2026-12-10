@@ -1142,18 +1142,16 @@ impl Vm {
                 }
                 if let Kind::Array(items) = &o.kind {
                     let mut out = Vec::new();
-                    for v in items.iter() {
+                    for &s in items {
                         if *left == 0 {
                             break;
                         }
-                        out.push(match v {
+                        out.push(if s.is_uninit() {
                             // A hole counts as the slot it takes.
-                            Value::Uninit => {
-                                *left =
-                                    left.saturating_sub(std::mem::size_of::<Option<HostValue>>());
-                                None
-                            }
-                            v => Some(self.derived_copy(v, depth + 1, left)),
+                            *left = left.saturating_sub(std::mem::size_of::<Option<HostValue>>());
+                            None
+                        } else {
+                            Some(self.derived_copy(&s.get(), depth + 1, left))
                         });
                     }
                     return HostValue::Array(out);
