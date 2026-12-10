@@ -6868,4 +6868,94 @@ mod tests {
             vm.atoms.bufs.capacity()
         );
     }
+
+    #[test]
+    fn delta_hash_table_gc_sweep_no_atom_holes_slot_reuse_and_shrink_rehash() {
+        let mut vm = test_vm();
+
+        // Root a low batch of live delta atoms (both owned and grow-backed).
+        let mut live_low = Vec::new();
+        for i in 0..32u32 {
+            let key = format!("live_low_{i}");
+            let id = vm.atoms.alloc_str(&key);
+            let a = vm.atoms.intern_id(id);
+            vm.global_map.insert(a, Value::Num(i as f64));
+            live_low.push((key, a));
+        }
+
+        // Intern a large transient spike of dead delta atoms (mix of owned & grow-backed).
+        let mut dead_keys = Vec::with_capacity(2_048);
+        for i in 0..2_048u32 {
+            let key = format!("dead_hole_{i}");
+            if i % 2 == 0 {
+                let id = vm.atoms.alloc_str(&key);
+                vm.atoms.intern_id(id);
+            } else {
+                vm.atoms.intern(&key);
+            }
+            dead_keys.push(key);
+        }
+
+        // Root a high sentinel atom AFTER the dead spike so interior NO_ATOM holes remain after
+        // tail trimming and must be skipped cleanly during HashTable::shrink_to rehashing.
+        let high_key = "live_high_sentinel".to_owned();
+        let high_atom = vm.atoms.intern(&high_key);
+        vm.global_map.insert(high_atom, Value::Num(999.0));
+
+        let peak_cap = vm.atoms.map.capacity();
+        assert!(peak_cap > MAP_SHRINK_FLOOR);
+
+        // Full GC sweeps dead atoms (leaving interior NO_ATOM holes) and shrinks HashTable<Atom>.
+        collect_full(&mut vm);
+
+        assert!(
+            vm.atoms.atom_str.contains(&NO_ATOM),
+            "expected interior NO_ATOM holes below high sentinel atom"
+        );
+        assert!(
+            !vm.atoms.gc.atom_free.is_empty(),
+            "expected swept dead atoms queued for slot reuse"
+        );
+        assert!(
+            vm.atoms.map.capacity() < peak_cap,
+            "expected HashTable<Atom> to shrink after sweeping spike: cap={}, peak={peak_cap}",
+            vm.atoms.map.capacity()
+        );
+
+        for (key, a) in &live_low {
+            assert_eq!(vm.atoms.lookup(key), Some(*a));
+            assert_eq!(vm.atoms.text(*a), key);
+        }
+        assert_eq!(vm.atoms.lookup(&high_key), Some(high_atom));
+        assert_eq!(vm.atoms.text(high_atom), high_key);
+        for key in &dead_keys {
+            assert_eq!(vm.atoms.lookup(key), None);
+        }
+
+        // Intern new atoms while freed slots exist (exercising `insert_atom_slow` slot reuse),
+        // root them, then trigger another grow + shrink_map rehash and full GC cycle.
+        let atoms_len_before_reuse = vm.atoms.atoms_len();
+        let mut reused = Vec::new();
+        for i in 0..64u32 {
+            let key = format!("reused_atom_{i}");
+            let a = vm.atoms.intern(&key);
+            assert!(
+                (a as usize) < atoms_len_before_reuse,
+                "expected new atom {key} ({a}) to reuse freed slot < {atoms_len_before_reuse}"
+            );
+            vm.global_map.insert(a, Value::Num(i as f64));
+            reused.push((key, a));
+        }
+
+        vm.atoms.reserve_map(2_048);
+        vm.atoms.shrink_map(0);
+        collect_full(&mut vm);
+
+        for (key, a) in live_low.iter().chain(reused.iter()) {
+            assert_eq!(vm.atoms.lookup(key), Some(*a));
+            assert_eq!(vm.atoms.text(*a), key);
+        }
+        assert_eq!(vm.atoms.lookup(&high_key), Some(high_atom));
+        assert_eq!(vm.atoms.text(high_atom), high_key);
+    }
 }

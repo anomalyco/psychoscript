@@ -672,7 +672,9 @@ pub(crate) fn assign_ic_slots(code: &mut [Op]) -> u32 {
 /// never wrong.
 ///
 /// Allocated lazily on first property access inside the function so uncalled functions and
-/// compiled templates hold zero IC heap bytes.
+/// compiled templates hold zero IC heap bytes. Shared `BootImage`/`Compiled` `Arc<FuncProto>`s
+/// initialize their lazy IC once on first use across sharing VMs (preserving prior sharing at
+/// zero idle bytes).
 #[derive(Debug, Default)]
 pub(crate) struct Ic(std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>);
 

@@ -200,12 +200,6 @@ pub fn external_text(s: String) -> String {
 /// Concatenations shorter than this copy into a plain string.
 const GROW_MIN: usize = 64;
 
-/// Immutable string and atom prefix shared across VMs via `Arc<BaseStrings>` (`builtins::image()`
-/// and cached `BootImage`s).
-///
-/// Entries live at IDs `0..bufs.len()` and atoms `0..atom_str.len()`. Every string has
-/// self-contained text (`grow == NO_GROW`, `builder == false`), and any lone-surrogate carrier
-/// code units live in `wtf` indexed by `StrBuf::aux`.
 #[inline(always)]
 pub(crate) fn hash_str(s: &str) -> u64 {
     FxBuildHasher.hash_one(s)
@@ -247,6 +241,12 @@ fn delta_atom_text<'a>(
     str_from_parts(base, base_bufs, bufs, grow, id)
 }
 
+/// Immutable string and atom prefix shared across VMs via `Arc<BaseStrings>` (`builtins::image()`
+/// and cached `BootImage`s).
+///
+/// Entries live at IDs `0..bufs.len()` and atoms `0..atom_str.len()`. Every string has
+/// self-contained text (`grow == NO_GROW`, `builder == false`), and any lone-surrogate carrier
+/// code units live in `wtf` indexed by `StrBuf::aux`.
 pub(crate) struct BaseStrings {
     pub(crate) bufs: Box<[StrBuf]>,
     pub(crate) wtf: Box<[Box<[u16]>]>,
@@ -549,9 +549,6 @@ impl Strings {
                 hash_str(&bufs[atom_str[existing as usize] as usize].s)
             });
         }
-        map.shrink_to(0, |&existing| {
-            hash_str(&bufs[atom_str[existing as usize] as usize].s)
-        });
 
         Arc::new(BaseStrings {
             bufs: bufs.into_boxed_slice(),
@@ -757,17 +754,13 @@ impl Strings {
 
     #[inline]
     pub fn get(&self, id: StrId) -> &str {
-        if id < self.base_bufs {
-            return &self.base_ref().bufs[id as usize].s;
-        }
-        let b = &self.bufs[(id - self.base_bufs) as usize];
-        if b.grow == NO_GROW {
-            return &b.s;
-        }
-        let off = b.aux as usize;
-        self.grow[b.grow as usize]
-            .get(off..off + b.len as usize)
-            .unwrap_or_default()
+        str_from_parts(
+            self.base.as_deref(),
+            self.base_bufs,
+            &self.bufs,
+            &self.grow,
+            id,
+        )
     }
 
     /// The concatenation of `parts`, which must not be empty. Extends the first part's buffer when it ends there.
@@ -1128,6 +1121,9 @@ impl Strings {
             }
             let hash = hash_str(text);
             let index = index_of_key(text).unwrap_or(u32::MAX);
+            // Clear any restored builder flag so the atom's backing text can never be mutated
+            // in place by `push_in_place` and invalidate its hash in `self.map`.
+            self.clear_builder(id);
             let a = self.atoms_len() as Atom;
             self.atom_str.push(id);
             self.atom_index.push(index);
@@ -1169,9 +1165,25 @@ impl Strings {
     /// Removes delta atom `a` (whose text lives at string `id`) from the delta intern table.
     pub(crate) fn remove_map_atom(&mut self, a: Atom, id: StrId) {
         let hash = hash_str(self.get(id));
-        if let Ok(entry) = self.map.find_entry(hash, |&existing| existing == a) {
+        let removed = if let Ok(entry) = self.map.find_entry(hash, |&existing| existing == a) {
             entry.remove();
+            true
+        } else {
+            false
+        };
+        debug_assert!(
+            removed || a <= SYM_LAST,
+            "delta atom {a} missing from intern table under hash of string {id}"
+        );
+        if !removed {
+            self.remove_map_atom_fallback(a);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_map_atom_fallback(&mut self, a: Atom) {
+        self.map.retain(|e| *e != a);
     }
 
     /// Shrinks the delta intern table to at least `min_capacity` entries, rehashing live delta
@@ -1783,5 +1795,48 @@ mod tests {
         assert_eq!(s1.lookup("item_42"), Some(a_concat));
         assert_eq!(s1.lookup("123"), Some(a_num));
         assert_eq!(s1.lookup(&wtf_text), Some(a_wtf));
+    }
+
+    #[test]
+    fn restore_clears_builder_flag_on_atom_backing_string() {
+        let mut s = Strings::fresh();
+        s.gc_limit = usize::MAX;
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        let atom_str_id = base_bufs as StrId;
+        let plain_builder_id = (base_bufs + 1) as StrId;
+
+        let texts = vec![
+            SavedStr {
+                text: "restored_atom_key".to_owned(),
+                builder: true,
+                builtin: false,
+            },
+            SavedStr {
+                text: "plain_builder".to_owned(),
+                builder: true,
+                builtin: false,
+            },
+        ];
+        let atoms = vec![Some(atom_str_id)];
+        s.restore(texts, atoms)
+            .expect("restore with builder atom string");
+
+        let restored_atom = base_atoms as Atom;
+        assert!(!s.is_builder(atom_str_id));
+        assert!(s.is_builder(plain_builder_id));
+        assert_eq!(s.lookup("restored_atom_key"), Some(restored_atom));
+        assert_eq!(s.text(restored_atom), "restored_atom_key");
+
+        // Subsequent concatenation on the non-atom builder and map growth/shrink keep the restored
+        // atom's hash and lookup intact.
+        let suffix = s.alloc_static("_tail");
+        s.push_in_place(plain_builder_id, suffix);
+        assert_eq!(s.get(plain_builder_id), "plain_builder_tail");
+        s.reserve_map(256);
+        let extra = s.intern("extra_after_restore");
+        s.shrink_map(0);
+        assert_eq!(s.lookup("restored_atom_key"), Some(restored_atom));
+        assert_eq!(s.lookup("extra_after_restore"), Some(extra));
+        assert_eq!(s.text(restored_atom), "restored_atom_key");
     }
 }

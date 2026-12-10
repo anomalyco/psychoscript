@@ -3186,13 +3186,20 @@ impl<'a, 's> Compiler<'a, 's> {
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
+        let shift_closures = |code: &mut [Op]| {
+            for op in code.iter_mut() {
+                if let Op::Closure(i) = op {
+                    *i += 1;
+                }
+            }
+        };
         for p in self.protos.iter_mut() {
             if let Some(code) = std::sync::Arc::get_mut(&mut p.code) {
-                for op in code.iter_mut() {
-                    if let Op::Closure(i) = op {
-                        *i += 1;
-                    }
-                }
+                shift_closures(code);
+            } else {
+                let mut owned = p.code.to_vec();
+                shift_closures(&mut owned);
+                p.code = std::sync::Arc::from(owned);
             }
         }
         Ok(())

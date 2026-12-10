@@ -570,7 +570,7 @@ fn base_strings_bytes(base: &Arc<BaseStrings>, seen_shared: &mut HashSet<usize>)
     }
     let bufs_bytes = base.bufs.len().saturating_mul(size_of::<StrBuf>());
     let wtf_bytes = base.wtf.len().saturating_mul(size_of::<Box<[u16]>>());
-    let map_bytes = hash_table_bytes::<crate::strings::Atom>(base.map.capacity());
+    let map_bytes = base.map.allocation_size();
     let atom_str_bytes = base.atom_str.len().saturating_mul(size_of::<StrId>());
     let atom_idx_bytes = base.atom_index.len().saturating_mul(size_of::<u32>());
     let mut bytes = arc_overhead()
@@ -599,9 +599,7 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
         .saturating_add(vec_bytes(&atoms.bufs))
         .saturating_add(vec_bytes(&atoms.grow))
         .saturating_add(atoms.wtf.heap_bytes())
-        .saturating_add(hash_table_bytes::<crate::strings::Atom>(
-            atoms.map.capacity(),
-        ))
+        .saturating_add(atoms.map.allocation_size())
         .saturating_add(vec_bytes(&atoms.atom_str))
         .saturating_add(vec_bytes(&atoms.atom_index));
 
@@ -1482,7 +1480,8 @@ mod tests {
             b2.protos_shared, 0,
             "vm2 must not double-count shared Arc<ProtoMeta>, got {b2:?}"
         );
-        // Both VMs still own their own rebased FuncProto code/ic, heap chunks, and atoms.
+        // Both VMs still own their own FuncProto structs, rebased code, initialized ICs, heap
+        // chunks, and atoms.
         assert!(b1.protos_owned > 0);
         assert!(b2.protos_owned > 0);
         assert!(b1.heap_chunks > 0);
