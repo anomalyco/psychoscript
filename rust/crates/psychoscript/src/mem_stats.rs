@@ -406,7 +406,7 @@ fn visit_bytes(v: &Visit) -> usize {
 fn obj_payload_bytes(
     o: &Obj,
     seen_shared: &mut HashSet<usize>,
-    mut internal_protos: Option<&mut FxHashMap<usize, usize>>,
+    internal_protos: Option<&mut FxHashMap<usize, usize>>,
 ) -> usize {
     let props_bytes = o.props.heap_bytes();
     let kind_bytes = match &o.kind {
@@ -422,7 +422,7 @@ fn obj_payload_bytes(
         | Kind::AsyncFromSync { .. } => 0,
         Kind::Array(items) | Kind::Arguments(items) => vec_bytes(items),
         Kind::Closure(c) => {
-            if let Some(counts) = internal_protos.as_deref_mut() {
+            if let Some(counts) = internal_protos {
                 record_internal_proto(&c.proto, counts);
             }
             size_of::<Closure>().saturating_add(arc_slice_bytes(&c.upvals, seen_shared, false))
@@ -440,7 +440,7 @@ fn obj_payload_bytes(
             size_of::<OrderedMap>().saturating_add(m.heap_bytes())
         }
         Kind::Generator(g) => {
-            if let Some(counts) = internal_protos.as_deref_mut()
+            if let Some(counts) = internal_protos
                 && let GenState::Suspended(sf) | GenState::Running(sf) = g
             {
                 record_saved_frame_protos(sf, counts);
@@ -490,7 +490,7 @@ fn obj_payload_bytes(
             b
         }
         Kind::AsyncGenerator(ag) => {
-            if let Some(counts) = internal_protos.as_deref_mut()
+            if let Some(counts) = internal_protos
                 && let GenState::Suspended(sf) | GenState::Running(sf) = &ag.state
             {
                 record_saved_frame_protos(sf, counts);
