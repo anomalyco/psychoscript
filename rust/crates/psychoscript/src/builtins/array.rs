@@ -848,6 +848,9 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         }
     }
     let id = dense_id(vm, &this, callee)?;
+    if items(vm, id).len() > MAX_ARRAY_LEN {
+        return Err(vm.range_error("Invalid array length."));
+    }
     let mut out = items(vm, id).to_vec();
     for a in args {
         match a {
@@ -2762,4 +2765,185 @@ fn a_values(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 fn a_entries(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     array_iter(vm, &this, IterKind::Entries, callee)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{slot_find_fwd, slot_find_rev};
+    use crate::host::RunHost;
+    use crate::strings::Strings;
+    use crate::value::{Slot, Value};
+    use crate::vm::Vm;
+    use crate::{Limits, Runtime};
+
+    #[test]
+    fn slot_find_direct_edges() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+
+        // Two distinct StrIds holding identical text must match via string content comparison.
+        let s1 = vm.atoms.alloc("hello".to_owned());
+        let s2 = vm.atoms.alloc("hello".to_owned());
+        assert_ne!(s1, s2);
+        let other = vm.atoms.alloc("world".to_owned());
+        let str_slice = [Slot::pack(Value::Str(other)), Slot::pack(Value::Str(s1))];
+        assert_eq!(
+            slot_find_fwd(&vm, &str_slice, 0, Value::Str(s2), true),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            slot_find_fwd(&vm, &str_slice, 0, Value::Str(s2), false),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            slot_find_rev(&vm, &str_slice, 1, Value::Str(s2)),
+            Ok(Some(1))
+        );
+
+        // Tokens with bits above TOKEN_MASK must bail out rather than aliasing masked slots.
+        let tok_slice = [Slot::pack(Value::Token(1)), Slot::pack(Value::Token(42))];
+        let hi_tok = Value::Token((1u64 << 52) | 42);
+        assert_eq!(slot_find_fwd(&vm, &tok_slice, 0, hi_tok, false), Err(0));
+        assert_eq!(slot_find_fwd(&vm, &tok_slice, 0, hi_tok, true), Err(0));
+        assert_eq!(slot_find_rev(&vm, &tok_slice, 1, hi_tok), Err(1));
+        assert_eq!(
+            slot_find_fwd(&vm, &tok_slice, 0, Value::Token(42), false),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            slot_find_rev(&vm, &tok_slice, 1, Value::Token(42)),
+            Ok(Some(1))
+        );
+
+        // Holes (Slot::UNINIT) bail out at the hole index so callers resume on the slow path.
+        let holey = [Slot::finite(1.0), Slot::UNINIT, Slot::UNDEF];
+        assert_eq!(slot_find_fwd(&vm, &holey, 0, Value::Undef, true), Err(1));
+        assert_eq!(slot_find_fwd(&vm, &holey, 0, Value::Undef, false), Err(1));
+        assert_eq!(slot_find_rev(&vm, &holey, 1, Value::Num(1.0)), Err(1));
+        assert_eq!(slot_find_rev(&vm, &holey, 2, Value::Undef), Ok(Some(2)));
+
+        // -0.0 == +0.0 under both StrictEq and SameValueZero; NaN matches only SameValueZero.
+        let nums = [Slot::num(-0.0), Slot::num(f64::NAN), Slot::num(0.0)];
+        assert_eq!(
+            slot_find_fwd(&vm, &nums, 0, Value::Num(0.0), false),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            slot_find_fwd(&vm, &nums, 0, Value::Num(-0.0), true),
+            Ok(Some(0))
+        );
+        assert_eq!(slot_find_rev(&vm, &nums, 2, Value::Num(-0.0)), Ok(Some(2)));
+        assert_eq!(
+            slot_find_fwd(&vm, &nums, 0, Value::Num(f64::NAN), true),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            slot_find_fwd(&vm, &nums, 0, Value::Num(f64::NAN), false),
+            Ok(None)
+        );
+        assert_eq!(slot_find_rev(&vm, &nums, 2, Value::Num(f64::NAN)), Ok(None));
+    }
+
+    #[test]
+    fn slot_array_builtins_semantics() {
+        let rt = Runtime::make();
+        let eval = |code: &str| rt.execute(code).json().expect("script succeeds");
+
+        // Hole bailout and resume for includes / indexOf / lastIndexOf.
+        assert_eq!(
+            eval("return [, undefined].includes(undefined)"),
+            json!(true)
+        );
+        assert_eq!(eval("return [, 1].includes(undefined)"), json!(true));
+        assert_eq!(eval("return [, undefined].indexOf(undefined)"), json!(1));
+        assert_eq!(eval("return [, 1, , 2].indexOf(2)"), json!(3));
+        assert_eq!(eval("return [, 1, , 1].lastIndexOf(1)"), json!(3));
+        assert_eq!(
+            eval("return [1, , undefined].lastIndexOf(undefined)"),
+            json!(2)
+        );
+        assert_eq!(eval("return [, 1].lastIndexOf(undefined)"), json!(-1));
+
+        // -0 vs +0 and NaN (SameValueZero vs StrictEq).
+        assert_eq!(eval("return [-0].indexOf(0)"), json!(0));
+        assert_eq!(eval("return [0].indexOf(-0)"), json!(0));
+        assert_eq!(eval("return [-0].lastIndexOf(0)"), json!(0));
+        assert_eq!(eval("return [-0].includes(0)"), json!(true));
+        assert_eq!(eval("return [NaN].includes(NaN)"), json!(true));
+        assert_eq!(eval("return [NaN].indexOf(NaN)"), json!(-1));
+        assert_eq!(eval("return [NaN].lastIndexOf(NaN)"), json!(-1));
+
+        // Distinct dynamically allocated strings with identical contents.
+        assert_eq!(
+            eval(r#"const s = "he" + "llo"; return ["world", s].includes("hello")"#),
+            json!(true)
+        );
+        assert_eq!(
+            eval(r#"const s = "he" + "llo"; return ["world", s].indexOf("hello")"#),
+            json!(1)
+        );
+        assert_eq!(
+            eval(
+                r#"const s = "he" + "llo"; return [s, "world", "he" + "llo"].lastIndexOf("hello")"#
+            ),
+            json!(2)
+        );
+
+        // concat: zero-arg plain & frozen receiver, frozen arg, holey arg, sparse arg/receiver.
+        assert_eq!(eval("return [1, 2].concat()"), json!([1, 2]));
+        assert_eq!(eval("return Object.freeze([1, 2]).concat()"), json!([1, 2]));
+        assert_eq!(
+            eval("return [1].concat(Object.freeze([2, 3]), 4)"),
+            json!([1, 2, 3, 4])
+        );
+        assert_eq!(
+            eval("const a = [1, 2]; return a.concat(a)"),
+            json!([1, 2, 1, 2])
+        );
+        assert_eq!(
+            eval(
+                "const h = []; h[2] = 9; const r = [1].concat(h); return [r.length, 1 in r, 2 in r, r[3]]"
+            ),
+            json!([4, false, false, 9])
+        );
+        assert_eq!(
+            eval(
+                "const sp = []; sp[10000001] = 1; \
+                 const checks = [() => [1].concat(sp), () => sp.concat(), () => Object.freeze(sp).concat()]; \
+                 return checks.map((f) => { try { f(); return false; } catch (e) { return e instanceof RangeError; } });"
+            ),
+            json!([true, true, true])
+        );
+
+        // reverse, toReversed, and fill (plain, holes, partial ranges, frozen arrays).
+        assert_eq!(
+            eval("const a = [1, 2, 3]; const r = a.reverse(); return [r === a, a]"),
+            json!([true, [3, 2, 1]])
+        );
+        assert_eq!(eval("return Object.freeze([42]).reverse()"), json!([42]));
+        assert_eq!(
+            eval(
+                "try { Object.freeze([1, 2]).reverse(); return false; } catch (e) { return e instanceof TypeError; }"
+            ),
+            json!(true)
+        );
+        assert_eq!(
+            eval(
+                "const a = [1, , 3]; const r = a.toReversed(); return [r.length, 1 in r, r[0], r[1] === undefined, r[2], 1 in a]"
+            ),
+            json!([3, true, 3, true, 1, false])
+        );
+        assert_eq!(eval("return [1, 2, 3].fill(9)"), json!([9, 9, 9]));
+        assert_eq!(
+            eval("return [1, 2, 3, 4].fill(7, 1, 3)"),
+            json!([1, 7, 7, 4])
+        );
+        assert_eq!(
+            eval(
+                "try { Object.freeze([1, 2]).fill(0); return false; } catch (e) { return e instanceof TypeError; }"
+            ),
+            json!(true)
+        );
+    }
 }

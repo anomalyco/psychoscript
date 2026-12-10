@@ -768,7 +768,9 @@ impl PosTable {
         }
     }
 
-    /// Number of stored `u32` words (used by `mem_stats` for exact heap accounting).
+    /// Number of stored `u32` words in the backing buffer (distinct from [`Self::expanded_len`],
+    /// which returns the per-`pc` instruction count). Used by `mem_stats` for exact heap
+    /// accounting.
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.words.len()
