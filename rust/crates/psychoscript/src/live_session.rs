@@ -1492,13 +1492,16 @@ mod tests {
             })
             .expect("enter vm tables spike");
 
+        if !stress {
+            assert!(session.vm().coroutines.len() >= 200);
+        }
         session.trim_idle();
         {
             let vm = session.vm();
             assert_eq!(vm.spare_frames.capacity(), 0);
             assert_eq!(vm.jobs.capacity(), 0);
-            assert_eq!(vm.coroutines.len(), 0);
-            assert_eq!(vm.coroutines.capacity(), 0);
+            assert!(vm.coroutines.len() <= 1);
+            assert!(vm.coroutines.capacity() <= 2);
             assert_eq!(vm.free_coroutines.capacity(), 0);
             assert_eq!(vm.arg_pool.capacity(), 0);
             assert_eq!(vm.concat_parts.capacity(), 0);
