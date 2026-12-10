@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use crate::host_function::Failure;
 use crate::labels::{Decision, DecisionKind, Derivations, Derived, LabelHook, Labels, Verdict};
-use crate::object::{Kind, Obj};
+use crate::object::{Kind, Obj, TextPart};
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
 
@@ -391,12 +391,57 @@ impl Vm {
     /// The value and label set of the labeled value `id`.
     #[inline]
     pub(crate) fn lbl(&self, id: Id) -> (Value, u32) {
-        if (id as usize) < self.heap.len()
-            && let Kind::Labeled { value, set } = &self.heap[id as usize].kind
-        {
-            return (*value, *set);
+        if (id as usize) < self.heap.len() {
+            match &self.heap[id as usize].kind {
+                Kind::Labeled { value, set } => return (*value, *set),
+                Kind::LabeledText(t) => return (t.value, t.set),
+                _ => {}
+            }
         }
         (Value::Undef, 0)
+    }
+
+    /// Where the labeled parts of `v` are, when it is text the program joined from labeled parts (`LabeledText`).
+    pub(crate) fn text_parts(&self, v: &Value) -> Option<&[TextPart]> {
+        match v {
+            Value::Lbl(id) if (*id as usize) < self.heap.len() => {
+                match &self.heap[*id as usize].kind {
+                    Kind::LabeledText(t) => Some(&t.parts),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The text `text` with the labels of `set`, its labeled parts where `parts` says (`LabeledText`): `relabel`,
+    /// without parts.
+    pub(crate) fn labeled_text(&mut self, text: Value, set: u32, parts: Vec<TextPart>) -> Value {
+        if parts.is_empty() || set == 0 || !matches!(text, Value::Str(_)) {
+            return self.relabel(text, set);
+        }
+        self.go_live();
+        self.bill_labels();
+        self.charge_heap(crate::heap::ELEMENT_BYTES * parts.len() as u64);
+        let t = crate::object::LabeledText {
+            value: text,
+            set,
+            parts: parts.into_boxed_slice(),
+        };
+        Value::Lbl(self.alloc(Obj::new(None, Kind::LabeledText(Box::new(t)))))
+    }
+
+    /// The labeled parts of `v` as a host sees them (`LabeledValue::parts`).
+    pub(crate) fn host_parts(&self, v: &Value) -> Vec<crate::LabeledPart> {
+        self.text_parts(v)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| crate::LabeledPart {
+                start: p.start as usize,
+                end: p.end as usize,
+                labels: self.labels_of(p.set),
+            })
+            .collect()
     }
 
     /// `v` without its labels, and its label set (0 when it has none).
@@ -990,6 +1035,17 @@ impl Vm {
         set: u32,
         detail: Option<&str>,
     ) -> Result<Option<bool>, Value> {
+        self.decide_on(kind, set, detail, None)
+    }
+
+    /// `decide` about the value `value`, which the hook may look at (`Decision::value`).
+    pub(crate) fn decide_on(
+        &mut self,
+        kind: DecisionKind,
+        set: u32,
+        detail: Option<&str>,
+        value: Option<Value>,
+    ) -> Result<Option<bool>, Value> {
         let Some(state) = self.labels.as_deref() else {
             return Ok(None);
         };
@@ -1010,6 +1066,8 @@ impl Vm {
             location,
             module: module.as_deref(),
             detail,
+            vm: Some(self),
+            value,
         };
         let takes = decision.takes_answer();
         match hook(&decision) {
@@ -1065,14 +1123,36 @@ impl Vm {
         if !self.derives(set) {
             return Ok(self.relabel(r, set));
         }
-        self.ask_derivation(op, inputs, r, set)
+        self.ask_derivation(op, inputs, r, set, Vec::new())
+    }
+
+    /// `derived` of text joined from labeled parts, which says where they are (`labeled_text`).
+    pub(crate) fn derived_text(
+        &mut self,
+        op: &str,
+        inputs: &[Value],
+        r: Value,
+        set: u32,
+        parts: Vec<TextPart>,
+    ) -> Res {
+        if !self.derives(set) {
+            return Ok(self.labeled_text(r, set, parts));
+        }
+        self.ask_derivation(op, inputs, r, set, parts)
     }
 
     #[cold]
     #[inline(never)]
-    fn ask_derivation(&mut self, op: &str, inputs: &[Value], r: Value, set: u32) -> Res {
+    fn ask_derivation(
+        &mut self,
+        op: &str,
+        inputs: &[Value],
+        r: Value,
+        set: u32,
+        parts: Vec<TextPart>,
+    ) -> Res {
         let Some(derive) = self.labels.as_deref().and_then(|l| l.derive.clone()) else {
-            return Ok(self.relabel(r, set));
+            return Ok(self.labeled_text(r, set, parts));
         };
         let labels = self.labels_of(set);
         let site = self.call_location();
@@ -1091,7 +1171,7 @@ impl Vm {
             result: self.see_through(r),
         });
         match answer {
-            Ok(Derived::Allow) => Ok(self.relabel(r, set)),
+            Ok(Derived::Allow) => Ok(self.labeled_text(r, set, parts)),
             Ok(Derived::Give(v)) => crate::host::given_from_host(self, v),
             Ok(Derived::Abort(f)) => Err(self.label_abort(f, site)),
             Err(f) => Err(self.label_failure(f, site)),
@@ -1127,8 +1207,10 @@ impl Vm {
             }
             Value::Lbl(id) => {
                 let (inner, set) = self.lbl(*id);
-                self.derived_copy(&inner, depth, left)
-                    .labeled(self.labels_of(set))
+                let copy = self
+                    .derived_copy(&inner, depth, left)
+                    .labeled(self.labels_of(set));
+                copy.with_parts(self.host_parts(v))
             }
             Value::Obj(_)
                 if depth as usize >= self.limits.max_value_depth.map_or(64, |d| d.min(64)) =>
@@ -1290,6 +1372,11 @@ impl Vm {
             return Ok(a0);
         }
         let r = self.op_slow(code, a, b, c, d, extra, extra2)?;
+        // `+` of text: where the labeled parts of what it joins are.
+        if op == "+" && inputs.len() == 2 && matches!(r, Value::Str(_)) {
+            let parts = self.joined_parts(&[a0, b0], &r);
+            return self.derived_text(op, inputs, r, set, parts);
+        }
         self.derived(op, inputs, r, set)
     }
 
@@ -1340,7 +1427,104 @@ impl Vm {
         self.no_program_conversion(&[a, b])?;
         let r = self.add(a, b)?;
         let set = self.union(sa, sb);
-        self.derived("+", &[a0, b0], r, set)
+        let parts = match r {
+            Value::Str(_) => self.joined_parts(&[a0, b0], &r),
+            _ => Vec::new(),
+        };
+        self.derived_text("+", &[a0, b0], r, set, parts)
+    }
+
+    /// Where the labeled parts of `joined` are, which is the text of `pieces` one after the other: each labeled piece
+    /// is a part, with its labels, or its own parts when it is text joined from them and has no labels of its own
+    /// beyond theirs. None when a piece isn't a string, a number, a boolean, null or undefined, or the text doesn't add
+    /// up.
+    pub(crate) fn joined_parts(&mut self, pieces: &[Value], joined: &Value) -> Vec<TextPart> {
+        let Value::Str(j) = *joined else {
+            return Vec::new();
+        };
+        let mut parts = Vec::new();
+        let mut at: u64 = 0;
+        for p in pieces {
+            let (inner, set) = self.unlabel(p);
+            let len = match inner {
+                Value::Str(s) => self.atoms.sref(s).len16() as u64,
+                Value::Num(_) | Value::Bool(_) | Value::Null | Value::Undef => {
+                    match self.string_of(&inner) {
+                        Ok(s) => self.atoms.sref(s).len16() as u64,
+                        Err(_) => return Vec::new(),
+                    }
+                }
+                _ => return Vec::new(),
+            };
+            let (start, end) = (at, at + len);
+            if set != 0 {
+                let own = self.text_parts(p).map(<[TextPart]>::to_vec);
+                let covered = own.as_ref().is_some_and(|own| {
+                    let union = own.iter().fold(0, |u, q| self.union(u, q.set));
+                    self.covers(union, set)
+                });
+                match own {
+                    Some(own) if covered => parts.extend(own.into_iter().map(|q| TextPart {
+                        start: q.start + start as u32,
+                        end: q.end + start as u32,
+                        set: q.set,
+                    })),
+                    _ => parts.push(TextPart {
+                        start: start as u32,
+                        end: end as u32,
+                        set,
+                    }),
+                }
+            }
+            at = end;
+        }
+        if at != self.atoms.sref(j).len16() as u64 || at > u32::MAX as u64 {
+            return Vec::new();
+        }
+        parts
+    }
+
+    /// Whether every label of `set` is in `of`.
+    fn covers(&self, of: u32, set: u32) -> bool {
+        self.labels.as_deref().is_some_and(|l| l.covers(of, set))
+    }
+
+    /// Where the labeled parts of what `Array.prototype.join` or `String.prototype.concat` gave are, from what it took
+    /// (`inputs`, as they were): `join` of an array's elements, primitive ones, and its separator; `concat` of the
+    /// text and its arguments.
+    fn join_parts(&mut self, id: Id, inputs: &[Value], joined: &Value) -> Vec<TextPart> {
+        if self.builtin_own_name(id) == "concat" {
+            return self.joined_parts(inputs, joined);
+        }
+        let (receiver, _) = self.unlabel(inputs.first().unwrap_or(&Value::Undef));
+        let Value::Obj(a) = receiver else {
+            return Vec::new();
+        };
+        let Kind::Array(items) = &self.heap[a as usize].kind else {
+            return Vec::new();
+        };
+        let items = items.clone();
+        let sep = match inputs.get(1).copied() {
+            None | Some(Value::Undef) => self.str_val(","),
+            Some(s) => s,
+        };
+        let mut pieces = Vec::with_capacity(items.len() * 2);
+        for (i, v) in items.into_iter().enumerate() {
+            if i > 0 {
+                pieces.push(sep);
+            }
+            // A hole, null or undefined joins as nothing: a labeled one is an empty part.
+            let v = match self.unlabel(&v) {
+                (Value::Uninit | Value::Undef | Value::Null, 0) => self.str_val(""),
+                (Value::Uninit | Value::Undef | Value::Null, set) => {
+                    let e = self.str_val("");
+                    self.relabel(e, set)
+                }
+                _ => v,
+            };
+            pieces.push(v);
+        }
+        self.joined_parts(&pieces, joined)
     }
 
     /// A labeled value's conversion to a primitive that would call the program (its own `valueOf` or `toString`)
@@ -1369,7 +1553,7 @@ impl Vm {
         detail: Option<&str>,
     ) -> Result<bool, Value> {
         let (inner, set) = self.unlabel(&v);
-        if let Some(answer) = self.decide(kind, set, detail)? {
+        if let Some(answer) = self.decide_on(kind, set, detail, Some(v))? {
             return Ok(answer);
         }
         Ok(self.truthy(&inner))
@@ -1380,7 +1564,7 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn nullish_labeled(&mut self, v: Value) -> Result<bool, Value> {
         let (inner, set) = self.unlabel(&v);
-        if let Some(answer) = self.decide(DecisionKind::Nullish, set, None)? {
+        if let Some(answer) = self.decide_on(DecisionKind::Nullish, set, None, Some(v))? {
             return Ok(answer);
         }
         Ok(inner.is_nullish())
@@ -1391,8 +1575,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn default_labeled(&mut self) -> Result<bool, Value> {
-        let (inner, set) = self.unlabel(&self.top());
-        let answer = self.decide(DecisionKind::Nullish, set, None)?;
+        let top = self.top();
+        let (inner, set) = self.unlabel(&top);
+        let answer = self.decide_on(DecisionKind::Nullish, set, None, Some(top))?;
         if answer.unwrap_or(matches!(inner, Value::Undef)) {
             self.stack.pop();
             self.stack.push(Slot::UNDEF);
@@ -1458,7 +1643,8 @@ impl Vm {
             return Err(self.range_error("Invalid string length"));
         }
         let v = self.concat_strs(&ids);
-        self.derived("template", &parts, v, set)
+        let text = self.joined_parts(&parts, &v);
+        self.derived_text("template", &parts, v, set, text)
     }
 
     /// An element read with a labeled base or key: the element of the values. A labeled key decides which element
@@ -2148,14 +2334,15 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
         ) => LabelPure,
         (
             StringProto,
-            "at" | "charAt" | "charCodeAt" | "codePointAt" | "concat" | "endsWith" | "includes"
-            | "indexOf" | "lastIndexOf" | "localeCompare" | "match" | "matchAll" | "normalize"
-            | "padEnd" | "padStart" | "repeat" | "search" | "slice" | "split" | "startsWith"
-            | "substring" | "substr" | "toLowerCase" | "toUpperCase" | "toLocaleLowerCase"
-            | "toLocaleUpperCase" | "toString" | "trim" | "trimStart" | "trimEnd" | "trimLeft"
-            | "trimRight" | "valueOf" | "isWellFormed" | "toWellFormed",
+            "at" | "charAt" | "charCodeAt" | "codePointAt" | "endsWith" | "includes" | "indexOf"
+            | "lastIndexOf" | "localeCompare" | "match" | "matchAll" | "normalize" | "padEnd"
+            | "padStart" | "repeat" | "search" | "slice" | "split" | "startsWith" | "substring"
+            | "substr" | "toLowerCase" | "toUpperCase" | "toLocaleLowerCase" | "toLocaleUpperCase"
+            | "toString" | "trim" | "trimStart" | "trimEnd" | "trimLeft" | "trimRight" | "valueOf"
+            | "isWellFormed" | "toWellFormed",
         ) => LabelPure,
         (StringProto, "replace" | "replaceAll") => LabelPureNoCallback,
+        (StringProto, "concat") | (ArrayProto, "join") => LabelJoin,
         (StringCtor, "fromCharCode" | "fromCodePoint" | "raw") => LabelPure,
         (
             NumberProto,
@@ -2203,9 +2390,9 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
         (ArrayCtor, "of") => LabelStore,
         (
             ArrayProto,
-            "join" | "indexOf" | "lastIndexOf" | "includes" | "at" | "slice" | "concat"
-            | "toString" | "flat" | "keys" | "values" | "entries" | "toReversed" | "toSpliced"
-            | "with" | "pop" | "shift" | "reverse",
+            "indexOf" | "lastIndexOf" | "includes" | "at" | "slice" | "concat" | "toString"
+            | "flat" | "keys" | "values" | "entries" | "toReversed" | "toSpliced" | "with" | "pop"
+            | "shift" | "reverse",
         ) => LabelPure,
         (ArrayProto, "push" | "unshift" | "fill" | "splice" | "copyWithin") => LabelStore,
         (
@@ -2475,7 +2662,9 @@ impl Vm {
         let moving =
             |vm: &Vm, v: &Value| matches!(vm.see_through(*v), Value::Obj(r) if vm.regexp_moves(r));
         Ok(match class {
-            FastMath::LabelPure | FastMath::LabelPureNoCallback if any(self, vals) => {
+            FastMath::LabelPure | FastMath::LabelPureNoCallback | FastMath::LabelJoin
+                if any(self, vals) =>
+            {
                 // A callback (labeled or not) runs with the values a pure built-in would carry, and a moving RegExp
                 // keeps what they make of it: the hook decides first.
                 let callback = class == FastMath::LabelPureNoCallback
@@ -2489,7 +2678,7 @@ impl Vm {
                 }
                 (unwrap_all(self, vals), false)
             }
-            FastMath::LabelPure | FastMath::LabelPureNoCallback => (0, false),
+            FastMath::LabelPure | FastMath::LabelPureNoCallback | FastMath::LabelJoin => (0, false),
             // What it stores keeps its labels; a labeled index or count it converts asks the hook.
             FastMath::LabelStore => (unwrap_all(self, &mut vals[..1]), true),
             // `exec` and `test` of a global or sticky RegExp leave where they stopped in its `lastIndex`.
@@ -2699,8 +2888,8 @@ impl Vm {
             return self.call_native_dispatch(f, id, fpos, argc);
         }
         let mut vals: Vec<Value> = self.stack[fpos + 1..].iter().map(|s| s.get()).collect();
-        // What it took, for the derivation hook.
-        let inputs = match self.derivations_on() {
+        // What it took, for the derivation hook, and for where the parts of what `join` joins are.
+        let inputs = match self.derivations_on() || class == FastMath::LabelJoin {
             true => vals.clone(),
             false => Vec::new(),
         };
@@ -2722,7 +2911,11 @@ impl Vm {
             Ok(false) => {
                 if set != 0 {
                     let v = self.pop();
-                    let v = self.native_derived(id, false, &inputs, v, set)?;
+                    let parts = match class {
+                        FastMath::LabelJoin => self.join_parts(id, &inputs, &v),
+                        _ => Vec::new(),
+                    };
+                    let v = self.native_derived(id, false, &inputs, v, set, parts)?;
                     self.push(v);
                 }
                 Ok(false)
@@ -2757,7 +2950,7 @@ impl Vm {
         let mut vals = Vec::with_capacity(args.len() + 1);
         vals.push(this);
         vals.extend_from_slice(args);
-        let inputs = match self.derivations_on() {
+        let inputs = match self.derivations_on() || class == FastMath::LabelJoin {
             true => vals.clone(),
             false => Vec::new(),
         };
@@ -2797,7 +2990,11 @@ impl Vm {
         self.native_depth -= 1;
         self.host.meter.bytecode = false;
         let r = r?;
-        self.native_derived(id, false, &inputs, r, set)
+        let parts = match class {
+            FastMath::LabelJoin if set != 0 => self.join_parts(id, &inputs, &r),
+            _ => Vec::new(),
+        };
+        self.native_derived(id, false, &inputs, r, set, parts)
     }
 
     /// `new` of a built-in in a run with labels on: as `call_labeled`, its arguments taken by its class.
@@ -2846,7 +3043,7 @@ impl Vm {
         }
         self.host.meter.bytecode = false;
         let r = r?;
-        let v = self.native_derived(id, true, &inputs, r, set)?;
+        let v = self.native_derived(id, true, &inputs, r, set, Vec::new())?;
         self.push(v);
         Ok(false)
     }
@@ -2854,6 +3051,7 @@ impl Vm {
     /// What built-in `id` gave (`new` of it with `constructed`), from what it took (`inputs`): with the labels of
     /// `set`, once the derivation hook allows it (`derived`). A built-in another built-in calls doesn't ask: the outer
     /// one asks for its own result.
+    #[allow(clippy::too_many_arguments)]
     fn native_derived(
         &mut self,
         id: Id,
@@ -2861,15 +3059,16 @@ impl Vm {
         inputs: &[Value],
         v: Value,
         set: u32,
+        parts: Vec<TextPart>,
     ) -> Res {
         if !self.derives(set) || self.in_label_mode() {
-            return Ok(self.relabel(v, set));
+            return Ok(self.labeled_text(v, set, parts));
         }
         let name = match constructed {
             true => format!("new {}", self.native_name(id)),
             false => self.native_name(id),
         };
-        self.ask_derivation(&name, inputs, v, set)
+        self.ask_derivation(&name, inputs, v, set, parts)
     }
 
     /// Makes the native frame a built-in just pushed run in label mode (`NativeOp::Labeled`), its result to carry
@@ -2995,7 +3194,7 @@ impl Vm {
             Ok(Step::Done(v)) => {
                 self.set_wrapped(sub, None);
                 // What it took went to its steps: the hook gets none.
-                self.native_derived(w.native, w.constructed, &[], v, set)
+                self.native_derived(w.native, w.constructed, &[], v, set, Vec::new())
                     .map(Step::Done)
             }
             Ok(Step::DoneEmpty) => {

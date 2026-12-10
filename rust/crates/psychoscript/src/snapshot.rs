@@ -33,9 +33,9 @@ use crate::{DiagnosticKind, Json, Limits};
 pub const FORMAT: u64 = 4;
 
 /// The format of a state saved by a run with labels on (`label_vm.rs`): only a build with the `labels` feature reads it.
-/// A run with labels off saves `FORMAT` whatever the build.
+/// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are.
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 5;
+pub const LABELED_FORMAT: u64 = 6;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -149,7 +149,7 @@ fn holds_labels(vm: &Vm) -> bool {
             .any(|f| labeled_frame(&f.kind))
     };
     vm.heap.iter().any(|o| match &o.kind {
-        Kind::Labeled { .. } => true,
+        Kind::Labeled { .. } | Kind::LabeledText(_) => true,
         Kind::IterHelper(h) => matches!(h.op, HelperOp::Label(_)),
         Kind::Promise(p) => p.reactions.iter().any(relabels),
         Kind::Generator(
@@ -1243,6 +1243,15 @@ impl Enc<'_> {
             Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
             #[cfg(feature = "labels")]
             Kind::Labeled { value, set } => json!(["lb", self.val(value), set]),
+            #[cfg(feature = "labels")]
+            Kind::LabeledText(t) => {
+                let parts: Vec<J> = t
+                    .parts
+                    .iter()
+                    .map(|p| json!([p.start, p.end, p.set]))
+                    .collect();
+                json!(["lt", self.val(&t.value), t.set, parts])
+            }
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -1772,7 +1781,7 @@ fn host_value_checked<'v>(v: &'v HostValue, has_token: Option<&std::cell::Cell<b
             }
             #[cfg(feature = "labels")]
             HostValue::Labeled(l) => {
-                nodes.push(labels_node(l.labels()));
+                nodes.push(labels_node(l.labels(), l.parts()));
                 next.push(Next::Value(l.value()));
             }
             _ => {
@@ -1797,8 +1806,15 @@ fn count_node(tag: &str, n: usize) -> J {
 /// A labeled host value's labels, before its value.
 #[cfg(feature = "labels")]
 #[inline(never)]
-fn labels_node(labels: &crate::Labels) -> J {
-    json!(["lab", labels_json(labels)])
+fn labels_node(labels: &crate::Labels, parts: &[crate::LabeledPart]) -> J {
+    if parts.is_empty() {
+        return json!(["lab", labels_json(labels)]);
+    }
+    let parts: Vec<J> = parts
+        .iter()
+        .map(|p| json!([p.start, p.end, labels_json(&p.labels)]))
+        .collect();
+    json!(["lab", labels_json(labels), parts])
 }
 
 #[cfg(feature = "labels")]
@@ -2097,9 +2113,9 @@ enum Open {
     Set(Vec<HostValue>, usize),
     /// An error, whether its cause is still to come (it comes first), and the key of its next field once read.
     Error(Box<HostError>, bool, Option<crate::HostString>, usize),
-    /// A labeled value's labels, and its value once read.
+    /// A labeled value's labels, where its parts are, and its value once read.
     #[cfg(feature = "labels")]
-    Labeled(crate::Labels, Option<HostValue>),
+    Labeled(crate::Labels, Vec<crate::LabeledPart>, Option<HostValue>),
 }
 
 impl Open {
@@ -2108,7 +2124,7 @@ impl Open {
             Open::Array(_, n) | Open::Object(_, _, n) | Open::Map(_, _, n) | Open::Set(_, n) => *n,
             Open::Error(_, cause, _, n) => *n + usize::from(*cause),
             #[cfg(feature = "labels")]
-            Open::Labeled(_, v) => usize::from(v.is_none()),
+            Open::Labeled(_, _, v) => usize::from(v.is_none()),
         }
     }
 
@@ -2162,7 +2178,7 @@ impl Open {
                 }
             }
             #[cfg(feature = "labels")]
-            Open::Labeled(_, inner) => *inner = Some(v.ok_or_else(hole)?),
+            Open::Labeled(_, _, inner) => *inner = Some(v.ok_or_else(hole)?),
         }
         Ok(())
     }
@@ -2175,7 +2191,9 @@ impl Open {
             Open::Set(items, _) => HostValue::Set(items),
             Open::Error(e, ..) => HostValue::Error(e),
             #[cfg(feature = "labels")]
-            Open::Labeled(labels, v) => v.unwrap_or_default().labeled(labels),
+            Open::Labeled(labels, parts, v) => {
+                v.unwrap_or_default().labeled(labels).with_parts(parts)
+            }
         }
     }
 }
@@ -2210,7 +2228,17 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
             Some("m") => Some(Open::Map(Vec::new(), None, count(1)?)),
             Some("set") => Some(Open::Set(Vec::new(), count(1)?)),
             #[cfg(feature = "labels")]
-            Some("lab") => Some(Open::Labeled(labels_from(at(node, 1)?)?, None)),
+            Some("lab") => {
+                let mut parts = Vec::new();
+                for p in node.get(2).and_then(J::as_array).into_iter().flatten() {
+                    parts.push(crate::LabeledPart {
+                        start: usize_(at(p, 0)?)?,
+                        end: usize_(at(p, 1)?)?,
+                        labels: labels_from(at(p, 2)?)?,
+                    });
+                }
+                Some(Open::Labeled(labels_from(at(node, 1)?)?, parts, None))
+            }
             Some("e") => {
                 let error = HostError {
                     name: text_from(at(node, 1)?)?,
@@ -3012,6 +3040,33 @@ impl Dec<'_> {
                     set: u32_(f(2)?)?,
                 },
             },
+            // Text with its labeled parts: a string, its parts in order, apart and inside it.
+            #[cfg(feature = "labels")]
+            "lt" => {
+                let Value::Str(s) = self.val(f(1)?)? else {
+                    return Err(invalid("labeled text holds no text."));
+                };
+                let len = vm.atoms.sref(s).len16() as u64;
+                let mut parts = Vec::new();
+                let mut from = 0;
+                for p in list(f(3).ok())? {
+                    let part = crate::object::TextPart {
+                        start: u32_(at(p, 0)?)?,
+                        end: u32_(at(p, 1)?)?,
+                        set: u32_(at(p, 2)?)?,
+                    };
+                    if part.start < from || part.end < part.start || part.end as u64 > len {
+                        return Err(invalid("a labeled part of text is out of place."));
+                    }
+                    from = part.end;
+                    parts.push(part);
+                }
+                Kind::LabeledText(Box::new(crate::object::LabeledText {
+                    value: Value::Str(s),
+                    set: u32_(f(2)?)?,
+                    parts: parts.into_boxed_slice(),
+                }))
+            }
             "bi" => {
                 let digits = string(f(1)?)?;
                 let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
@@ -3409,7 +3464,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 .ok()
                 .and_then(|k| at(k, 0).ok())
                 .and_then(J::as_str)
-                == Some("lb")
+                .is_some_and(|tag| tag == "lb" || tag == "lt")
         };
         let mut labeled = rustc_hash::FxHashSet::default();
         for c in changed {
@@ -3462,11 +3517,12 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     // What `l<id>` references name is a labeled value, as decoded.
     #[cfg(feature = "labels")]
-    if dec
-        .labeled
-        .iter()
-        .any(|l| !matches!(vm.heap[*l as usize].kind, Kind::Labeled { .. }))
-    {
+    if dec.labeled.iter().any(|l| {
+        !matches!(
+            vm.heap[*l as usize].kind,
+            Kind::Labeled { .. } | Kind::LabeledText(_)
+        )
+    }) {
         return Err(invalid("a labeled value reference names no labeled value."));
     }
     // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
@@ -3646,6 +3702,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             for o in vm.heap.iter() {
                 let set = match &o.kind {
                     Kind::Labeled { set, .. } => *set,
+                    Kind::LabeledText(t) => t.parts.iter().map(|p| p.set).fold(t.set, u32::max),
                     Kind::IterHelper(h) => match h.op {
                         crate::builtins::iterator::HelperOp::Label(set) => set,
                         _ => 0,
