@@ -27,12 +27,6 @@ fn runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
         .labels(move |d: &Decision<'_>| {
             let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
             s.lock().unwrap().push((d.kind, names.clone(), d.location));
-            if std::env::var_os("LABELS_DEBUG").is_some() {
-                eprintln!(
-                    "decision {:?} {:?} {:?} {:?}",
-                    d.kind, names, d.location, d.detail
-                );
-            }
             if names
                 .iter()
                 .any(|n| refuse.iter().any(|r| n.starts_with(r)))

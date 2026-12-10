@@ -2896,7 +2896,7 @@ impl Vm {
                 return Ok(false);
             }
         }
-        // With labels on, every built-in has a label class instead of a fast path (`label_vm.rs`).
+        // Once the run holds a labeled value, every built-in has a label class instead of its fast path (`label_vm.rs`).
         if_labels! {
             if fast.is_label() {
                 return self.call_labeled(fast, id, fpos, argc);
