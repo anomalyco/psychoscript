@@ -12,7 +12,7 @@ use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
 use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
 use crate::conversion::code;
 use crate::object::*;
-use crate::strings::{StrId, StrTable, Strings};
+use crate::strings::{StrId, Strings};
 use crate::value::{Id, Slot, Value};
 use crate::{DiagnosticKind, Limits};
 
