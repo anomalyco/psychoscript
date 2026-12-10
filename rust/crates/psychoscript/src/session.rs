@@ -738,15 +738,18 @@ impl<'a> HostCtx<'a> {
         {
             let obj = &self.vm.heap[id as usize];
             let op_id = self.vm.realm.object_proto;
+            let op_obj = &self.vm.heap[op_id as usize];
             let proto = obj.proto();
             if matches!(obj.kind, Kind::Ordinary)
                 && (proto.is_none()
                     || (proto == Some(op_id)
-                        && self.vm.heap[op_id as usize].proto().is_none()
-                        && matches!(
-                            self.vm.heap[op_id as usize].props,
-                            crate::object::Props::Shared(_)
-                        )))
+                        && matches!(op_obj.kind, Kind::Ordinary)
+                        && op_obj.proto().is_none()
+                        && (self.vm.heap.is_base_shared()
+                            || matches!(
+                                op_obj.props,
+                                crate::object::Props::Shared(_) | crate::object::Props::Boot(_)
+                            ))))
             {
                 let Some(key) = self.vm.atoms.lookup(name) else {
                     // Atom does not exist in the VM, so neither `obj` nor `Object.prototype` can
@@ -760,12 +763,7 @@ impl<'a> HostCtx<'a> {
                         {
                             return Ok(Val::of(p.value()));
                         }
-                    } else if proto.is_none() {
-                        return Ok(Val::undefined());
-                    } else if let crate::object::Props::Shared(d) =
-                        &self.vm.heap[op_id as usize].props
-                        && d.find(key).is_none()
-                    {
+                    } else if proto.is_none() || op_obj.props.find(key, &self.vm.shapes).is_none() {
                         return Ok(Val::undefined());
                     }
                     self.vm.gc_shade_atom(key);
@@ -859,22 +857,14 @@ impl<'a> HostCtx<'a> {
                         && !v.v.may_hold_obj()
                         && !self.vm.heap.marking
                         && self.vm.heap_meter.is_none()
-                        && index < u32::MAX =>
+                        && index < u32::MAX
+                        && i < items.len()
+                        && !items[i].is_uninit() =>
                 {
-                    let len = items.len();
-                    if i < len && !items[i].is_uninit() {
-                        if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
-                            items[i] = Slot::pack(v.v);
-                        }
-                        return Ok(());
+                    if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
+                        items[i] = Slot::pack(v.v);
                     }
-                    if i == len && i < crate::ops::MAX_ARRAY_LEN && !self.vm.accessors_on_chain(id)
-                    {
-                        if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
-                            items.push(Slot::pack(v.v));
-                        }
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 _ => {}
             }
@@ -1639,6 +1629,61 @@ mod tests {
                 assert_eq!(
                     ctx.text(hi_val).as_deref(),
                     Some("hi:never_interned_host_item_key")
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn host_ctx_get_zero_intern_on_fresh_vm_and_mutated_object_proto() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                // Fresh VM before any built-in mutation holds `Object.prototype` in `Base::Shared`.
+                assert!(ctx.vm().heap.is_base_shared());
+                let obj = ctx.object();
+                let atoms_before = ctx.vm().atoms.atoms_len();
+                for missing in [
+                    "fresh_vm_missing_prop_1",
+                    "fresh_vm_missing_prop_2",
+                    "fresh_vm_missing_prop_3",
+                ] {
+                    assert!(ctx.get(obj, missing).unwrap().is_undefined());
+                }
+                assert_eq!(
+                    ctx.vm().atoms.atoms_len(),
+                    atoms_before,
+                    "HostCtx::get must stay zero-intern on a pristine Base::Shared Object.prototype"
+                );
+
+                // Mutating Object.prototype (data + getter) must remain immediately observable.
+                ctx.eval_module(
+                    r#"
+                    Object.prototype.injected_proto_prop = 99;
+                    Object.defineProperty(Object.prototype, "injected_proto_getter", {
+                        get() { return 123; },
+                        configurable: true,
+                    });
+                    return undefined;
+                    "#,
+                    "mutate_object_proto.js",
+                )
+                .unwrap();
+                assert_eq!(
+                    ctx.get(obj, "injected_proto_prop").unwrap().as_f64(),
+                    Some(99.0)
+                );
+                assert_eq!(
+                    ctx.get(obj, "injected_proto_getter").unwrap().as_f64(),
+                    Some(123.0)
+                );
+                assert!(
+                    ctx.get(obj, "still_missing_after_proto_mutation")
+                        .unwrap()
+                        .is_undefined()
                 );
             })
             .unwrap();

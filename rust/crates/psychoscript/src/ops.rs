@@ -2099,7 +2099,10 @@ impl Vm {
     }
 
     /// Copies own enumerable data properties from an ordinary shaped source object into `target`
-    /// without temporary `Vec` allocations. Returns `false` if the source contains array-index or
+    /// without temporary `Vec` allocations. Relies on the `shape.rs` invariants that every
+    /// `Props::Shaped*` slot holds a plain data value (`flags & (ACCESSOR | PENDING_STACK) == 0`,
+    /// non-`Uninit`) and that `ShapeId` transitions from `ShapeId::EMPTY` are deterministic for
+    /// identical `(key, flags)` sequences. Returns `false` if the source contains array-index or
     /// symbol keys (or > 8 properties on a non-empty / excluded target) so the caller falls back to
     /// the general ECMA-262 ordering path.
     fn copy_shaped_ordinary(&mut self, target: Id, src_id: Id, excluded: &[Atom]) -> bool {
@@ -3622,5 +3625,144 @@ pub(crate) fn symbol_shown(s: Atom) -> &'static str {
         SYM_ASYNC_ITERATOR => "[Symbol.asyncIterator]",
         SYM_TO_PRIMITIVE => "[Symbol.toPrimitive]",
         _ => "[Symbol.toStringTag]",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shaped_spread_own_keys_entries_and_json_preserve_flags_and_order() {
+        let rt = crate::Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &crate::ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        // 1. Shaped object with non-enumerable, non-writable, and FIXED slots.
+                        const src = { a: 1, b: 2 };
+                        Object.defineProperty(src, "hidden", {
+                            value: 99,
+                            enumerable: false,
+                            writable: true,
+                            configurable: true,
+                        });
+                        Object.defineProperty(src, "fixed", {
+                            value: 3,
+                            enumerable: true,
+                            writable: false,
+                            configurable: false,
+                        });
+                        const spreadEmpty = { ...src };
+                        const spreadNonEmpty = { pre: 0, ...src };
+                        const { b, ...rest } = src;
+                        const descFixed = Object.getOwnPropertyDescriptor(spreadEmpty, "fixed");
+                        spreadEmpty.fixed = 30;
+                        const deletedFixed = delete spreadEmpty.fixed;
+
+                        // 2. Mixed integer-index keys + string keys preserve ECMA-262 order.
+                        const mixed = { a: 1, "2": 20, b: 2, "0": 10, "1": 15 };
+                        const mixedSpread = { ...mixed };
+                        const mixedKeys = Object.keys(mixed);
+                        const mixedEntries = Object.entries(mixed).map(([k, v]) => `${k}:${v}`);
+                        const mixedJson = JSON.stringify(mixed);
+
+                        // 3. Enumerable well-known symbol keys: omitted by keys/entries/JSON,
+                        // copied after string keys by spread.
+                        const withSym = { [Symbol.toStringTag]: "Tag", x: 1, y: 2 };
+                        const symSpread = { ...withSym };
+                        const symKeys = Object.keys(withSym);
+                        const symEntries = Object.entries(withSym).map(([k]) => k);
+                        const symJson = JSON.stringify(withSym);
+
+                        // 4. Empty and Inline1 objects across keys/entries/spread/JSON.
+                        const emptyObj = {};
+                        const oneObj = { only: 42 };
+                        const oneSpread = { ...oneObj };
+
+                        return {
+                            hiddenOmittedEmpty: !("hidden" in spreadEmpty),
+                            hiddenOmittedNonEmpty: !("hidden" in spreadNonEmpty),
+                            srcKeys: Object.keys(src).join(","),
+                            srcEntries: Object.entries(src).map(([k, v]) => `${k}:${v}`).join(","),
+                            srcJson: JSON.stringify(src),
+                            spreadNonEmptyKeys: Object.keys(spreadNonEmpty).join(","),
+                            restKeys: Object.keys(rest).join(","),
+                            descWritable: descFixed.writable,
+                            descEnumerable: descFixed.enumerable,
+                            descConfigurable: descFixed.configurable,
+                            deletedFixed,
+                            mixedKeys: mixedKeys.join(","),
+                            mixedSpreadKeys: Object.keys(mixedSpread).join(","),
+                            mixedEntries: mixedEntries.join(","),
+                            mixedJson,
+                            symKeys: symKeys.join(","),
+                            symEntries: symEntries.join(","),
+                            symJson,
+                            symCopied: symSpread[Symbol.toStringTag],
+                            symSpreadKeys: Object.keys(symSpread).join(","),
+                            emptyJson: JSON.stringify(emptyObj),
+                            emptyKeysLen: Object.keys(emptyObj).length,
+                            oneSpreadOnly: oneSpread.only,
+                            oneKeys: Object.keys(oneObj).join(","),
+                            oneJson: JSON.stringify(oneObj),
+                        };
+                        "#,
+                        "shaped_ops.js",
+                    )
+                    .unwrap();
+
+                fn check_bool<'a>(
+                    ctx: &mut crate::HostCtx<'a>,
+                    res: crate::Val<'a>,
+                    k: &str,
+                    expected: bool,
+                ) {
+                    assert_eq!(ctx.get(res, k).unwrap().as_bool(), Some(expected), "{k}");
+                }
+                fn check_str<'a>(
+                    ctx: &mut crate::HostCtx<'a>,
+                    res: crate::Val<'a>,
+                    k: &str,
+                    expected: &str,
+                ) {
+                    let v = ctx.get(res, k).unwrap();
+                    assert_eq!(ctx.text(v).as_deref(), Some(expected), "{k}");
+                }
+
+                check_bool(ctx, res, "hiddenOmittedEmpty", true);
+                check_bool(ctx, res, "hiddenOmittedNonEmpty", true);
+                check_str(ctx, res, "srcKeys", "a,b,fixed");
+                check_str(ctx, res, "srcEntries", "a:1,b:2,fixed:3");
+                check_str(ctx, res, "srcJson", r#"{"a":1,"b":2,"fixed":3}"#);
+                check_str(ctx, res, "spreadNonEmptyKeys", "pre,a,b,fixed");
+                check_str(ctx, res, "restKeys", "a,fixed");
+                check_bool(ctx, res, "descWritable", true);
+                check_bool(ctx, res, "descEnumerable", true);
+                check_bool(ctx, res, "descConfigurable", true);
+                check_bool(ctx, res, "deletedFixed", true);
+                check_str(ctx, res, "mixedKeys", "0,1,2,a,b");
+                check_str(ctx, res, "mixedSpreadKeys", "0,1,2,a,b");
+                check_str(ctx, res, "mixedEntries", "0:10,1:15,2:20,a:1,b:2");
+                check_str(
+                    ctx,
+                    res,
+                    "mixedJson",
+                    r#"{"0":10,"1":15,"2":20,"a":1,"b":2}"#,
+                );
+                check_str(ctx, res, "symKeys", "x,y");
+                check_str(ctx, res, "symEntries", "x,y");
+                check_str(ctx, res, "symJson", r#"{"x":1,"y":2}"#);
+                check_str(ctx, res, "symCopied", "Tag");
+                check_str(ctx, res, "symSpreadKeys", "x,y");
+                check_str(ctx, res, "emptyJson", "{}");
+                assert_eq!(ctx.get(res, "emptyKeysLen").unwrap().as_f64(), Some(0.0));
+                assert_eq!(ctx.get(res, "oneSpreadOnly").unwrap().as_f64(), Some(42.0));
+                check_str(ctx, res, "oneKeys", "only");
+                check_str(ctx, res, "oneJson", r#"{"only":42}"#);
+            })
+            .unwrap();
     }
 }
