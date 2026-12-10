@@ -2023,7 +2023,10 @@ mod tests {
         assert!(Val::try_token(crate::TOKEN_MASK + 1).is_none());
         assert!(HostValue::try_token(crate::TOKEN_MASK + 1).is_none());
         assert_eq!(Val::token(u64::MAX).as_token(), Some(crate::TOKEN_MASK));
-        assert_eq!(HostValue::token(u64::MAX).as_token(), Some(crate::TOKEN_MASK));
+        assert_eq!(
+            HostValue::token(u64::MAX).as_token(),
+            Some(crate::TOKEN_MASK)
+        );
         assert_eq!(Val::undefined().as_token(), None);
         assert_eq!(Val::null().as_token(), None);
         assert_eq!(Val::num(1.0).as_token(), None);

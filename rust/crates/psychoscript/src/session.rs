@@ -689,7 +689,10 @@ impl<'a> HostCtx<'a> {
     /// A new empty array with pre-reserved backing capacity for up to `cap` elements (clamped to
     /// 65,536 to prevent host allocation aborts; the array still grows normally past that).
     pub fn array_with_capacity(&mut self, cap: usize) -> Val<'a> {
-        Val::of(self.vm.new_array(Vec::with_capacity(cap.min(MAX_PREALLOC_CAP))))
+        Val::of(
+            self.vm
+                .new_array(Vec::with_capacity(cap.min(MAX_PREALLOC_CAP))),
+        )
     }
 
     /// Returns the length of a dense JS array in O(1), without interning `"length"` or invoking JS.

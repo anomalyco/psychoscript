@@ -2969,8 +2969,9 @@ impl Dec<'_> {
             "re" => {
                 let source = string(f(1)?)?;
                 let flags = string(f(2)?)?;
-                let compiled = crate::builtins::regexp::compile_cached_restored(vm, &source, &flags)
-                    .map_err(|_| invalid("a regular expression does not compile."))?;
+                let compiled =
+                    crate::builtins::regexp::compile_cached_restored(vm, &source, &flags)
+                        .map_err(|_| invalid("a regular expression does not compile."))?;
                 Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData {
                     compiled,
                     last_index: unnum(f(3)?)?,
@@ -4194,6 +4195,9 @@ mod tests {
         assert_ne!(regexps[0].last_index, regexps[1].last_index);
 
         let out = restored.call("check", &[]);
-        assert_eq!(out.result.unwrap().to_json(), serde_json::json!([5, 0, "abc_2"]));
+        assert_eq!(
+            out.result.unwrap().to_json(),
+            serde_json::json!([5, 0, "abc_2"])
+        );
     }
 }
