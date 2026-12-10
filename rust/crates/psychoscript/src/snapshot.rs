@@ -969,7 +969,9 @@ impl Enc<'_> {
             });
         }
         if self.has_token.get() {
-            return Err(SnapshotError::new("opaque host tokens cannot be saved in a snapshot."));
+            return Err(SnapshotError::new(
+                "opaque host tokens cannot be saved in a snapshot.",
+            ));
         }
         Ok(state)
     }
@@ -1164,7 +1166,12 @@ impl Enc<'_> {
             Kind::Namespace(ns) => json!(["t", (!ns.is_root()).then_some(ns.parent), ns.name]),
             Kind::HostItems(hooks) => match hooks[2] {
                 Value::Undef => json!(["hi", self.val(&hooks[0]), self.val(&hooks[1])]),
-                del => json!(["hi", self.val(&hooks[0]), self.val(&hooks[1]), self.val(&del)]),
+                del => json!([
+                    "hi",
+                    self.val(&hooks[0]),
+                    self.val(&hooks[1]),
+                    self.val(&del)
+                ]),
             },
             Kind::Resolvers { promise, done } => json!(["r", promise, done]),
             Kind::Combinator(c) => {
@@ -1265,7 +1272,10 @@ impl Enc<'_> {
         };
         let mut out = json!([
             frame,
-            s.stack.iter().map(|slot| self.slot(slot)).collect::<Vec<_>>(),
+            s.stack
+                .iter()
+                .map(|slot| self.slot(slot))
+                .collect::<Vec<_>>(),
             s.handlers.iter().map(handler).collect::<Vec<_>>(),
             s.started
         ]);

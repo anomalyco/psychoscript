@@ -1803,7 +1803,10 @@ mod tests {
                 assert_eq!(ctx.get(res, "aLast").unwrap().as_f64(), Some(5.0));
                 assert_eq!(ctx.get(res, "bLast").unwrap().as_f64(), Some(0.0));
                 assert_eq!(ctx.get(res, "cLast").unwrap().as_f64(), Some(0.0));
-                assert_eq!(ctx.text(ctx.get(res, "m1").unwrap()).as_deref(), Some("foo_1"));
+                assert_eq!(
+                    ctx.text(ctx.get(res, "m1").unwrap()).as_deref(),
+                    Some("foo_1")
+                );
                 let a = ctx.root(ctx.get(res, "a").unwrap()).expect("root a");
                 let b = ctx.root(ctx.get(res, "b").unwrap()).expect("root b");
                 let c = ctx.root(ctx.get(res, "c").unwrap()).expect("root c");
@@ -1837,7 +1840,10 @@ mod tests {
             let _ = session.allocated_bytes_dedup(&mut dedup);
             let ptr = Arc::as_ptr(&ra.compiled) as usize;
             assert!(dedup.contains(&ptr));
-            assert_eq!(crate::mem_stats::compiled_regexp_bytes(&rb.compiled, &mut dedup), 0);
+            assert_eq!(
+                crate::mem_stats::compiled_regexp_bytes(&rb.compiled, &mut dedup),
+                0
+            );
 
             let mut fresh = HashSet::new();
             let first = crate::mem_stats::compiled_regexp_bytes(&ra.compiled, &mut fresh);
@@ -1926,7 +1932,10 @@ mod tests {
                     .eval_module("const a = []; a[1000000] = 1; return a;", "sparse.js")
                     .expect("sparse");
                 assert_eq!(ctx.array_len(sparse), None);
-                assert_eq!(ctx.get(sparse, "length").unwrap().as_f64(), Some(1_000_001.0));
+                assert_eq!(
+                    ctx.get(sparse, "length").unwrap().as_f64(),
+                    Some(1_000_001.0)
+                );
             })
             .expect("enter fill");
 
@@ -2056,7 +2065,10 @@ mod tests {
 
         session
             .enter(|ctx| {
-                assert_eq!(ctx.get_global("tokA").unwrap().as_token(), Some(0x1234_5678_9abc));
+                assert_eq!(
+                    ctx.get_global("tokA").unwrap().as_token(),
+                    Some(0x1234_5678_9abc)
+                );
                 let tok_b = ctx.get_global("tokB").unwrap().as_token();
                 assert_eq!(tok_b, Some(crate::value::TOKEN_MASK));
                 assert_eq!(ctx.get_global("tokZero").unwrap().as_token(), Some(0));

@@ -480,9 +480,11 @@ fn compile_cached(
         flags: ordered_flags.into_boxed_str(),
         regex,
     });
-    vm.regexp_cache
-        .get_or_insert_default()
-        .insert(pattern.into(), flags.into(), Arc::clone(&compiled));
+    vm.regexp_cache.get_or_insert_default().insert(
+        pattern.into(),
+        flags.into(),
+        Arc::clone(&compiled),
+    );
     Ok(compiled)
 }
 
@@ -496,16 +498,20 @@ pub fn new_regexp(vm: &mut Vm, pattern: &str, flags: &str) -> Res {
         compiled,
         last_index: 0.0,
     };
-    Ok(Value::Obj(
-        vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data)))),
-    ))
+    Ok(Value::Obj(vm.alloc(Obj::new(
+        Some(proto),
+        Kind::RegExp(Box::new(data)),
+    ))))
 }
 
 /// Evaluates a RegExp literal from interned string ids without cloning `pattern` or `flags` on a
 /// cache hit.
 pub fn new_regexp_ids(vm: &mut Vm, pattern: StrId, flags: StrId) -> Res {
     if vm.realm.std.loaded & super::LAZY_REGEXP == 0 {
-        let (p, f) = (vm.atoms.get(pattern).to_owned(), vm.atoms.get(flags).to_owned());
+        let (p, f) = (
+            vm.atoms.get(pattern).to_owned(),
+            vm.atoms.get(flags).to_owned(),
+        );
         return new_regexp(vm, &p, &f);
     }
     let compiled = if let Some(hit) = vm
@@ -540,9 +546,10 @@ pub fn new_regexp_ids(vm: &mut Vm, pattern: StrId, flags: StrId) -> Res {
         compiled,
         last_index: 0.0,
     };
-    Ok(Value::Obj(
-        vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data)))),
-    ))
+    Ok(Value::Obj(vm.alloc(Obj::new(
+        Some(proto),
+        Kind::RegExp(Box::new(data)),
+    ))))
 }
 
 /// Checks a regular expression literal at compile time: its flags and its syntax, which take time by its length.
@@ -1064,7 +1071,8 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     if !r.global() {
         let msg = format!(
             "String.matchAll requires a regular expression with the global (g) flag: write /{}/{}g, or use String.match for a single match.",
-            r.source(), r.flags()
+            r.source(),
+            r.flags()
         );
         return Err(vm.type_error(&msg));
     }
@@ -1269,7 +1277,8 @@ pub fn string_replace(
     if all && !r.global() {
         let msg = format!(
             "String.replaceAll requires a regular expression with the global (g) flag: write /{}/{}g, or use String.replace to replace only the first match.",
-            r.source(), r.flags()
+            r.source(),
+            r.flags()
         );
         return Err(vm.type_error(&msg));
     }
