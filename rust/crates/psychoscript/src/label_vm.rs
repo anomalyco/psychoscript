@@ -1463,7 +1463,7 @@ impl Vm {
         if let Value::Obj(id) = self.top() {
             self.heap.mark_contained_slice(&items);
             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
-                arr.extend(items);
+                arr.extend(items.into_iter().map(Slot::pack));
             }
         }
         Ok(())
@@ -2196,9 +2196,9 @@ impl Vm {
                 if let Value::Obj(a) = inner
                     && let Kind::Array(items) = &self.heap[a as usize].kind
                 {
-                    let items: Vec<Value> = items.clone();
-                    for v in &items {
-                        all = self.union(all, self.set_of(v));
+                    let items: Vec<Slot> = items.clone();
+                    for &s in &items {
+                        all = self.union(all, self.set_of(&s.get()));
                     }
                 }
                 self.decide(DecisionKind::Sort, all, None)?;

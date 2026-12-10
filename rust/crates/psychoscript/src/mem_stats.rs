@@ -38,8 +38,8 @@ use crate::host::{
 };
 use crate::host_function::{HostError, HostValue, SharedBytes};
 use crate::object::{
-    Accessor, AsyncGen, Closure, Combinator, Failure, GenState, Kind, Obj, OrderedMap, PromiseData,
-    Thrown,
+    Accessor, AsyncGen, Closure, Combinator, Failure, GenState, Kind, Obj, OrderedMap, OrderedSet,
+    PromiseData, Thrown,
 };
 use crate::strings::{BaseStrings, StrBuf, StrId, Strings};
 use crate::value::{Id, Value};
@@ -460,9 +460,8 @@ fn obj_payload_bytes(
         Kind::Promise(p) => size_of::<PromiseData>()
             .saturating_add(vec_bytes(&p.reactions))
             .saturating_add(p.thrown.as_deref().map_or(0, thrown_bytes)),
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
-            size_of::<OrderedMap>().saturating_add(m.heap_bytes())
-        }
+        Kind::Map(m) | Kind::WeakMap(m) => size_of::<OrderedMap>().saturating_add(m.heap_bytes()),
+        Kind::Set(s) | Kind::WeakSet(s) => size_of::<OrderedSet>().saturating_add(s.heap_bytes()),
         Kind::Generator(g) => {
             if let Some(counts) = internal_protos
                 && let GenState::Suspended(sf) | GenState::Running(sf) = g
@@ -2363,5 +2362,74 @@ mod tests {
             after_gc.atoms < spiked.atoms,
             "expected full GC to reclaim builder + wtf burst: spiked={spiked:?}, after_gc={after_gc:?}"
         );
+    }
+
+    #[test]
+    fn slot_packed_arrays_maps_sets_and_closures_stay_compact() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        // 1. Packed Array: 4096 Slots = 32 KiB (was 64 KiB with 16-byte Value).
+        let b0 = session.allocated_bytes();
+        let r_arr = session
+            .enter(|ctx| {
+                let arr = ctx
+                    .eval_module(
+                        "const a = new Array(4096); for (let i = 0; i < 4096; i++) a[i] = i; return a;",
+                        "packed_arr.js",
+                    )
+                    .expect("arr eval");
+                ctx.root(arr).expect("root arr")
+            })
+            .expect("enter arr");
+        let b1 = session.allocated_bytes();
+        let arr_delta = b1.heap_payload.saturating_sub(b0.heap_payload);
+        assert!(
+            (32 * 1024..48 * 1024).contains(&arr_delta),
+            "expected 4096-element Array payload ~32 KiB, got {arr_delta}"
+        );
+
+        // 2. Packed Map (16 B/entry) vs dedicated OrderedSet (8 B/entry).
+        let r_map = session
+            .enter(|ctx| {
+                let m = ctx
+                    .eval_module(
+                        "const m = new Map(); for (let i = 0; i < 4096; i++) m.set(i, i * 2); return m;",
+                        "packed_map.js",
+                    )
+                    .expect("map eval");
+                ctx.root(m).expect("root map")
+            })
+            .expect("enter map");
+        let b2 = session.allocated_bytes();
+        let map_delta = b2.heap_payload.saturating_sub(b1.heap_payload);
+
+        let r_set = session
+            .enter(|ctx| {
+                let s = ctx
+                    .eval_module(
+                        "const s = new Set(); for (let i = 0; i < 4096; i++) s.add(i); return s;",
+                        "packed_set.js",
+                    )
+                    .expect("set eval");
+                ctx.root(s).expect("root set")
+            })
+            .expect("enter set");
+        let b3 = session.allocated_bytes();
+        let set_delta = b3.heap_payload.saturating_sub(b2.heap_payload);
+
+        assert!(
+            set_delta + 30 * 1024 <= map_delta,
+            "expected OrderedSet (8 B/entry) to save ~32 KiB over OrderedMap (16 B/entry): set={set_delta}, map={map_delta}"
+        );
+        assert!(
+            arr_delta + map_delta + set_delta < 620 * 1024,
+            "expected combined packed Array+Map+Set payload < 620 KiB (was ~784 KiB), got {}",
+            arr_delta + map_delta + set_delta
+        );
+
+        session.unroot(&[r_arr, r_map, r_set]);
     }
 }

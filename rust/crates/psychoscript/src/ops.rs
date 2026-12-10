@@ -5,7 +5,7 @@ use crate::bytecode::{ITER_FOR_OF, Site};
 use crate::iteration::{BY_CLOSE, BY_COUNTED, BY_RESUME, BY_UNCOUNTED};
 use crate::object::*;
 use crate::strings::StrId;
-use crate::value::{Id, Value, num_to_string, str_to_num};
+use crate::value::{Id, Slot, Value, num_to_string, str_to_num};
 use crate::vm::{NATIVE_FUEL, REQ_NEXT, REQ_RETURN, Res, Vm};
 
 pub const MAX_STRING_LEN: usize = 1 << 24;
@@ -221,10 +221,10 @@ impl Vm {
                 Kind::Array(items) => {
                     if let Some(i) = self.atoms.index(key) {
                         // A hole or an index past the end may still be inherited.
-                        if let Some(v) = items.get(i as usize)
-                            && !matches!(v, Value::Uninit)
+                        if let Some(&s) = items.get(i as usize)
+                            && !s.is_uninit()
                         {
-                            return *v;
+                            return s.get();
                         }
                     } else if key == self.names.length && o.flags & SPARSE == 0 {
                         return Value::Num(items.len() as f64);
@@ -234,10 +234,10 @@ impl Vm {
                     // An arguments object is ordinary: an index past its arguments is a plain property, and its
                     // `length` is a hidden one.
                     if let Some(i) = self.atoms.index(key)
-                        && let Some(v) = items.get(i as usize)
-                        && !matches!(v, Value::Uninit)
+                        && let Some(&s) = items.get(i as usize)
+                        && !s.is_uninit()
                     {
-                        return *v;
+                        return s.get();
                     }
                 }
                 Kind::Closure(c) if o.props.find(key).is_none() => {
@@ -256,8 +256,11 @@ impl Vm {
                         return Value::Num(*length as f64);
                     }
                 }
-                Kind::Map(m) | Kind::Set(m) if cur == id && key == self.names.size => {
+                Kind::Map(m) if cur == id && key == self.names.size => {
                     return Value::Num(m.live as f64);
+                }
+                Kind::Set(s) if cur == id && key == self.names.size => {
+                    return Value::Num(s.live as f64);
                 }
                 Kind::Namespace(_) if cur == id => {
                     // `then` is a path like any other; a namespace is never a thenable (`resolve_promise`).
@@ -482,10 +485,10 @@ impl Vm {
         while let Some(p) = cur {
             let o = &self.heap[p as usize];
             if let Kind::Array(items) = &o.kind
-                && let Some(v) = items.get(i)
-                && !matches!(v, Value::Uninit)
+                && let Some(&s) = items.get(i)
+                && !s.is_uninit()
             {
-                return Some(*v);
+                return Some(s.get());
             }
             cur = o.proto;
         }
@@ -502,7 +505,7 @@ impl Vm {
                         // 2^32 - 1 and above are not array indexes but plain keys.
                         if i as f64 == *n && i < u32::MAX as usize {
                             return Ok(match items.get(i) {
-                                Some(v) if !matches!(v, Value::Uninit) => *v,
+                                Some(&s) if !s.is_uninit() => s.get(),
                                 _ => self.missing_elem(*id, i),
                             });
                         }
@@ -707,10 +710,16 @@ impl Vm {
             let o = &self.heap[id as usize];
             let mut spill = false;
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
-                for v in items {
+                for &s in items {
                     #[cfg(feature = "labels")]
-                    let v = &self.see_through(*v);
-                    if let Value::Obj(child) = *v {
+                    let child = if s.is_lbl() {
+                        self.see_through(s.get()).as_obj()
+                    } else {
+                        s.obj()
+                    };
+                    #[cfg(not(feature = "labels"))]
+                    let child = s.obj();
+                    if let Some(child) = child {
                         if child == container {
                             return true;
                         }
@@ -785,7 +794,13 @@ impl Vm {
             #[cfg(not(feature = "labels"))]
             let obj = |v: Value| v.as_obj();
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
-                pending.extend(items.iter().filter_map(|v| obj(*v)));
+                pending.extend(items.iter().filter_map(|&s| {
+                    #[cfg(feature = "labels")]
+                    if s.is_lbl() {
+                        return self.see_through(s.get()).as_obj();
+                    }
+                    s.obj()
+                }));
             } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
                 continue;
             }
@@ -1055,8 +1070,8 @@ impl Vm {
                     if flags & FROZEN != 0 {
                         return Err(self.read_only(key));
                     }
-                    if i < items.len() && !matches!(items[i], Value::Uninit) {
-                        items[i] = val;
+                    if i < items.len() && !items[i].is_uninit() {
+                        items[i] = Slot::pack(val);
                         return Ok(());
                     }
                     // A hole or a new element looks at the prototypes first, which may hold a program setter there.
@@ -1070,7 +1085,7 @@ impl Vm {
                         return Err(self.not_extensible(key));
                     }
                     if i < items.len() {
-                        items[i] = val;
+                        items[i] = Slot::pack(val);
                         return Ok(());
                     }
                     if flags & SPARSE != 0 || i >= MAX_ARRAY_LEN {
@@ -1078,7 +1093,7 @@ impl Vm {
                         return Ok(());
                     }
                     if i == items.len() {
-                        items.push(val);
+                        items.push(Slot::pack(val));
                     } else {
                         self.write_past_end(id, i, val);
                     }
@@ -1100,7 +1115,7 @@ impl Vm {
                         self.unsparse(id, n as usize);
                     } else if let Kind::Array(items) = &mut self.heap[id as usize].kind {
                         let grown = (n as usize).saturating_sub(items.len()) as u64;
-                        items.resize(n as usize, Value::Uninit);
+                        items.resize(n as usize, Slot::UNINIT);
                         self.charge_heap(grown * crate::heap::ELEMENT_BYTES);
                     }
                     return Ok(());
@@ -1113,10 +1128,10 @@ impl Vm {
                     if flags & FROZEN != 0 {
                         return Err(self.read_only(key));
                     }
-                    if matches!(slot, Value::Uninit) && flags & NON_EXTENSIBLE != 0 {
+                    if slot.is_uninit() && flags & NON_EXTENSIBLE != 0 {
                         return Err(self.not_extensible(key));
                     }
-                    *slot = val;
+                    *slot = Slot::pack(val);
                     return Ok(());
                 }
             }
@@ -1274,12 +1289,12 @@ impl Vm {
             {
                 let i = *n as usize;
                 if i as f64 == *n && i < items.len() {
-                    items[i] = val;
+                    items[i] = Slot::pack(val);
                     self.heap.mark_contained(val);
                     return Ok(());
                 }
                 if i as f64 == *n && i == items.len() {
-                    items.push(val);
+                    items.push(Slot::pack(val));
                     self.heap.mark_contained(val);
                     return Ok(());
                 }
@@ -1307,8 +1322,8 @@ impl Vm {
             return;
         };
         let grown = i + 1 - items.len();
-        items.resize(i, Value::Uninit);
-        items.push(val);
+        items.resize(i, Slot::UNINIT);
+        items.push(Slot::pack(val));
         self.charge_elements(grown);
     }
 
@@ -1344,10 +1359,10 @@ impl Vm {
         if let (Kind::Array(items), Some(i)) = (&mut o.kind, index) {
             let i = i as usize;
             if i < items.len() {
-                items[i] = val;
+                items[i] = Slot::pack(val);
             } else if i < MAX_ARRAY_LEN && o.flags & SPARSE == 0 {
                 if i == items.len() {
-                    items.push(val);
+                    items.push(Slot::pack(val));
                 } else {
                     self.write_past_end(id, i, val);
                 }
@@ -1418,12 +1433,12 @@ impl Vm {
             Kind::Array(_) if key == length => true,
             Kind::Array(items) | Kind::Arguments(items) if index.is_some() => {
                 match items.get_mut(index.unwrap_or_default() as usize) {
-                    Some(Value::Uninit) => false,
+                    Some(s) if s.is_uninit() => false,
                     // A sparse array's far element is a property.
                     None => fixed && o.props.find(key).is_some(),
                     Some(_) if fixed => true,
                     Some(slot) => {
-                        *slot = Value::Uninit;
+                        *slot = Slot::UNINIT;
                         return Ok(true);
                     }
                 }
@@ -1489,7 +1504,7 @@ impl Vm {
             && let Kind::Array(items) = &self.heap[*id as usize].kind
         {
             let i = *n as usize;
-            if items.get(i).is_some_and(|v| !matches!(v, Value::Uninit)) {
+            if items.get(i).is_some_and(|s| !s.is_uninit()) {
                 return Ok(true);
             }
             return Ok(self.own_far_elem(*id, i).is_some());
@@ -1522,10 +1537,7 @@ impl Vm {
             match &o.kind {
                 Kind::Array(items) | Kind::Arguments(items) => {
                     if let Some(i) = self.atoms.index(key) {
-                        if items
-                            .get(i as usize)
-                            .is_some_and(|v| !matches!(v, Value::Uninit))
-                        {
+                        if items.get(i as usize).is_some_and(|s| !s.is_uninit()) {
                             return true;
                         }
                     } else if key == self.names.length && matches!(o.kind, Kind::Array(_)) {
@@ -1560,10 +1572,7 @@ impl Vm {
             Kind::Array(items) | Kind::Arguments(items) => {
                 if let Some(i) = self.atoms.index(key) {
                     // A sparse array keeps far elements as properties.
-                    if items
-                        .get(i as usize)
-                        .is_some_and(|v| !matches!(v, Value::Uninit))
-                    {
+                    if items.get(i as usize).is_some_and(|s| !s.is_uninit()) {
                         return true;
                     }
                 } else if key == self.names.length && matches!(o.kind, Kind::Array(_)) {
@@ -1686,10 +1695,10 @@ impl Vm {
         }
         o.flags &= !SPARSE;
         if let Kind::Array(items) = &mut o.kind {
-            items.resize(n, Value::Uninit);
+            items.resize(n, Slot::UNINIT);
             for (i, v) in tail {
                 if i < n {
-                    items[i] = v;
+                    items[i] = Slot::pack(v);
                 }
             }
         }
@@ -1723,8 +1732,8 @@ impl Vm {
         let mut out = Vec::new();
         match &self.heap[id as usize].kind {
             Kind::Array(items) | Kind::Arguments(items) => {
-                for (i, v) in items.iter().enumerate() {
-                    if !matches!(v, Value::Uninit) {
+                for (i, &s) in items.iter().enumerate() {
+                    if !s.is_uninit() {
                         out.push(self.atoms.intern(&i.to_string()));
                     }
                 }
@@ -2601,8 +2610,8 @@ impl Vm {
                     return self.iterate_to_vec(v);
                 }
                 Kind::Array(items) => return Ok(without_holes(items)),
-                Kind::Set(m) => {
-                    return Ok(m.iter().map(|(k, _)| *k).collect());
+                Kind::Set(s) => {
+                    return Ok(s.iter().collect());
                 }
                 Kind::Generator(GenState::Suspended(_)) => return self.collect_generator(*id),
                 _ => {}
@@ -2839,7 +2848,9 @@ impl Vm {
             if kind != REQ_NEXT {
                 self.fuel(NATIVE_FUEL);
             }
-            return self.async_from_sync_call(sync, next, kind, arg).map(Some);
+            return self
+                .async_from_sync_call(sync, next.get(), kind, arg)
+                .map(Some);
         }
         let m = if kind == REQ_NEXT && !cached_next.is_nullish() {
             cached_next
@@ -2983,7 +2994,10 @@ impl Vm {
         let proto = self.realm.async_from_sync_proto;
         Ok(Ok(Value::Obj(self.alloc(Obj::new(
             Some(proto),
-            Kind::AsyncFromSync { sync, next },
+            Kind::AsyncFromSync {
+                sync,
+                next: Slot::pack(next),
+            },
         )))))
     }
 
@@ -3198,12 +3212,9 @@ impl Vm {
             Kind::ArrayIter { target, pos, kind } if direct => {
                 let (target, pos, kind) = (*target, *pos as usize, *kind);
                 let item = match &self.heap[target as usize].kind {
-                    Kind::Array(items) | Kind::Arguments(items) => {
-                        items.get(pos).map(|v| match v {
-                            Value::Uninit => Value::Undef,
-                            v => *v,
-                        })
-                    }
+                    Kind::Array(items) | Kind::Arguments(items) => items
+                        .get(pos)
+                        .map(|&s| if s.is_uninit() { Value::Undef } else { s.get() }),
                     _ => None,
                 };
                 let item = match item {
@@ -3227,17 +3238,15 @@ impl Vm {
             }
             Kind::MapIter { target, pos, kind } if direct => {
                 let (target, mut at, kind) = (*target, *pos, *kind);
-                let target = &self.heap[target as usize].kind;
-                let is_set = matches!(target, Kind::Set(_));
-                let entry = match target {
-                    Kind::Map(m) | Kind::Set(m) => m.next_entry(&mut at),
+                let entry = match &self.heap[target as usize].kind {
+                    Kind::Map(m) => m.next_entry(&mut at),
+                    Kind::Set(s) => s.next_entry(&mut at).map(|k| (k, k)),
                     _ => None,
                 };
                 if let Kind::MapIter { pos: p, .. } = &mut self.heap[id as usize].kind {
                     *p = if entry.is_some() { at } else { u64::MAX };
                 }
                 let Some((k, v)) = entry else { return Ok(None) };
-                let v = if is_set { k } else { v };
                 Ok(Some(match kind {
                     IterKind::Keys => k,
                     IterKind::Values => v,
@@ -3356,11 +3365,19 @@ impl Vm {
 }
 
 /// An array's items with each hole read as `undefined`, as spreading and iterating read them.
-pub fn without_holes(items: &[Value]) -> Vec<Value> {
+pub fn without_holes(items: &[Slot]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|&s| if s.is_uninit() { Value::Undef } else { s.get() })
+        .collect()
+}
+
+/// An array's packed slots with each hole replaced by `Slot::UNDEF`.
+pub(crate) fn without_holes_slots(items: &[Slot]) -> Vec<Slot> {
     let mut out = items.to_vec();
-    for v in &mut out {
-        if let Value::Uninit = v {
-            *v = Value::Undef;
+    for s in &mut out {
+        if s.is_uninit() {
+            *s = Slot::UNDEF;
         }
     }
     out
