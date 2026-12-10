@@ -340,7 +340,7 @@ pub(crate) fn live_store_bytes(live_id: u64) -> usize {
         .unwrap_or(0)
 }
 
-fn find_live_store<'a>(stores: &'a LiveStores, live_id: u64) -> Option<&'a Rc<RefCell<LiveStore>>> {
+fn find_live_store(stores: &LiveStores, live_id: u64) -> Option<&Rc<RefCell<LiveStore>>> {
     if let Some((cached_id, store)) = &stores.last
         && *cached_id == live_id
     {
