@@ -866,8 +866,10 @@ impl ColorVec {
 struct Marks {
     color: ColorVec,
     grey: Vec<Id>,
-    /// A long object traced in part: its id and the first slot of its bulk (`reach::bulk`) not traced yet.
-    resume: Option<(Id, usize)>,
+    /// A long object traced in part: its id and the first slot of its bulk (`reach::bulk`) not
+    /// traced yet (`resume_from == 0` when none; `to` is always `>= STRESS_CHUNK > 0`).
+    resume_id: Id,
+    resume_from: u32,
     /// Strings, cells and atoms the barrier reached, which the next step marks: their colours are not the heap's.
     pending: Vec<Ref>,
 }
@@ -2106,11 +2108,12 @@ impl Marker<'_> {
     fn trace<const WEAK: bool>(&mut self, budget: usize) -> bool {
         let vm = self.vm;
         while self.work < budget {
-            let next = self
-                .marks
-                .resume
-                .take()
-                .or_else(|| self.marks.grey.pop().map(|id| (id, 0)));
+            let next = if self.marks.resume_from != 0 {
+                let from = std::mem::take(&mut self.marks.resume_from) as usize;
+                Some((self.marks.resume_id, from))
+            } else {
+                self.marks.grey.pop().map(|id| (id, 0))
+            };
             let Some((id, from)) = next else {
                 if self.ephemerons(budget) {
                     continue;
@@ -2137,14 +2140,15 @@ impl Marker<'_> {
             self.work += to.min(len).saturating_sub(from);
             crate::reach::bulk_of::<WEAK>(o, &vm.shapes, from, to, &mut |r| self.mark(r));
             if to < len {
-                self.marks.resume = Some((id, to));
+                self.marks.resume_id = id;
+                self.marks.resume_from = to as u32;
                 continue;
             }
             self.marks.color.set(id as usize, BLACK);
         }
         let m = &self.marks;
         m.grey.is_empty()
-            && m.resume.is_none()
+            && m.resume_from == 0
             && m.pending.is_empty()
             && self.weak.as_deref().is_none_or(Weak::done)
     }
@@ -7673,6 +7677,7 @@ mod tests {
         //    across full GC cycles while user WeakMaps keyed by `Object.prototype` / boot objects
         //    and mutated boot closure cells retain dynamic objects across multiple cycles.
         let boot_src = r#"
+            void Object;
             void WeakMap;
             const { setCell, getCell } = (() => {
                 let cellVal = null;
