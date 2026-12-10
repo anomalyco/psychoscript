@@ -1202,7 +1202,7 @@ fn slot_find_fwd(
             }
             Ok(None)
         }
-        Value::Num(num) if num == 0.0 => {
+        Value::Num(0.0) => {
             // Both +0.0 (0x0000_0000_0000_0000) and -0.0 (0x8000_0000_0000_0000) shift left to 0;
             // no other number or tagged `Slot` does.
             for (offset, &s) in tail.iter().enumerate() {
@@ -1270,7 +1270,7 @@ fn slot_find_rev(vm: &Vm, slice: &[Slot], end: usize, x: Value) -> Result<Option
             }
             Ok(None)
         }
-        Value::Num(num) if num == 0.0 => {
+        Value::Num(0.0) => {
             for (i, &s) in prefix.iter().enumerate().rev() {
                 if (s.0 << 1) == 0 {
                     return Ok(Some(i));
