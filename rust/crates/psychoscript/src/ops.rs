@@ -521,6 +521,7 @@ impl Vm {
                 };
                 return Err(self.nullish_read(t, &k));
             }
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.get_elem_labeled(v, k),
             _ => {}
         }
         let a = self.key_of(k)?;
@@ -846,6 +847,12 @@ impl Vm {
     ) -> Result<(), Value> {
         match v {
             Value::Obj(id) => self.set_obj_computed(*id, key, val, computed),
+            // A write through a labeled object reaches the object: what reads it through the labeled value gets its
+            // labels.
+            Value::Lbl(_) => {
+                let inner = self.unlabel(v).0;
+                self.set_computed(&inner, key, val, computed)
+            }
             // The reference resolves the base as a read does, so a nullish one fails as a read.
             Value::Undef | Value::Null | Value::Uninit => {
                 let k = self.key_text(key);
@@ -912,6 +919,10 @@ impl Vm {
                     "undefined"
                 };
                 Err(self.nullish_read(t, &k))
+            }
+            Value::Lbl(_) => {
+                let inner = self.unlabel(v).0;
+                self.check_writable(&inner, key)
             }
             // A primitive has no field to write: the write fails as it would.
             v => self.set(v, key, Value::Undef),
@@ -1318,6 +1329,10 @@ impl Vm {
         computed: bool,
     ) -> Result<bool, Value> {
         let Value::Obj(id) = v else {
+            if let Value::Lbl(_) = v {
+                let inner = self.unlabel(v).0;
+                return self.delete_computed(&inner, key, computed);
+            }
             return self.delete_primitive(v, key);
         };
         let id = *id;
@@ -1404,6 +1419,11 @@ impl Vm {
 
     #[inline(never)]
     pub fn has_property(&mut self, o: &Value, k: &Value) -> Result<bool, Value> {
+        // Membership on labeled operands: the answer is of their values, labeled by the caller (`Op::In`).
+        if o.is_lbl() || k.is_lbl() {
+            let (o, k) = (self.seen(*o), self.seen(*k));
+            return self.has_property(&o, &k);
+        }
         // A small non-negative integer in an array is one of its own elements or nothing, as the reference tests it
         // on the array's items: a hole is not inherited.
         if let (Value::Obj(id), Value::Num(n)) = (o, k)
@@ -1498,6 +1518,10 @@ impl Vm {
 
     #[inline(never)]
     pub fn instance_of(&mut self, v: &Value, c: &Value) -> Result<bool, Value> {
+        if v.is_lbl() || c.is_lbl() {
+            let (v, c) = (self.seen(*v), self.seen(*c));
+            return self.instance_of(&v, &c);
+        }
         let Value::Obj(cid) = c else {
             return Err(self.type_error("The right-hand side of 'instanceof' is not callable."));
         };
@@ -1784,6 +1808,9 @@ impl Vm {
     /// An object spread of `v` into `target`: null and undefined spread nothing.
     #[inline(never)]
     pub(crate) fn spread_props(&mut self, target: Id, v: &Value) -> Result<(), Value> {
+        if let Value::Lbl(_) = v {
+            return self.copy_props_labeled(target, v, &[]);
+        }
         if !v.is_nullish() {
             self.enumerable_source("Object spread", v)?;
         }
@@ -1817,6 +1844,9 @@ impl Vm {
         v: &Value,
         excluded: &[Atom],
     ) -> Result<(), Value> {
+        if let Value::Lbl(_) = v {
+            return self.copy_props_labeled(target, v, excluded);
+        }
         self.enumerable_source("Object destructuring", v)?;
         if self.copies_by_frame(v) {
             return self
@@ -1835,6 +1865,12 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn for_in_source(&mut self, v: &Value) -> Result<(), Value> {
         match v {
+            // Which keys a labeled object has decides how often the loop runs.
+            Value::Lbl(_) => {
+                let (inner, set) = self.unlabel(v);
+                self.decide(crate::labels::DecisionKind::Iterate, set, None)?;
+                self.for_in_source(&inner)
+            }
             Value::Obj(id) if self.is_namespace(*id) => Ok(()),
             v if v.is_nullish() => Ok(()),
             v => self.enumerable_source("for...in", v),
@@ -2250,6 +2286,7 @@ impl Vm {
                 let y = self.atoms.get(*y).to_owned();
                 return self.concat(&x, &y);
             }
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.labeled_add(a, b),
             _ => {}
         }
         self.data_operands(&a, &b)?;
@@ -2981,7 +3018,12 @@ impl Vm {
     /// iterator is stepped directly only when its record keeps no `next` (see `Vm::record_next_of`).
     #[inline(never)]
     pub fn iter_step_with(&mut self, it: &Value, next: Value) -> Result<Option<Value>, Value> {
-        let Value::Obj(id) = it else { return Ok(None) };
+        let Value::Obj(id) = it else {
+            if let Value::Lbl(_) = it {
+                return self.iter_step_labeled(it, next);
+            }
+            return Ok(None);
+        };
         let id = *id;
         let direct = next.is_nullish();
         match &self.heap[id as usize].kind {
@@ -3103,7 +3145,13 @@ impl Vm {
 
     #[inline(never)]
     pub fn iter_close(&mut self, it: &Value) -> Result<(), Value> {
-        let Value::Obj(id) = it else { return Ok(()) };
+        let Value::Obj(id) = it else {
+            if let Value::Lbl(_) = it {
+                let inner = self.unlabel(it).0;
+                return self.iter_close(&inner);
+            }
+            return Ok(());
+        };
         let id = *id;
         match &self.heap[id as usize].kind {
             Kind::Generator(GenState::Suspended(_)) => {

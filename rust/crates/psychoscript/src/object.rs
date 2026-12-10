@@ -804,6 +804,26 @@ pub enum FastMath {
     Min,
     Max,
     Imul,
+    /// With labels on, every built-in's class instead (`labels.rs`), which routes its calls through
+    /// `Vm::call_labeled`: what it does with labeled arguments. A run with labels off has none of these.
+    LabelPure,
+    LabelPureNoCallback,
+    LabelStore,
+    LabelInvoke,
+    LabelMapKey,
+    LabelIterate,
+    LabelSort,
+    LabelLog,
+    LabelHost,
+    LabelHook,
+}
+
+impl FastMath {
+    /// Whether it is a label class (see above).
+    #[inline(always)]
+    pub fn is_label(self) -> bool {
+        self as u8 >= FastMath::LabelPure as u8
+    }
 }
 
 pub enum Kind {

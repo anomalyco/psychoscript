@@ -498,6 +498,7 @@ pub(crate) fn init_boot_vm(
     }
     vm.sync_boot_globals(boot.globals.len());
     let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
+    vm.flag_natives();
     Ok((vm, entry_proto, global_base))
 }
 
@@ -587,6 +588,7 @@ pub fn start(
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
+    vm.flag_natives();
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(false, setup.measure_heap);
@@ -687,6 +689,7 @@ pub fn start_for_resume(
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
+    vm.flag_natives();
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);

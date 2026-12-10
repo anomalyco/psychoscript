@@ -74,13 +74,16 @@ pub enum NativeOp {
     Iteration,
     /// A conversion that calls the program, by sub-op (see `conversion.rs`).
     Convert,
+    /// A built-in's frame in a run with labels on: the step it runs and the labels for its result are the run's
+    /// entry `sub` (see `labels.rs`).
+    Labeled,
     /// Stops the frame below at its entry for a suspend (`sub == 0`, see `Vm::push_closure_frame_out`), or parks a
     /// cooperative `Returned::Block` host call on the driving thread (`sub != 0`, see `host::block_step`). Never
     /// appears in a snapshot, so it has no code in `OPS`.
     EntryPause,
 }
 
-const OPS: [NativeOp; 22] = [
+const OPS: [NativeOp; 23] = [
     NativeOp::ArrayEach,
     NativeOp::ArrayReduce,
     NativeOp::SortWith,
@@ -103,6 +106,7 @@ const OPS: [NativeOp; 22] = [
     NativeOp::Callbacks,
     NativeOp::Iteration,
     NativeOp::Convert,
+    NativeOp::Labeled,
 ];
 
 impl NativeOp {
@@ -202,6 +206,7 @@ pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> R
         NativeOp::Convert => crate::conversion::step(vm, sub, frame, input),
         NativeOp::EntryPause if sub == 0 => Ok(Step::Pause),
         NativeOp::EntryPause => crate::host::block_step(vm, sub),
+        NativeOp::Labeled => crate::labels::labeled_step(vm, sub, base, input),
     }
 }
 

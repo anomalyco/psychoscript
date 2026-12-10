@@ -1318,6 +1318,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
         h.run.clone(),
     );
     host.extra = h.extra.clone();
+    host.set_labels(h.label_hook());
     // A boot run's base starts from the boot image, as the run did.
     if let Some(boot) = vm.host.boot() {
         let (fresh, _, _) = crate::run::init_boot_vm(host, *vm.limits, boot, &program, &atoms)
@@ -3086,6 +3087,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     // The restored state may hold what this runtime made anew for the run, a host global's value.
     vm.heap.mark_all_contained();
+    vm.flag_natives();
 
     // A boot run's cells start from the boot image's, saved as they are now rather than rebuilt from the image.
     if base.cells > 0 {
