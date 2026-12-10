@@ -887,9 +887,6 @@ struct Marks {
     resume_from: u32,
     /// Strings, cells and atoms the barrier reached, which the next step marks: their colours are not the heap's.
     pending: Vec<Ref>,
-    /// Per-cycle bitset of visited `ShapeId`s (`bit = shape.0 - 1`, `<= 64` words = `512 B` max
-    /// for `MAX_SHAPES = 4096`), deduplicating per-shape property-key atom marking.
-    shape_seen: Vec<u64>,
 }
 
 /// A cycle's weak tables and the values waiting for their keys, made when marking reaches the first table.
@@ -1089,14 +1086,13 @@ impl Heap {
         }
     }
 
-    /// Bytes reserved by the heap's GC mark vectors (`color`, `grey`, `pending`, `shape_seen`).
+    /// Bytes reserved by the heap's GC mark vectors (`color`, `grey`, `pending`).
     pub(crate) fn marks_bytes(&self) -> usize {
         self.marks
             .color
             .heap_bytes()
             .saturating_add(crate::mem_stats::vec_bytes(&self.marks.grey))
             .saturating_add(crate::mem_stats::vec_bytes(&self.marks.pending))
-            .saturating_add(crate::mem_stats::vec_bytes(&self.marks.shape_seen))
     }
 
     #[inline(always)]
@@ -1448,6 +1444,17 @@ pub struct Gc {
     made: Option<Vec<Id>>,
     /// Number of completed GC cycles (incremented each time a sweep returns to `Phase::Idle`).
     cycles: u64,
+    /// Boxed cold caches (per-cycle shape-mark bitset + append-only bytecode root cache) so `Heap`
+    /// and `Gc` keep `Vm::stack` within arm64's short paired-load offset (`layout::stack_is_near`).
+    cache: Option<Box<GcCache>>,
+}
+
+/// Cold per-VM GC caches released completely (`Gc::cache = None`) on `Full` trim.
+#[derive(Default)]
+struct GcCache {
+    /// Per-cycle bitset of visited `ShapeId`s (`bit = shape.0 - 1`, `<= 64` words = `512 B` max
+    /// for `MAX_SHAPES = 4096`), deduplicating per-shape property-key atom marking.
+    shape_seen: Vec<u64>,
     /// Cached `(protos.len(), consts.len(), templates.len())` watermark for incremental bytecode
     /// root indexing (`code_root_strs` / `code_root_objs`).
     code_cache_lens: (usize, usize, usize),
@@ -1511,9 +1518,7 @@ impl Gc {
     pub(crate) fn table_bytes(&self) -> usize {
         let mut bytes = crate::mem_stats::vec_bytes(&self.free)
             .saturating_add(crate::mem_stats::vec_bytes(&self.cell_free))
-            .saturating_add(self.cell_color.heap_bytes())
-            .saturating_add(crate::mem_stats::vec_bytes(&self.code_root_strs))
-            .saturating_add(crate::mem_stats::vec_bytes(&self.code_root_objs));
+            .saturating_add(self.cell_color.heap_bytes());
         if let Some(t) = self.trim.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of::<Trim>())
@@ -1529,6 +1534,13 @@ impl Gc {
         }
         if let Some(m) = &self.made {
             bytes = bytes.saturating_add(crate::mem_stats::vec_bytes(m));
+        }
+        if let Some(c) = self.cache.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<GcCache>())
+                .saturating_add(crate::mem_stats::vec_bytes(&c.shape_seen))
+                .saturating_add(crate::mem_stats::vec_bytes(&c.code_root_strs))
+                .saturating_add(crate::mem_stats::vec_bytes(&c.code_root_objs));
         }
         bytes
     }
@@ -1553,9 +1565,7 @@ impl Gc {
             weak: None,
             made: None,
             cycles: 0,
-            code_cache_lens: (0, 0, 0),
-            code_root_strs: Vec::new(),
-            code_root_objs: Vec::new(),
+            cache: None,
         }
     }
 
@@ -2081,6 +2091,7 @@ fn reused_color(phase: Phase, id: usize, swept_to: usize, marked: u8) -> u8 {
 struct Marker<'v> {
     vm: &'v Vm,
     marks: Marks,
+    shape_seen: Vec<u64>,
     cells: ColorVec,
     strs: ColorVec,
     grow_live: Vec<bool>,
@@ -2118,14 +2129,14 @@ impl Marker<'_> {
                 let idx = shape.0 as usize - 1;
                 let word = idx >> 6;
                 let mask = 1u64 << (idx & 63);
-                if let Some(w) = self.marks.shape_seen.get_mut(word) {
+                if let Some(w) = self.shape_seen.get_mut(word) {
                     if (*w & mask) != 0 {
                         return;
                     }
                     *w |= mask;
                 } else {
-                    self.marks.shape_seen.resize(word + 1, 0);
-                    self.marks.shape_seen[word] = mask;
+                    self.shape_seen.resize(word + 1, 0);
+                    self.shape_seen[word] = mask;
                 }
                 let vm = self.vm;
                 let slots = vm.shapes.slots(shape);
@@ -2345,12 +2356,14 @@ impl Marker<'_> {
 
     fn roots(&mut self) {
         let vm = self.vm;
-        for &s in &vm.gc.code_root_strs {
-            self.work += 1;
-            self.mark_str(s);
-        }
-        for &id in &vm.gc.code_root_objs {
-            self.mark(Ref::Obj(id));
+        if let Some(c) = vm.gc.cache.as_deref() {
+            for &s in &c.code_root_strs {
+                self.work += 1;
+                self.mark_str(s);
+            }
+            for &id in &c.code_root_objs {
+                self.mark(Ref::Obj(id));
+            }
         }
         crate::reach::roots_non_code(vm, &mut |r| self.mark(r));
     }
@@ -2992,13 +3005,7 @@ impl Vm {
             self.arg_pool.clear();
             self.arg_pool.shrink_to(0);
             self.regexp_cache = None;
-            self.heap.marks.shape_seen.clear();
-            self.heap.marks.shape_seen.shrink_to(0);
-            self.gc.code_cache_lens = (0, 0, 0);
-            self.gc.code_root_strs.clear();
-            self.gc.code_root_strs.shrink_to(0);
-            self.gc.code_root_objs.clear();
-            self.gc.code_root_objs.shrink_to(0);
+            self.gc.cache = None;
         } else {
             let arg_inner_floor = mode.arg_pool_inner_floor();
             shrink_vec_direct(&mut self.spare_frames, crate::vm::MAX_SPARE_FRAMES);
@@ -4082,7 +4089,9 @@ impl Vm {
             self.snapshot_base.bufs,
             self.gc.shrink_mode == GcShrinkMode::Full,
         );
-        self.heap.marks.shape_seen.clear();
+        if let Some(c) = self.gc.cache.as_deref_mut() {
+            c.shape_seen.clear();
+        }
         self.refresh_code_root_cache();
         self.heap.marking = true;
         let base = self.snapshot_base.heap.min(self.heap.len());
@@ -4159,7 +4168,7 @@ impl Vm {
     }
 
     /// Incrementally indexes newly appended tails of `vm.protos`, `vm.consts`, and `vm.templates`
-    /// into `Gc::code_root_strs` / `Gc::code_root_objs` so `gc_start()` skips re-decoding loaded
+    /// into `GcCache::code_root_strs` / `code_root_objs` so `gc_start()` skips re-decoding loaded
     /// module bytecode on every cycle. Resets cleanly if any table shrank.
     fn refresh_code_root_cache(&mut self) {
         let lens = (
@@ -4167,21 +4176,38 @@ impl Vm {
             self.consts.len(),
             self.templates_ref().len(),
         );
-        if self.gc.code_cache_lens == lens {
+        let cached_lens = self
+            .gc
+            .cache
+            .as_deref()
+            .map_or((0, 0, 0), |c| c.code_cache_lens);
+        if cached_lens == lens {
             return;
         }
-        if self.gc.code_cache_lens.0 > lens.0
-            || self.gc.code_cache_lens.1 > lens.1
-            || self.gc.code_cache_lens.2 > lens.2
-        {
-            self.gc.code_cache_lens = (0, 0, 0);
-            self.gc.code_root_strs.clear();
-            self.gc.code_root_objs.clear();
-        }
-        let from = self.gc.code_cache_lens;
+        let (from, mut strs, mut objs) =
+            if cached_lens.0 > lens.0 || cached_lens.1 > lens.1 || cached_lens.2 > lens.2 {
+                if let Some(c) = self.gc.cache.as_deref_mut() {
+                    c.code_cache_lens = (0, 0, 0);
+                    c.code_root_strs.clear();
+                    c.code_root_objs.clear();
+                    (
+                        (0, 0, 0),
+                        std::mem::take(&mut c.code_root_strs),
+                        std::mem::take(&mut c.code_root_objs),
+                    )
+                } else {
+                    ((0, 0, 0), Vec::new(), Vec::new())
+                }
+            } else if let Some(c) = self.gc.cache.as_deref_mut() {
+                (
+                    cached_lens,
+                    std::mem::take(&mut c.code_root_strs),
+                    std::mem::take(&mut c.code_root_objs),
+                )
+            } else {
+                ((0, 0, 0), Vec::new(), Vec::new())
+            };
         let base_bufs = self.atoms.base_bufs as usize;
-        let mut strs = std::mem::take(&mut self.gc.code_root_strs);
-        let mut objs = std::mem::take(&mut self.gc.code_root_objs);
         let prev_strs = strs.len();
         let prev_objs = objs.len();
         {
@@ -4212,9 +4238,10 @@ impl Vm {
             objs.sort_unstable();
             objs.dedup();
         }
-        self.gc.code_root_strs = strs;
-        self.gc.code_root_objs = objs;
-        self.gc.code_cache_lens = lens;
+        let cache = self.gc.cache.get_or_insert_default();
+        cache.code_root_strs = strs;
+        cache.code_root_objs = objs;
+        cache.code_cache_lens = lens;
     }
 
     /// Runs `f` with the colours taken out of the VM, then puts them back.
@@ -4228,6 +4255,11 @@ impl Vm {
             0
         };
         let marks = std::mem::take(&mut self.heap.marks);
+        let shape_seen = self
+            .gc
+            .cache
+            .as_deref_mut()
+            .map_or_else(Vec::new, |c| std::mem::take(&mut c.shape_seen));
         let cells = std::mem::take(&mut self.gc.cell_color);
         let strs = std::mem::take(&mut self.atoms.gc.color);
         let grow_live = std::mem::take(&mut self.atoms.gc.grow_live);
@@ -4235,6 +4267,7 @@ impl Vm {
         let mut m = Marker {
             vm: self,
             marks,
+            shape_seen,
             cells,
             strs,
             grow_live,
@@ -4245,6 +4278,7 @@ impl Vm {
         let r = f(&mut m);
         let Marker {
             marks,
+            shape_seen,
             cells,
             strs,
             grow_live,
@@ -4253,6 +4287,9 @@ impl Vm {
         } = m;
         self.gc.weak = weak;
         self.heap.marks = marks;
+        if !shape_seen.is_empty() || shape_seen.capacity() > 0 {
+            self.gc.cache.get_or_insert_default().shape_seen = shape_seen;
+        }
         self.gc.cell_color = cells;
         self.atoms.gc.color = strs;
         self.atoms.gc.grow_live = grow_live;
@@ -8258,11 +8295,18 @@ mod tests {
         }
         finish_cycle(&mut vm);
         let bit_idx = shape.0 as usize - 1;
-        assert!(
-            (vm.heap.marks.shape_seen[bit_idx >> 6] & (1u64 << (bit_idx & 63))) != 0,
-            "visited shape bit must be set in shape_seen"
-        );
-        assert!(vm.heap.marks_bytes() >= crate::mem_stats::vec_bytes(&vm.heap.marks.shape_seen));
+        {
+            let cache = vm.gc.cache.as_deref().expect("gc cache");
+            assert!(
+                (cache.shape_seen[bit_idx >> 6] & (1u64 << (bit_idx & 63))) != 0,
+                "visited shape bit must be set in shape_seen"
+            );
+            assert!(
+                vm.gc.table_bytes()
+                    >= std::mem::size_of::<GcCache>()
+                        + crate::mem_stats::vec_bytes(&cache.shape_seen)
+            );
+        }
         assert_eq!(vm.atoms.lookup("shape_dedup_a"), Some(ka));
         assert_eq!(vm.atoms.lookup("shape_dedup_b"), Some(kb));
         assert_eq!(vm.atoms.lookup("shape_dedup_c"), Some(kc));
@@ -8272,8 +8316,7 @@ mod tests {
         }
 
         vm.gc_trim_idle();
-        assert_eq!(vm.heap.marks.shape_seen.len(), 0);
-        assert_eq!(vm.heap.marks.shape_seen.capacity(), 0);
+        assert!(vm.gc.cache.is_none());
         assert_eq!(vm.atoms.lookup("shape_dedup_a"), Some(ka));
         assert_eq!(vm.atoms.lookup("shape_dedup_d"), Some(kd));
         for _ in 0..ids.len() {
@@ -8306,24 +8349,32 @@ mod tests {
             let vm = session.vm_mut();
             finish_cycle(vm);
             let expected_lens = (vm.protos.len(), vm.consts.len(), vm.templates_ref().len());
-            assert_eq!(vm.gc.code_cache_lens, expected_lens);
-            assert!(!vm.gc.code_root_strs.is_empty());
-            assert!(!vm.gc.code_root_objs.is_empty());
-            assert!(
-                vm.gc.table_bytes()
-                    >= crate::mem_stats::vec_bytes(&vm.gc.code_root_strs)
-                        + crate::mem_stats::vec_bytes(&vm.gc.code_root_objs)
-            );
+            {
+                let cache = vm.gc.cache.as_deref().expect("gc cache");
+                assert_eq!(cache.code_cache_lens, expected_lens);
+                assert!(!cache.code_root_strs.is_empty());
+                assert!(!cache.code_root_objs.is_empty());
+                assert!(
+                    vm.gc.table_bytes()
+                        >= std::mem::size_of::<GcCache>()
+                            + crate::mem_stats::vec_bytes(&cache.code_root_strs)
+                            + crate::mem_stats::vec_bytes(&cache.code_root_objs)
+                );
+            }
             finish_cycle(vm);
-            assert_eq!(vm.gc.code_cache_lens, expected_lens);
+            assert_eq!(
+                vm.gc.cache.as_deref().expect("gc cache").code_cache_lens,
+                expected_lens
+            );
 
             vm.gc_trim_idle();
-            assert_eq!(vm.gc.code_cache_lens, (0, 0, 0));
-            assert_eq!(vm.gc.code_root_strs.capacity(), 0);
-            assert_eq!(vm.gc.code_root_objs.capacity(), 0);
+            assert!(vm.gc.cache.is_none());
 
             finish_cycle(vm);
-            assert_eq!(vm.gc.code_cache_lens, expected_lens);
+            assert_eq!(
+                vm.gc.cache.as_deref().expect("gc cache").code_cache_lens,
+                expected_lens
+            );
         }
         let ok = session
             .enter(|ctx| {
