@@ -858,6 +858,11 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     for line in &vm.logs {
         vm_tables = vm_tables.saturating_add(line.capacity());
     }
+    // The run's labels: their sets, the frames running in label mode and the built-ins' classes (`label_vm.rs`).
+    #[cfg(feature = "labels")]
+    {
+        vm_tables = vm_tables.saturating_add(vm.label_state_bytes());
+    }
     if let Some((_, msg)) = &vm.fatal {
         vm_tables = vm_tables.saturating_add(msg.capacity());
     }

@@ -715,6 +715,8 @@ impl HostValue {
         self.json_of()
     }
 
+    /// `to_json` of a value known to hold no labeled one. Without labels, all of `to_json`.
+    #[cfg_attr(not(feature = "labels"), inline(always))]
     fn json_of(&self) -> Option<Json> {
         // Only arrays, Sets and objects recurse here, in plain loops, so each level's frame stays small however deep
         // the value (see `tests/value_depth.rs`).

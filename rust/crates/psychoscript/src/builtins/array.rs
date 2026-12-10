@@ -305,6 +305,10 @@ impl ForOf for ArrayFromIterable {
         if let Some(oid) = r.obj() {
             vm.heap.mark_contained_id(oid);
         }
+        #[cfg(feature = "labels")]
+        if r.is_lbl() {
+            vm.heap.mark_contained(r.get());
+        }
         let v = r.get();
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
             items.push(v);
@@ -565,6 +569,10 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
         Input::Returned(r) => {
             if let Some(oid) = r.obj() {
                 vm.heap.mark_contained_id(oid);
+            }
+            #[cfg(feature = "labels")]
+            if r.is_lbl() {
+                vm.heap.mark_contained(r.get());
             }
             let v = r.get();
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
@@ -1313,9 +1321,10 @@ pub(crate) fn each_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
         Input::Start => {}
         Input::Returned(r) => {
             let i = fr.index(vm, EACH_I);
-            // A callback's labeled answer decides where `some`, `every` and the `find` methods stop (`label_vm.rs`).
+            // A callback's labeled answer decides where `some`, `every` and the `find` methods stop, and what `filter`
+            // keeps (`label_vm.rs`).
             #[cfg(feature = "labels")]
-            let r = if mode >= SOME && r.is_lbl() {
+            let r = if mode >= FILTER && r.is_lbl() {
                 Slot::pack(vm.callback_decides(r.get(), each_name(mode))?)
             } else {
                 r
@@ -1402,6 +1411,10 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
             if let Some(oid) = r.obj() {
                 vm.heap.mark_contained_id(oid);
             }
+            #[cfg(feature = "labels")]
+            if r.is_lbl() {
+                vm.heap.mark_contained(r.get());
+            }
             let r = r.get();
             if let Some(Kind::Array(out)) = fr
                 .slot(vm, EACH_OUT)
@@ -1437,6 +1450,7 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
 #[cfg(feature = "labels")]
 fn each_name(mode: usize) -> &'static str {
     match mode {
+        FILTER => "Array.prototype.filter",
         SOME => "Array.prototype.some",
         EVERY => "Array.prototype.every",
         FIND => "Array.prototype.find",

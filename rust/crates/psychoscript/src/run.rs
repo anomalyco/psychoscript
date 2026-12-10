@@ -804,6 +804,12 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
     } else {
         Vec::new()
     };
+    // The hook ended the run (`Verdict::Abort`), here or before: that is its outcome, where the decision was.
+    #[cfg(feature = "labels")]
+    let (result, warnings) = match vm.take_label_abort() {
+        Some(d) => (Err(d), Vec::new()),
+        None => (result, warnings),
+    };
     let (logged, dropped) = vm.take_logs();
     let logs = logged
         .iter()

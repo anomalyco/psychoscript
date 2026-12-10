@@ -316,8 +316,16 @@ pub fn error_parts(vm: &mut Vm, id: Id) -> (String, String) {
 pub fn error_parts_labeled(vm: &mut Vm, id: Id) -> (String, String, u32) {
     let (nk, mk) = (vm.names.name, vm.names.message);
     let (name, message) = (vm.peek(id, nk), vm.peek(id, mk));
+    // A labeled part is its value's text. One that is an object converts as a labeled value does (`Vm::convert_through`):
+    // in label mode the program's `toString` gets it labeled, and elsewhere it calls nothing and is empty.
     #[cfg(feature = "labels")]
-    let ((name, a), (message, b)) = (vm.unlabel(&name), vm.unlabel(&message));
+    let ((name, a), (message, b)) = {
+        let part = |vm: &Vm, v: Value| match vm.unlabel(&v) {
+            (Value::Obj(_), set) => (v, set),
+            plain => plain,
+        };
+        (part(vm, name), part(vm, message))
+    };
     #[cfg(feature = "labels")]
     let set = vm.union(a, b);
     #[cfg(not(feature = "labels"))]
@@ -1030,6 +1038,10 @@ fn stringify_walk(
             }
             Stage::Check => {
                 let v = fr.get(vm, J_VAL);
+                // A labeled value's `toJSON` is its value's, called on it labeled; its labels go to the text.
+                if_labels! {
+                    let v = vm.seen(v);
+                }
                 if matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
                 {
                     return Err(vm.invalid_data(

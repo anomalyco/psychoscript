@@ -1803,10 +1803,14 @@ fn log_line(vm: &mut Vm, prefix: &str, args: &[Value]) -> Res {
 
 /// A count's or timer's label: `default` when omitted.
 fn console_label(vm: &mut Vm, args: &[Value]) -> Result<String, Value> {
-    match arg(args, 0) {
-        Value::Undef => Ok("default".to_owned()),
-        v => super::builtin_string(vm, &v),
-    }
+    let name = match arg(args, 0) {
+        Value::Undef => "default".to_owned(),
+        v => super::builtin_string(vm, &v)?,
+    };
+    // A label made of labeled values names a counter or a timer once the hook allows it, as a line it writes is.
+    #[cfg(feature = "labels")]
+    vm.log_check()?;
+    Ok(name)
 }
 
 fn console_assert(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {

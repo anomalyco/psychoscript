@@ -343,7 +343,13 @@ impl Vm {
         self.op_access = false;
         let r = self.call(&del, Value::Obj(id), &[k, Value::Bool(computed)]);
         self.op_access = outer;
-        r.map(|ret| self.truthy(&ret))
+        let ret = r?;
+        // What `delete` gives can't carry the labels of the hook's answer: one that has them fails.
+        #[cfg(feature = "labels")]
+        if ret.is_lbl() {
+            return Err(self.label_unsupported("A host-items object's delete"));
+        }
+        Ok(self.truthy(&ret))
     }
 
     /// The accessor property `key` a primitive's wrapper prototype chain has first, if any.
@@ -819,6 +825,9 @@ impl Vm {
     /// The circularity check of a member assignment `o[k] = v`.
     #[inline]
     pub fn check_assignment(&mut self, o: &Value, v: &Value) -> Result<(), Value> {
+        // A write through a labeled object reaches its value (`label_vm.rs`).
+        #[cfg(feature = "labels")]
+        let o = &self.see_through(*o);
         if let Value::Obj(c) = o
             && v.may_hold_obj()
         {
@@ -836,6 +845,8 @@ impl Vm {
     /// `assignToReference`.
     pub fn check_assignment_at(&mut self, o: &Value, key: Atom, v: &Value) -> Result<(), Value> {
         let r = self.check_assignment(o, v);
+        #[cfg(feature = "labels")]
+        let o = &self.see_through(*o);
         if r.is_err()
             && let Value::Obj(id) = o
             && (self.accessor_on_chain(*id, key).is_some()
@@ -1721,21 +1732,29 @@ impl Vm {
     pub fn own_entries(&mut self, id: Id) -> Vec<(Atom, Value)> {
         if let Kind::Ordinary | Kind::Error(_) = self.heap[id as usize].kind {
             let props = &self.heap[id as usize].props;
-            let mut simple = true;
-            for p in &props.items {
-                if self.atoms.index(p.key).is_some() || p.flags & ACCESSOR != 0 {
-                    simple = false;
-                    break;
-                }
-            }
+            let simple = props
+                .items
+                .iter()
+                .all(|p| self.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0);
+            // With labels a property's value has a case more, which the iterator's loop pays for on each one.
+            #[cfg(feature = "labels")]
             if simple {
-                let mut out = Vec::with_capacity(props.items.len());
+                let mut out = Vec::new();
                 for p in &props.items {
                     if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
                         out.push((p.key, p.value()));
                     }
                 }
                 return out;
+            }
+            #[cfg(not(feature = "labels"))]
+            if simple {
+                return props
+                    .items
+                    .iter()
+                    .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
+                    .map(|p| (p.key, p.value()))
+                    .collect();
             }
         }
         let keys = self.own_keys(id);
@@ -2175,17 +2194,24 @@ impl Vm {
         })
     }
 
+    /// `truthy` of a flag a built-in keeps (a property descriptor's, a decoder's option): with labels, a labeled one
+    /// asks the hook first where the built-in keeps what it is given (`Vm::truthy_kept_labeled`).
+    #[inline(always)]
+    pub(crate) fn truthy_kept(&mut self, v: &Value) -> Result<bool, Value> {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.truthy_kept_labeled(v);
+        }
+        Ok(self.truthy(v))
+    }
+
     #[inline]
     pub fn map_key(&mut self, v: &Value) -> MapKey {
         match v {
             Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
             // A labeled key is its value's (`label_vm.rs`): a built-in reading it carries its labels.
             #[cfg(feature = "labels")]
-            Value::Lbl(_) => {
-                let (inner, set) = self.unlabel(v);
-                self.label_seen(set);
-                self.map_key(&inner)
-            }
+            Value::Lbl(_) => self.map_key_of_labeled(v),
             // Only a string's key can be missing.
             _ => self.lookup_map_key(v).unwrap_or(MapKey::Undef),
         }
@@ -2193,13 +2219,12 @@ impl Vm {
 
     /// A Map or Set key as its entry keeps it: a string as its atom's own string, so the entry keeps the atom, and
     /// with it the key's hash, alive.
+    #[inline]
     pub fn map_entry_key(&mut self, key: MapKey, k: Value) -> Value {
         // A labeled key is kept with its labels: iterating the Map or Set gives it labeled.
         if_labels! {
             if let Value::Lbl(_) = k {
-                let (inner, set) = self.unlabel(&k);
-                let e = self.map_entry_key(key, inner);
-                return self.relabel(e, set);
+                return self.map_entry_key_labeled(key, k);
             }
         }
         match key {

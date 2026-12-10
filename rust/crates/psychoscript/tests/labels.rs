@@ -1193,3 +1193,256 @@ fn a_labeled_frame_suspended_in_its_callback_resumes() {
     );
     assert_eq!(names(&sunk[0].all_labels()), ["from:r"]);
 }
+
+#[test]
+fn a_labeled_run_survives_odd_calls_without_panicking() {
+    let (rt, _, _) = runtime(&[]);
+    let out = rt.execute(
+        r#"const s = secret("a"); try { Object.assign() } catch (e) { return e.message }"#,
+    );
+    assert!(
+        out.json()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("Object.assign")
+    );
+}
+
+#[test]
+fn built_ins_that_store_a_labeled_object_keep_it_contained() {
+    for code in [
+        "const inner = {}; const w = known('w', {}); w.inner = inner; const a = [1].map(() => w.inner); try { inner.cycle = a; return 'stored' } catch (e) { return e.message }",
+        "const inner = {}; const w = known('w', {}); w.inner = inner; const a = Array.from([1], () => w.inner); try { inner.cycle = a; return 'stored' } catch (e) { return e.message }",
+        "const inner = {}; const w = known('w', {}); w.inner = inner; const a = Array.from({ length: 1 }, () => w.inner); try { inner.cycle = a; return 'stored' } catch (e) { return e.message }",
+        "const inner = {}; const w = known('w', {}); w.inner = inner; const a = [w.inner]; try { inner.cycle = a; return 'stored' } catch (e) { return e.message }",
+        "const o = known('k', {}); try { o.self = o; return 'stored' } catch (e) { return e.message }",
+        "const o = known('k', {}); try { o['self'] = o; return 'stored' } catch (e) { return e.message }",
+        "const a = known('k', []); try { a[0] = a; return 'stored' } catch (e) { return e.message }",
+    ] {
+        let (rt, _, _) = runtime(&[]);
+        let message = rt.execute(code).json().unwrap();
+        assert!(
+            message.as_str().unwrap().contains("circular"),
+            "{code}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_abort_ends_the_run_where_the_decision_was() {
+    let abort = |on: DecisionKind| {
+        Runtime::make()
+            .labels(move |d: &Decision<'_>| {
+                Ok(if d.kind == on {
+                    Verdict::Abort(Failure::new("PlanCut", "cut here").suggestions(["plan it"]))
+                } else {
+                    Verdict::Allow
+                })
+            })
+            .globals(|_| {
+                [(
+                    "secret",
+                    HostValue::from(HostFunction::new(|_, _| {
+                        HostValue::from("x").labeled(labels(&["secret:x"]))
+                    })),
+                )]
+            })
+    };
+    let out =
+        abort(DecisionKind::Branch).execute("const s = secret()\nif (s) { return 1 }\nreturn 2");
+    let e = out.result.unwrap_err();
+    assert_eq!(e.kind.name(), "PlanCut");
+    assert_eq!(e.location, Some((2, 1)));
+    assert_eq!(e.suggestions.len(), 1);
+    // An abort while the unhandled rejections are reported is the run's outcome too.
+    let out = abort(DecisionKind::Result).execute("const p = Promise.reject(secret()); return 1");
+    assert_eq!(out.result.unwrap_err().kind.name(), "PlanCut");
+    assert!(out.warnings.is_empty());
+}
+
+#[test]
+fn a_session_calls_its_labeled_exports_as_they_are() {
+    let code = r#"
+        const w = known("w", {})
+        w.a = 1
+        w.get = function () { return this.a }
+        w.f = () => 5
+        w.via = { get g() { return w.f } }
+        return w
+    "#;
+    let (rt, seen, _) = runtime(&[]);
+    let (mut session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    seen.lock().unwrap().clear();
+    // `this` is the exports with their labels: what it reads from them carries them to the result.
+    assert_eq!(session.call("get", &[]).json().unwrap(), json!(1));
+    let kinds: Vec<DecisionKind> = seen.lock().unwrap().iter().map(|d| d.0).collect();
+    assert_eq!(kinds, [DecisionKind::Result]);
+    assert_eq!(session.call("f", &[]).json().unwrap(), json!(5));
+}
+
+#[test]
+fn a_session_getter_may_give_a_labeled_function() {
+    let code = r#"
+        const w = known("w", {})
+        w.f = () => 5
+        return { get f() { return w.f } }
+    "#;
+    let (rt, _, _) = runtime(&[]);
+    let (mut session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    assert_eq!(session.call("f", &[]).json().unwrap(), json!(5));
+}
+
+#[test]
+fn a_host_items_delete_that_answers_labeled_fails_and_nothing_after_it() {
+    use psychoscript::Val;
+    let rt = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+        .globals(|_| {
+            [
+                (
+                    "known",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_default()
+                            .labeled(labels(&["from:k"]))
+                    })),
+                ),
+                (
+                    "make",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        ctx.host_items_with_delete(
+                            args.get(0),
+                            args.get(1),
+                            args.get(2),
+                            args.get(3),
+                        )
+                    })),
+                ),
+                (
+                    "nothing",
+                    HostValue::from(HostFunction::direct(|_, _| Ok(Val::undefined()))),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        const hi = make(null, nothing, nothing, () => known("k", true))
+        let message = ""
+        try { delete hi.x } catch (e) { message = e.message }
+        return [message, [3, 1].map((x) => x + 1)]
+        "#,
+    );
+    let v = out.json().unwrap();
+    assert!(v[0].as_str().unwrap().contains("labeled"), "{v}");
+    assert_eq!(v[1], json!([4, 2]));
+}
+
+#[test]
+fn the_memory_a_session_reports_counts_its_labels() {
+    let (rt, _, _) = runtime(&[]);
+    let measure = |code: &str| {
+        let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+        assert!(top.result.is_ok(), "{:?}", top.result);
+        session.allocated_bytes().vm_tables
+    };
+    let few = measure("let v = known('k', 1); return 1");
+    let many = measure(
+        "let v = known('k', 1); for (let i = 0; i < 2000; i++) v = v + known('k' + i, 0); return 1",
+    );
+    assert!(many > few + 2000 * 16, "{few} {many}");
+}
+
+/// The state's own FNV-1a hash, as `snapshot.rs` writes it into `header.state`, so a test can re-sign a state it changed.
+fn state_hash(state: &serde_json::Value) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in serde_json::to_vec(state).unwrap() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// The state of `code` suspended at its first `await tick()`, in a runtime with labels on.
+fn suspended(code: &str) -> psychoscript::Snapshot {
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let program = rt.program(code, &psychoscript::ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let t = tick.clone();
+        let h = scope.spawn(move || {
+            while t.calls() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    s.state
+}
+
+/// The first array in `j` that `pick` takes, replaced by `with`.
+fn replace_first(
+    j: &mut serde_json::Value,
+    pick: &dyn Fn(&serde_json::Value) -> bool,
+    with: &dyn Fn(&serde_json::Value) -> serde_json::Value,
+) -> bool {
+    if pick(j) {
+        *j = with(j);
+        return true;
+    }
+    match j {
+        serde_json::Value::Array(items) => items.iter_mut().any(|i| replace_first(i, pick, with)),
+        serde_json::Value::Object(map) => map.values_mut().any(|v| replace_first(v, pick, with)),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_state_without_labels_can_t_hold_what_only_labels_make() {
+    let state = suspended(
+        "const p = new Promise(() => {}); p.then(() => 1); Array.prototype.zz = 1; const n = await tick(); return n",
+    );
+    assert!(state.0["state"].get("labels").is_none());
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    assert!(rt.resume(&state).is_ok());
+    // A reaction that labels what it settles, smuggled into a state that has no labels.
+    let mut forged = state.clone();
+    let found = replace_first(
+        &mut forged.0["state"],
+        &|j| j.get(0).and_then(serde_json::Value::as_str) == Some("then"),
+        &|j| json!(["relabel", j[3], 7]),
+    );
+    assert!(found);
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let e = rt.resume(&forged).err().unwrap();
+    assert!(e.message.contains("labels"), "{}", e.message);
+    // A changed built-in saved twice, the second over the first.
+    let mut forged = state.clone();
+    let changed = forged.0["state"]["changed"].as_array_mut().unwrap();
+    assert!(!changed.is_empty());
+    let again = changed[0].clone();
+    changed.push(again);
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let e = rt.resume(&forged).err().unwrap();
+    assert!(e.message.contains("twice"), "{}", e.message);
+}

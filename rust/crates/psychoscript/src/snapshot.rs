@@ -134,6 +134,40 @@ fn image() -> (Vm, usize) {
     (vm, base)
 }
 
+/// Whether a restored run holds what only a run with labels makes: a labeled value, an iterator or a reaction that
+/// labels what it gives, or a native frame running in label mode.
+#[cfg(feature = "labels")]
+fn holds_labels(vm: &Vm) -> bool {
+    use crate::builtins::iterator::HelperOp;
+    let relabels = |r: &Reaction| matches!(r, Reaction::Relabel { .. });
+    let labeled_frame =
+        |k: &FrameKind| matches!(k, FrameKind::Native(crate::native::NativeOp::Labeled, _));
+    let saved_labeled = |s: &SavedFrame| {
+        s.frame
+            .iter()
+            .chain(s.above.iter())
+            .any(|f| labeled_frame(&f.kind))
+    };
+    vm.heap.iter().any(|o| match &o.kind {
+        Kind::Labeled { .. } => true,
+        Kind::IterHelper(h) => matches!(h.op, HelperOp::Label(_)),
+        Kind::Promise(p) => p.reactions.iter().any(relabels),
+        Kind::Generator(
+            crate::object::GenState::Suspended(s) | crate::object::GenState::Running(s),
+        ) => saved_labeled(s),
+        _ => false,
+    }) || vm
+        .jobs
+        .iter()
+        .any(|j| matches!(j, Job::Reaction(r, ..) if relabels(r)))
+        || vm.frames.iter().any(|f| labeled_frame(&f.kind))
+        || vm
+            .coroutines
+            .iter()
+            .filter_map(|c| c.saved.as_deref())
+            .any(saved_labeled)
+}
+
 /// The natives made outside the image, with their names.
 fn named_natives() -> impl Iterator<Item = (&'static str, NativeFn)> {
     host::snapshot_natives()
@@ -3192,15 +3226,31 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for _ in 0..rest.len() {
         vm.heap.push(Obj::new(None, Kind::Ordinary));
     }
+    #[cfg(feature = "labels")]
+    let mut decoded = rustc_hash::FxHashSet::default();
     for c in changed {
         let id = usize_(at(c, 0)?)?;
         if id >= base.heap {
             return Err(invalid("a changed built-in is out of range."));
         }
+        // Each once: a second one would replace what the first said, a labeled value included.
+        #[cfg(feature = "labels")]
+        if !decoded.insert(id) {
+            return Err(invalid("a changed built-in is saved twice."));
+        }
         vm.heap[id] = dec.obj(vm, at(c, 1)?)?;
     }
     for (i, o) in rest.iter().enumerate() {
         vm.heap[base.heap + i] = dec.obj(vm, o)?;
+    }
+    // What `l<id>` references name is a labeled value, as decoded.
+    #[cfg(feature = "labels")]
+    if dec
+        .labeled
+        .iter()
+        .any(|l| !matches!(vm.heap[*l as usize].kind, Kind::Labeled { .. }))
+    {
+        return Err(invalid("a labeled value reference names no labeled value."));
     }
     // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
     for o in vm.heap.iter() {
@@ -3409,14 +3459,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         }
         _ => {}
     }
-    // Labeled values come only with the labels they were saved with.
+    // Labeled values, and what makes or runs them, come only with the labels they were saved with.
     #[cfg(feature = "labels")]
-    if st.get("labels").is_none()
-        && vm
-            .heap
-            .iter()
-            .any(|o| matches!(o.kind, Kind::Labeled { .. }))
-    {
+    if st.get("labels").is_none() && holds_labels(vm) {
         return Err(invalid("it holds labeled values but no labels."));
     }
     vm.session = match st.get("session") {

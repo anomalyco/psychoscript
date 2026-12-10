@@ -1277,13 +1277,14 @@ impl Vm {
                 if let Some(id) = s.obj() {
                     heap.mark_contained_id(id);
                 }
-                #[cfg(feature = "labels")]
-                if s.is_lbl() {
-                    heap.mark_contained(s.get());
-                }
                 s.get()
             })
             .collect();
+        // A labeled value it holds is stored as `Heap::mark_contained` stores one.
+        #[cfg(feature = "labels")]
+        if self.labels_live() {
+            self.heap.mark_contained_slice(&items);
+        }
         self.new_array_inner(items, false)
     }
 
@@ -3384,7 +3385,7 @@ impl Vm {
         };
         let stepped = crate::native::step(self, op, sub, base, input);
         #[cfg(feature = "labels")]
-        let stepped = if self.labels.is_some() {
+        let stepped = if self.labels_live() {
             self.labeled_after(fi, stepped)
         } else {
             stepped
@@ -3463,6 +3464,10 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn native_call(&mut self, argc: usize) -> Result<crate::native::Step, Value> {
         let fpos = self.stack.len() - argc - 2;
+        #[cfg(feature = "labels")]
+        if self.labels_live() {
+            self.carry_into_call(fpos, argc);
+        }
         if let Some(id) = self.stack[fpos].obj()
             && matches!(self.heap[id as usize].kind, Kind::Closure(_))
         {
@@ -5507,7 +5512,7 @@ impl Vm {
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::SET_ELEM, o, k, v, 0, 0);
                         }
-                        if v.may_hold_obj() && matches!(o, Value::Obj(_)) {
+                        if v.may_hold_obj() && o.may_hold_obj() {
                             let a = tri!(self.key_of(&k));
                             tri!(self.check_assignment_at(&o, a, &v));
                         }
@@ -7159,28 +7164,44 @@ impl Vm {
                 }
             }
             // Only an instruction that met a labeled operand leaves the loop (`Vm::label_pending`): it is finished out of
-            // line (`label_vm.rs`), which leaves the frame's `pc` where it goes on. A jump back it took is a back-edge
-            // as any other: it counts toward the step budget, and a suspend may stop there.
+            // line, which leaves the frame's `pc` where it goes on.
             if_labels! {
-                if let Some((at, v)) = self.take_label_pending() {
-                    match self.label_instruction(fi, at, v) {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            pc = self.frames[fi].pc;
-                            tri!(self.tick());
-                            if self.suspend_wanted && resumable && !self.gc_point() {
-                                self.suspended = true;
-                                return Ok(Exit::Suspend);
-                            }
-                        }
-                        Err(e) => {
-                            pc = at + 1;
-                            throw!(e);
-                        }
-                    }
+                if let Some(exit) = self.labeled_instruction_done(fi, func, resumable) {
+                    return exit;
                 }
             }
         }
+    }
+
+    /// Finishes the instruction that met a labeled operand (`label_vm.rs`, `Vm::label_instruction`): `Some` when the
+    /// run stops there. A jump back it took is a back-edge as any other: it counts toward the step budget, and a
+    /// suspend may stop there.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn labeled_instruction_done(
+        &mut self,
+        fi: usize,
+        func: &FuncProto,
+        resumable: bool,
+    ) -> Option<Result<Exit, Value>> {
+        let (at, v) = self.take_label_pending()?;
+        let failed = match self.label_instruction(fi, at, v) {
+            Ok(false) => return None,
+            Ok(true) => match self.tick() {
+                Ok(()) if self.suspend_wanted && resumable && !self.gc_point() => {
+                    self.suspended = true;
+                    return Some(Ok(Exit::Suspend));
+                }
+                Ok(()) => return None,
+                Err(e) => (e, self.frames[fi].pc),
+            },
+            Err(e) => (e, at + 1),
+        };
+        let (e, pc) = failed;
+        self.frames[fi].pc = pc;
+        self.locate(&e, func, pc);
+        self.handle_throw(e).err()
     }
 
     #[cold]
@@ -7270,7 +7291,7 @@ impl Vm {
             k = self.write_key(&o, &k)?;
             self.reads.fault = None;
         }
-        if v.may_hold_obj() && matches!(o, Value::Obj(_)) {
+        if v.may_hold_obj() && o.may_hold_obj() {
             let a = self.key_of(&k)?;
             self.check_assignment_at(&o, a, &v)?;
         }
@@ -7338,7 +7359,7 @@ impl Vm {
         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
             return Ok(ElemOffWrite::Conv { o, k, v, off: 0 });
         }
-        if v.may_hold_obj() && matches!(o, Value::Obj(_)) {
+        if v.may_hold_obj() && o.may_hold_obj() {
             let a = self.key_of(&k)?;
             self.check_assignment_at(&o, a, &v)?;
         }

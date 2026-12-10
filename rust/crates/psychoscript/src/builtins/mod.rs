@@ -204,14 +204,15 @@ pub fn ensure(vm: &mut Vm, bit: u16) {
     }
     vm.realm.std.loaded |= bit;
     if let Some((_, _, setup)) = LAZY.iter().find(|(b, _, _)| *b == bit) {
-        // The group's built-ins take their label classes as they are made (`Vm::classify_natives`).
+        // The group's built-ins take their label classes as they are made (`Vm::classify_natives`): the objects
+        // `making_builtins` notes.
         #[cfg(feature = "labels")]
-        let before = vm.labels.is_some().then(|| vm.native_ids());
+        let before = vm.lazy_builtins.len();
         vm.making_builtins(*setup);
         #[cfg(feature = "labels")]
-        if let Some(before) = before {
+        if vm.labels.is_some() {
             let made: rustc_hash::FxHashSet<_> =
-                vm.native_ids().difference(&before).copied().collect();
+                vm.lazy_builtins[before..].iter().copied().collect();
             vm.classify_natives(Some(&made));
         }
     }

@@ -137,11 +137,14 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
     let key = vm
         .atoms
         .intern(&crate::strings::external_text(name.to_owned()));
-    // The host calls the session's functions: labeled ones too, as the values they are (`label_vm.rs`).
+    // The host calls the session's functions: labeled ones too, as the values they are (`label_vm.rs`). The function
+    // is called on the exports as they are, labels and all.
     #[cfg(feature = "labels")]
-    let exports = vm.unlabel(&exports).0;
-    let read = match exports {
-        Value::Obj(_) => vm.op_read(&exports, key),
+    let holder = vm.unlabel(&exports).0;
+    #[cfg(not(feature = "labels"))]
+    let holder = exports;
+    let read = match holder {
+        Value::Obj(_) => vm.op_read(&holder, key),
         _ => Ok(Read::Value(Value::Undef)),
     };
     #[cfg(feature = "labels")]

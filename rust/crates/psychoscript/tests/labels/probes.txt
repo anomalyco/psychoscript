@@ -94,7 +94,7 @@ unlabeled-after-ask	sink([1, 2, 3].some((x) => x === known("n", 2))); sink([1, 2
 labeled	sink([1, 2, 3].reduce((a, x) => a + x, known("n", 0))); sink([1, 2, 3].flatMap((x) => known("r", [x])))
 unlabeled-after-ask	let c = 0; [1, 2, 3].forEach((x) => { if (x > known("n", 1)) c++ }); sink(c)
 unlabeled-after-ask	let c = 0; [1, 2, 3].filter((x) => x > known("n", 1)).forEach(() => c++); sink(c)
-labeled	sink([1, 2, 3].filter((x) => x > known("n", 1)).length)
+unlabeled-after-ask	sink([1, 2, 3].filter((x) => x > known("n", 1)).length)
 labeled	sink(known("r", [1, 2, 3]).map((x) => x)); sink(known("r", [3, 1, 2]).sort()); sink(known("r", [1, 2]).concat([3]))
 labeled	const a = known("r", [1, 2]); a.push(3); sink(a.length); sink(a.pop()); sink(a)
 labeled	sink([secret("b"), "a"].sort()); sink(["b", "a"].sort((x, y) => known("n", 1)))
@@ -176,7 +176,7 @@ plain	sink(await tick()); const s = secret("a"); const t = await tick(); sink(s 
 # 12 snapshot round trip with a labeled frame mid-flight (compare runs with PSYCHOSCRIPT_ROUNDTRIP=1)
 labeled	const r = known("r", [1, 2, 3]).map((x) => { let n = 0; for (let i = 0; i < 300; i++) n += i; return x + n }); sink(r)
 labeled	const s = secret("a"); const out = [1, 2, 3].map((x) => { let n = 0; for (let i = 0; i < 300; i++) n += i; return s + x }); sink(out.join("-"))
-plain	const s = known("n", 2); const out = [3, 1, 2].sort((a, b) => { let n = 0; for (let i = 0; i < 300; i++) n += i; return (a - b) * 1 }); sink(out); sink([1, 2, 3].filter((x) => { for (let i = 0; i < 300; i++); return x > s }))
+unlabeled-after-ask	const s = known("n", 2); const out = [3, 1, 2].sort((a, b) => { let n = 0; for (let i = 0; i < 300; i++) n += i; return (a - b) * 1 }); sink(out); sink([1, 2, 3].filter((x) => { for (let i = 0; i < 300; i++); return x > s }))
 labeled	const s = secret("x"); const text = JSON.stringify({ a: { toJSON() { let n = 0; for (let i = 0; i < 300; i++) n += i; return s } } }); sink(text)
 labeled	const s = secret("x"); let acc = ""; for (let i = 0; i < 500; i++) { acc = `${s}${i % 10}` } sink(acc); const m = new Map([[1, s]]); for (let i = 0; i < 300; i++); sink(m.get(1))
 # A. first labeled value made while a built-in is running (not live yet)
@@ -199,7 +199,7 @@ labeled	sink(Object.groupBy([1, 2, 3], (x) => secret("g")))
 labeled	sink("a-b".replace(/-/g, () => secret("+")))
 unlabeled-after-ask	sink("abc".split("").map((c) => (c === secret("b") ? "X" : c)).join(""))
 labeled	const m = new Map([[1, 1]]); let hit; m.forEach((v, k) => { hit = k === known("n", 1) }); sink(hit)
-labeled	sink([1, 2, 3].filter((x) => typeof known("n", x) === "number").length)
+unlabeled-after-ask	sink([1, 2, 3].filter((x) => typeof known("n", x) === "number").length)
 unlabeled-after-ask	sink([1, 2, 3].some((x) => !known("n", 0)))
 labeled	sink([[1, 2]].map(([a, b]) => known("n", a) + b)[0])
 unlabeled-after-ask	const keep = [1, 2, 3].filter((x) => known("b", x > 1)); sink(keep); if (keep.length) sink("branched without a hook")
@@ -362,3 +362,74 @@ labeled	sink([[1], known("a", [2, 3])].flat())
 labeled	sink([1].flatMap(() => known("a", [2, 3])))
 labeled	sink(structuredClone({ a: known("o", { x: 1 }) }))
 labeled	const o = known("o", { x: 1 }); const c = structuredClone({ a: o }); sink(c.a === o)
+# the repros of the second review, and the callbacks and `toJSON` of a labeled receiver
+labeled	sink({ ...secret("ab") }); const { ...r } = secret("ab"); sink(r)
+unlabeled-after-ask	let leaked = false; try { [0, 1].some((_, i) => i === 0 ? known("b", true) : ((leaked = true), false)) } catch {} sink(leaked)
+unlabeled-after-ask	const d = new Date(0); d.setTime(known("n", 123456)); sink(d.getTime())
+unlabeled-after-ask	const a = [0, 1]; a.copyWithin(0, known("b", 1)); sink(a[0])
+unlabeled-after-ask	const a = [0, 1, 2]; a.splice(0, known("b", 1)); sink(a)
+unlabeled-after-ask	const c = [0, 0]; c.fill(1, known("b", 1)); sink(c)
+unlabeled-after-ask	const re = /^h/g; re.exec(secret("hello")); sink(re.lastIndex)
+labeled	const o = known("o", { x: 1 }); o.toJSON = function () { sink(this.x); return 1 }; JSON.stringify(o)
+labeled	const o = known("o", { x: 1 }); o.toString = function () { sink(this.x); return "s" }; String(o)
+labeled	const o = known("o", { x: 1 }); o.valueOf = function () { sink(this.x); return 1 }; Number(o)
+labeled	const o = known("o", { x: 1 }); o.join = function () { sink(this.x); return "j" }; Array.prototype.toString.call(o)
+unlabeled-after-ask	function f() { return arguments.length } sink(f.apply(null, { length: known("n", 3) }))
+no-sink	let dd = {}; for (let i = 0; i < 70; i++) dd = { dd }; console.log(secret("s"), dd); return 1
+labeled	const n = known("n", "5"); sink([1].map(() => +n)[0]); sink([1].map(() => -n)[0]); sink([1].map(() => ~n)[0]); sink([1].map(() => `${n}`)[0])
+labeled	const o = known("o", { a: 1 }); sink(delete o.a); const k = known("k", "a"); const p = { a: 1 }; sink(delete p[k])
+labeled	let res; const p = new Promise((r) => { res = r }); res(secret("x")); sink(await p)
+labeled	const m = new Map([[1, 2]]); const w = known("w", {}); w.m = m; w.m.forEach((v) => sink(v))
+labeled	const a = known("a", [3, 1, 2]); a.sort((x, y) => { sink(x); return x - y })
+labeled	const s = new Set(); s.add(known("k", "x")); for (const k of s) sink(k)
+labeled	sink(new Set([known("a", "x") + "_1", known("b", "y") + "_2"]).size)
+unlabeled-after-ask	const flag = known("b", true); let n = 0; const it = { [Symbol.iterator]() { return { next() { n++; return { done: n > 2 ? flag : false, value: n } } } } }; let c = 0; for (const x of it) c++; sink(c)
+unlabeled-after-ask	Math.z = DataView.prototype.setUint8; const v = new DataView(new ArrayBuffer(2)); Math.z.call(v, 0, known("n", 5)); sink(v.getUint8(0))
+labeled	Date.prototype.zz = Object.assign; const t = {}; Object.assign(t, known("r", { a: 1 })); sink(t.a)
+labeled	sink(JSON.stringify({ a: 1, b: 2 }, [secret("a")]))
+threw	const o = known("o", { x: 1 }); o.toJSON = function () { sink(this); return 1 }; JSON.stringify(o); return 1
+labeled	const w = known("w", {}); w.o = { x: 1, toJSON() { sink(this.x); return 1 } }; JSON.stringify(w.o); return 1
+labeled	const o = known("o", { x: 1 }); o.toJSON = function () { sink(this.x); return 1 }; JSON.stringify({ a: o }); return 1
+labeled	const o = known("o", { x: 1 }); o.f = function () { sink(this.x); return 1 }; o.f(); return 1
+labeled	const o = known("o", { x: 1 }); o.toString = function () { sink(this.x); return "s" }; String(o); return 1
+threw	const o = known("o", { x: 1 }); o.toString = function () { sink(this.x); return "s" }; const s = "" + o; return 1
+labeled	const o = known("o", { x: 1 }); o.toJSON = function () { return "T" + this.x }; sink(JSON.stringify({ a: o }))
+labeled	const o = known("o", { x: 1 }); o.toJSON = function () { return "T" + this.x }; sink(JSON.stringify([o]))
+labeled	const o = known("o", { x: 1 }); o.toJSON = function () { return "T" + this.x }; sink(JSON.stringify(o))
+# the repros of the second review's second round
+plain	const s = secret("a"); try { Object.assign() } catch (e) { sink(e.message) }
+plain	const inner = {}; const w = known("w", {}); w.inner = inner; const a = [1].map(() => w.inner); try { inner.cycle = a; sink("stored") } catch (e) { sink(e.message) }
+plain	const inner = {}; const w = known("w", {}); w.inner = inner; const a = Array.from([1], () => w.inner); try { inner.cycle = a; sink("stored") } catch (e) { sink(e.message) }
+plain	const inner = {}; const w = known("w", {}); w.inner = inner; const a = Array.from({ length: 1 }, () => w.inner); try { inner.cycle = a; sink("stored") } catch (e) { sink(e.message) }
+labeled	known("sec", [10, 20]).forEach((x) => sink(x))
+labeled	sink(known("sec", [10, 20]).map((x) => { sink(x); return x }))
+labeled	known("sec", [10, 20]).filter((x) => { sink(x); return true })
+labeled	known("sec", [10, 20]).reduce((acc, x) => { sink(x); return acc }, 0)
+labeled	const s = new Set([1]); const w = known("w", {}); w.s = s; w.s.forEach((x) => sink(x))
+labeled	const w = known("w", {}); w.o = { toString() { sink(this.k); return "s" }, k: 1 }; [w.o].join()
+labeled	const w = known("w", {}); w.o = { get g() { sink(this.k); return 1 }, k: 1 }; JSON.stringify({ inner: w.o })
+labeled	const w = known("w", {}); w.o = { toString() { sink(this.k); return "s" }, k: 1 }; Object.prototype.toLocaleString.call(w.o)
+unlabeled-after-ask	const orig = /a/g; const w = known("w", {}); w.re = orig; w.re.exec(secret("aaa")); sink(orig.lastIndex)
+unlabeled-after-ask	const re = /a/y; secret("abc").match(re); sink(re.lastIndex)
+unlabeled-after-ask	const re = /a/y; secret("abc").replace(re, "x"); sink(re.lastIndex)
+labeled	const w = known("w", {}); w.f = (m) => { sink(m); return "y" }; sink("x".replace("x", w.f))
+labeled	const w = known("w", {}); w.f = (m) => { sink(m); return "y" }; sink("x".replaceAll("x", w.f))
+labeled	const w = known("w", {}); w.f = (k, v) => { sink(v); return v }; sink(JSON.stringify({ a: 1 }, w.f))
+labeled	const w = known("w", {}); w.f = (k, v) => { sink(v); return v }; sink(JSON.parse('{"a":1}', w.f))
+unlabeled-after-ask	let n = 0; sink([1, 2].filter((x) => (n++, known("b", x > 1)))); sink(n)
+unlabeled-after-ask	sink(new Uint8Array([1, 2]).some((x) => known("b", x > 1)))
+unlabeled-after-ask	sink(new Uint8Array([1, 2]).filter((x) => known("b", x > 1)))
+unlabeled-after-ask	sink(new Uint8Array([1, 2]).findIndex((x) => known("b", x > 1)))
+unlabeled-after-ask	sink(new Set([1]).isSubsetOf({ size: 1, has: () => known("b", true), keys: () => [1].values() }))
+unlabeled-after-ask	sink(new Set([1]).isDisjointFrom({ size: 1, has: () => known("b", false), keys: () => [1].values() }))
+unlabeled-after-ask	const o = {}; Object.defineProperty(o, "k", { value: 1, enumerable: known("b", true) }); sink(Object.keys(o).length)
+labeled	const d = new TextDecoder(); sink(d.decode(new Uint8Array([104]), { stream: known("b", true) }))
+no-sink	console.time(secret("a")); console.timeEnd("a"); return 1
+no-sink	console.count(secret("a")); console.countReset(secret("a")); return 1
+labeled	const w = known("w", {}); w.o = { toString() { sink(this.k); return "s" }, k: 1 }; const e = new Error("x"); e.message = w.o; sink(e.stack.length > 0)
+labeled	const w = known("w", {}); w.t = { get then() { sink(this.k); return undefined }, k: 1 }; await w.t; return 1
+labeled	const w = known("w", {}); w.t = { then(res) { sink(this.k); res(1) }, k: 1 }; sink(await w.t)
+plain	const o = known("k", {}); try { o.self = o; sink("stored") } catch (e) { sink(e.message) }
+plain	const o = known("k", {}); try { o["self"] = o; sink("stored") } catch (e) { sink(e.message) }
+plain	const a = known("k", []); try { a[0] = a; sink("stored") } catch (e) { sink(e.message) }
+plain	const w = known("w", {}); w.p = Promise.reject(new Error("e")); try { sink(JSON.stringify({ a: w.p })) } catch (e) { sink(e.message) } return 1
