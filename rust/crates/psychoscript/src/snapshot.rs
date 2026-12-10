@@ -33,9 +33,10 @@ use crate::{DiagnosticKind, Json, Limits};
 pub const FORMAT: u64 = 4;
 
 /// The format of a state saved by a run with labels on (`label_vm.rs`): only a build with the `labels` feature reads it.
-/// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are.
+/// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are, 7
+/// since a derived value keeps what made it (`lf`).
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 6;
+pub const LABELED_FORMAT: u64 = 7;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -3863,6 +3864,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     {
                         return Err(invalid("labeled text's parts don't carry its labels."));
                     }
+                }
+                if let Kind::LabeledFrom(f) = &o.kind
+                    && f.set == 0
+                {
+                    return Err(invalid("a derived value has no labels."));
                 }
             }
             for job in &vm.jobs {

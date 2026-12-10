@@ -2596,7 +2596,7 @@ fn a_state_s_labeled_text_is_checked_where_its_parts_are() {
     let state = suspended(
         r#"const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); return n"#,
     );
-    assert_eq!(state.0["format"], json!(6));
+    assert_eq!(state.0["format"], json!(7));
     let tick = Tick::default();
     let (sunk, seen): (Sunk, Seen) = Default::default();
     let rt = suspending_runtime(&tick, &sunk, &seen);
@@ -2989,4 +2989,60 @@ fn an_origin_survives_a_save_and_is_checked_on_restore() {
     }));
     forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
     assert!(rt.restore_session(&forged).is_err());
+}
+
+/// Adversarial: a derived labeled object stored in another is contained as a labeled one is, so storing what holds it
+/// back into it is refused as a circular value, from a `slice`, a `filter` or a `JSON.parse` too.
+#[test]
+fn a_derived_labeled_object_makes_no_cycle() {
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    for (code, op) in [
+        (
+            r#"const a = pending("x", [1, 2]).slice(); const b = [a]; a.push(b)"#,
+            "Array.prototype.slice",
+        ),
+        (
+            r#"const a = pending("x", [1, 2]).filter(() => true); const b = [a]; a.push(b)"#,
+            "Array.prototype.filter",
+        ),
+        (
+            r#"const o = JSON.parse(pending("raw", '{"k":1}')); const b = [o]; o.k2 = b"#,
+            "JSON.parse",
+        ),
+        (
+            r#"const a = pending("x", [1, 2]).slice(); const b = { a }; a[0] = b"#,
+            "Array.prototype.slice",
+        ),
+    ] {
+        asked.lock().unwrap().clear();
+        let out = rt.execute(&format!(
+            "try {{ {code}; return 'stored' }} catch (e) {{ return String(e.message) }}"
+        ));
+        let msg = format!("{:?}", out.result.unwrap());
+        assert!(msg.contains("contains a circular value"), "{code}: {msg}");
+        // The object was derived, and remembers it.
+        assert!(asked.lock().unwrap().iter().any(|a| a.0 == op), "{code}");
+    }
+}
+
+/// Adversarial: a state's derived value without labels is refused.
+#[test]
+fn a_state_s_derived_value_has_labels() {
+    let code = r#"const n = pending("n", 3); const big = n > 1; return { check() { if (big) return 1; return 0 } }"#;
+    let (rt, _, _, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    let state = session.save().unwrap();
+    assert_eq!(state.0["format"], json!(7));
+    let is_from =
+        |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lf");
+    let mut forged = state.clone();
+    assert!(replace_first(&mut forged.0["state"], &is_from, &|j| {
+        let mut j = j.clone();
+        j[2] = json!(0);
+        j
+    }));
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let e = rt.restore_session(&forged).err().unwrap();
+    assert!(e.message.contains("no labels"), "{}", e.message);
 }
