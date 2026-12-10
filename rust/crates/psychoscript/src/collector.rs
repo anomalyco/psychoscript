@@ -2206,8 +2206,11 @@ impl Vm {
             GROW_SHRINK_FLOOR,
             0,
             a.wtf.last().is_some_and(|u| u.is_empty()),
-        ) || should_shrink_vec(&a.wtf, GROW_SHRINK_FLOOR)
-            || should_shrink_vec(&gc.wtf_free, GROW_SHRINK_FLOOR)
+        ) || should_shrink_vec(&gc.wtf_free, GROW_SHRINK_FLOOR) {
+            return true;
+        }
+        if let Some(v) = a.wtf.as_vec()
+            && should_shrink_vec(v, GROW_SHRINK_FLOOR)
         {
             return true;
         }
@@ -2836,13 +2839,16 @@ impl Vm {
                                 budget,
                                 &mut shrunk,
                             ),
-                            11 => try_shrink_vec(
-                                &mut self.atoms.wtf,
-                                GROW_SHRINK_FLOOR,
-                                work,
-                                budget,
-                                &mut shrunk,
-                            ),
+                            11 => match self.atoms.wtf.as_vec_mut() {
+                                Some(v) => try_shrink_vec(
+                                    v,
+                                    GROW_SHRINK_FLOOR,
+                                    work,
+                                    budget,
+                                    &mut shrunk,
+                                ),
+                                None => true,
+                            },
                             12 => try_shrink_vec(
                                 &mut self.atoms.gc.wtf_free,
                                 GROW_SHRINK_FLOOR,
@@ -6059,12 +6065,13 @@ mod tests {
         };
         vm.gc_start();
         assert!(vm.heap.marking);
-        assert_eq!(vm.atoms.gc.color[sid as usize], WHITE);
+        let delta = sid as usize - vm.atoms.base_bufs as usize;
+        assert_eq!(vm.atoms.gc.color[delta], WHITE);
         let pending_before = vm.heap.marks.pending.len();
         for _ in 0..10_000 {
             vm.gc_shade_value(s);
         }
-        assert_eq!(vm.atoms.gc.color[sid as usize], BLACK);
+        assert_eq!(vm.atoms.gc.color[delta], BLACK);
         assert_eq!(vm.heap.marks.pending.len(), pending_before);
     }
 

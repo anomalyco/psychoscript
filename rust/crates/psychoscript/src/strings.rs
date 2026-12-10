@@ -239,6 +239,92 @@ impl BaseStrings {
     }
 }
 
+#[derive(Clone, Default)]
+struct WtfBuf(Vec<Box<[u16]>>);
+
+/// Cold storage for lone-surrogate UTF-16 code units, boxed lazily on first use so `Strings`
+/// keeps its exact inline size (keeping `Vm::stack` within arm64 paired-load range).
+#[derive(Clone, Default)]
+pub(crate) struct LazyWtf(Option<Box<WtfBuf>>);
+
+impl LazyWtf {
+    #[inline(always)]
+    fn as_slice(&self) -> &[Box<[u16]>] {
+        self.0.as_deref().map_or(&[], |w| w.0.as_slice())
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_deref().map_or(0, |w| w.0.len())
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.as_deref().map_or(0, |w| w.0.capacity())
+    }
+
+    #[inline(always)]
+    pub(crate) fn last(&self) -> Option<&Box<[u16]>> {
+        self.0.as_deref().and_then(|w| w.0.last())
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_vec(&self) -> Option<&Vec<Box<[u16]>>> {
+        self.0.as_deref().map(|w| &w.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_vec_mut(&mut self) -> Option<&mut Vec<Box<[u16]>>> {
+        self.0.as_deref_mut().map(|w| &mut w.0)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, units: Box<[u16]>) {
+        self.0.get_or_insert_with(Box::default).0.push(units);
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if let Some(w) = self.0.as_deref_mut() {
+            w.0.truncate(len);
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Some(w) = self.0.as_deref() else {
+            return 0;
+        };
+        let mut bytes = std::mem::size_of::<WtfBuf>()
+            .saturating_add(crate::mem_stats::vec_bytes(&w.0));
+        for units in &w.0 {
+            bytes = bytes.saturating_add(units.len().saturating_mul(std::mem::size_of::<u16>()));
+        }
+        bytes
+    }
+}
+
+impl std::ops::Index<usize> for LazyWtf {
+    type Output = Box<[u16]>;
+
+    #[inline(always)]
+    fn index(&self, i: usize) -> &Box<[u16]> {
+        &self.as_slice()[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for LazyWtf {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut Box<[u16]> {
+        &mut self.0.as_deref_mut().expect("wtf index").0[i]
+    }
+}
+
 #[derive(Clone)]
 pub struct Strings {
     /// Immutable shared prefix (`0..base_bufs`, `0..base_atoms`), or `None` for scratch tables.
@@ -254,7 +340,7 @@ pub struct Strings {
     pub(crate) arena: u32,
     /// Whether `Vm::heap_meter` is active; gates `StrGc::reused` counting in `push_slow` (fits in padding after `arena`).
     pub(crate) metered: bool,
-    pub(crate) wtf: Vec<Box<[u16]>>,
+    pub(crate) wtf: LazyWtf,
     /// Mutable delta intern map (holds only atoms `>= base_atoms`).
     pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
     /// Mutable delta atom string IDs starting at `Atom == base_atoms`.
@@ -296,7 +382,7 @@ impl Strings {
             grow: Vec::new(),
             arena: NO_GROW,
             metered: false,
-            wtf: Vec::new(),
+            wtf: LazyWtf::default(),
             map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
             atom_str: Vec::with_capacity(320),
             atom_index: Vec::with_capacity(320),
@@ -330,7 +416,7 @@ impl Strings {
             grow: Vec::new(),
             arena: NO_GROW,
             metered: false,
-            wtf: Vec::new(),
+            wtf: LazyWtf::default(),
             map: FxHashMap::default(),
             atom_str: Vec::new(),
             atom_index: Vec::new(),

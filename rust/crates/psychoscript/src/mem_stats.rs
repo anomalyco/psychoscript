@@ -585,7 +585,7 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
         .map_or(0, |base| base_strings_bytes(base, seen_shared))
         .saturating_add(vec_bytes(&atoms.bufs))
         .saturating_add(vec_bytes(&atoms.grow))
-        .saturating_add(vec_bytes(&atoms.wtf))
+        .saturating_add(atoms.wtf.heap_bytes())
         .saturating_add(hash_table_bytes::<(Cow<'static, str>, u32)>(
             atoms.map.capacity(),
         ))
@@ -599,9 +599,6 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
     }
     for g in &atoms.grow {
         bytes = bytes.saturating_add(g.capacity());
-    }
-    for w in &atoms.wtf {
-        bytes = bytes.saturating_add(w.len().saturating_mul(size_of::<u16>()));
     }
     for k in atoms.map.keys() {
         if let Cow::Owned(s) = k {
