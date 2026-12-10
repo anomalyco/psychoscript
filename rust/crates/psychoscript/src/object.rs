@@ -1881,7 +1881,7 @@ mod tests {
             seen.push(id);
         }
         let mut expected: Vec<u32> = (0..50).collect();
-        expected.extend((50..200).filter(|id| id.is_multiple_of(2)));
+        expected.extend((50..200u32).filter(|id| id.is_multiple_of(2)));
         assert_eq!(seen, expected);
     }
 }

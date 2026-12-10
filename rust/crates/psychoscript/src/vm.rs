@@ -8221,7 +8221,7 @@ mod string_ic_tests {
 
     use crate::object::{Closure, FastMath, Kind, Obj};
     use crate::strings::Strings;
-    use crate::value::Value;
+    use crate::value::{Slot, Value};
 
     #[test]
     fn string_proto_char_code_at_uses_fast_math_and_method_ic() {
