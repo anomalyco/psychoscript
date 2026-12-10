@@ -219,6 +219,10 @@ const MAX_SITES: usize = 1 << 12;
 /// The most bytes one copy-out for the host makes (`Derivation::inputs`, `Derivation::result`): see `Vm::derived_copy`.
 pub(crate) const COPY_BYTES: usize = 8 << 20;
 
+/// The most labeled parts text keeps: past it, its labels are on the whole of it (`Vm::joined_parts`). Text joined
+/// from the same parted piece many times would otherwise have parts without end, whatever its length.
+pub(crate) const MAX_TEXT_PARTS: usize = 1 << 12;
+
 /// What a built-in running in label mode carries, saved and restored around it (`Vm::enter_label_mode`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Mode {
@@ -422,7 +426,9 @@ impl Vm {
         set: u32,
         parts: Option<TextParts>,
     ) -> Value {
-        let Some(parts) = parts.filter(|_| set != 0 && matches!(text, Value::Str(_))) else {
+        let Some(parts) =
+            parts.filter(|p| set != 0 && matches!(text, Value::Str(_)) && self.parts_cover(p, set))
+        else {
             return self.relabel(text, set);
         };
         self.go_live();
@@ -434,6 +440,18 @@ impl Vm {
             parts,
         };
         Value::Lbl(self.alloc(Obj::new(None, Kind::LabeledText(Box::new(t)))))
+    }
+
+    /// Whether `parts` carry every label of `set`: text whose parts leave out a label of the whole (a joined array's
+    /// own, a separator nothing joined with) has none, its labels on the whole of it.
+    fn parts_cover(&self, parts: &[TextPart], set: u32) -> bool {
+        match parts {
+            [one] => one.set == set,
+            _ => {
+                let union = parts.iter().fold(0, |u, p| self.union(u, p.set));
+                self.covers(union, set)
+            }
+        }
     }
 
     /// The labeled parts of `v` as a host sees them (`LabeledValue::parts`).
@@ -1456,6 +1474,7 @@ impl Vm {
             None => parts.push(p),
         };
         let mut at: u64 = 0;
+        let mut count = 0;
         for p in pieces {
             let (inner, set) = self.unlabel(p);
             let len = match inner {
@@ -1475,6 +1494,11 @@ impl Vm {
                     let union = own.iter().fold(0, |u, q| self.union(u, q.set));
                     self.covers(union, set)
                 });
+                // Counted before they are kept, so no text keeps more than `MAX_TEXT_PARTS`.
+                count += own.as_ref().filter(|_| covered).map_or(1, Vec::len);
+                if count > MAX_TEXT_PARTS {
+                    return None;
+                }
                 match own {
                     Some(own) if covered => own.into_iter().for_each(|q| {
                         push(TextPart {
@@ -1513,8 +1537,9 @@ impl Vm {
         if self.builtin_own_name(id) == "concat" {
             return self.joined_parts(inputs, joined);
         }
-        let (receiver, _) = self.unlabel(inputs.first().unwrap_or(&Value::Undef));
-        let Value::Obj(a) = receiver else {
+        // A labeled array's labels are on all of what it joins: no part is plain.
+        let (receiver, rs) = self.unlabel(inputs.first().unwrap_or(&Value::Undef));
+        let (Value::Obj(a), 0) = (receiver, rs) else {
             return None;
         };
         let Kind::Array(items) = &self.heap[a as usize].kind else {

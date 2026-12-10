@@ -579,7 +579,12 @@ impl HostValue {
         }
         match self {
             HostValue::Labeled(mut l) => {
-                l.labels = l.labels.union(&labels);
+                let union = l.labels.union(&labels);
+                // A label of the whole that no part has: no text of it is plain any more.
+                if union.len() != l.labels.len() {
+                    l.parts.clear();
+                }
+                l.labels = union;
                 HostValue::Labeled(l)
             }
             value => HostValue::Labeled(Box::new(LabeledValue {
@@ -603,7 +608,9 @@ impl HostValue {
     #[cfg(feature = "labels")]
     pub(crate) fn with_parts(self, parts: Vec<LabeledPart>) -> Self {
         match self {
-            HostValue::Labeled(mut l) if !parts.is_empty() => {
+            HostValue::Labeled(mut l)
+                if !parts.is_empty() && matches!(l.value, HostValue::String(_)) =>
+            {
                 l.parts = parts;
                 HostValue::Labeled(l)
             }

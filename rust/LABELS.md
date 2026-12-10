@@ -141,6 +141,9 @@ if let HostValue::Labeled(l) = arg {
   piece that was itself joined from labeled parts is its parts, unless it has labels of its own beyond theirs (read
   through a labeled object): then it is one part. An empty labeled piece is an empty part. Parts are in order and
   apart; text between them is plain.
+- Parts carry every label of the text, or it has none: a labeled array's `join`, or a labeled separator nothing was
+  joined with, gives text without parts, all its labels on the whole. So does text that would have more than 4,096
+  parts (text joined from the same parted piece many times), whatever its length.
 - Anything else the program does with such text gives text without parts, which carries all the labels, as before:
   `toUpperCase`, `slice`, `JSON.stringify`, a number made from it. So does a member read that adds labels.
 - A decision on text sees its parts too: `Decision::value()` gives the value that decides a `Branch`, `Logical` or
@@ -236,7 +239,8 @@ labels on (format 6) refuses to resume in a runtime
 without them. A state saved with labels off has the format of a build without the feature (4), and the build id
 (`build_id`) is the same with and without it, so such a state resumes in either build. Restoring checks what a state
 says about labels: a labeled value holds no labeled value, only a labeled reference names one, labeled text's parts
-are in order, apart and inside it, every label set it names exists, a state without labels holds nothing only labels make (a labeled value, a relabeling reaction or
+(and a saved host value's) are in order, apart and inside it, carry its labels and no others, and are no more than a
+run makes, every label set it names exists, a state without labels holds nothing only labels make (a labeled value, a relabeling reaction or
 iterator, a frame running in label mode), and no changed built-in is saved twice.
 
 ## Rust only

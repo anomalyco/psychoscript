@@ -1803,6 +1803,43 @@ fn count_node(tag: &str, n: usize) -> J {
     json!([tag, n])
 }
 
+/// A saved labeled host value's parts (`labels_node`): in order and apart, each with labels, all of them `labels`'
+/// and together all of them, no more than a run makes.
+#[cfg(feature = "labels")]
+fn host_parts_from(node: &J, labels: &crate::Labels) -> R<Vec<crate::LabeledPart>> {
+    let out_of_place = || invalid("a labeled part of text is out of place.");
+    let Some(list) = node.get(2) else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| invalid("labeled parts are not a list."))?;
+    if list.len() > crate::label_vm::MAX_TEXT_PARTS {
+        return Err(invalid("labeled text has more parts than a run makes."));
+    }
+    let mut parts: Vec<crate::LabeledPart> = Vec::with_capacity(list.len());
+    let mut all = crate::Labels::default();
+    for p in list {
+        let part = crate::LabeledPart {
+            start: usize_(at(p, 0)?)?,
+            end: usize_(at(p, 1)?)?,
+            labels: labels_from(at(p, 2)?)?,
+        };
+        if part.end < part.start || parts.last().is_some_and(|q| part.start < q.end) {
+            return Err(out_of_place());
+        }
+        if part.labels.is_empty() || part.labels.iter().any(|l| !labels.contains(l.as_str())) {
+            return Err(invalid("a labeled part's labels aren't its text's."));
+        }
+        all = all.union(&part.labels);
+        parts.push(part);
+    }
+    if !parts.is_empty() && all.len() != labels.len() {
+        return Err(invalid("labeled text's parts don't carry its labels."));
+    }
+    Ok(parts)
+}
+
 /// A labeled host value's labels, before its value.
 #[cfg(feature = "labels")]
 #[inline(never)]
@@ -2183,8 +2220,8 @@ impl Open {
         Ok(())
     }
 
-    fn close(self) -> HostValue {
-        match self {
+    fn close(self) -> R<HostValue> {
+        Ok(match self {
             Open::Array(items, _) => HostValue::Array(items),
             Open::Object(fields, ..) => HostValue::Object(fields),
             Open::Map(entries, ..) => HostValue::Map(entries),
@@ -2192,9 +2229,19 @@ impl Open {
             Open::Error(e, ..) => HostValue::Error(e),
             #[cfg(feature = "labels")]
             Open::Labeled(labels, parts, v) => {
-                v.unwrap_or_default().labeled(labels).with_parts(parts)
+                let v = v.unwrap_or_default();
+                // Parts are of text, and inside it.
+                if let Some(last) = parts.last() {
+                    let HostValue::String(s) = &v else {
+                        return Err(invalid("labeled parts are on a value that isn't text."));
+                    };
+                    if last.end > s.to_utf16().len() {
+                        return Err(invalid("a labeled part of text is out of place."));
+                    }
+                }
+                v.labeled(labels).with_parts(parts)
             }
-        }
+        })
     }
 }
 
@@ -2229,15 +2276,12 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
             Some("set") => Some(Open::Set(Vec::new(), count(1)?)),
             #[cfg(feature = "labels")]
             Some("lab") => {
-                let mut parts = Vec::new();
-                for p in node.get(2).and_then(J::as_array).into_iter().flatten() {
-                    parts.push(crate::LabeledPart {
-                        start: usize_(at(p, 0)?)?,
-                        end: usize_(at(p, 1)?)?,
-                        labels: labels_from(at(p, 2)?)?,
-                    });
-                }
-                Some(Open::Labeled(labels_from(at(node, 1)?)?, parts, None))
+                let labels = labels_from(at(node, 1)?)?;
+                Some(Open::Labeled(
+                    labels.clone(),
+                    host_parts_from(node, &labels)?,
+                    None,
+                ))
             }
             Some("e") => {
                 let error = HostError {
@@ -2263,7 +2307,7 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
                 open.push(o);
                 continue;
             }
-            Some(o) => Some(o.close()),
+            Some(o) => Some(o.close()?),
             None if tag == Some("hole") => None,
             None => Some(host_scalar(node)?),
         };
@@ -2279,7 +2323,7 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
             if top.left() > 0 {
                 break;
             }
-            done = open.pop().map(Open::close);
+            done = open.pop().map(Open::close).transpose()?;
         }
     }
 }
@@ -3061,6 +3105,9 @@ impl Dec<'_> {
                     from = part.end;
                     parts.push(part);
                 }
+                if parts.len() > crate::label_vm::MAX_TEXT_PARTS {
+                    return Err(invalid("labeled text has more parts than a run makes."));
+                }
                 let Some(parts) = crate::object::TextParts::of(parts) else {
                     return Err(invalid("labeled text has no labeled part."));
                 };
@@ -3715,6 +3762,18 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 };
                 if set as usize >= count {
                     return Err(invalid("a label set is out of range."));
+                }
+                // Labeled text's parts carry every label of the whole and none beyond it, each part some.
+                if let Kind::LabeledText(t) = &o.kind {
+                    let union = t.parts.iter().fold(0, |u, p| l.union(u, p.set));
+                    if t.set == 0
+                        || t.parts
+                            .iter()
+                            .any(|p| p.set == 0 || !l.covers(t.set, p.set))
+                        || !l.covers(union, t.set)
+                    {
+                        return Err(invalid("labeled text's parts don't carry its labels."));
+                    }
                 }
             }
             for job in &vm.jobs {
