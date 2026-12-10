@@ -2201,6 +2201,7 @@ impl Vm {
                     self.copy_data_calling(target, src_id, excluded, false)?;
                     return Ok(());
                 }
+                let mut is_shaped = false;
                 match &src_obj.kind {
                     Kind::Map(_) | Kind::Set(_) | Kind::Closure(_) | Kind::Native { .. }
                         if src_obj.props.is_empty() =>
@@ -2224,14 +2225,13 @@ impl Vm {
                         Props::Shaped2 { .. }
                         | Props::Shaped4 { .. }
                         | Props::Shaped8 { .. }
-                        | Props::ShapedVec { .. } => {
-                            if self.copy_shaped_ordinary(target, src_id, excluded) {
-                                return Ok(());
-                            }
-                        }
+                        | Props::ShapedVec { .. } => is_shaped = true,
                         _ => {}
                     },
                     _ => {}
+                }
+                if is_shaped && self.copy_shaped_ordinary(target, src_id, excluded) {
+                    return Ok(());
                 }
                 let mut entries = self.own_entries(src_id);
                 entries.extend(self.own_symbol_entries(src_id));
