@@ -767,9 +767,16 @@ impl Vm {
         }
     }
 
+    /// What `label_pending` left, taken. Asked at every turn of the dispatch loop's outer loop, where it is almost
+    /// always empty: read before it is cleared.
     #[inline]
     pub(crate) fn take_label_pending(&self) -> Option<(usize, Value)> {
-        self.labels.as_deref().and_then(|l| l.pending.take())
+        let l = self.labels.as_deref()?;
+        let pending = l.pending.get();
+        if pending.is_some() {
+            l.pending.set(None);
+        }
+        pending
     }
 
     /// Finishes the instruction at `at` of frame `fi`, which met a labeled operand (`label_pending`): the decision

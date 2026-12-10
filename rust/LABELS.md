@@ -154,3 +154,14 @@ labels off is code layout, not work.
 - A key the hook allowed (`o[k]` with `k` labeled) labels the member read with the key's labels, but `o[k] += 1`
   (which converts the key once) reads it without them.
 - Label sets are interned for the life of a run and never collected.
+- The hook allows or refuses; it can't answer a decision (take a branch without reading the value), which a host
+  that previews both outcomes of a branch on a value it doesn't know yet would need.
+- A decision carries labels, not the value or the operation that made it: a host can't tell `if (x)` from
+  `if (x !== null)`, or a string with text around a labeled part from the part alone.
+- Derivations never ask the hook: arithmetic, string methods and conversions carry labels silently. A host that must
+  refuse a derivation finds it where the value reaches it.
+- Labels say that a string holds a labeled part, not where.
+- A built-in already running when a run's first labeled value appears (see Performance) runs on without its label
+  class: it carries values through, and a conversion of a labeled one fails closed.
+- With the feature, `HostValue` has a variant more: an exhaustive `match` on it in another crate of the same build
+  needs a wildcard arm.
