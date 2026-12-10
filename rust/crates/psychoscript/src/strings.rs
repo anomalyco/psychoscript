@@ -266,8 +266,8 @@ impl LazyWtf {
     }
 
     #[inline(always)]
-    pub(crate) fn last(&self) -> Option<&Box<[u16]>> {
-        self.0.as_deref().and_then(|w| w.0.last())
+    pub(crate) fn last(&self) -> Option<&[u16]> {
+        self.0.as_deref().and_then(|w| w.0.last().map(|b| &**b))
     }
 
     #[inline(always)]
