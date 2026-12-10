@@ -2139,7 +2139,6 @@ mod tests {
         assert_eq!(ctx.get(obj, &mark_key).unwrap().as_f64(), Some(11.0));
         assert_eq!(ctx.get(obj, &ascii_key).unwrap().as_f64(), Some(7.0));
 
-        drop(ctx);
         session.unroot(&[obj_root]);
     }
 
