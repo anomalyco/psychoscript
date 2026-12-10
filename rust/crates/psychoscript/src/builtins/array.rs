@@ -513,7 +513,7 @@ pub(crate) fn from_async_code(vm: &mut Vm, live: bool) -> Option<usize> {
             p.code = std::sync::Arc::from(owned);
         }
         let meta = std::sync::Arc::make_mut(&mut p.meta);
-        meta.pos = Box::new([]);
+        meta.pos = crate::bytecode::PosTable::default();
         meta.sites = Box::new([]);
         if p.is_async && !p.is_program {
             at = Some(protos as usize + i);
@@ -804,6 +804,49 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let Value::Obj(id) = this
+        && vm.heap[id as usize].flags == 0
+        && let Kind::Array(head) = &vm.heap[id as usize].kind
+    {
+        let mut total = head.len();
+        let mut fast = true;
+        for a in args {
+            if let Value::Obj(o) = *a {
+                let obj = &vm.heap[o as usize];
+                if let Kind::Array(src) = &obj.kind {
+                    if obj.flags != 0 {
+                        fast = false;
+                        break;
+                    }
+                    total = total.saturating_add(src.len());
+                } else {
+                    total = total.saturating_add(1);
+                }
+            } else {
+                total = total.saturating_add(1);
+            }
+        }
+        if fast {
+            if total > MAX_ARRAY_LEN {
+                return Err(vm.range_error("Invalid array length."));
+            }
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(items(vm, id));
+            for a in args {
+                if let Value::Obj(o) = *a
+                    && let Kind::Array(src) = &vm.heap[o as usize].kind
+                {
+                    out.extend_from_slice(src);
+                } else {
+                    if a.may_hold_obj() {
+                        vm.heap.mark_contained(*a);
+                    }
+                    out.push(Slot::pack(*a));
+                }
+            }
+            return Ok(vm.new_array_marked_slots(out));
+        }
+    }
     let id = dense_id(vm, &this, callee)?;
     let mut out = items(vm, id).to_vec();
     for a in args {
@@ -1106,7 +1149,190 @@ pub(crate) fn to_locale_string_step(vm: &mut Vm, fr: Frame, input: Input) -> Res
     Ok(Step::Done(fr.get(vm, 0)))
 }
 
+#[inline(always)]
+fn labels_live(vm: &Vm) -> bool {
+    #[cfg(feature = "labels")]
+    {
+        vm.labels_live()
+    }
+    #[cfg(not(feature = "labels"))]
+    {
+        let _ = vm;
+        false
+    }
+}
+
+/// Searches `slice[from..]` forward directly over packed `Slot`s without `Slot -> Value` unpacking.
+///
+/// Returns `Ok(Some(idx))` on match, `Ok(None)` on definitive miss, or `Err(bail_at)` when a hole
+/// (`Slot::UNINIT`) or labeled slot (`s.is_lbl()`) is encountered so the caller can resume from
+/// `bail_at` on the slow path.
+fn slot_find_fwd(
+    vm: &Vm,
+    slice: &[Slot],
+    from: usize,
+    x: Value,
+    same_value_zero: bool,
+) -> Result<Option<usize>, usize> {
+    if from >= slice.len() {
+        return Ok(None);
+    }
+    if x.is_lbl() || matches!(x, Value::Uninit) {
+        return Err(from);
+    }
+    let tail = &slice[from..];
+    match x {
+        Value::Num(num) if num.is_nan() => {
+            if !same_value_zero {
+                // Under StrictEq, NaN never matches anything, unless live labels require visiting
+                // labeled elements to record their labels via `compare_labeled`.
+                if labels_live(vm) {
+                    return Err(from);
+                }
+                return Ok(None);
+            }
+            let target = Slot::num(f64::NAN);
+            for (offset, &s) in tail.iter().enumerate() {
+                if s == target {
+                    return Ok(Some(from + offset));
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(from + offset);
+                }
+            }
+            Ok(None)
+        }
+        Value::Num(num) if num == 0.0 => {
+            // Both +0.0 (0x0000_0000_0000_0000) and -0.0 (0x8000_0000_0000_0000) shift left to 0;
+            // no other number or tagged `Slot` does.
+            for (offset, &s) in tail.iter().enumerate() {
+                if (s.0 << 1) == 0 {
+                    return Ok(Some(from + offset));
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(from + offset);
+                }
+            }
+            Ok(None)
+        }
+        Value::Str(x_id) => {
+            let target = Slot::pack(x);
+            let needle = vm.atoms.get(x_id);
+            for (offset, &s) in tail.iter().enumerate() {
+                if s == target {
+                    return Ok(Some(from + offset));
+                }
+                if let Some(sid) = s.str_id() {
+                    if vm.atoms.get(sid) == needle {
+                        return Ok(Some(from + offset));
+                    }
+                    continue;
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(from + offset);
+                }
+            }
+            Ok(None)
+        }
+        Value::Token(t) if (t & !crate::value::TOKEN_MASK) != 0 => Err(from),
+        _ => {
+            let target = Slot::pack(x);
+            for (offset, &s) in tail.iter().enumerate() {
+                if s == target {
+                    return Ok(Some(from + offset));
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(from + offset);
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Searches `slice[..=end]` backward directly over packed `Slot`s using `StrictEq`.
+///
+/// Returns `Ok(Some(idx))` on match, `Ok(None)` on definitive miss, or `Err(bail_at)` when a hole
+/// (`Slot::UNINIT`) or labeled slot (`s.is_lbl()`) is encountered at `bail_at`.
+fn slot_find_rev(vm: &Vm, slice: &[Slot], end: usize, x: Value) -> Result<Option<usize>, usize> {
+    if slice.is_empty() {
+        return Ok(None);
+    }
+    let end = end.min(slice.len() - 1);
+    if x.is_lbl() || matches!(x, Value::Uninit) {
+        return Err(end);
+    }
+    let prefix = &slice[..=end];
+    match x {
+        Value::Num(num) if num.is_nan() => {
+            if labels_live(vm) {
+                return Err(end);
+            }
+            Ok(None)
+        }
+        Value::Num(num) if num == 0.0 => {
+            for (i, &s) in prefix.iter().enumerate().rev() {
+                if (s.0 << 1) == 0 {
+                    return Ok(Some(i));
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(i);
+                }
+            }
+            Ok(None)
+        }
+        Value::Str(x_id) => {
+            let target = Slot::pack(x);
+            let needle = vm.atoms.get(x_id);
+            for (i, &s) in prefix.iter().enumerate().rev() {
+                if s == target {
+                    return Ok(Some(i));
+                }
+                if let Some(sid) = s.str_id() {
+                    if vm.atoms.get(sid) == needle {
+                        return Ok(Some(i));
+                    }
+                    continue;
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(i);
+                }
+            }
+            Ok(None)
+        }
+        Value::Token(t) if (t & !crate::value::TOKEN_MASK) != 0 => Err(end),
+        _ => {
+            let target = Slot::pack(x);
+            for (i, &s) in prefix.iter().enumerate().rev() {
+                if s == target {
+                    return Ok(Some(i));
+                }
+                if s.is_uninit() || s.is_lbl() {
+                    return Err(i);
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
 fn a_reverse(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
+    if let Value::Obj(id) = this
+        && !vm.heap.marking
+    {
+        let obj = &vm.heap[id as usize];
+        if obj.flags == 0
+            && let Kind::Array(items) = &obj.kind
+        {
+            let n = items.len();
+            if n > 1
+                && let Kind::Array(slots) = &mut vm.heap[id as usize].kind
+            {
+                slots.reverse();
+            }
+            return Ok(this);
+        }
+    }
     let id = dense_id(vm, &this, callee)?;
     // Fewer than two items means no writes at all, so a frozen one-item array reverses fine.
     if len(vm, id) > 1 {
@@ -1116,9 +1342,19 @@ fn a_reverse(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 }
 
 fn a_to_reversed(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    let id = dense_id(vm, &this, callee)?;
-    let mut out = crate::ops::without_holes_slots(items(vm, id));
-    out.reverse();
+    let id = if let Value::Obj(id) = this
+        && vm.heap[id as usize].flags == 0
+        && matches!(vm.heap[id as usize].kind, Kind::Array(_))
+    {
+        id
+    } else {
+        dense_id(vm, &this, callee)?
+    };
+    let out: Vec<Slot> = items(vm, id)
+        .iter()
+        .rev()
+        .map(|&s| if s.is_uninit() { Slot::UNDEF } else { s })
+        .collect();
     Ok(vm.new_array_marked_slots(out))
 }
 
@@ -1133,19 +1369,36 @@ fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[1], |vm, args| {
         let n = len(vm, id);
         let from = to_index(vm, &arg(args, 1), n, 0)?;
-        let r = items(vm, id)
-            .iter()
-            .enumerate()
-            .skip(from)
-            .find(|(_, s)| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
-            .map(|(i, _)| i);
-        // A sparse array's far elements come after its items.
-        let r = r.or_else(|| {
-            vm.sparse_tail(id)
-                .into_iter()
-                .find(|(i, v)| *i >= from && *i < n && vm.strict_eq(v, &x))
-                .map(|(i, _)| i)
-        });
+        if from >= n {
+            return Ok(Value::Num(-1.0));
+        }
+        let sparse = is_sparse(vm, id);
+        let slice = items(vm, id);
+        let r = if !sparse {
+            match slot_find_fwd(vm, slice, from, x, false) {
+                Ok(found) => found,
+                Err(bail_at) => slice
+                    .iter()
+                    .enumerate()
+                    .skip(bail_at)
+                    .find(|(_, s)| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
+                    .map(|(i, _)| i),
+            }
+        } else {
+            let r = slice
+                .iter()
+                .enumerate()
+                .skip(from)
+                .find(|(_, s)| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
+                .map(|(i, _)| i);
+            // A sparse array's far elements come after its items.
+            r.or_else(|| {
+                vm.sparse_tail(id)
+                    .into_iter()
+                    .find(|(i, v)| *i >= from && *i < n && vm.strict_eq(v, &x))
+                    .map(|(i, _)| i)
+            })
+        };
         Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
     })
 }
@@ -1173,23 +1426,32 @@ fn a_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
             return Ok(Value::Num(-1.0));
         }
         let from = from as usize;
+        let slice = items(vm, id);
+        if !is_sparse(vm, id) {
+            let r = match slot_find_rev(vm, slice, from, x) {
+                Ok(found) => found,
+                Err(bail_at) => (0..=bail_at)
+                    .rev()
+                    .find(|&i| !slice[i].is_uninit() && vm.strict_eq(&slice[i].get(), &x)),
+            };
+            return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
+        }
         let tail = vm.sparse_tail(id);
         let far = tail
             .iter()
             .rev()
             .find(|(i, v)| *i <= from && vm.strict_eq(v, &x))
             .map(|(i, _)| *i);
-        let items = items(vm, id);
         let r = far.or_else(|| {
-            (0..=from.min(items.len().saturating_sub(1)))
+            (0..=from.min(slice.len().saturating_sub(1)))
                 .rev()
                 .find(|i| {
-                    items
+                    slice
                         .get(*i)
                         .is_some_and(|s| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
                 })
         });
-        Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
+        Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
     })
 }
 
@@ -1206,12 +1468,15 @@ fn a_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         if is_sparse(vm, id) {
             return Ok(Value::Bool(includes_sparse(vm, id, &x, from, n)));
         }
-        Ok(Value::Bool(
-            items(vm, id)
+        let slice = items(vm, id);
+        let found = match slot_find_fwd(vm, slice, from, x, true) {
+            Ok(hit) => hit.is_some(),
+            Err(bail_at) => slice
                 .iter()
-                .skip(from)
+                .skip(bail_at)
                 .any(|&s| vm.same_value_zero(&undef_slot(s), &x)),
-        ))
+        };
+        Ok(Value::Bool(found))
     })
 }
 
@@ -2334,6 +2599,30 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
 }
 
 fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if args.len() <= 1
+        && let Value::Obj(id) = this
+        && !vm.heap.marking
+    {
+        let obj = &vm.heap[id as usize];
+        if obj.flags == 0
+            && let Kind::Array(slots) = &obj.kind
+        {
+            let n = slots.len();
+            let v = arg(args, 0);
+            if v.may_hold_obj() {
+                vm.reject_circular(id, &v, "Array.fill result")?;
+                if n > 0 {
+                    vm.heap.mark_contained(v);
+                }
+            }
+            if n > 0
+                && let Kind::Array(slots) = &mut vm.heap[id as usize].kind
+            {
+                slots.fill(Slot::pack(v));
+            }
+            return Ok(this);
+        }
+    }
     let id = arr_id(vm, &this, callee)?;
     integers(vm, args, &[1, 2], |vm, args| {
         let n = len(vm, id);
@@ -2341,17 +2630,18 @@ fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let e = to_index(vm, &arg(args, 2), n, n)?;
         let v = arg(args, 0);
         check_mutable(vm, id, None)?;
-        vm.reject_circular(id, &v, "Array.fill result")?;
+        if v.may_hold_obj() {
+            vm.reject_circular(id, &v, "Array.fill result")?;
+        }
         if e > items(vm, id).len() {
             vm.densify(id)?;
         }
-        let items = array_items(vm, id)?;
-        let packed = Slot::pack(v);
-        for slot in items.iter_mut().take(e).skip(s) {
-            *slot = packed;
-        }
         if s < e {
-            vm.heap.mark_contained(v);
+            let items = array_items(vm, id)?;
+            items[s..e].fill(Slot::pack(v));
+            if v.may_hold_obj() {
+                vm.heap.mark_contained(v);
+            }
         }
         Ok(this)
     })
