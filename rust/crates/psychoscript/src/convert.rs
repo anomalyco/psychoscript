@@ -2603,14 +2603,7 @@ mod tests {
         let mut vm = fresh_vm();
         // Arities 1, 2, 4, 8, 16: the second sibling hits `object_predicted` and materializes the
         // exact `Inline1` / `Shaped2..=16` storage variant sharing the predicted `ShapeId`.
-        let cases: &[(usize, fn(&Props) -> bool)] = &[
-            (1, |p| matches!(p, Props::Inline1 { .. })),
-            (2, |p| matches!(p, Props::Shaped2 { .. })),
-            (4, |p| matches!(p, Props::Shaped4 { .. })),
-            (8, |p| matches!(p, Props::Shaped8 { .. })),
-            (16, |p| matches!(p, Props::Shaped16 { .. })),
-        ];
-        for &(arity, check_variant) in cases {
+        for arity in [1usize, 2, 4, 8, 16] {
             let fields: Vec<String> = (0..arity).map(|i| format!("\"k{i}\":{i}")).collect();
             let obj = format!("{{{}}}", fields.join(","));
             let json = format!("[{obj},{obj}]");
@@ -2625,8 +2618,17 @@ mod tests {
                 ),
                 _ => panic!("expected array"),
             };
+            let props = &vm.heap[second_id as usize].props;
+            let exact = match arity {
+                1 => matches!(props, Props::Inline1 { .. }),
+                2 => matches!(props, Props::Shaped2 { .. }),
+                4 => matches!(props, Props::Shaped4 { .. }),
+                8 => matches!(props, Props::Shaped8 { .. }),
+                16 => matches!(props, Props::Shaped16 { .. }),
+                _ => unreachable!(),
+            };
             assert!(
-                check_variant(&vm.heap[second_id as usize].props),
+                exact,
                 "arity {arity} expected exact Props variant on predicted sibling"
             );
             if arity >= 2 {
