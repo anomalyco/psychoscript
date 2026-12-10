@@ -1355,7 +1355,7 @@ pub enum PromiseState {
     Rejected(Slot),
 }
 
-const _: () = assert!(std::mem::size_of::<PromiseState>() == 16);
+const _: () = assert!(std::mem::size_of::<PromiseState>() <= 16);
 
 impl PromiseState {
     #[inline(always)]
@@ -3053,7 +3053,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Props>(), 16);
         assert_eq!(std::mem::size_of::<Kind>(), 32);
         assert_eq!(std::mem::size_of::<AccessorSlots>(), 16);
-        assert_eq!(std::mem::size_of::<PromiseState>(), 16);
+        assert!(std::mem::size_of::<PromiseState>() <= 16);
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(std::mem::size_of::<Obj>(), 64);

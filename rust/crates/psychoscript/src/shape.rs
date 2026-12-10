@@ -215,6 +215,11 @@ pub struct ShapeTable {
     /// O(1)-tracked approximate native heap bytes owned by this table (bounded by
     /// [`MAX_SHAPE_BYTES`]).
     bytes: usize,
+    /// Monotonic `vm.gc_cycles()` watermark of the last `reclaim_dead_shapes()` pass.
+    last_reclaim_gc_cycles: u64,
+    /// Set whenever a shape-table cap (`MAX_SHAPES`, `MAX_ROOT_TRANSITIONS`, `MAX_TRANSITIONS`,
+    /// or `MAX_SHAPE_BYTES`) rejects a transition; cleared on `sweep_dead`.
+    had_transition_cap_miss: bool,
 }
 
 #[inline]
@@ -258,12 +263,22 @@ impl ShapeTable {
         self.shapes.is_empty() && self.root_transitions.is_empty()
     }
 
-    /// Whether any table cap has passed 75% occupancy, triggering reclamation at `LiveSession` exit.
+    /// Whether any table cap has passed 75% occupancy.
     #[inline]
     pub(crate) fn needs_reclaim(&self) -> bool {
         self.live_count() > (MAX_SHAPES * 3) / 4
             || self.root_transitions.len() > (MAX_ROOT_TRANSITIONS * 3) / 4
             || self.bytes > (MAX_SHAPE_BYTES * 3) / 4
+    }
+
+    /// Whether `LiveSession::enter` exit should automatically run `reclaim_dead_shapes`: requires
+    /// both GC progress since the last reclamation (`gc_cycles != last_reclaim_gc_cycles`, so
+    /// sessions with >75% legitimately live shapes never rescan on read-only exits) and either a
+    /// 75% cap threshold or a recorded transition cap miss (including per-shape `MAX_TRANSITIONS`).
+    #[inline]
+    pub(crate) fn should_reclaim_on_exit(&self, gc_cycles: u64) -> bool {
+        gc_cycles != self.last_reclaim_gc_cycles
+            && (self.needs_reclaim() || self.had_transition_cap_miss)
     }
 
     /// Descriptor for a non-empty `ShapeId` (`id.0 != 0`).
@@ -380,11 +395,13 @@ impl ShapeTable {
             if self.live_count() >= MAX_SHAPES
                 || self.root_transitions.len() >= MAX_ROOT_TRANSITIONS
             {
+                self.had_transition_cap_miss = true;
                 return None;
             }
             let needs_flags = flags != DEFAULT_FLAGS;
             let est = self.estimate_new_shape_bytes(1, needs_flags);
             if self.bytes.saturating_add(est) > MAX_SHAPE_BYTES {
+                self.had_transition_cap_miss = true;
                 return None;
             }
             let shape_flags = if needs_flags {
@@ -428,10 +445,11 @@ impl ShapeTable {
                     return Some(child);
                 }
             }
-            if parent.keys.len() >= MAX_SHAPE_LEN
-                || parent.transitions.len() >= MAX_TRANSITIONS
-                || self.live_count() >= MAX_SHAPES
-            {
+            if parent.keys.len() >= MAX_SHAPE_LEN {
+                return None;
+            }
+            if parent.transitions.len() >= MAX_TRANSITIONS || self.live_count() >= MAX_SHAPES {
+                self.had_transition_cap_miss = true;
                 return None;
             }
             (parent.keys.len() + 1, parent.flags.is_some())
@@ -440,6 +458,7 @@ impl ShapeTable {
         let needs_flags = parent_has_flags || flags != DEFAULT_FLAGS;
         let est = self.estimate_new_shape_bytes(new_len, needs_flags);
         if self.bytes.saturating_add(est) > MAX_SHAPE_BYTES {
+            self.had_transition_cap_miss = true;
             return None;
         }
 
@@ -503,8 +522,10 @@ impl ShapeTable {
     /// Sweeps dead shapes (those with `live[id.0 - 1] == false`), pruning dead transition edges,
     /// freeing dead shape allocations, reclaiming slots into `free` (or truncating the tail),
     /// shrinking oversized tables, and recomputing `self.bytes`.
-    pub(crate) fn sweep_dead(&mut self, live: &[bool]) {
+    pub(crate) fn sweep_dead(&mut self, live: &[bool], gc_cycles: u64) {
         debug_assert_eq!(live.len(), self.shapes.len());
+        self.last_reclaim_gc_cycles = gc_cycles;
+        self.had_transition_cap_miss = false;
         if let Some(id) = self.iter_result
             && (id.is_empty() || !live.get(id.0 as usize - 1).copied().unwrap_or(false))
         {
@@ -666,12 +687,18 @@ mod tests {
             live[cur.0 as usize - 1] = true;
             cur = table.parent_of(cur);
         }
-        table.sweep_dead(&live);
+        // Automatic enter-exit reclamation requires GC cycle progress since the last sweep.
+        assert!(!table.should_reclaim_on_exit(0));
+        assert!(table.should_reclaim_on_exit(1));
+
+        table.sweep_dead(&live, 1);
         assert_eq!(table.live_count(), 2);
         assert_eq!(table.slot(kept, 0), Some((1005, DEFAULT_FLAGS)));
         assert_eq!(table.slot(kept, 1), Some((2005, FIXED)));
         assert_eq!(table.heap_bytes(), table.recompute_heap_bytes());
         assert!(!table.needs_reclaim());
+        assert!(!table.should_reclaim_on_exit(1));
+        assert!(!table.should_reclaim_on_exit(2));
 
         // New root transitions succeed again and reuse reclaimed slots.
         let fresh = table
@@ -680,11 +707,23 @@ mod tests {
         assert_eq!(table.slot(fresh, 0), Some((999_999, DEFAULT_FLAGS)));
         assert_eq!(table.heap_bytes(), table.recompute_heap_bytes());
 
-        // Sweeping everything empties the table to 0 bytes.
+        // Saturating per-shape MAX_TRANSITIONS sets had_transition_cap_miss so exit reclamation
+        // triggers on the next GC cycle even when total shapes are far below 75%.
+        for i in 0..(MAX_TRANSITIONS as u32) {
+            assert!(table.transition(fresh, 50_000 + i, DEFAULT_FLAGS).is_some());
+        }
+        assert!(!table.needs_reclaim());
+        assert!(!table.should_reclaim_on_exit(2));
+        assert!(table.transition(fresh, 60_000, DEFAULT_FLAGS).is_none());
+        assert!(!table.should_reclaim_on_exit(1));
+        assert!(table.should_reclaim_on_exit(2));
+
+        // Sweeping everything empties the table to 0 bytes and clears the cap-miss flag.
         let none_live = vec![false; table.slot_count()];
-        table.sweep_dead(&none_live);
+        table.sweep_dead(&none_live, 2);
         assert_eq!(table.live_count(), 0);
         assert_eq!(table.heap_bytes(), 0);
         assert_eq!(table.recompute_heap_bytes(), 0);
+        assert!(!table.should_reclaim_on_exit(3));
     }
 }

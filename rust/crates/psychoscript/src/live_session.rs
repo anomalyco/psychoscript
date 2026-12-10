@@ -1002,7 +1002,9 @@ impl LiveSession {
         if guard.vm.fatal.is_none() {
             guard.vm.gc_live_exit(used_before);
             guard.vm.heap_enter_end();
-            if !guard.vm.heap.marking && guard.vm.shapes.needs_reclaim() {
+            if !guard.vm.heap.marking
+                && guard.vm.shapes.should_reclaim_on_exit(guard.vm.gc_cycles())
+            {
                 guard.vm.reclaim_dead_shapes();
             }
         }

@@ -81,7 +81,7 @@ pub struct StrBuf {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<StrBuf>() == 24);
-#[cfg(target_pointer_width = "32")]
+#[cfg(not(target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<StrBuf>() <= 16);
 
 pub(crate) const NO_GROW: u32 = u32::MAX;
@@ -1037,7 +1037,26 @@ impl Strings {
                 }
             }
         }
-        let g = self.arena();
+        if self.arena == NO_GROW {
+            let mut tmp = String::with_capacity(self.byte_len(s) + 24);
+            if !num_first {
+                tmp.push_str(self.get(s));
+            }
+            crate::value::write_num(&mut tmp, n);
+            if num_first {
+                tmp.push_str(self.get(s));
+            }
+            if tmp.len() <= INLINE_CAP && (ascii || !has_mark(&tmp)) {
+                let flags = if ascii { FLAG_ASCII } else { 0 };
+                return Some(self.push_entry(StrBuf::from_inline(&tmp, flags)));
+            }
+            let g = self.arena();
+            let mut buf = std::mem::take(&mut self.grow[g]);
+            let start = buf.len();
+            buf.push_str(&tmp);
+            return Some(self.push_grown(buf, g, start, ascii));
+        }
+        let g = self.arena as usize;
         let mut buf = std::mem::take(&mut self.grow[g]);
         let start = buf.len();
         if !num_first {
@@ -2407,6 +2426,15 @@ mod tests {
         assert_eq!(s.get(id_cn), "k_123");
         assert_eq!(s.buf(id_cn).owned_heap_bytes(), 0);
         assert!(matches!(s.buf(id_cn).repr, StrRepr::Inline { .. }));
+        assert_eq!(s.arena, NO_GROW);
+
+        // Non-integer float concat_num also stays Inline without allocating the 1 KiB arena.
+        let id_cnf = s
+            .concat_num(id_k, 1.5, false)
+            .expect("inline float concat_num");
+        assert_eq!(s.get(id_cnf), "k_1.5");
+        assert_eq!(s.buf(id_cnf).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_cnf).repr, StrRepr::Inline { .. }));
         assert_eq!(s.arena, NO_GROW);
 
         let id_cc = s.concat(&[id_k, id_str]);

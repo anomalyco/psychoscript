@@ -701,7 +701,8 @@ impl Vm {
                 }
             }
         }
-        self.shapes.sweep_dead(&live);
+        let gc_cycles = self.gc_cycles();
+        self.shapes.sweep_dead(&live, gc_cycles);
     }
 
     #[inline]
@@ -9178,18 +9179,20 @@ mod string_ic_tests {
             .live_session("undefined;", &crate::ProgramOptions::new())
             .expect("live session");
 
-        // Saturate root transitions with ephemeral 2-property objects.
+        // Create the retained 2-property object BEFORE saturating root transitions so it genuinely
+        // holds a `Props::Shaped2` hidden class that must survive reclamation.
         let r_live = session
             .enter(|ctx| {
                 let kept = ctx
                     .eval_module(
                         r#"
+                        const kept = { keepA: 10, keepB: 20 };
                         for (let i = 0; i < 600; i++) {
                             const o = {};
                             o["k_" + i] = i;
                             o["v_" + i] = i * 2;
                         }
-                        return { keepA: 10, keepB: 20 };
+                        return kept;
                         "#,
                         "saturate_shapes.js",
                     )
@@ -9198,7 +9201,26 @@ mod string_ic_tests {
             })
             .expect("enter saturate");
 
+        let has_shaped_kept = |vm: &super::Vm| {
+            vm.heap.owned_objs().any(|o| {
+                matches!(
+                    o.props,
+                    crate::object::Props::Shaped2 { shape, .. }
+                        if vm.shapes.slot(shape, 0).is_some_and(|(k, _)| vm.atoms.text(k) == "keepA")
+                            && vm.shapes.slot(shape, 1).is_some_and(|(k, _)| vm.atoms.text(k) == "keepB")
+                )
+            })
+        };
+        assert!(
+            has_shaped_kept(session.vm()),
+            "kept object must be Shaped2 before reclamation"
+        );
+
         session.collect_garbage();
+        assert!(
+            has_shaped_kept(session.vm()),
+            "kept object must stay Shaped2 after reclamation"
+        );
         assert_eq!(
             session.vm().shapes.heap_bytes(),
             session.vm().shapes.recompute_heap_bytes()
