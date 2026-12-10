@@ -838,7 +838,7 @@ impl ColorVec {
         false
     }
 
-    /// Like [`try_sweep_uniform_word`], but skips only all-`FREE` (`u64::MAX`) 32-slot words,
+    /// Like [`Self::try_sweep_uniform_word`], but skips only all-`FREE` (`u64::MAX`) 32-slot words,
     /// leaving `BLACK` slots for per-slot inspection when retired short-string arenas must evacuate
     /// surviving strings.
     #[inline(always)]
@@ -1452,8 +1452,9 @@ pub struct Gc {
 /// Cold per-VM GC caches released completely (`Gc::cache = None`) on `Full` trim.
 #[derive(Default)]
 struct GcCache {
-    /// Per-cycle bitset of visited `ShapeId`s (`bit = shape.0 - 1`, `<= 64` words = `512 B` max
-    /// for `MAX_SHAPES = 4096`), deduplicating per-shape property-key atom marking.
+    /// Per-cycle bitset of visited `ShapeId`s (`bit = shape.0 - 1`, `len <= 64` words for
+    /// `MAX_SHAPES = 4096`; `Gc::table_bytes()` accounts actual backing capacity), deduplicating
+    /// per-shape property-key atom marking.
     shape_seen: Vec<u64>,
     /// Cached `(protos.len(), consts.len(), templates.len())` watermark for incremental bytecode
     /// root indexing (`code_root_strs` / `code_root_objs`).
@@ -4170,6 +4171,14 @@ impl Vm {
     /// Incrementally indexes newly appended tails of `vm.protos`, `vm.consts`, and `vm.templates`
     /// into `GcCache::code_root_strs` / `code_root_objs` so `gc_start()` skips re-decoding loaded
     /// module bytecode on every cycle. Resets cleanly if any table shrank.
+    ///
+    /// Caching an atom's resolved `StrId` once is sound because:
+    /// - `Marker::roots` marks every cached `StrId` on every GC cycle, so neither the string nor
+    ///   its interned `Atom` is ever swept or freed while its bytecode exists;
+    /// - `Strings::own_text` evacuates retired short-string buffers in place without changing
+    ///   `StrId`; and
+    /// - `Strings::insert_atom_slow` only reuses freed `Atom` slots, so a live atom's `atom_str`
+    ///   mapping never changes.
     fn refresh_code_root_cache(&mut self) {
         let lens = (
             self.protos.len(),
@@ -4208,13 +4217,15 @@ impl Vm {
                 ((0, 0, 0), Vec::new(), Vec::new())
             };
         let base_bufs = self.atoms.base_bufs as usize;
-        let prev_strs = strs.len();
-        let prev_objs = objs.len();
+        // Deduplicate on insertion with temporary sets so repeated property/constant references in
+        // bytecode never inflate persistent `code_root_strs` / `code_root_objs` capacity.
+        let mut seen_strs: rustc_hash::FxHashSet<StrId> = strs.iter().copied().collect();
+        let mut seen_objs: rustc_hash::FxHashSet<Id> = objs.iter().copied().collect();
         {
             let vm: &Vm = self;
             crate::reach::roots_code_from(vm, from, &mut |r| match r {
                 Ref::Str(s) => {
-                    if (s as usize) >= base_bufs {
+                    if (s as usize) >= base_bufs && seen_strs.insert(s) {
                         strs.push(s);
                     }
                 }
@@ -4222,21 +4233,18 @@ impl Vm {
                     if let Some(s) = vm.atoms.atom_str_get(a)
                         && s != NO_ATOM
                         && (s as usize) >= base_bufs
+                        && seen_strs.insert(s)
                     {
                         strs.push(s);
                     }
                 }
-                Ref::Obj(id) => objs.push(id),
+                Ref::Obj(id) => {
+                    if seen_objs.insert(id) {
+                        objs.push(id);
+                    }
+                }
                 Ref::Cell(_) | Ref::Shape(_) => {}
             });
-        }
-        if strs.len() > prev_strs {
-            strs.sort_unstable();
-            strs.dedup();
-        }
-        if objs.len() > prev_objs {
-            objs.sort_unstable();
-            objs.dedup();
         }
         let cache = self.gc.cache.get_or_insert_default();
         cache.code_root_strs = strs;
@@ -4287,7 +4295,7 @@ impl Vm {
         } = m;
         self.gc.weak = weak;
         self.heap.marks = marks;
-        if !shape_seen.is_empty() || shape_seen.capacity() > 0 {
+        if shape_seen.capacity() > 0 {
             self.gc.cache.get_or_insert_default().shape_seen = shape_seen;
         }
         self.gc.cell_color = cells;
@@ -8323,8 +8331,11 @@ mod tests {
             vm.pop();
         }
 
-        // 2. Append-only loaded-bytecode root cache on `Gc`: incremental indexing, `table_bytes()`
-        //    accounting, reuse across cycles, and `Full` trim shrink-to-0 + clean rebuild.
+        // 2. Append-only loaded-bytecode root cache on `Gc`: incremental indexing from a non-zero
+        //    watermark, on-insertion dedup keeping persistent capacity bounded, `table_bytes()`
+        //    accounting, reuse across cycles, and `Full` trim release + clean rebuild.
+        //    BigInt, template, string-const, and property-key expressions stay unevaluated until
+        //    after GC so only the bytecode root cache retains them across cycles.
         let rt = crate::Runtime::make();
         let mut session = rt
             .live_session("undefined;", &crate::ProgramOptions::new())
@@ -8334,24 +8345,27 @@ mod tests {
                 let v = ctx
                     .eval_module(
                         r#"
-                        const big = 1234567890123456789012345678901234567890n;
                         const tag = (parts) => parts.raw[0];
-                        const obj = { code_root_key: "code_root_lit_" + tag`tpl_raw_piece` };
-                        return { get() { return [obj.code_root_key, big]; } };
+                        return {
+                            make() {
+                                const o = { code_root_key: "code_root_lit_" + tag`tpl_raw_piece` };
+                                return [o.code_root_key, 1234567890123456789012345678901234567890n];
+                            },
+                        };
                         "#,
-                        "code_cache_mod.js",
+                        "code_cache_mod1.js",
                     )
-                    .expect("eval module");
-                ctx.set_global("__mod", v).expect("set global");
+                    .expect("eval module 1");
+                ctx.set_global("__mod1", v).expect("set global 1");
             })
-            .expect("enter mod");
-        {
+            .expect("enter mod 1");
+        let (lens1, strs_len1, objs_len1) = {
             let vm = session.vm_mut();
             finish_cycle(vm);
-            let expected_lens = (vm.protos.len(), vm.consts.len(), vm.templates_ref().len());
-            {
+            let lens1 = (vm.protos.len(), vm.consts.len(), vm.templates_ref().len());
+            let (s_len, o_len) = {
                 let cache = vm.gc.cache.as_deref().expect("gc cache");
-                assert_eq!(cache.code_cache_lens, expected_lens);
+                assert_eq!(cache.code_cache_lens, lens1);
                 assert!(!cache.code_root_strs.is_empty());
                 assert!(!cache.code_root_objs.is_empty());
                 assert!(
@@ -8360,12 +8374,58 @@ mod tests {
                             + crate::mem_stats::vec_bytes(&cache.code_root_strs)
                             + crate::mem_stats::vec_bytes(&cache.code_root_objs)
                 );
-            }
+                (cache.code_root_strs.len(), cache.code_root_objs.len())
+            };
             finish_cycle(vm);
             assert_eq!(
                 vm.gc.cache.as_deref().expect("gc cache").code_cache_lens,
-                expected_lens
+                lens1
             );
+            (lens1, s_len, o_len)
+        };
+        // Load a second module after warming the cache (non-zero watermark) with many repeated
+        // reads of one dynamic property to verify incremental tail indexing and bounded capacity.
+        let mut mod2_src = String::from(
+            "const tag2 = (parts) => parts.raw[0]; return { make2() { const o = { mod2_dup_key: 1 }; let n = 0;",
+        );
+        for _ in 0..128 {
+            mod2_src.push_str(" n += o.mod2_dup_key;");
+        }
+        mod2_src.push_str(
+            r#" return [n, "mod2_lit_" + tag2`mod2_tpl_piece`, 9876543210987654321098765432109876543210n]; } };"#,
+        );
+        session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module(&mod2_src, "code_cache_mod2.js")
+                    .expect("eval module 2");
+                ctx.set_global("__mod2", v).expect("set global 2");
+            })
+            .expect("enter mod 2");
+        {
+            let vm = session.vm_mut();
+            finish_cycle(vm);
+            let lens2 = (vm.protos.len(), vm.consts.len(), vm.templates_ref().len());
+            assert!(lens2.0 > lens1.0 && lens2.1 > lens1.1 && lens2.2 > lens1.2);
+            {
+                let cache = vm.gc.cache.as_deref().expect("gc cache");
+                assert_eq!(cache.code_cache_lens, lens2);
+                assert!(cache.code_root_strs.len() > strs_len1);
+                assert!(cache.code_root_objs.len() > objs_len1);
+                // 128 repeated reads of `mod2_dup_key` must deduplicate on insertion without
+                // inflating persistent capacity.
+                assert!(
+                    cache.code_root_strs.capacity() < 64,
+                    "expected bounded deduped capacity, got {}",
+                    cache.code_root_strs.capacity()
+                );
+                let unique_strs: rustc_hash::FxHashSet<StrId> =
+                    cache.code_root_strs.iter().copied().collect();
+                assert_eq!(unique_strs.len(), cache.code_root_strs.len());
+                let unique_objs: rustc_hash::FxHashSet<Id> =
+                    cache.code_root_objs.iter().copied().collect();
+                assert_eq!(unique_objs.len(), cache.code_root_objs.len());
+            }
 
             vm.gc_trim_idle();
             assert!(vm.gc.cache.is_none());
@@ -8373,14 +8433,22 @@ mod tests {
             finish_cycle(vm);
             assert_eq!(
                 vm.gc.cache.as_deref().expect("gc cache").code_cache_lens,
-                expected_lens
+                lens2
             );
         }
         let ok = session
             .enter(|ctx| {
                 let out = ctx
                     .eval_module(
-                        r#"const r = __mod.get(); return r[0] === "code_root_lit_tpl_raw_piece" && r[1] === 1234567890123456789012345678901234567890n;"#,
+                        r#"
+                        const r1 = __mod1.make();
+                        const r2 = __mod2.make2();
+                        return r1[0] === "code_root_lit_tpl_raw_piece"
+                            && r1[1] === 1234567890123456789012345678901234567890n
+                            && r2[0] === 128
+                            && r2[1] === "mod2_lit_mod2_tpl_piece"
+                            && r2[2] === 9876543210987654321098765432109876543210n;
+                        "#,
                         "verify_code_cache.js",
                     )
                     .expect("verify");
