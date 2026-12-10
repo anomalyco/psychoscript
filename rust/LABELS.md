@@ -138,10 +138,17 @@ conformance recording turns them on, and the parity and recording suites run wit
 
 ## Performance
 
-Without the feature, callgrind's instruction counts of the 9 standard programs are those of `dev` (within 0.001%).
-With it, numbers are in the pull request that added it; the labeled paths are all out of line, behind type checks the
-fast paths already make (a labeled value is never a number, a string or an object), so the cost of the feature with
-labels off is code layout, not work.
+Instructions retired (callgrind) on the 9 standard programs, against `dev`:
+
+- Without the feature: the same, within 0.01% (`scripts/callgrind-gate.sh`).
+- With the feature and labels off: +0.3% to +6.1%. The most is `array-callbacks`, whose built-ins step a native
+  frame per callback; the labeled paths themselves are out of line, behind type checks the fast paths already make.
+- With labels on and no labeled value in the run: +0.3% to +6.5%. Until a run holds its first labeled value its
+  built-ins run as with labels off; from then on each takes its label class.
+- A program that derives everything from two labeled host values (`bench/examples/labels_bench.rs`, 20,000 rounds of
+  templates, arithmetic, `toUpperCase`, objects and `JSON.stringify`): +52% over the same program with plain values.
+
+`psychoscript-bench --labels` (with its `labels` feature) runs the standard programs with labels on.
 
 ## Known gaps
 
