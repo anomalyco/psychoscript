@@ -6,6 +6,7 @@
 //! path that meets one is always past the fast paths: arithmetic on a labeled number is not arithmetic on two
 //! numbers. Where an operation can't carry labels, it fails closed: the hook is asked, or the run throws.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -457,20 +458,26 @@ impl Vm {
 
     /// `v` with the labels of `set`, remembering the operation that derived it and what that took (`LabeledFrom`,
     /// `Decision::origin`).
-    fn labeled_from(&mut self, v: Value, set: u32, op: &str, inputs: &[Value]) -> Value {
+    fn labeled_from(
+        &mut self,
+        v: Value,
+        set: u32,
+        op: Cow<'static, str>,
+        inputs: &[Value],
+    ) -> Value {
         let (value, own) = self.unlabel(&v);
         let set = self.union(own, set);
         if set == 0 {
             return value;
         }
-        let inputs: Box<[(Value, u32)]> = inputs.iter().map(|i| self.unlabel(i)).collect();
+        let inputs = crate::object::FromInputs::of(inputs.iter().map(|i| self.unlabel(i)));
         self.go_live();
         self.bill_labels();
         self.charge_heap(crate::heap::ELEMENT_BYTES * inputs.len() as u64 + op.len() as u64);
         let f = crate::object::LabeledFrom {
             value,
             set,
-            op: op.into(),
+            op,
             inputs,
         };
         Value::Lbl(self.alloc(Obj::new(None, Kind::LabeledFrom(Box::new(f)))))
@@ -481,7 +488,7 @@ impl Vm {
         match v {
             Value::Lbl(id) if (*id as usize) < self.heap.len() => {
                 match &self.heap[*id as usize].kind {
-                    Kind::LabeledFrom(f) => Some((&f.op, &f.inputs)),
+                    Kind::LabeledFrom(f) => Some((&*f.op, &*f.inputs)),
                     _ => None,
                 }
             }
@@ -1177,17 +1184,23 @@ impl Vm {
     /// the derivation hook allows it, or what the hook gives in its place (`Runtime::derivations`). `Err` is what the
     /// hook throws there, or the end of the run.
     #[inline]
-    pub(crate) fn derived(&mut self, op: &str, inputs: &[Value], r: Value, set: u32) -> Res {
+    pub(crate) fn derived(
+        &mut self,
+        op: &'static str,
+        inputs: &[Value],
+        r: Value,
+        set: u32,
+    ) -> Res {
         if !self.derives(set) {
             return Ok(self.relabel(r, set));
         }
-        self.ask_derivation(op, inputs, r, set, None)
+        self.ask_derivation(Cow::Borrowed(op), inputs, r, set, None)
     }
 
     /// `derived` of text joined from labeled parts, which says where they are (`labeled_text`).
     pub(crate) fn derived_text(
         &mut self,
-        op: &str,
+        op: &'static str,
         inputs: &[Value],
         r: Value,
         set: u32,
@@ -1196,14 +1209,14 @@ impl Vm {
         if !self.derives(set) {
             return Ok(self.labeled_text(r, set, parts));
         }
-        self.ask_derivation(op, inputs, r, set, parts)
+        self.ask_derivation(Cow::Borrowed(op), inputs, r, set, parts)
     }
 
     #[cold]
     #[inline(never)]
     fn ask_derivation(
         &mut self,
-        op: &str,
+        op: Cow<'static, str>,
         inputs: &[Value],
         r: Value,
         set: u32,
@@ -1220,7 +1233,7 @@ impl Vm {
             .and_then(|s| self.module_sources().get(s.source() as usize - 1))
             .map(|m| m.name.clone());
         let answer = (derive.hook)(&crate::labels::Derivation {
-            op,
+            op: &op,
             labels: &labels,
             location,
             module: module.as_deref(),
@@ -3145,7 +3158,7 @@ impl Vm {
             true => format!("new {}", self.native_name(id)),
             false => self.native_name(id),
         };
-        self.ask_derivation(&name, inputs, v, set, parts)
+        self.ask_derivation(Cow::Owned(name), inputs, v, set, parts)
     }
 
     /// Makes the native frame a built-in just pushed run in label mode (`NativeOp::Labeled`), its result to carry

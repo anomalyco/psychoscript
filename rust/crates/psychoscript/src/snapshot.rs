@@ -3189,8 +3189,8 @@ impl Dec<'_> {
                 Kind::LabeledFrom(Box::new(crate::object::LabeledFrom {
                     value: unlabeled(self.val(f(1)?)?)?,
                     set: u32_(f(2)?)?,
-                    op: string(f(3)?)?.into_boxed_str(),
-                    inputs: inputs.into_boxed_slice(),
+                    op: string(f(3)?)?.into(),
+                    inputs: crate::object::FromInputs::of(inputs.into_iter()),
                 }))
             }
             "bi" => {

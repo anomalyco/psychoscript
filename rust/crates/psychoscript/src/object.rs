@@ -1339,8 +1339,43 @@ pub enum Kind {
 pub struct LabeledFrom {
     pub value: Value,
     pub set: u32,
-    pub op: Box<str>,
-    pub inputs: Box<[(Value, u32)]>,
+    pub op: std::borrow::Cow<'static, str>,
+    pub inputs: FromInputs,
+}
+
+/// What a `LabeledFrom`'s operation took: two or fewer in place, as an operator's are, or more.
+#[cfg(feature = "labels")]
+#[derive(Clone)]
+pub enum FromInputs {
+    Two(u8, [(Value, u32); 2]),
+    Many(Box<[(Value, u32)]>),
+}
+
+#[cfg(feature = "labels")]
+impl FromInputs {
+    pub fn of(inputs: impl ExactSizeIterator<Item = (Value, u32)>) -> FromInputs {
+        let n = inputs.len();
+        if n > 2 {
+            return FromInputs::Many(inputs.collect());
+        }
+        let mut two = [(Value::Undef, 0); 2];
+        for (slot, i) in two.iter_mut().zip(inputs) {
+            *slot = i;
+        }
+        FromInputs::Two(n as u8, two)
+    }
+}
+
+#[cfg(feature = "labels")]
+impl std::ops::Deref for FromInputs {
+    type Target = [(Value, u32)];
+
+    fn deref(&self) -> &[(Value, u32)] {
+        match self {
+            FromInputs::Two(n, two) => two.get(..*n as usize).unwrap_or_default(),
+            FromInputs::Many(inputs) => inputs,
+        }
+    }
 }
 
 /// What `Kind::LabeledText` holds: the text, its label set, and its labeled parts, in order and apart.
