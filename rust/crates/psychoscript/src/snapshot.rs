@@ -30,7 +30,7 @@ use crate::vm::{
 use crate::{DiagnosticKind, Json, Limits};
 
 /// Bumped whenever the shape of saved state changes.
-pub const FORMAT: u64 = 4;
+pub const FORMAT: u64 = 5;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -809,6 +809,20 @@ impl Enc<'_> {
                 "loads": loaded.loads,
             });
         }
+        // Only a run with labels on has them (`labels.rs`): its interned label sets, its built-ins' frames in label
+        // mode, and the labels its result held.
+        if let Some(l) = vm.labels.as_deref() {
+            state["labels"] = json!({
+                "sets": l.sets().iter().map(labels_json).collect::<Vec<_>>(),
+                "frames": l
+                    .frames
+                    .borrow()
+                    .iter()
+                    .map(|w| w.map_or(J::Null, |w| json!([w.op.code(), w.sub, w.set])))
+                    .collect::<Vec<_>>(),
+                "crossed": l.crossed.get(),
+            });
+        }
         Ok(state)
     }
 
@@ -1380,6 +1394,7 @@ fn collect_functions(v: &HostValue, out: &mut Vec<HostFunction>) {
                 collect_functions(c, out);
             }
         }
+        HostValue::Labeled(inner, _) => collect_functions(inner, out),
         _ => {}
     }
 }
@@ -3170,6 +3185,57 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             }))
         }
     };
+    match (st.get("labels"), vm.labels.as_deref()) {
+        (Some(j), Some(l)) => {
+            let mut sets = Vec::new();
+            for s in field_list(j, "sets")? {
+                sets.push(labels_from(s)?);
+            }
+            if sets.first().is_none_or(|s| !s.is_empty()) {
+                return Err(invalid("the label sets don't start with the empty one."));
+            }
+            let count = sets.len();
+            l.restore_sets(sets);
+            let mut frames = Vec::new();
+            for f in field_list(j, "frames")? {
+                frames.push(match f {
+                    J::Null => None,
+                    f => {
+                        let op = u16::try_from(uint(at(f, 0)?)?)
+                            .ok()
+                            .and_then(crate::native::NativeOp::from_code)
+                            .ok_or_else(|| invalid("a labeled frame's step is unknown."))?;
+                        let sub = u16::try_from(uint(at(f, 1)?)?)
+                            .map_err(|_| invalid("a labeled frame's step is unknown."))?;
+                        let set = u32_(at(f, 2)?)?;
+                        if set as usize >= count {
+                            return Err(invalid("a label set is out of range."));
+                        }
+                        Some(crate::labels::Wrapped { op, sub, set })
+                    }
+                });
+            }
+            *l.frames.borrow_mut() = frames;
+            let crossed = u32_(field(j, "crossed")?)?;
+            if crossed as usize >= count {
+                return Err(invalid("a label set is out of range."));
+            }
+            l.crossed.set(crossed);
+            for o in vm.heap.iter() {
+                if let Kind::Labeled { set, .. } = o.kind
+                    && set as usize >= count
+                {
+                    return Err(invalid("a label set is out of range."));
+                }
+            }
+        }
+        (Some(_), None) => {
+            return Err(SnapshotError::new(
+                "This state was saved by a run with labels on; resume it with a runtime that has them (Runtime::labels).",
+            ));
+        }
+        _ => {}
+    }
     vm.session = match st.get("session") {
         None => None,
         Some(s) => Some(Box::new(crate::session::SessionState {

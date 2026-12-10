@@ -777,6 +777,14 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
         (_, r) => r,
     };
+    // A result that held labeled values crosses as data without them once the hook allows it (`labels.rs`).
+    let result = match result {
+        Ok(d) if vm.labels.is_some() => match vm.result_crossing() {
+            Ok(()) => Ok(d),
+            Err(e) => Err(diagnose(vm, &e, code)),
+        },
+        r => r,
+    };
     let warnings = if result.is_ok() {
         warnings(vm, code)
     } else {

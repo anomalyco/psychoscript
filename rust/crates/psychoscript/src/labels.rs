@@ -162,6 +162,9 @@ pub enum DecisionKind {
     /// A built-in with no label semantics given a labeled value ([`Decision::detail`] names it). If the hook allows
     /// it, the built-in runs on the values without their labels and its result carries them all.
     Builtin,
+    /// The program's result holds labeled values (`labels` are all of theirs): if the hook allows it, it crosses to
+    /// the host as data without them; a failure is the run's.
+    Result,
 }
 
 /// A labeled value about to decide the program's control flow, for the hook of
@@ -306,13 +309,6 @@ impl LabelState {
         *self.table.borrow_mut() = t;
     }
 
-    pub(crate) fn acc(&self) -> u32 {
-        self.acc.get()
-    }
-
-    pub(crate) fn set_acc(&self, set: u32) {
-        self.acc.set(set);
-    }
 }
 
 impl Vm {
@@ -409,12 +405,16 @@ impl Vm {
         }
     }
 
-    /// The labels the program's result held as it crossed (`crossed`).
-    pub(crate) fn crossed_labels(&self) -> crate::Labels {
-        match &self.labels {
-            Some(l) => l.labels(l.crossed.get()),
-            None => crate::Labels::default(),
-        }
+    /// The program's result crossed as data, without the labels it held (`crossed`): the hook decides whether it
+    /// may (`DecisionKind::Result`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn result_crossing(&mut self) -> Result<(), Value> {
+        let set = match &self.labels {
+            Some(l) => l.crossed.replace(0),
+            None => 0,
+        };
+        self.decide(DecisionKind::Result, set, None)
     }
 
     /// `v` without its labels, which a built-in running in label mode reads: they go to its result (`label_seen`).
@@ -1030,6 +1030,16 @@ impl Vm {
                 holders.push((*id, holder));
             }
         }
+        // A global's own name first: `String` is also `String.prototype.constructor`.
+        for (k, v) in &self.global_map {
+            if let Value::Obj(f) = v
+                && matches!(self.heap[*f as usize].kind, Kind::Native { .. })
+            {
+                classes
+                    .entry(*f)
+                    .or_insert_with(|| class_of(Holder::Global, self.atoms.text(*k)));
+            }
+        }
         for (holder, kind) in holders {
             if holder == 0 && kind != Holder::ObjectProto {
                 continue;
@@ -1042,15 +1052,6 @@ impl Vm {
                         .entry(f)
                         .or_insert_with(|| class_of(kind, self.atoms.text(p.key)));
                 }
-            }
-        }
-        for (k, v) in &self.global_map {
-            if let Value::Obj(f) = v
-                && matches!(self.heap[*f as usize].kind, Kind::Native { .. })
-            {
-                classes
-                    .entry(*f)
-                    .or_insert_with(|| class_of(Holder::Global, self.atoms.text(*k)));
             }
         }
         for i in 0..self.heap.len() {
@@ -1082,7 +1083,7 @@ impl Vm {
         vals: &mut [Value],
     ) -> Result<u32, Value> {
         let any = |vm: &Vm, vals: &[Value]| vals.iter().any(|v| vm.set_of(v) != 0);
-        let mut unwrap_all = |vm: &mut Vm, vals: &mut [Value]| {
+        let unwrap_all = |vm: &mut Vm, vals: &mut [Value]| {
             let mut set = 0;
             for v in vals.iter_mut() {
                 let (inner, s) = vm.unlabel(v);

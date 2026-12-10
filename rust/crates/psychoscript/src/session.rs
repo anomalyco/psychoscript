@@ -432,6 +432,27 @@ impl<'a> HostCtx<'a> {
         self.vm.type_of(&v.v)
     }
 
+    /// The labels of `v` itself, with [`Runtime::labels`](crate::Runtime::labels) on: `None` when it has none. The
+    /// other methods read a labeled value as the value itself; its labels are only here.
+    pub fn labels(&self, v: Val<'a>) -> Option<crate::Labels> {
+        match self.vm.set_of(&v.v) {
+            0 => None,
+            set => Some(self.vm.labels_of(set)),
+        }
+    }
+
+    /// `v` with `labels` added to its own, for the program to carry; as it is in a run with labels off.
+    pub fn label(&mut self, v: Val<'a>, labels: &crate::Labels) -> Val<'a> {
+        let set = self.vm.intern_labels(labels);
+        Val::of(self.vm.relabel(v.v, set))
+    }
+
+    /// The host's explicit declassification: `v` without its own labels (those of what it holds stay). A direct
+    /// function that returns it hands the program the same value, unlabeled.
+    pub fn unlabel(&self, v: Val<'a>) -> Val<'a> {
+        Val::of(self.vm.unlabel(&v.v).0)
+    }
+
     pub fn is_array(&self, v: Val<'a>) -> bool {
         matches!(v.v, Value::Obj(id) if matches!(self.vm.heap[id as usize].kind, Kind::Array(_)))
     }
