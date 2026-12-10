@@ -1934,6 +1934,13 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
                 true => r.f(),
                 false => {
                     let v = r.get();
+                    // A labeled comparison decides the order the array is left in (`label_vm.rs`).
+                    if_labels! {
+                        if v.is_lbl() {
+                            let set = vm.set_of(&v);
+                            vm.decide(crate::labels::DecisionKind::Sort, set, None)?;
+                        }
+                    }
                     if !converted && vm.converts_by_call(&v, Hint::Number) {
                         fr.set_index(vm, SORT_CONV, 1);
                         return fr.convert(vm, v, Hint::Number);

@@ -340,10 +340,6 @@ fn arrays_spread_and_destructuring_carry_labels() {
         (json!(1), vec!["secret:a".to_owned()])
     );
     assert_eq!(
-        one(r#"sink([...known("r", [1, 2])][1])"#),
-        (json!(2), vec!["from:r".to_owned()])
-    );
-    assert_eq!(
         one(r#"sink({ ...known("r", { a: 1 }) }.a)"#),
         (json!(1), vec!["from:r".to_owned()])
     );
@@ -412,6 +408,26 @@ fn control_flow_on_labeled_values_asks_the_hook() {
         ("known('f', 1); (k ? 1 : 2)", DecisionKind::Branch),
         ("throw k", DecisionKind::Throw),
         ("[k, 'b'].sort()", DecisionKind::Sort),
+        (
+            "[1, 2].sort((a, b) => known('n', a - b))",
+            DecisionKind::Sort,
+        ),
+        (
+            "const o = known('o', {}); o.f = (x) => x; o.f(1)",
+            DecisionKind::Callee,
+        ),
+        ("[...known('l', [1, 2])]", DecisionKind::Iterate),
+        (
+            "const [a, ...rest] = known('l', [1, 2, 3])",
+            DecisionKind::Iterate,
+        ),
+        ("const o = {}; delete o[k]", DecisionKind::Key),
+        ("({ [k]: 1 })", DecisionKind::Key),
+        (
+            "for (const [a, b] of known('m', [[1, 2]])) {}",
+            DecisionKind::Iterate,
+        ),
+        ("Math.max(...known('l', [1, 2]))", DecisionKind::Iterate),
         ("known('a', [1, 2]).map(x => x)", DecisionKind::Iterate),
         (
             "for (let i = 0; i < k.length; i++) {}",
@@ -648,4 +664,19 @@ fn labels_survive_a_suspend_and_resume_from_bytes() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.last().unwrap().0, DecisionKind::Branch);
     assert_eq!(seen.last().unwrap().2, Some((9, 9)));
+}
+
+#[test]
+fn an_allowed_spread_labels_each_element() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"sink([0, ...known("r", [1, 2])][2]); sink(Math.max(...known("r", [1, 5])))"#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(2), vec!["from:r".to_owned()]));
+    assert_eq!(sunk[1], (json!(5), vec!["from:r".to_owned()]));
+    assert!(
+        seen.iter().all(|s| s.0 == DecisionKind::Iterate),
+        "{seen:?}"
+    );
 }

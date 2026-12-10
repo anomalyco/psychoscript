@@ -80,6 +80,8 @@ pub(crate) struct LabelState {
     pub(crate) crossed: Cell<u32>,
     /// The frames of built-ins called in label mode, by the sub-op of their `NativeOp::Labeled` frame.
     pub(crate) frames: RefCell<Vec<Option<Wrapped>>>,
+    /// The instruction that just met a labeled operand, and the operand it took, for `Vm::label_instruction`.
+    pending: Cell<Option<(usize, Value)>>,
 }
 
 /// A built-in's native frame in label mode: the step it runs and the labels its result carries so far.
@@ -105,6 +107,7 @@ impl LabelState {
             signal: Cell::new(None),
             crossed: Cell::new(0),
             frames: RefCell::new(Vec::new()),
+            pending: Cell::new(None),
         }
     }
 
@@ -484,20 +487,6 @@ impl Vm {
         Ok(())
     }
 
-    /// `===` or `!==` of the two operands on top, one labeled: a labeled boolean in their place.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn strict_eq_labeled(&mut self, a: Slot, b: Slot, ne: bool) {
-        let (x, sx) = self.unlabel(&a.get());
-        let (y, sy) = self.unlabel(&b.get());
-        let eq = self.strict_eq(&x, &y);
-        let set = self.union(sx, sy);
-        let r = self.relabel(Value::Bool(eq != ne), set);
-        let n = self.stack.len();
-        self.stack.truncate(n - 2);
-        self.push(r);
-    }
-
     /// A branch on a labeled value: the hook decides whether it goes on, then the value's truthiness does.
     #[cold]
     #[inline(never)]
@@ -598,20 +587,6 @@ impl Vm {
         Ok(self.relabel(v, set))
     }
 
-    /// A method of a labeled receiver: read from its value. One found on the value's prototype chain is the built-in
-    /// or class method for what kind of value it is, unlabeled; an object's own member carries the receiver's labels.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn method_labeled(&mut self, o: &Value, key: crate::object::Atom) -> Res {
-        let (inner, set) = self.unlabel(o);
-        let r = self.get(&inner, key)?;
-        if self.getter_hit.is_some() {
-            return Ok(r);
-        }
-        let own = matches!(inner, Value::Obj(id) if self.has_own(id, key));
-        Ok(if own { self.relabel(r, set) } else { r })
-    }
-
     /// An element read with a labeled base or key: the element of the values. A labeled key decides which element
     /// (`DecisionKind::Key`); the element carries the labels of both.
     #[cold]
@@ -674,15 +649,15 @@ impl Vm {
         Ok(inner.as_obj().is_some())
     }
 
-    /// The iterator of a labeled value: iterating it is a decision (`DecisionKind::Iterate`) for `for-of`, `yield*`
-    /// and `for await`, not for destructuring or a spread into an array, which only take its elements; each element it
-    /// gives carries its labels. The iterator is labeled, and `iter_step_with` labels what it gives.
+    /// The iterator of a labeled value: iterating it is a decision (`DecisionKind::Iterate`), how many times a loop
+    /// runs or how long a spread is, but for destructuring, which takes elements by position (a rest element asks in
+    /// `Op::IterRest`). Each element it gives carries its labels: the iterator is labeled, and `iter_step_with` labels
+    /// what it gives.
     #[cold]
     #[inline(never)]
     pub(crate) fn open_labeled(&mut self, v: &Value, ctx: u8) -> Result<(Value, Value), Value> {
-        use crate::bytecode::{ITER_DESTRUCTURE, ITER_SPREAD};
         let (inner, set) = self.unlabel(v);
-        if !matches!(ctx, ITER_DESTRUCTURE | ITER_SPREAD) {
+        if ctx != crate::bytecode::ITER_DESTRUCTURE {
             self.decide(DecisionKind::Iterate, set, None)?;
         }
         let (it, next) = self.open_record(&inner, ctx)?;
@@ -710,6 +685,8 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn spread_labeled(&mut self, src: &Value) -> Result<(), Value> {
         let (inner, set) = self.unlabel(src);
+        // How many elements it adds is the labeled value's length.
+        self.decide(DecisionKind::Iterate, set, None)?;
         let items = self.iterate_to_vec(&inner)?;
         let items: Vec<Value> = items.into_iter().map(|v| self.relabel(v, set)).collect();
         self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
@@ -755,6 +732,169 @@ impl Vm {
         }
         let (func, pc) = (f.func.clone(), f.pc);
         self.locate(e, &func, pc);
+    }
+
+    /// The instruction at `at` met a labeled operand (`v`, when it took it off the stack): the dispatch loop goes on
+    /// in `label_instruction`, so that each instruction's labeled path is a call there rather than its own throw.
+    #[inline]
+    pub(crate) fn label_pending(&self, at: usize, v: Value) {
+        if let Some(l) = &self.labels {
+            l.pending.set(Some((at, v)));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_label_pending(&self) -> Option<(usize, Value)> {
+        self.labels.as_deref().and_then(|l| l.pending.take())
+    }
+
+    /// Finishes the instruction at `at` of frame `fi`, which met a labeled operand (`label_pending`): the decision
+    /// it makes asks the hook, then it goes on with the values, its result labeled. Sets where the frame goes on;
+    /// `Err` is what it throws.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn label_instruction(
+        &mut self,
+        fi: usize,
+        at: usize,
+        v: Value,
+    ) -> Result<(), Value> {
+        use crate::bytecode::Op;
+        let func = self.frames[fi].func.clone();
+        let base = self.frames[fi].base;
+        let Some(&op) = func.code.get(at) else {
+            return Err(self.label_unsupported("This operation"));
+        };
+        self.frames[fi].pc = at + 1;
+        let jump = |vm: &mut Vm, t: u32| vm.frames[fi].pc = t as usize;
+        match op {
+            Op::GetMethod(a, _) => {
+                let (inner, set) = self.unlabel(&v);
+                match self.op_read(&inner, a)? {
+                    crate::accessors::Read::Value(f) => {
+                        // A built-in or class method found through the prototype is not the labeled value's own.
+                        let own = matches!(inner, Value::Obj(id) if self.has_own(id, a));
+                        let f = if own { self.relabel(f, set) } else { f };
+                        self.push(f);
+                        self.push(v);
+                    }
+                    crate::accessors::Read::Getter(g) => {
+                        self.enter_getter_method(g, v)?;
+                    }
+                }
+            }
+            Op::ArraySpread => self.spread_labeled(&v)?,
+            Op::TypeofGlobal(_) | Op::Typeof => {
+                let t = self.typeof_labeled(v);
+                self.push(t);
+            }
+            Op::Not => self.not_labeled(v),
+            // `in`, `instanceof`, `===` and `!==` with a labeled operand: a labeled boolean of their values.
+            Op::In | Op::InstanceOf | Op::StrictEq | Op::StrictNe => {
+                let b = self.pop();
+                let a = self.pop();
+                let r = match op {
+                    // `k in o`: the key under the object.
+                    Op::In => self.has_property(&b, &a)?,
+                    Op::InstanceOf => self.instance_of(&a, &b)?,
+                    Op::StrictEq => self.strict_eq(&a, &b),
+                    _ => !self.strict_eq(&a, &b),
+                };
+                let r = self.relabel_test(r, &a, &b);
+                self.push(r);
+            }
+            Op::Concat(n) => {
+                let start = self.stack.len().saturating_sub(n as usize);
+                self.concat_labeled(start)?;
+            }
+            Op::JumpIfFalse(t) => {
+                if !self.branch_labeled(v, DecisionKind::Branch)? {
+                    jump(self, t);
+                }
+            }
+            Op::JumpIfTrue(t) => {
+                if self.branch_labeled(v, DecisionKind::Branch)? {
+                    jump(self, t);
+                }
+            }
+            Op::JumpIfFalseKeep(t) => {
+                if self.branch_labeled(self.top(), DecisionKind::Logical)? {
+                    self.stack.pop();
+                } else {
+                    jump(self, t);
+                }
+            }
+            Op::JumpIfTrueKeep(t) => {
+                if self.branch_labeled(self.top(), DecisionKind::Logical)? {
+                    jump(self, t);
+                } else {
+                    self.stack.pop();
+                }
+            }
+            Op::JumpIfNotNullishKeep(t) => {
+                if self.nullish_labeled(self.top())? {
+                    self.stack.pop();
+                } else {
+                    jump(self, t);
+                }
+            }
+            Op::JumpIfNotUndef(t) => {
+                if !self.default_labeled()? {
+                    jump(self, t);
+                }
+            }
+            Op::OptChain(t) => {
+                if self.nullish_labeled(self.top())? {
+                    self.stack.pop();
+                    self.push(Value::Undef);
+                    jump(self, t);
+                }
+            }
+            Op::OptCall(t) => {
+                let n = self.stack.len();
+                if self.nullish_labeled(self.stack[n - 2].get())? {
+                    self.stack.truncate(n - 2);
+                    self.push(Value::Undef);
+                    jump(self, t);
+                }
+            }
+            // A spread call's argument list a labeled iterable made: once the hook allows its length, the call again
+            // with its elements, each labeled.
+            Op::CallSpread | Op::NewSpread => {
+                let args = self.spread_args_labeled(&v)?;
+                let arr = self.new_array(args);
+                self.push(arr);
+                self.frames[fi].pc = at;
+            }
+            Op::Throw => {
+                self.throw_labeled(v)?;
+                self.thrown = None;
+                return Err(v);
+            }
+            // A rest element (`[a, ...rest] = v`) of a labeled iterator: how long it is is the labeled value's.
+            Op::IterRest(slot) => {
+                let at_slot = base + slot as usize;
+                let it = self.stack[at_slot].get();
+                self.decide(DecisionKind::Iterate, self.set_of(&it), None)?;
+                let mut items = Vec::new();
+                loop {
+                    let next = self.stack[at_slot + 1].get();
+                    match self.iter_step_with(&it, next) {
+                        Ok(Some(v)) => items.push(v),
+                        Ok(None) => break,
+                        Err(e) => {
+                            self.stack[at_slot] = Slot::UNDEF;
+                            return Err(e);
+                        }
+                    }
+                }
+                self.stack[at_slot] = Slot::UNDEF;
+                let a = self.new_array(items);
+                self.push(a);
+            }
+            _ => return Err(self.label_unsupported("This operation")),
+        }
+        Ok(())
     }
 
     /// Finishes the instruction whose conversion met a labeled value and signaled (`label_signal`): a unary operation
