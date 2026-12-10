@@ -587,13 +587,12 @@ impl Runtime {
         self
     }
 
-    /// Parses, compiles and runs `code` on the calling thread, blocking on asynchronous host work. An interrupted
-    /// run ends with an `ExecutionFailure` saying so; [`Program::run`] tells the two apart.
-    /// Turns on value labels (Rust only, the `labels` feature, see `rust/LABELS.md`): a host function's result may carry labels
-    /// ([`HostValue::Labeled`]), what the program computes from a labeled value carries its labels, a host function
-    /// gets its arguments with theirs, and `hook` answers each control-flow decision a labeled value would make: `Ok`
-    /// lets it go on, a [`Failure`](crate::Failure) is thrown there, located, as a host function's would be. Off by
-    /// default, and then free: a run makes no labeled value, and a host value with labels fails its crossing.
+    /// Turns on value labels (Rust only, the `labels` feature, see `rust/LABELS.md`): a host function's result may
+    /// carry labels ([`HostValue::Labeled`]), what the program computes from a labeled value carries its labels, a host
+    /// function gets its arguments with theirs, and `hook` answers each control-flow decision a labeled value would
+    /// make: `Ok` lets it go on, a [`Failure`](crate::Failure) is thrown there, located, as a host function's would be.
+    /// Off by default: a run makes no labeled value, and a host value with labels fails its crossing. On, a run that
+    /// never holds a labeled value runs its built-ins as with labels off.
     #[cfg(feature = "labels")]
     pub fn labels(
         mut self,
@@ -603,6 +602,8 @@ impl Runtime {
         self
     }
 
+    /// Parses, compiles and runs `code` on the calling thread, blocking on asynchronous host work. An interrupted
+    /// run ends with an `ExecutionFailure` saying so; [`Program::run`] tells the two apart.
     pub fn execute<'c>(&self, code: impl Into<Code<'c>>) -> Outcome {
         crate::run::execute(self, code.into(), &ProgramOptions::default())
     }

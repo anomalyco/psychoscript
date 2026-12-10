@@ -3352,7 +3352,21 @@ impl Vm {
         };
         self.frames[fi].pc = crate::native::RETURNED;
         self.reads.fault = None;
+        // A labeled frame runs the op it wraps, here, so each op's step has this one call (`label_vm.rs`).
+        #[cfg(feature = "labels")]
+        let (op, sub, labeled) = match op {
+            crate::native::NativeOp::Labeled => {
+                let entered = self.labeled_enter(sub)?;
+                (entered.0.op, entered.0.sub, Some((sub, entered)))
+            }
+            op => (op, sub, None),
+        };
         let stepped = crate::native::step(self, op, sub, base, input);
+        #[cfg(feature = "labels")]
+        let stepped = match labeled {
+            Some((sub, entered)) => self.labeled_leave(sub, entered, stepped),
+            None => stepped,
+        };
         let stepped = match self.reads.fault.take() {
             None => stepped,
             Some(key) => Err(self.unreachable_accessor(key)),

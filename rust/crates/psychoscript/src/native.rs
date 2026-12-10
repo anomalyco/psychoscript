@@ -201,80 +201,43 @@ pub fn proto() -> FuncProto {
     }
 }
 
-/// Every op's step: `$labeled` is what `NativeOp::Labeled` runs (see `step` and `step_unlabeled`).
-macro_rules! dispatch {
-    ($vm:ident, $op:expr, $sub:ident, $base:ident, $input:ident, $labeled:expr) => {{
-        let frame = Frame($base);
-        match $op {
-            NativeOp::ArrayEach => crate::builtins::array::each_step($vm, frame, $input),
-            NativeOp::ArrayReduce => crate::builtins::array::reduce_step($vm, frame, $input),
-            NativeOp::SortWith => crate::builtins::array::sort_step($vm, frame, $input),
-            NativeOp::ArrayFromIterable => {
-                for_of_step::<crate::builtins::array::ArrayFromIterable>($vm, frame, $input)
-            }
-            NativeOp::FillCollection => {
-                for_of_step::<crate::builtins::collections::FillCollection>($vm, frame, $input)
-            }
-            NativeOp::Settle => crate::promise::settle_step($vm, frame, $input),
-            NativeOp::CallList => call_list_step($vm, frame, $input),
-            NativeOp::MapForEach => {
-                crate::builtins::collections::map_for_each_step($vm, frame, $input)
-            }
-            NativeOp::FlatMap => crate::builtins::array::flat_map_step($vm, frame, $input),
-            NativeOp::ArrayFromLike => crate::builtins::array::from_like_step($vm, frame, $input),
-            NativeOp::ToLocaleString => {
-                crate::builtins::array::to_locale_string_step($vm, frame, $input)
-            }
-            NativeOp::GroupBy => for_of_step::<crate::builtins::sets::GroupBy>($vm, frame, $input),
-            NativeOp::ReplaceWith => crate::builtins::string::replace_with_step($vm, frame, $input),
-            NativeOp::IterConsume => {
-                for_of_step::<crate::builtins::iterator::Consume>($vm, frame, $input)
-            }
-            NativeOp::Revive => crate::builtins::object::revive_step($vm, frame, $input),
-            NativeOp::Invoke => crate::builtins::object::invoke_step($vm, frame, $input),
-            NativeOp::Arrays => crate::builtins::bytes::family_step($vm, $sub, frame, $input),
-            NativeOp::Iterators => crate::builtins::iterator::family_step($vm, $sub, frame, $input),
-            NativeOp::Collections => crate::builtins::sets::family_step($vm, $sub, frame, $input),
-            NativeOp::Callbacks => crate::builtins::object::family_step($vm, $sub, frame, $input),
-            NativeOp::Iteration => crate::iteration::step($vm, $sub, frame, $input),
-            NativeOp::Convert => crate::conversion::step($vm, $sub, frame, $input),
-            NativeOp::EntryPause if $sub == 0 => Ok(Step::Pause),
-            NativeOp::EntryPause => crate::host::block_step($vm, $sub),
-            #[cfg(feature = "labels")]
-            NativeOp::Labeled => $labeled,
-        }
-    }};
-}
-
 pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> Result<Step, Value> {
-    dispatch!(
-        vm,
-        op,
-        sub,
-        base,
-        input,
-        crate::label_vm::labeled_step(vm, sub, base, input)
-    )
-}
-
-/// `step` for the op a `NativeOp::Labeled` frame runs (`label_vm.rs`): a copy, so `step` calls no function that calls
-/// it back, and stays inlined into the dispatch loop.
-#[cfg(feature = "labels")]
-pub(crate) fn step_unlabeled(
-    vm: &mut Vm,
-    op: NativeOp,
-    sub: u16,
-    base: usize,
-    input: Input,
-) -> Result<Step, Value> {
-    dispatch!(
-        vm,
-        op,
-        sub,
-        base,
-        input,
-        Err(vm.label_unsupported("A built-in's frame"))
-    )
+    let frame = Frame(base);
+    match op {
+        NativeOp::ArrayEach => crate::builtins::array::each_step(vm, frame, input),
+        NativeOp::ArrayReduce => crate::builtins::array::reduce_step(vm, frame, input),
+        NativeOp::SortWith => crate::builtins::array::sort_step(vm, frame, input),
+        NativeOp::ArrayFromIterable => {
+            for_of_step::<crate::builtins::array::ArrayFromIterable>(vm, frame, input)
+        }
+        NativeOp::FillCollection => {
+            for_of_step::<crate::builtins::collections::FillCollection>(vm, frame, input)
+        }
+        NativeOp::Settle => crate::promise::settle_step(vm, frame, input),
+        NativeOp::CallList => call_list_step(vm, frame, input),
+        NativeOp::MapForEach => crate::builtins::collections::map_for_each_step(vm, frame, input),
+        NativeOp::FlatMap => crate::builtins::array::flat_map_step(vm, frame, input),
+        NativeOp::ArrayFromLike => crate::builtins::array::from_like_step(vm, frame, input),
+        NativeOp::ToLocaleString => crate::builtins::array::to_locale_string_step(vm, frame, input),
+        NativeOp::GroupBy => for_of_step::<crate::builtins::sets::GroupBy>(vm, frame, input),
+        NativeOp::ReplaceWith => crate::builtins::string::replace_with_step(vm, frame, input),
+        NativeOp::IterConsume => {
+            for_of_step::<crate::builtins::iterator::Consume>(vm, frame, input)
+        }
+        NativeOp::Revive => crate::builtins::object::revive_step(vm, frame, input),
+        NativeOp::Invoke => crate::builtins::object::invoke_step(vm, frame, input),
+        NativeOp::Arrays => crate::builtins::bytes::family_step(vm, sub, frame, input),
+        NativeOp::Iterators => crate::builtins::iterator::family_step(vm, sub, frame, input),
+        NativeOp::Collections => crate::builtins::sets::family_step(vm, sub, frame, input),
+        NativeOp::Callbacks => crate::builtins::object::family_step(vm, sub, frame, input),
+        NativeOp::Iteration => crate::iteration::step(vm, sub, frame, input),
+        NativeOp::Convert => crate::conversion::step(vm, sub, frame, input),
+        NativeOp::EntryPause if sub == 0 => Ok(Step::Pause),
+        NativeOp::EntryPause => crate::host::block_step(vm, sub),
+        // The dispatch loop runs the op a labeled frame wraps in its place (`Vm::native_op`, `label_vm.rs`).
+        #[cfg(feature = "labels")]
+        NativeOp::Labeled => Err(vm.label_unsupported("A built-in's frame")),
+    }
 }
 
 /// A native frame's slots, by index: what the built-in passed to `enter_native`, then anything it keeps.

@@ -76,7 +76,7 @@ pub(crate) struct LabelState {
     depth: Cell<u32>,
     /// The labeled value an instruction's conversion met, for `Vm::label_resume` to finish the instruction with.
     signal: Cell<Option<Value>>,
-    /// The labels the program's result held as it crossed to the host, for `Outcome::labels`.
+    /// The labels the program's result held as it crossed to the host, for the hook's `DecisionKind::Result`.
     pub(crate) crossed: Cell<u32>,
     /// The frames of built-ins called in label mode, by the sub-op of their `NativeOp::Labeled` frame.
     pub(crate) frames: RefCell<Vec<Option<Wrapped>>>,
@@ -245,7 +245,8 @@ impl Vm {
         }
     }
 
-    /// `v` without its labels as the program's result crosses to the host as data: they go to `Outcome::labels`.
+    /// `v` without its labels as the program's result crosses to the host as data: they are collected for the hook's
+    /// `DecisionKind::Result` (`result_crossing`).
     pub(crate) fn crossed(&self, v: Value) -> Value {
         match v {
             Value::Lbl(id) => {
@@ -957,7 +958,7 @@ impl Vm {
 
 // ---------- built-ins ----------
 
-use crate::native::{Input, NativeOp, Step};
+use crate::native::{NativeOp, Step};
 use crate::object::FastMath;
 
 /// Where a built-in is, which with its name says what it does with labeled values.
@@ -1505,32 +1506,42 @@ impl Vm {
     }
 }
 
-/// The step of a built-in's frame in label mode: its own step in label mode, its result carrying the labels.
-pub(crate) fn labeled_step(
-    vm: &mut Vm,
-    sub: u16,
-    base: usize,
-    input: Input,
-) -> Result<Step, Value> {
-    let Some(w) = vm.wrapped(sub) else {
-        return Err(vm.label_unsupported("A built-in's frame"));
-    };
-    let outer = vm.enter_label_mode();
-    let r = crate::native::step_unlabeled(vm, w.op, w.sub, base, input);
-    let met = vm.leave_label_mode(outer);
-    let set = vm.union(w.set, met);
-    match r {
-        Ok(Step::Done(v)) => {
-            vm.set_wrapped(sub, None);
-            Ok(Step::Done(vm.relabel(v, set)))
-        }
-        Ok(Step::DoneEmpty) => {
-            vm.set_wrapped(sub, None);
-            Ok(Step::DoneEmpty)
-        }
-        r => {
-            vm.set_wrapped(sub, Some(Wrapped { set, ..w }));
-            r
+impl Vm {
+    /// A `NativeOp::Labeled` frame's step is the step of the op it wraps, in label mode: the op, its sub-op and what
+    /// `labeled_leave` needs. `Vm::native_op` runs it in its place, so the dispatch keeps one call of each step.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn labeled_enter(&mut self, sub: u16) -> Result<(Wrapped, u32), Value> {
+        let Some(w) = self.wrapped(sub) else {
+            return Err(self.label_unsupported("A built-in's frame"));
+        };
+        Ok((w, self.enter_label_mode()))
+    }
+
+    /// After a labeled frame's step (`labeled_enter`): its result with the labels its built-in met so far.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn labeled_leave(
+        &mut self,
+        sub: u16,
+        (w, outer): (Wrapped, u32),
+        r: Result<Step, Value>,
+    ) -> Result<Step, Value> {
+        let met = self.leave_label_mode(outer);
+        let set = self.union(w.set, met);
+        match r {
+            Ok(Step::Done(v)) => {
+                self.set_wrapped(sub, None);
+                Ok(Step::Done(self.relabel(v, set)))
+            }
+            Ok(Step::DoneEmpty) => {
+                self.set_wrapped(sub, None);
+                Ok(Step::DoneEmpty)
+            }
+            r => {
+                self.set_wrapped(sub, Some(Wrapped { set, ..w }));
+                r
+            }
         }
     }
 }
