@@ -764,3 +764,17 @@ fn a_direct_function_reads_a_labeled_value_as_the_value() {
         serde_json::json!("text true true true 2 true false")
     );
 }
+
+#[test]
+fn built_ins_take_their_label_classes_with_the_runs_first_labeled_value() {
+    // Until a labeled value exists the built-ins run as with labels off; after it, the same built-in labels its
+    // result, and so does one that was running when the first labeled value was made (`map` here).
+    assert_eq!(
+        one(r#""a".toUpperCase(); sink(secret("b").toUpperCase())"#),
+        (json!("B"), vec!["secret:b".to_owned()])
+    );
+    assert_eq!(
+        one(r#"sink([1, 2].map((x) => secret("a") + x).join("-"))"#),
+        (json!("a1-a2"), vec!["secret:a".to_owned()])
+    );
+}

@@ -3253,6 +3253,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     return Err(invalid("a label set is out of range."));
                 }
             }
+            // A run that had made a label set had held a labeled value: its built-ins take their label classes.
+            l.live.set(count > 1);
+            vm.flag_natives();
         }
         (Some(_), None) => {
             return Err(SnapshotError::new(

@@ -82,6 +82,9 @@ pub(crate) struct LabelState {
     pub(crate) frames: RefCell<Vec<Option<Wrapped>>>,
     /// The instruction that just met a labeled operand, and the operand it took, for `Vm::label_instruction`.
     pending: Cell<Option<(usize, Value)>>,
+    /// Whether the run has held a labeled value: until it does, its built-ins run as they do with labels off
+    /// (`Vm::flag_natives`), so turning labels on costs a run that never sees one nothing.
+    pub(crate) live: Cell<bool>,
 }
 
 /// A built-in's native frame in label mode: the step it runs and the labels its result carries so far.
@@ -108,6 +111,7 @@ impl LabelState {
             crossed: Cell::new(0),
             frames: RefCell::new(Vec::new()),
             pending: Cell::new(None),
+            live: Cell::new(false),
         }
     }
 
@@ -215,7 +219,22 @@ impl Vm {
         if set == own {
             return v;
         }
+        if own == 0 {
+            self.go_live();
+        }
         Value::Lbl(self.alloc(Obj::new(None, Kind::Labeled { value: inner, set })))
+    }
+
+    /// The run's first labeled value: from now on its built-ins take their label classes (`flag_natives`). One
+    /// already running finishes as it began, and fails closed on a labeled value it converts.
+    #[inline]
+    fn go_live(&mut self) {
+        if let Some(l) = &self.labels
+            && !l.live.get()
+        {
+            l.live.set(true);
+            self.flag_natives();
+        }
     }
 
     /// A built-in running in label mode met a labeled value of `set` where it reads it: its result carries `set`.
@@ -1054,7 +1073,7 @@ impl Vm {
     /// the run is set up, after a lazy group is made, and when it is restored. A host function crosses its labeled
     /// arguments itself (`FastMath::LabelHost`).
     pub(crate) fn flag_natives(&mut self) {
-        if self.labels.is_none() {
+        if !self.labels.as_deref().is_some_and(|l| l.live.get()) {
             return;
         }
         let mut classes: FxHashMap<Id, FastMath> = FxHashMap::default();
