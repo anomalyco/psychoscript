@@ -496,14 +496,35 @@ fn stringify_in(vm: &mut Vm, v: &Value, opts: &Stringify, mode: &Mode) -> Result
     }
 }
 
-/// Whether `f` is Date's or URL's own `toJSON`, which the reference's native walk applies itself.
+/// Whether `f` is Date's or URL's own built-in `Kind::Native` `toJSON` (never a program or host
+/// replacement assigned to `Date.prototype.toJSON` / `URL.prototype.toJSON`), which the native
+/// walk applies directly without executing program code.
 fn native_to_json(vm: &mut Vm, f: &Value) -> bool {
+    let Value::Obj(fn_id) = *f else {
+        return false;
+    };
     let k = vm.names.to_json;
+    let expected_len = match &vm.heap[fn_id as usize].kind {
+        Kind::Native {
+            f: func,
+            data,
+            name,
+            length,
+            ctor: false,
+            ..
+        } if *name == k
+            && *data == Slot::UNDEF
+            && !std::ptr::fn_addr_eq(*func, crate::host::host_native as crate::vm::NativeFn) =>
+        {
+            *length
+        }
+        _ => return false,
+    };
     let (date, url) = (vm.realm.std.date, vm.realm.std.url);
-    [date, url]
+    [(date, 1u8), (url, 0u8)]
         .into_iter()
-        .filter(|p| *p != 0)
-        .any(|p| matches!((vm.get_obj(p, k), f), (Value::Obj(a), Value::Obj(b)) if a == *b))
+        .filter(|&(p, len)| p != 0 && len == expected_len)
+        .any(|(p, _)| matches!(vm.get_obj(p, k), Value::Obj(a) if a == fn_id))
 }
 
 /// The native walk: writes `v` (`holder[key]`) and says whether it wrote anything.
@@ -636,6 +657,22 @@ fn write_head(
     Ok(Written::Done(true))
 }
 
+/// Whether `id` (`Kind::Error`) has an object-valued `name` or `message` that could invoke program
+/// `toString` or `[Symbol.toPrimitive]` inside `error_parts_labeled -> vm.quiet_string`.
+fn error_has_object_part(vm: &mut Vm, id: Id) -> bool {
+    let (nk, mk) = (vm.names.name, vm.names.message);
+    for k in [nk, mk] {
+        let v = vm.peek(id, k);
+        if_labels! {
+            let v = vm.unlabel(&v).0;
+        }
+        if matches!(v, Value::Obj(_)) {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
@@ -649,12 +686,16 @@ fn write_head_obj_slow(
     stack: &mut Vec<Id>,
     gap: &str,
 ) -> Result<Written, Value> {
-    // Program getters run in the internal walk, as the reference's fast path leaves them to its prelude walk.
+    // Program getters (and object-valued Error `name`/`message`, whose conversion could run user
+    // `toString`/`[Symbol.toPrimitive]`) run in the internal walk so native `write_json` never
+    // executes program code.
     let (tk, nk, mk) = (vm.names.to_json, vm.names.name, vm.names.message);
     if vm.heap[id as usize].flags & ACCESSORS != 0
         || vm.has_program_getter(id, tk)
         || (matches!(vm.heap[id as usize].kind, Kind::Error(_))
-            && (vm.has_program_getter(id, nk) || vm.has_program_getter(id, mk)))
+            && (vm.has_program_getter(id, nk)
+                || vm.has_program_getter(id, mk)
+                || error_has_object_part(vm, id)))
     {
         mode.restart.set(true);
         return Ok(Written::Done(false));
@@ -765,7 +806,7 @@ fn write_items(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn write_field(
     vm: &mut Vm,
     out: &mut String,
@@ -1913,13 +1954,12 @@ fn shape_prefix(
 }
 
 /// Materializes `slots` with `shape` directly into `vm.heap[id].props` (`Inline1` or `Shaped2..=16`), shading every
-/// shape atom when incremental GC marking is active.
+/// shape atom whenever an incremental GC cycle is active (`Mark`, `SweepWeak`, or `Sweep`).
 #[inline]
 fn materialize_shaped(vm: &mut Vm, id: Id, shape: crate::shape::ShapeId, slots: &[Slot]) {
-    if vm.heap.marking {
-        for &(k, ()) in vm.shapes.slots(shape) {
-            vm.atoms.shade_atom(k);
-        }
+    for i in 0..slots.len() {
+        let k = vm.shapes.slots(shape)[i].0;
+        vm.gc_shade_atom(k);
     }
     let props = match slots.len() {
         1 => Props::Inline1 {
@@ -2834,5 +2874,156 @@ mod tests {
 
         trim_scratch();
         assert_eq!(scratch_capacity(), 0);
+    }
+
+    #[test]
+    fn overwritten_date_to_json_restarts_before_running_user_code() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            const origDateToJson = Date.prototype.toJSON;
+            let calls = 0;
+            const parent = { d: new Date(0), o: { k: 1 }, b: 2, n: 5n };
+            Date.prototype.toJSON = function () {
+                calls += 1;
+                Object.prototype.toJSON = function () { return "patched-obj"; };
+                BigInt.prototype.toJSON = function () { return "patched-big-" + this.toString(); };
+                parent.b = 99;
+                return "patched-date";
+            };
+            const first = JSON.stringify(parent);
+            Date.prototype.toJSON = origDateToJson;
+            delete Object.prototype.toJSON;
+            delete BigInt.prototype.toJSON;
+
+            // Also verify deleting a property from an enclosing Shaped* parent inside overwritten Date.prototype.toJSON.
+            let delCalls = 0;
+            const parent2 = { d: new Date(0), dropMe: 1, keep: 2 };
+            Date.prototype.toJSON = function () {
+                delCalls += 1;
+                delete parent2.dropMe;
+                parent2.keep = 42;
+                return "ok";
+            };
+            const second = JSON.stringify(parent2);
+            Date.prototype.toJSON = origDateToJson;
+
+            return [calls, first, delCalls, second];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                1,
+                r#"{"d":"patched-date","o":"patched-obj","b":99,"n":"patched-big-5"}"#,
+                1,
+                r#"{"d":"ok","keep":42}"#,
+            ])
+        );
+    }
+
+    #[test]
+    fn error_object_name_or_message_restarts_native_stringify() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // An Error whose message is an object with `toString` must restart into the internal walk
+            // (never running `toString` during native `write_json`).
+            let toStringRan = false;
+            const err1 = new Error("init");
+            const parent1 = { e: err1, b: 1 };
+            err1.message = {
+                toString() {
+                    toStringRan = true;
+                    BigInt.prototype.toJSON = function () { return this.toString(); };
+                    parent1.b = 99;
+                    return "mutated";
+                },
+            };
+            const out1 = JSON.stringify(parent1);
+
+            // An Error whose message object has `toJSON` mutating `BigInt.prototype.toJSON` and the
+            // enclosing Shaped* parent object must run cleanly in the internal walk once.
+            let toJsonCalls = 0;
+            const err2 = new Error("init");
+            const parent2 = { e: err2, b: 1, n: 5n };
+            err2.message = {
+                toString() {
+                    toStringRan = true;
+                    return "unexpected";
+                },
+                toJSON() {
+                    toJsonCalls += 1;
+                    BigInt.prototype.toJSON = function () { return "big-" + this.toString(); };
+                    parent2.b = 99;
+                    return "from-tojson";
+                },
+            };
+            const out2 = JSON.stringify(parent2);
+            delete BigInt.prototype.toJSON;
+
+            // Object-valued `name` also restarts cleanly.
+            const err3 = new Error("msg");
+            const parent3 = { e: err3, x: 1 };
+            err3.name = {
+                toJSON() {
+                    parent3.x = 42;
+                    return "CustomErr";
+                },
+            };
+            const out3 = JSON.stringify(parent3);
+
+            return [toStringRan, out1, toJsonCalls, out2, out3];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                false,
+                r#"{"e":{"name":"Error","message":{}},"b":1}"#,
+                1,
+                r#"{"e":{"name":"Error","message":"from-tojson"},"b":99,"n":"big-5"}"#,
+                r#"{"e":{"name":"CustomErr","message":"msg"},"x":42}"#,
+            ])
+        );
+    }
+
+    #[test]
+    fn shape_predicted_parse_handles_single_slot_duplicate_and_unpaired_surrogate_key() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // 1-slot predicted shape followed by a duplicate key on the second sibling.
+            const dup = JSON.parse('[{"a":1},{"a":1,"a":2}]');
+            const dupKeys = Object.keys(dup[1]);
+
+            // Escaped and raw carrier unpaired-surrogate keys (`\uD800`) across predicted siblings.
+            const escSurr = JSON.parse('[{"\\uD800":1,"k":2},{"\\uD800":3,"k":4}]');
+            const rawText = '[{"' + "\uD800" + '":1,"k":2},{"' + "\uD800" + '":3,"k":4}]';
+            const rawSurr = JSON.parse(rawText);
+            const escKeyCode = Object.keys(escSurr[1])[0].charCodeAt(0);
+            const rawKeyCode = Object.keys(rawSurr[1])[0].charCodeAt(0);
+
+            return [
+                JSON.stringify(dup),
+                dupKeys,
+                escKeyCode === 0xd800 && escSurr[1]["\uD800"] === 3 && escSurr[1].k === 4,
+                rawKeyCode === 0xd800 && rawSurr[1]["\uD800"] === 3 && rawSurr[1].k === 4,
+                JSON.stringify(escSurr),
+                JSON.stringify(rawSurr),
+            ];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                r#"[{"a":1},{"a":2}]"#,
+                ["a"],
+                true,
+                true,
+                r#"[{"\ud800":1,"k":2},{"\ud800":3,"k":4}]"#,
+                r#"[{"\ud800":1,"k":2},{"\ud800":3,"k":4}]"#,
+            ])
+        );
     }
 }
