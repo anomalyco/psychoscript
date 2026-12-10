@@ -818,9 +818,8 @@ impl Slot {
         if self.0 < TAGGED {
             return Value::Num(f64::from_bits(self.0));
         }
-        debug_assert_ne!(
-            self,
-            Slot::TOMBSTONE,
+        debug_assert!(
+            !self.is_tombstone(),
             "tombstone slot must never be exposed as a Value"
         );
         let p = self.0 as u32;
