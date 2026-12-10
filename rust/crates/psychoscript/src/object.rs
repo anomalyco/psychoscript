@@ -1245,7 +1245,7 @@ pub struct Accessor {
 }
 
 /// Inline 16-byte accessor pair stored directly in `Kind::Accessor` (`0 B` heap allocation).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct AccessorSlots {
     pub get: Slot,
     pub set: Slot,
