@@ -109,8 +109,8 @@ pub(crate) enum Phase {
 }
 
 /// Shrink floor policy for the active GC cycle (`Vm::gc_sparse` and `Vm::gc_aux_trim`), upgraded monotonically when a
-/// cycle started during compute is driven at an idle wait or an explicit full collection (`Compute < Idle < Full`) and
-/// reset to `Compute` when the cycle returns to `Phase::Idle`.
+/// cycle started during compute is driven at an idle wait, a `LiveSession::enter` exit, or an explicit full
+/// collection (`Compute < Idle < LiveExit < Full`) and reset to `Compute` when the cycle returns to `Phase::Idle`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
 enum GcShrinkMode {
     /// Compute-paced cycles (`gc_point`, `gc_step`, and `LiveSession::gc_step`): retain `2 * max(live, FLOOR)`
@@ -118,16 +118,23 @@ enum GcShrinkMode {
     /// `ARENA_SHRINK_FLOOR` (4k slots) on auxiliary arenas.
     #[default]
     Compute,
-    /// Host-wait and `LiveSession::enter` exit cycles (`gc_idle` / `gc_live_exit`): retain
-    /// `max(live, IDLE_ROOM) + HEAP_CHUNK` headroom (at most 9 chunks / 720 KiB for `live == 0` and 10 chunks / 800 KiB
-    /// for `1 <= live <= 1,024`), matching the `IDLE_ROOM` (8k) / `live / 2` collection trigger with a one-chunk margin
-    /// so steady single- and two-frame interactive renders never thrash chunks while 11+ chunk spikes reclaim
-    /// automatically on idle; auxiliary arenas keep `ARENA_SHRINK_FLOOR` (4k slots).
+    /// Standalone `Program` host-wait cycles (`gc_idle`): retain `max(live, IDLE_ROOM) + HEAP_CHUNK` headroom (at
+    /// most 9 chunks / 720 KiB for `live == 0` and 10 chunks / 800 KiB for `1 <= live <= 1,024`), matching the
+    /// `IDLE_ROOM` (8k) / `live / 2` collection trigger with a one-chunk margin so steady single- and two-frame waits
+    /// never thrash chunks while 11+ chunk spikes reclaim automatically on idle; auxiliary arenas keep
+    /// `ARENA_SHRINK_FLOOR` (4k slots).
     Idle,
-    /// Explicit full collection (`gc_collect_full` / `LiveSession::collect_garbage`): retain `max(live / 2, FULL_ROOM)`
-    /// headroom so `live <= 683` trims 2+ chunks down to 1 chunk (80 KiB), `live > 683` keeps 2 chunks without
-    /// thrashing, and `live <= 1,365` trims 3+ chunks; auxiliary and heap mark/free vectors lower their shrink floor
-    /// to `FULL_AUX_SHRINK_FLOOR` (1k slots).
+    /// `LiveSession::enter` exit cycles (`gc_live_exit`): retain `max(live, HEAP_CHUNK) + HEAP_CHUNK` headroom
+    /// (2–3 chunks / 160–240 KiB ceiling for `live <= 1,024`), keeping a full 1,024-object (80 KiB) active headroom
+    /// so interactive turns never thrash chunks while reclaiming multi-chunk bursts; auxiliary arenas lower their
+    /// shrink floor to `LIVE_EXIT_AUX_SHRINK_FLOOR` (512 slots), small tables use `LIVE_EXIT_SMALL_FLOOR` (16),
+    /// `from_base` delta interner maps tighten to `DELTA_MAP_SHRINK_MIN` (64), and `RegExpCache` stays warm.
+    LiveExit,
+    /// Explicit full collection (`gc_collect_full` / `LiveSession::collect_garbage` / `LiveSession::trim_idle`):
+    /// retain `max(live / 2, FULL_ROOM)` headroom so `live <= 683` trims 2+ chunks down to 1 chunk (80 KiB),
+    /// `live > 683` keeps 2 chunks without thrashing, and `live <= 1,365` trims 3+ chunks; auxiliary and heap
+    /// mark/free vectors lower their shrink floor to `FULL_AUX_SHRINK_FLOOR` (512 slots), small tables release empty
+    /// allocations (`0` floor), and `RegExpCache` is cleared.
     Full,
 }
 
@@ -138,6 +145,7 @@ impl GcShrinkMode {
         let headroom = match self {
             Self::Compute => live.max(FLOOR).saturating_mul(2),
             Self::Idle => live.max(IDLE_ROOM).saturating_add(HEAP_CHUNK),
+            Self::LiveExit => live.max(HEAP_CHUNK).saturating_add(HEAP_CHUNK),
             Self::Full => (live / 2).max(FULL_ROOM),
         };
         live.saturating_add(headroom)
@@ -150,17 +158,20 @@ impl GcShrinkMode {
     fn aux_floor(self) -> usize {
         match self {
             Self::Compute | Self::Idle => ARENA_SHRINK_FLOOR,
+            Self::LiveExit => LIVE_EXIT_AUX_SHRINK_FLOOR,
             Self::Full => FULL_AUX_SHRINK_FLOOR,
         }
     }
 
     /// Capacity floor for small VM execution and `LiveSession` tables: `GROW_SHRINK_FLOOR` during
-    /// compute/idle cycles, `0` on explicit `Full` / `trim_idle` so empty idle tables release their
-    /// backing allocations completely while non-empty tables retain 2× headroom under 4× hysteresis.
+    /// compute/idle cycles, `LIVE_EXIT_SMALL_FLOOR` (16) on `LiveExit`, and `0` on explicit `Full` /
+    /// `trim_idle` so empty idle tables release their backing allocations completely while non-empty
+    /// tables retain 2× headroom under 4× hysteresis.
     #[inline]
     fn small_floor(self) -> usize {
         match self {
             Self::Compute | Self::Idle => GROW_SHRINK_FLOOR,
+            Self::LiveExit => LIVE_EXIT_SMALL_FLOOR,
             Self::Full => 0,
         }
     }
@@ -170,7 +181,23 @@ impl GcShrinkMode {
     fn obj_ids_bounds(self) -> (usize, usize) {
         match self {
             Self::Compute | Self::Idle => (OBJ_IDS_SHRINK_FLOOR, OBJ_IDS_SHRINK_MIN),
+            Self::LiveExit => (LIVE_EXIT_OBJ_IDS_SHRINK_FLOOR, LIVE_EXIT_OBJ_IDS_SHRINK_MIN),
             Self::Full => (0, 0),
+        }
+    }
+
+    /// `(floor, min_cap)` bounds for `Strings::map` shrinking under 4× hysteresis with 2× headroom.
+    /// When `has_base` is true (`Strings::from_base`), the delta map starts empty and typically holds
+    /// few runtime-interned keys, so `LiveExit` and `Full` tighten it to a 128-bucket ceiling.
+    #[inline]
+    fn map_bounds(self, has_base: bool) -> (usize, usize) {
+        match self {
+            Self::LiveExit | Self::Full if has_base => {
+                (DELTA_MAP_SHRINK_FLOOR, DELTA_MAP_SHRINK_MIN)
+            }
+            Self::Compute | Self::Idle | Self::LiveExit | Self::Full => {
+                (MAP_SHRINK_FLOOR, MAP_SHRINK_MIN)
+            }
         }
     }
 
@@ -202,16 +229,24 @@ const FULL_ROOM: usize = HEAP_CHUNK / 4;
 /// hysteresis toward `max(2 * len, GcShrinkMode::aux_floor())`; `Vm::gc_sparse` uses
 /// `GcShrinkMode::sparse_budget(live) <= (chunks - 1) * HEAP_CHUNK`).
 const ARENA_SHRINK_FLOOR: usize = 4096;
+/// Tighter capacity floor for auxiliary arenas and heap mark/free vectors on `GcShrinkMode::LiveExit` cycles.
+const LIVE_EXIT_AUX_SHRINK_FLOOR: usize = 512;
 /// Tighter capacity floor for auxiliary arenas and heap mark/free vectors on explicit `GcShrinkMode::Full` cycles.
-const FULL_AUX_SHRINK_FLOOR: usize = 1024;
+const FULL_AUX_SHRINK_FLOOR: usize = 512;
 const MAP_SHRINK_FLOOR: usize = 1024;
 /// Matches `Strings::new`'s initial interner map capacity (one 512-bucket table).
 const MAP_SHRINK_MIN: usize = 448;
+/// Tighter delta interner map bounds when `Strings::base.is_some()` (128-bucket table: capacity 112 <= 128).
+const DELTA_MAP_SHRINK_FLOOR: usize = 128;
+const DELTA_MAP_SHRINK_MIN: usize = 64;
 const GROW_SHRINK_FLOOR: usize = 64;
+const LIVE_EXIT_SMALL_FLOOR: usize = 16;
 const STACK_SHRINK_FLOOR: usize = 128;
 const FRAMES_SHRINK_FLOOR: usize = 64;
 const OBJ_IDS_SHRINK_FLOOR: usize = 128;
 const OBJ_IDS_SHRINK_MIN: usize = 56;
+const LIVE_EXIT_OBJ_IDS_SHRINK_FLOOR: usize = 64;
+const LIVE_EXIT_OBJ_IDS_SHRINK_MIN: usize = 28;
 /// Total vectors/maps visited by `AuxTrim::Shrink` (including VM execution and `LiveSession` tables).
 const AUX_SHRINK_COUNT: u8 = 35;
 
@@ -235,15 +270,19 @@ fn should_shrink_deque<T>(d: &std::collections::VecDeque<T>, floor: usize) -> bo
 }
 
 #[inline]
-fn shrink_map_target(len: usize) -> usize {
-    len.saturating_mul(2).max(MAP_SHRINK_MIN)
+fn shrink_map_target(len: usize, min_cap: usize) -> usize {
+    len.saturating_mul(2).max(min_cap)
 }
 
 #[inline]
-fn should_shrink_map(map: &rustc_hash::FxHashMap<Cow<'static, str>, Atom>) -> bool {
+fn should_shrink_map(
+    map: &rustc_hash::FxHashMap<Cow<'static, str>, Atom>,
+    floor: usize,
+    min_cap: usize,
+) -> bool {
     let cap = map.capacity();
     let len = map.len();
-    cap > MAP_SHRINK_FLOOR && cap > shrink_map_target(len) && len.saturating_mul(4) <= cap
+    cap > floor && cap > shrink_map_target(len, min_cap) && len.saturating_mul(4) <= cap
 }
 
 #[inline]
@@ -309,15 +348,17 @@ fn try_shrink_deque<T>(
     true
 }
 
-/// Shrinks `Strings::map` toward `max(2 * len, MAP_SHRINK_MIN)` under 4× hysteresis, sharing the
+/// Shrinks `Strings::map` toward `max(2 * len, min_cap)` under 4× hysteresis, sharing the
 /// single-shrink-per-step budget.
 fn try_shrink_map(
     map: &mut rustc_hash::FxHashMap<Cow<'static, str>, Atom>,
+    floor: usize,
+    min_cap: usize,
     work: &mut usize,
     budget: usize,
     shrunk: &mut bool,
 ) -> bool {
-    if !should_shrink_map(map) {
+    if !should_shrink_map(map, floor, min_cap) {
         return true;
     }
     let cap = map.capacity();
@@ -325,7 +366,7 @@ fn try_shrink_map(
     if *shrunk || (*work > 0 && work.saturating_add(cap) >= budget) {
         return false;
     }
-    map.shrink_to(shrink_map_target(len));
+    map.shrink_to(shrink_map_target(len, min_cap));
     *work = work.saturating_add(cap.max(1));
     *shrunk = true;
     true
@@ -2214,7 +2255,8 @@ impl Vm {
         {
             return true;
         }
-        if should_shrink_map(&a.map) {
+        let (map_floor, map_min) = self.gc.shrink_mode.map_bounds(a.base.is_some());
+        if should_shrink_map(&a.map, map_floor, map_min) {
             return true;
         }
         let wtf_len = a.wtf.len();
@@ -2261,7 +2303,7 @@ impl Vm {
     fn needs_spare_frames_trim(&self, mode: GcShrinkMode) -> bool {
         match mode {
             GcShrinkMode::Full => !self.spare_frames.is_empty() || self.spare_frames.capacity() > 0,
-            GcShrinkMode::Compute | GcShrinkMode::Idle => {
+            GcShrinkMode::Compute | GcShrinkMode::Idle | GcShrinkMode::LiveExit => {
                 should_shrink_vec(&self.spare_frames, crate::vm::MAX_SPARE_FRAMES)
             }
         }
@@ -2289,7 +2331,7 @@ impl Vm {
                 *shrunk = true;
                 true
             }
-            GcShrinkMode::Compute | GcShrinkMode::Idle => try_shrink_vec(
+            GcShrinkMode::Compute | GcShrinkMode::Idle | GcShrinkMode::LiveExit => try_shrink_vec(
                 &mut self.spare_frames,
                 crate::vm::MAX_SPARE_FRAMES,
                 work,
@@ -2343,10 +2385,10 @@ impl Vm {
         match mode {
             GcShrinkMode::Full => !self.arg_pool.is_empty() || self.arg_pool.capacity() > 0,
             GcShrinkMode::Compute => should_shrink_vec(&self.arg_pool, GROW_SHRINK_FLOOR),
-            GcShrinkMode::Idle => {
+            GcShrinkMode::Idle | GcShrinkMode::LiveExit => {
                 let pool = &self.arg_pool;
-                should_shrink_vec(pool, GROW_SHRINK_FLOOR)
-                    || pool.iter().any(|v| v.capacity() > GROW_SHRINK_FLOOR)
+                let floor = mode.small_floor();
+                should_shrink_vec(pool, floor) || pool.iter().any(|v| v.capacity() > floor)
             }
         }
     }
@@ -2376,18 +2418,19 @@ impl Vm {
             GcShrinkMode::Compute => {
                 try_shrink_vec(&mut self.arg_pool, GROW_SHRINK_FLOOR, work, budget, shrunk)
             }
-            GcShrinkMode::Idle => {
+            GcShrinkMode::Idle | GcShrinkMode::LiveExit => {
+                let floor = mode.small_floor();
                 for v in &mut self.arg_pool {
-                    if v.capacity() > GROW_SHRINK_FLOOR {
+                    if v.capacity() > floor {
                         if *shrunk || (*work > 0 && *work >= budget) {
                             return false;
                         }
-                        v.shrink_to(GROW_SHRINK_FLOOR);
+                        v.shrink_to(floor);
                         *work = work.saturating_add(1);
                         *shrunk = true;
                     }
                 }
-                try_shrink_vec(&mut self.arg_pool, GROW_SHRINK_FLOOR, work, budget, shrunk)
+                try_shrink_vec(&mut self.arg_pool, floor, work, budget, shrunk)
             }
         }
     }
@@ -2483,11 +2526,11 @@ impl Vm {
         } else {
             shrink_vec_direct(&mut self.spare_frames, crate::vm::MAX_SPARE_FRAMES);
             for v in &mut self.arg_pool {
-                if v.capacity() > GROW_SHRINK_FLOOR {
-                    v.shrink_to(GROW_SHRINK_FLOOR);
+                if v.capacity() > small_floor {
+                    v.shrink_to(small_floor);
                 }
             }
-            shrink_vec_direct(&mut self.arg_pool, GROW_SHRINK_FLOOR);
+            shrink_vec_direct(&mut self.arg_pool, small_floor);
         }
         if should_shrink_deque(&self.jobs, small_floor) {
             let target = shrink_vec_target(self.jobs.len(), small_floor);
@@ -2832,7 +2875,18 @@ impl Vm {
                                 budget,
                                 &mut shrunk,
                             ),
-                            6 => try_shrink_map(&mut self.atoms.map, work, budget, &mut shrunk),
+                            6 => {
+                                let (map_floor, map_min) =
+                                    mode.map_bounds(self.atoms.base.is_some());
+                                try_shrink_map(
+                                    &mut self.atoms.map,
+                                    map_floor,
+                                    map_min,
+                                    work,
+                                    budget,
+                                    &mut shrunk,
+                                )
+                            }
                             7 => try_shrink_vec(
                                 &mut self.atoms.grow,
                                 GROW_SHRINK_FLOOR,
@@ -3072,12 +3126,15 @@ impl Vm {
     /// Budgets are scoped by `GcShrinkMode`:
     /// - `Compute` (`gc_point` / `LiveSession::gc_step`): `live + 2 * max(live, FLOOR)` (avoids chunk thrash in tight
     ///   compute loops).
-    /// - `Idle` (`gc_idle` / `gc_live_exit`): `live + max(live, IDLE_ROOM) + HEAP_CHUNK` (keeps at most 9 chunks for
-    ///   `live == 0` and 10 chunks for `1 <= live <= 1,024` so steady single- and two-frame renders never thrash, while
-    ///   trimming 11+ chunk spikes automatically on idle).
-    /// - `Full` (`gc_collect_full` / `LiveSession::collect_garbage`): `live + max(live / 2, FULL_ROOM)` (trims 2+
-    ///   chunks down to 1 chunk for `live <= 683`, keeps 2 chunks for `live > 683`, and trims 3+ chunks for
-    ///   `live <= 1,365`).
+    /// - `Idle` (`gc_idle`): `live + max(live, IDLE_ROOM) + HEAP_CHUNK` (keeps at most 9 chunks for `live == 0` and
+    ///   10 chunks for `1 <= live <= 1,024` so steady single- and two-frame host waits never thrash, while trimming 11+
+    ///   chunk spikes automatically on idle).
+    /// - `LiveExit` (`gc_live_exit`): `live + max(live, HEAP_CHUNK) + HEAP_CHUNK` (keeps 2–3 chunks / 160–240 KiB
+    ///   ceiling for `live <= 1,024` with a full 1,024-object headroom so interactive turns never thrash chunks while
+    ///   trimming 4+ chunk bursts automatically on `LiveSession::enter` exit).
+    /// - `Full` (`gc_collect_full` / `LiveSession::collect_garbage` / `LiveSession::trim_idle`):
+    ///   `live + max(live / 2, FULL_ROOM)` (trims 2+ chunks down to 1 chunk for `live <= 683`, keeps 2 chunks for
+    ///   `live > 683`, and trims 3+ chunks for `live <= 1,365`).
     ///
     /// The `last_free || ascending_free` guard keeps a persistently pinned tail object from running redundant `Trim`
     /// passes that would flip `gc.free` back to ascending order on even cycles.
@@ -3182,7 +3239,7 @@ impl Vm {
         }
     }
 
-    /// Runs exit GC work at the end of `LiveSession::enter`.
+    /// Runs exit GC work at the end of `LiveSession::enter` under [`GcShrinkMode::LiveExit`].
     ///
     /// Normal low-allocation entries (`used < gc.trigger`) take at most one bounded incremental
     /// step using the same `IDLE_MAX` / `IDLE_ROOM` thresholds as [`Self::gc_idle`]. When an
@@ -3213,10 +3270,10 @@ impl Vm {
         };
         if near_cap(self) && (self.gc.phase != Phase::Idle || used >= self.gc.live + IDLE_ROOM) {
             let was_running = self.gc.phase != Phase::Idle;
-            self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+            self.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
             self.gc_finish_cycle();
             if was_running && near_cap(self) {
-                self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+                self.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
                 self.gc_finish_cycle();
             }
             return;
@@ -3229,7 +3286,7 @@ impl Vm {
                 // spurious stop-the-world stall when crossing `trigger`.
                 let burst = used.saturating_sub(used_before);
                 self.gc.requested = false;
-                self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+                self.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
                 self.gc_step();
                 stepped = true;
                 if self.gc.phase != Phase::Idle && burst >= 2 * STEP {
@@ -3238,13 +3295,13 @@ impl Vm {
             }
             while self.gc.phase != Phase::Idle && self.gc.debt + self.atoms.gc.debt >= STEP {
                 self.gc.requested = false;
-                self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+                self.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
                 self.gc_step();
                 stepped = true;
             }
             if !stepped && self.gc.phase != Phase::Idle && (self.gc.requested || used <= IDLE_MAX) {
                 self.gc.requested = false;
-                self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+                self.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
                 self.gc_step();
             }
             self.gc_clear_suspend_if_idle();
@@ -3255,7 +3312,7 @@ impl Vm {
                 && (self.gc.phase != Phase::Idle
                     || used >= self.gc.live + IDLE_ROOM.max(self.gc.live / 2)))
         {
-            self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+            self.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
             self.gc_run_step();
         }
     }
@@ -4284,7 +4341,7 @@ mod tests {
         let anchor = vm.alloc(Obj::new(None, Kind::Ordinary));
         vm.push(Value::Obj(anchor));
 
-        // Steady interactive `gc_idle()` / `gc_live_exit()` cycles at live == 1 allocating `IDLE_ROOM` (8,192)
+        // Steady host-wait `gc_idle()` cycles at live == 1 allocating `IDLE_ROOM` (8,192)
         // transient objects settle at 9 chunks (and up to 10 chunks untrimmed) with zero chunk thrashing.
         if !stress() {
             for _ in 0..4 {
@@ -4300,12 +4357,20 @@ mod tests {
                     "steady IDLE_ROOM gc_idle() cycles at live == 1 must keep 9 chunks without thrashing"
                 );
             }
+            // `gc_live_exit()` uses `LiveExit` (`live + max(live, HEAP_CHUNK) + HEAP_CHUNK`):
+            // 9 chunks trims cleanly to 1, while steady `2 * HEAP_CHUNK` cycles at live == 1 keep
+            // 3 chunks without thrashing.
+            vm.gc_collect_full();
+            assert_eq!(vm.heap.chunk_count(), 1);
             for _ in 0..4 {
                 let before = vm.gc_used();
-                for _ in 0..IDLE_ROOM {
+                for _ in 0..(2 * HEAP_CHUNK) {
                     vm.alloc(Obj::new(None, Kind::Ordinary));
                 }
-                assert_eq!(vm.heap.chunk_count(), 9);
+                for _ in 0..IDLE_ROOM {
+                    vm.atoms.alloc_str("live_exit_steady");
+                }
+                assert_eq!(vm.heap.chunk_count(), 3);
                 vm.gc_live_exit(before);
                 let mut steps = 0;
                 while vm.gc.phase != Phase::Idle {
@@ -4317,8 +4382,8 @@ mod tests {
                 assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
                 assert_eq!(
                     vm.heap.chunk_count(),
-                    9,
-                    "steady IDLE_ROOM gc_live_exit() cycles at live == 1 must keep 9 chunks without thrashing"
+                    3,
+                    "steady 2-chunk-headroom gc_live_exit() cycles at live == 1 must keep 3 chunks without thrashing"
                 );
             }
         } else {
@@ -4334,6 +4399,29 @@ mod tests {
             );
         }
 
+        // `LiveExit` boundary at live == 1: 3 chunks stays untrimmed (2,049 > 2,048), 4 trims to 1.
+        vm.gc_collect_full();
+        while vm.heap.chunk_count() < 3 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
+        finish_cycle(&mut vm);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            3,
+            "LiveExit cycle with live == 1 must leave 3 chunks untrimmed"
+        );
+        while vm.heap.chunk_count() < 4 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
+        finish_cycle(&mut vm);
+        assert_eq!(
+            vm.heap.chunk_count(),
+            1,
+            "LiveExit cycle with live == 1 must trim 4 chunks down to 1"
+        );
+
         // An 11-chunk transient spike over live == 1 trims cleanly to 1 chunk on `gc_idle()` and `gc_live_exit()`.
         while vm.heap.chunk_count() < 11 {
             vm.alloc(Obj::new(None, Kind::Ordinary));
@@ -4348,7 +4436,7 @@ mod tests {
         assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
         assert_eq!(vm.heap.chunk_count(), 1);
 
-        // `gc_live_exit` also upgrades to `Idle` and trims an 11-chunk burst incrementally.
+        // `gc_live_exit` upgrades to `LiveExit` and trims an 11-chunk burst incrementally.
         if !stress() {
             let before = vm.gc_used();
             while vm.heap.chunk_count() < 11 {
@@ -4357,7 +4445,7 @@ mod tests {
             assert_eq!(vm.heap.chunk_count(), 11);
             vm.gc_live_exit(before);
             assert!(vm.gc.phase != Phase::Idle);
-            assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Idle);
+            assert_eq!(vm.gc.shrink_mode, GcShrinkMode::LiveExit);
             let mut steps = 0;
             while vm.gc.phase != Phase::Idle {
                 let u = vm.gc_used();
@@ -4435,16 +4523,21 @@ mod tests {
             vm.gc_collect_full();
         }
 
-        // 3. Monotonic mid-cycle upgrade: `Compute` -> `Idle` -> `Full` never downgrades, and calling
-        //    `gc_collect_full()` during an in-progress `Compute` cycle trims a 2-chunk heap (live == 1) to 1 chunk.
+        // 3. Monotonic mid-cycle upgrade: `Compute` -> `Idle` -> `LiveExit` -> `Full` never
+        //    downgrades, and calling `gc_collect_full()` during an in-progress `Compute` cycle
+        //    trims a 2-chunk heap (live == 1) to 1 chunk.
         let mut m = GcShrinkMode::Compute;
         m.upgrade(GcShrinkMode::Idle);
         assert_eq!(m, GcShrinkMode::Idle);
         m.upgrade(GcShrinkMode::Compute);
         assert_eq!(m, GcShrinkMode::Idle);
+        m.upgrade(GcShrinkMode::LiveExit);
+        assert_eq!(m, GcShrinkMode::LiveExit);
+        m.upgrade(GcShrinkMode::Idle);
+        assert_eq!(m, GcShrinkMode::LiveExit);
         m.upgrade(GcShrinkMode::Full);
         assert_eq!(m, GcShrinkMode::Full);
-        m.upgrade(GcShrinkMode::Idle);
+        m.upgrade(GcShrinkMode::LiveExit);
         assert_eq!(m, GcShrinkMode::Full);
 
         // Below-threshold no-op `gc_idle()` / `gc_live_exit()` must leave `shrink_mode` at `Compute`.
@@ -4729,7 +4822,7 @@ mod tests {
         );
 
         // Explicit `Full` GC directly at `chunks == 1` (no 2-chunk re-spike) lowers auxiliary arenas AND
-        // `heap.marks.color` / `gc.free` down to `FULL_AUX_SHRINK_FLOOR` (1,024).
+        // `heap.marks.color` / `gc.free` down to `FULL_AUX_SHRINK_FLOOR` (512).
         let bufs_target = shrink_vec_target(base.bufs, FULL_AUX_SHRINK_FLOOR);
         let atoms_target = shrink_vec_target(base.atoms, FULL_AUX_SHRINK_FLOOR);
         let cells_target = shrink_vec_target(base.cells, FULL_AUX_SHRINK_FLOOR);
@@ -5632,17 +5725,50 @@ mod tests {
             map.insert(Cow::Owned(format!("k_{i}")), i);
         }
         let map_cap_before = map.capacity();
-        assert!(should_shrink_map(&map));
+        assert!(should_shrink_map(&map, MAP_SHRINK_FLOOR, MAP_SHRINK_MIN));
         let (mut work, mut shrunk) = (0, false);
-        assert!(try_shrink_map(&mut map, &mut work, MAX_WORK, &mut shrunk));
+        assert!(try_shrink_map(
+            &mut map,
+            MAP_SHRINK_FLOOR,
+            MAP_SHRINK_MIN,
+            &mut work,
+            MAX_WORK,
+            &mut shrunk,
+        ));
         assert!(shrunk);
         let map_cap_after = map.capacity();
         assert!(map_cap_after >= 2_400 && map_cap_after < map_cap_before);
-        assert!(!should_shrink_map(&map));
+        assert!(!should_shrink_map(&map, MAP_SHRINK_FLOOR, MAP_SHRINK_MIN));
         for i in 1_200..2_400u32 {
             map.insert(Cow::Owned(format!("k_{i}")), i);
         }
         assert_eq!(map.capacity(), map_cap_after);
+
+        // Delta map (`Strings::base.is_some()`) shrinks down to `DELTA_MAP_SHRINK_MIN` (64)
+        // without re-triggering once settled at <= `DELTA_MAP_SHRINK_FLOOR` (128).
+        let mut delta_map: rustc_hash::FxHashMap<Cow<'static, str>, Atom> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(1_024, Default::default());
+        assert!(should_shrink_map(
+            &delta_map,
+            DELTA_MAP_SHRINK_FLOOR,
+            DELTA_MAP_SHRINK_MIN,
+        ));
+        let (mut work, mut shrunk) = (0, false);
+        assert!(try_shrink_map(
+            &mut delta_map,
+            DELTA_MAP_SHRINK_FLOOR,
+            DELTA_MAP_SHRINK_MIN,
+            &mut work,
+            MAX_WORK,
+            &mut shrunk,
+        ));
+        assert!(shrunk);
+        assert!(delta_map.capacity() <= DELTA_MAP_SHRINK_FLOOR);
+        assert!(!should_shrink_map(
+            &delta_map,
+            DELTA_MAP_SHRINK_FLOOR,
+            DELTA_MAP_SHRINK_MIN,
+        ));
 
         // End-to-end GC: arenas with live len > floor keep 2x headroom and settle with !needs_aux_trim().
         let mut vm = test_vm();
@@ -6505,5 +6631,98 @@ mod tests {
                 vm.atoms.bufs_len()
             );
         }
+    }
+
+    #[test]
+    fn live_exit_lowers_aux_small_and_delta_map_floors_without_oscillation() {
+        let mut vm = test_vm();
+        let base = vm.snapshot_base;
+        assert!(vm.atoms.base.is_some());
+
+        // Spike objects (10 chunks), cells, strings, atoms, delta map, and small tables.
+        for i in 0..8_000 {
+            vm.gc_new_cell();
+            vm.atoms.intern(&format!("live_exit_atom_{i}"));
+            vm.atoms.alloc(format!("live_exit_str_{i}"));
+        }
+        while vm.heap.chunk_count() < 10 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        vm.concat_parts.reserve(256);
+        assert!(vm.cells.capacity() > ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.bufs.capacity() > ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_str.capacity() > ARENA_SHRINK_FLOOR);
+        assert!(vm.atoms.map.capacity() > MAP_SHRINK_FLOOR);
+        assert!(vm.concat_parts.capacity() >= 256);
+
+        // `LiveExit` shrinks chunks to 1, auxiliary arenas to `LIVE_EXIT_AUX_SHRINK_FLOOR` (512),
+        // `from_base` delta map to `<= DELTA_MAP_SHRINK_FLOOR` (128), and small tables to `16`.
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
+        finish_cycle(&mut vm);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        assert!(vm.cells.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.gc.cell_color.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.gc.cell_free.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.bufs.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.color.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.free.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_str.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_index.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.atom_free.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.map.capacity() <= DELTA_MAP_SHRINK_FLOOR);
+        assert!(
+            vm.heap.marks.color.capacity()
+                <= shrink_vec_target(base.heap, LIVE_EXIT_AUX_SHRINK_FLOOR)
+        );
+        assert!(vm.gc.free.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
+        assert!(vm.concat_parts.capacity() <= LIVE_EXIT_SMALL_FLOOR);
+
+        // Settled `LiveExit` must not re-trigger `needs_aux_trim()`.
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
+        assert!(!vm.needs_aux_trim());
+        vm.gc.shrink_mode = GcShrinkMode::Compute;
+    }
+
+    #[test]
+    fn standalone_program_host_wait_keeps_idle_shrink_mode_behavior() {
+        if stress() {
+            return;
+        }
+        let rt = crate::Runtime::make().globals(|_| {
+            [(
+                "pause",
+                crate::HostFunction::new_async(|_, _| async {
+                    std::future::pending::<()>().await;
+                    Ok(crate::HostValue::Undefined)
+                })
+                .idempotent(),
+            )]
+        });
+        let code = r#"
+            let n = 0;
+            for (let i = 0; i < 8500; i++) n += ({ i }).i;
+            let len = 0;
+            for (let i = 0; i < 5000; i++) len += ("idle_s_" + i).length;
+            await pause();
+            return n + len;
+        "#;
+        let mut program = rt.program(code, &crate::ProgramOptions::new());
+        assert!(program.poll_once(), "program should wait at pause()");
+        let vm = program.vm();
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc.shrink_mode, GcShrinkMode::Compute);
+        // Standalone `Program` host-waits stay on `GcShrinkMode::Idle`, keeping `IDLE_ROOM`
+        // chunk headroom (>= 9 chunks) and `ARENA_SHRINK_FLOOR` (4,096) on auxiliary arenas.
+        assert!(
+            vm.heap.chunk_count() >= 9,
+            "standalone Program host-wait must keep Idle chunk headroom (>= 9 chunks), got {}",
+            vm.heap.chunk_count()
+        );
+        assert!(
+            vm.atoms.bufs.capacity() >= ARENA_SHRINK_FLOOR,
+            "standalone Program host-wait must keep ARENA_SHRINK_FLOOR ({ARENA_SHRINK_FLOOR}), got {}",
+            vm.atoms.bufs.capacity()
+        );
     }
 }
