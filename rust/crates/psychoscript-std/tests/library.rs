@@ -1082,6 +1082,77 @@ fn random_values_fill_an_array_and_a_random_secret_is_a_handle() {
     assert!(!got[3].as_str().unwrap().contains(password));
 }
 
+#[cfg(feature = "crypto")]
+#[test]
+fn a_secret_is_sealed_to_a_public_key_and_only_the_box_comes_back() {
+    use ring::agreement::{EphemeralPrivateKey, X25519};
+    let rng = ring::rand::SystemRandom::new();
+    let recipient = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+    let public: Vec<u8> = recipient.compute_public_key().unwrap().as_ref().to_vec();
+    let bench = bench(&[("TOKEN", "hunter2")]);
+    let handle = bench.secrets.seal(zeroize::Zeroizing::new(b"x".to_vec()));
+    // A handle of the same shape with a number nothing was sealed under.
+    let forged = handle.replace("_0__", "_41__");
+    let got = bench
+        .run_with(
+            "const token = env.get('TOKEN', { secret: true })
+            const key = new Uint8Array(publicKey)
+            const box = crypto.sealedBox(token, key)
+            const again = crypto.sealedBox(token, key)
+            const errors = []
+            const attempt = (work) => {
+              try {
+                errors.push(work())
+              } catch (error) {
+                errors.push([error.name, error.message])
+              }
+            }
+            attempt(() => crypto.sealedBox(token, btoa(String.fromCharCode(...key))))
+            attempt(() => crypto.sealedBox(token, key.slice(1)))
+            attempt(() => crypto.sealedBox(token, new Uint8Array(32)))
+            attempt(() => crypto.sealedBox(42, key))
+            attempt(() => crypto.sealedBox(forged, key))
+            return { box: [...box], again: [...again], token, errors }",
+            json!({ "publicKey": public, "forged": forged }),
+        )
+        .unwrap();
+    let made: Vec<u8> = got["box"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|byte| byte.as_u64().unwrap() as u8)
+        .collect();
+    // The secret's 7 bytes went in, not the handle's text: the box is the sender's key, the tag and 7 bytes.
+    assert_eq!(made.len(), 32 + 16 + "hunter2".len());
+    assert!(!made.windows(7).any(|window| window == b"hunter2"));
+    assert_ne!(
+        got["box"], got["again"],
+        "each box has a key pair of its own"
+    );
+    assert!(!got.to_string().contains("hunter2"), "{got}");
+    assert_eq!(
+        got["errors"],
+        json!([
+            [
+                "TypeError",
+                "The public key is an ArrayBuffer or a view of one."
+            ],
+            [
+                "DataError",
+                "a sealed box's public key is the 32 bytes of an X25519 key"
+            ],
+            [
+                "DataError",
+                "the public key is a point of small order, which would let anyone open the box"
+            ],
+            [
+                "TypeError",
+                "The message is an ArrayBuffer, a view of one, or a string that holds a secret handle."
+            ],
+            ["TypeError", "the secret handle 41 has no value in this run"],
+        ])
+    );
+}
 // ---- fs and process ----------------------------------------------------------------------------------------------
 
 #[test]

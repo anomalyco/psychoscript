@@ -9,6 +9,9 @@
 //!
 //! Private keys arrive as DER, or as the PEM text a key file holds. PEM is unwrapped here, by a decoder of its own,
 //! so that this part needs no TLS stack: the crypto feature alone builds without rustls.
+//!
+//! A secret can leave sealed to a public key, as libsodium's sealed boxes do (sealed_box): it is revealed only to be
+//! encrypted, and what the program gets is the box.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +27,8 @@ use crate::secrets::{Secrets, Syntax};
 const MAX_RANDOM_BYTES: usize = 65_536;
 /// The longest secret randomSecret makes.
 const MAX_SECRET_LENGTH: usize = 4_096;
+
+mod sealed_box;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hash {
@@ -549,6 +554,41 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
             Ok(HostValue::from(secrets.seal(made)))
         })
     };
+    let sealed = {
+        let secrets = secrets.clone();
+        HostFunction::new(move |args, _| -> HostResult {
+            let given = bytes(args.first()).ok_or_else(|| {
+                type_error("the message is a string, an ArrayBuffer or a view of one")
+            })?;
+            let public = match args.get(1) {
+                Some(HostValue::Bytes(public) | HostValue::Buffer(public)) => public.clone(),
+                Some(HostValue::TypedArray(public)) => public.to_vec(),
+                _ => {
+                    return Err(type_error(
+                        "the public key is an ArrayBuffer or a view of one",
+                    ));
+                }
+            };
+            // The message's handles are its bytes only here, on their way into the box.
+            let message = secrets
+                .reveal(&given)
+                .map_err(|error| type_error(error.to_string()))?
+                .bytes;
+            match sealed_box::seal(&public, &message) {
+                Ok(made) => Ok(HostValue::Bytes(made)),
+                Err(sealed_box::SealError::KeyLength) => Err(data_error(
+                    "a sealed box's public key is the 32 bytes of an X25519 key",
+                )),
+                Err(sealed_box::SealError::WeakKey) => Err(data_error(
+                    "the public key is a point of small order, which would let anyone open the box",
+                )),
+                Err(sealed_box::SealError::NoRandom) => Err(thrown(
+                    "OperationError",
+                    "the system has no random bytes to give",
+                )),
+            }
+        })
+    };
     object([
         ("random", HostValue::from(random_bytes)),
         ("uuid", HostValue::from(uuid)),
@@ -557,5 +597,6 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         ("sign", HostValue::from(sign_with)),
         ("verify", HostValue::from(verify)),
         ("randomSecret", HostValue::from(random_secret)),
+        ("sealedBox", HostValue::from(sealed)),
     ])
 }

@@ -5,7 +5,8 @@
 //!
 //! - fetch, with Request, Response, FormData, Blob, File, AbortController and streams: HTTP and HTTPS with
 //!   streaming bodies, and forms as multipart bodies;
-//! - crypto: getRandomValues, randomUUID and a subset of crypto.subtle (digest, HMAC, RSA and ECDSA signing);
+//! - crypto: getRandomValues, randomUUID, a subset of crypto.subtle (digest, HMAC, RSA and ECDSA signing) and
+//!   libsodium's sealed boxes;
 //! - CompressionStream and DecompressionStream, and zip archives;
 //! - env.get, fs (read, list, stat, write, remove), process.exec and time (now, sleep), which have no web
 //!   standard and stay as small as they can.
