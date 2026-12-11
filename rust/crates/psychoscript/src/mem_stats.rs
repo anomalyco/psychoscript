@@ -1304,7 +1304,7 @@ pub(crate) fn runtime_retained_bytes(
     bytes
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use std::collections::HashSet;
     use std::mem::size_of;
@@ -1723,7 +1723,6 @@ mod tests {
         session.unroot(&[root]);
     }
 
-    #[cfg(feature = "compiler")]
     #[test]
     fn trim_thread_caches_releases_compiler_arena_and_recompiles_cleanly() {
         let rt = Runtime::make();

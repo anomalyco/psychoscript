@@ -455,7 +455,7 @@ pub(crate) fn trim_live_store_direct(live_id: u64, floor: usize) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub(crate) fn live_store_caps(live_id: u64) -> (usize, usize, usize) {
     LIVE_STORES
         .try_with(|cell| {
@@ -670,7 +670,7 @@ impl LiveRoots {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn caps(&self) -> (usize, usize, usize, usize) {
         (
             self.pinned.len(),
@@ -761,7 +761,7 @@ impl ObjIds {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn capacity(&self) -> usize {
         self.map.capacity()
     }
@@ -1345,8 +1345,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "compiler")]
     use crate::object::{FROZEN, Kind, Obj};
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn doomed_values_rejected_in_sweep_weak_and_sweep() {
         let rt = Runtime::make();
@@ -1449,6 +1451,7 @@ mod tests {
         session.unroot(&[live_root, wm_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn enter_without_microtasks_runs_single_gc_step() {
         if std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1") {
@@ -1492,6 +1495,7 @@ mod tests {
         session.unroot(&[keep_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn spare_frames_are_capped_and_clear_extra_on_return() {
         let rt = Runtime::make();
@@ -1543,6 +1547,7 @@ mod tests {
         assert_eq!(session.vm().spare_frames.capacity(), 0);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_reclaims_chunks_vm_tables_live_tables_and_preserves_aba_safety() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
@@ -1694,6 +1699,7 @@ mod tests {
         assert_eq!(live_store_caps(session.live_id()), (0, 0, 0));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_collects_graph_unrooted_after_settled_gc() {
         let rt = Runtime::make();
@@ -1737,6 +1743,7 @@ mod tests {
         assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_invoked_mid_gc_cycle_reaches_full_floors_and_collects_mid_cycle_unroot() {
         let rt = Runtime::make();
@@ -1786,6 +1793,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_invoked_mid_gc_cycle_collects_floating_garbage() {
         let rt = Runtime::make();
@@ -2047,6 +2055,7 @@ mod tests {
         assert_eq!(store.fns.len(), 1);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn regexp_cache_shares_compiled_automaton_dedups_and_clears_on_trim_idle() {
         use std::collections::HashSet;
@@ -2203,6 +2212,7 @@ mod tests {
         session.unroot(&[root_a, root_b, root_c]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn host_ctx_pre_sized_constructors_and_o1_array_len() {
         let rt = Runtime::make();
@@ -2291,6 +2301,7 @@ mod tests {
         session.unroot(&[obj_root, arr_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn opaque_token_round_trip_js_semantics_gc_safety_and_snapshot_rejection() {
         use crate::{HostFunction, HostValue};
@@ -2517,6 +2528,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn live_exit_shrinks_burst_to_live_exit_budget_and_keeps_regexp_cache_warm() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
@@ -2657,6 +2669,7 @@ mod tests {
         session.unroot(&[keep_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn live_exit_steady_turns_do_not_thrash_chunks() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");

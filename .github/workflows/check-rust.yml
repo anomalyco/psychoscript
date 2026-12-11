@@ -38,6 +38,7 @@ jobs:
           persist-credentials: false
       # rustup reads rust/rust-toolchain.toml.
       - run: rustup toolchain install
+      - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: rust -> target
@@ -48,8 +49,12 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # Value labels (rust/LABELS.md) build only with psychoscript's `labels` feature.
       - run: cargo clippy --locked -p psychoscript --features labels --all-targets -- -D warnings
+      # Lean precompiled-only builds (`--no-default-features`, native + browser `wasm32-unknown-unknown`).
+      - run: cargo clippy --locked -p psychoscript --no-default-features --all-targets -- -D warnings
+      - run: cargo check --locked -p psychoscript --no-default-features --target wasm32-unknown-unknown --lib
       # GPU tests run locally, not in CI: psychoscript-gpu's need a device, psychoscript-mobile's its `gpu` feature.
       - run: cargo test --locked --workspace --no-fail-fast --exclude psychoscript-gpu --exclude psychoscript-mobile
       - run: cargo test --locked --no-fail-fast -p psychoscript-gpu --lib
       - run: cargo test --locked --no-fail-fast -p psychoscript-mobile --no-default-features --features locale
       - run: cargo test --locked --no-fail-fast -p psychoscript --features labels --test labels
+      - run: cargo test --locked --no-fail-fast -p psychoscript --no-default-features

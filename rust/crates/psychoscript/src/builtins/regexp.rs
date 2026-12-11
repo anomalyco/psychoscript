@@ -158,7 +158,7 @@ impl RegExpCache {
         bytes
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }

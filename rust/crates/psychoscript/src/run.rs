@@ -211,6 +211,11 @@ impl CompiledModule {
         self.0.source.line_offset
     }
 
+    /// Whether this module's JavaScript source text was stripped via [`CompiledModule::to_bytes_stripped`].
+    pub fn is_source_stripped(&self) -> bool {
+        self.0.source.source_stripped
+    }
+
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
         self.0.source.clone()
     }
@@ -319,7 +324,7 @@ pub fn compile_program(
 
 /// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
 /// `file:line:col` stack traces and `Function.prototype.toString`.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub fn compile_module(
     code: &str,
     name: &str,
@@ -397,6 +402,7 @@ pub(crate) fn compile_module_with_budget(
         code: Arc::from(code),
         typescript,
         line_offset,
+        source_stripped: false,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {

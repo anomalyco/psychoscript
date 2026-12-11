@@ -3080,14 +3080,17 @@ fn a_entries(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "compiler")]
     use serde_json::json;
 
     use super::{slot_find_fwd, slot_find_rev};
+    use crate::Limits;
+    #[cfg(feature = "compiler")]
+    use crate::Runtime;
     use crate::host::RunHost;
     use crate::strings::Strings;
     use crate::value::{Slot, Value};
     use crate::vm::Vm;
-    use crate::{Limits, Runtime};
 
     #[test]
     fn slot_find_direct_edges() {
@@ -3156,6 +3159,7 @@ mod tests {
         assert_eq!(slot_find_rev(&vm, &nums, 2, Value::Num(f64::NAN)), Ok(None));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn slot_array_builtins_semantics() {
         let rt = Runtime::make();

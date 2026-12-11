@@ -716,7 +716,8 @@ pub(crate) fn encode_stripped(module: &CompiledModule) -> Vec<u8> {
 fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     let source = module.source_arc();
     let (program, atoms) = module.parts();
-    let source_code = if include_source { &*source.code } else { "" };
+    let source_stripped = !include_source || source.source_stripped;
+    let source_code = if source_stripped { "" } else { &*source.code };
 
     let mut out =
         Vec::with_capacity(256 + source.name.len() + source_code.len() + program.protos.len() * 64);
@@ -728,7 +729,8 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    // ModuleSource: a flags byte, then the wrapper line offset when it is not zero.
+    // ModuleSource: a flags byte (0x01 typescript, 0x02 line_offset, 0x04 source_stripped),
+    // followed by the wrapper line offset when 0x02 is set.
     write_str(&mut out, &source.name);
     write_str(&mut out, source_code);
     let mut flags = 0u8;
@@ -737,6 +739,9 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     }
     if source.line_offset > 0 {
         flags |= 0x02;
+    }
+    if source_stripped {
+        flags |= 0x04;
     }
     out.push(flags);
     if source.line_offset > 0 {
@@ -849,7 +854,7 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
             | (u8::from(p.meta.implicit) << 7);
         write_u8(&mut out, flags);
         write_u8(&mut out, p.class);
-        match p.meta.text.filter(|_| include_source) {
+        match p.meta.text.filter(|_| !source_stripped) {
             None => write_u8(&mut out, 0),
             Some([start, end]) => {
                 write_u8(&mut out, 1);
@@ -944,7 +949,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let name = r.read_str()?;
     let code = r.read_str()?;
     let flags = r.read_u8()?;
-    if flags & !0x03 != 0 {
+    if flags & !0x07 != 0 {
         return Err(DecodeError::new(
             "Invalid module bytes: unknown module source flags.",
         ));
@@ -955,11 +960,18 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     } else {
         0
     };
+    let source_stripped = (flags & 0x04) != 0;
+    if source_stripped && !code.is_empty() {
+        return Err(DecodeError::new(
+            "Invalid module bytes: source_stripped flag set with non-empty source.",
+        ));
+    }
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
         typescript,
         line_offset,
+        source_stripped,
     });
 
     // Delta Strings (contiguous UTF-8 blob + cumulative end offsets + delta atom StrIds)
@@ -1843,17 +1855,22 @@ mod tests {
 
         assert_ne!(bytecode_format_id(), 0);
 
-        let compiled = crate::run::compile_module(
-            "const sum = (a, b) => a + b; return { sum };",
-            "test.js",
-            false,
-            0,
-            1024,
-        )
-        .expect("compile_module");
-        let bytes = compiled.to_bytes();
-        let decoded = CompiledModule::from_bytes(&bytes).expect("from_bytes");
-        assert_eq!(decoded.to_bytes(), bytes);
+        #[cfg(feature = "compiler")]
+        {
+            let compiled = crate::run::compile_module(
+                "const sum = (a, b) => a + b; return { sum };",
+                "test.js",
+                false,
+                0,
+                1024,
+            )
+            .expect("compile_module");
+            assert!(!compiled.is_source_stripped());
+            let bytes = compiled.to_bytes();
+            let decoded = CompiledModule::from_bytes(&bytes).expect("from_bytes");
+            assert!(!decoded.is_source_stripped());
+            assert_eq!(decoded.to_bytes(), bytes);
+        }
     }
 
     #[cfg(feature = "compiler")]
@@ -1884,10 +1901,17 @@ mod tests {
         let decoded = CompiledModule::from_bytes(&stripped).expect("from_bytes stripped");
         assert_eq!(decoded.name(), "stripped_mod.js");
         assert_eq!(decoded.code(), "");
+        assert!(decoded.is_source_stripped());
         assert_eq!(decoded.line_offset(), 2);
         assert!(!decoded.is_typescript());
         assert_eq!(decoded.to_bytes(), stripped);
         assert_eq!(decoded.to_bytes_stripped(), stripped);
+        // Re-decoding via to_bytes() keeps source_stripped = true.
+        assert!(
+            CompiledModule::from_bytes(&decoded.to_bytes())
+                .expect("re-decode")
+                .is_source_stripped()
+        );
 
         // PosTable is preserved verbatim while Function.prototype.toString spans are cleared.
         let orig_protos = &compiled.parts().0.protos;

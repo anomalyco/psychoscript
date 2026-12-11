@@ -2414,7 +2414,7 @@ pub(crate) fn collate(
     collator.compare_utf16(&a.utf16(), &b.utf16())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 
