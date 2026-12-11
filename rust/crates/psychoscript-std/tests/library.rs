@@ -1296,6 +1296,185 @@ fn a_labeled_option_of_exec_is_refused_and_the_command_does_not_run() {
     );
     assert!(!bench.dir.join("ran.txt").exists());
 }
+
+#[cfg(feature = "labels")]
+#[test]
+fn a_labeled_env_cwd_stdin_or_timeout_of_exec_is_refused_and_the_command_does_not_run() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    std::fs::create_dir(bench.dir.join("sub")).unwrap();
+    let outcome = labeled_runtime(&bench).execute(
+        "const vars = { PATH: env.get('PATH') }
+        const command = ['/bin/sh', '-c', 'echo ran >> ran.txt']
+        const out = []
+        for (const options of [{ env: label(vars) }, { env: vars, cwd: label('sub') }, { env: vars, stdin: label('in') }, { env: vars, timeoutMs: label(1) }]) {
+          try {
+            out.push(await process.exec(command, options))
+          } catch (error) {
+            out.push([error.name, error.message])
+          }
+        }
+        return out",
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            [
+                "TypeError",
+                "process.exec's env is an object of names and string values"
+            ],
+            ["TypeError", "process.exec's cwd is a string"],
+            [
+                "TypeError",
+                "process.exec's stdin is a string, an ArrayBuffer or a view of one"
+            ],
+            [
+                "TypeError",
+                "process.exec's timeoutMs is a finite number of milliseconds"
+            ],
+        ])
+    );
+    assert!(!bench.dir.join("ran.txt").exists());
+    assert!(!bench.dir.join("sub").join("ran.txt").exists());
+}
+
+#[test]
+fn exec_options_it_cannot_read_stop_the_command_before_it_runs() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    let got = bench
+        .run(
+            "const command = ['/bin/sh', '-c', 'echo k=sk_live_options; echo ran >> ran.txt']
+            const attempts = {
+              paths: ['$.k'],
+              pattern: /k=(.+)/,
+              text: 'utf8',
+              yes: true,
+              cwdNumber: { cwd: 123 },
+              timeoutText: { timeoutMs: '1' },
+              timeoutNaN: { timeoutMs: NaN },
+              envText: { env: 'PATH=/bin' },
+              stdinNumber: { stdin: 5 },
+              inheritedSeal: Object.create({ seal: /k=(.+)/ }),
+              hiddenSeal: Object.defineProperty({}, 'seal', { value: /k=(.+)/ }),
+            }
+            const out = {}
+            for (const [name, options] of Object.entries(attempts)) {
+              try {
+                out[name] = { ran: await process.exec(command, options) }
+              } catch (error) {
+                out[name] = [error.name, error.message]
+              }
+            }
+            // null is no options, as undefined is.
+            out.none = (await process.exec(['/bin/sh', '-c', 'echo none'], null)).stdout
+            return out",
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("sk_live_options"),
+        "a command ran unsealed: {got}"
+    );
+    for name in [
+        "paths",
+        "pattern",
+        "text",
+        "yes",
+        "cwdNumber",
+        "timeoutText",
+        "timeoutNaN",
+        "envText",
+        "stdinNumber",
+        "inheritedSeal",
+        "hiddenSeal",
+    ] {
+        assert_eq!(got[name][0], "TypeError", "{name}: {}", got[name]);
+    }
+    assert!(!bench.dir.join("ran.txt").exists());
+    assert_eq!(got["none"], "none\n");
+}
+
+#[test]
+fn what_went_in_is_taken_out_of_the_output_and_never_out_of_a_handle() {
+    // Secrets that are part of every handle MemorySecrets makes: "secret", "__", and digits of the handles' numbers.
+    for given in ["secret", "1", "__", "_"] {
+        let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", given)]);
+        std::fs::write(
+            bench.dir.join("keys.sh"),
+            "printf '{\"SecretAccessKey\":\"wJalr/process+key\",\"Echo\":\"%s\"}' \"$IN\"\necho\necho \"key=other/key $IN\" >&2\n",
+        )
+        .unwrap();
+        let got = bench
+            .run(
+                "const vars = { PATH: env.get('PATH'), IN: env.get('GIVEN', { secret: true }) }
+                // Some handles first, so the ones the seal makes have more than one digit.
+                for (let i = 0; i < 12; i++) env.get('GIVEN', { secret: true })
+                const json = await process.exec(['sh', 'keys.sh'], { env: vars, seal: ['$.SecretAccessKey'] })
+                const text = await process.exec(['sh', '-c', 'echo \"key=$KEY\"'], { env: { ...vars, KEY: 'wJalr/text+key' }, seal: /key=(.+)/ })
+                return { keys: JSON.parse(json.stdout), text: text.stdout }",
+            )
+            .unwrap();
+        assert_eq!(
+            bench.reveal(got["keys"]["SecretAccessKey"].as_str().unwrap()),
+            "wJalr/process+key",
+            "{given}: {got}"
+        );
+        assert_eq!(got["keys"]["Echo"], "[secret]", "{given}: {got}");
+        let handle = got["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("key=")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .unwrap();
+        assert_eq!(bench.reveal(handle), "wJalr/text+key", "{given}: {got}");
+    }
+}
+
+#[test]
+fn a_secret_that_json_escapes_is_taken_out_of_a_sealed_document() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "sk_live_\"q\\b\n")]);
+    // The command prints the secret it was given in a field the seal doesn't name, as JSON writes it.
+    std::fs::write(
+        bench.dir.join("keys.sh"),
+        r#"printf '%s' '{"k":"sk_live_sealed","echo":"sk_live_\"q\\b\n"}'"#,
+    )
+    .unwrap();
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH'), IN: env.get('GIVEN', { secret: true }) }
+            const sealed = await process.exec(['sh', 'keys.sh'], { env: vars, seal: ['$.k'] })
+            const plain = await process.exec(['sh', 'keys.sh'], { env: vars })
+            return { sealed: JSON.parse(sealed.stdout), plain: plain.stdout }",
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("sk_live_\\\"q"),
+        "the secret reached the program: {got}"
+    );
+    assert_eq!(got["sealed"]["echo"], "[secret]");
+    assert_eq!(
+        bench.reveal(got["sealed"]["k"].as_str().unwrap()),
+        "sk_live_sealed"
+    );
+    assert_eq!(got["plain"], r#"{"k":"sk_live_sealed","echo":"[secret]"}"#);
+}
+
+#[test]
+fn a_capture_that_takes_part_of_a_secret_that_went_in_seals_all_of_it() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "hunter2")]);
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH'), PW: env.get('GIVEN', { secret: true }) }
+            return (await process.exec(['sh', '-c', 'echo \"pw=$PW\"'], { env: vars, seal: /pw=hunter(\\d)/ })).stdout",
+        )
+        .unwrap();
+    let text = got.as_str().unwrap();
+    assert!(!text.contains("hunter"), "{text}");
+    let handle = text
+        .strip_prefix("pw=")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap();
+    assert_eq!(bench.reveal(handle), "hunter2");
+}
+
 #[test]
 fn fs_read_seals_the_paths_of_a_json_file_and_what_a_pattern_finds_in_text() {
     let bench = bench(&[]);

@@ -113,9 +113,12 @@ const { AccessKeyId, SecretAccessKey, SessionToken, Expiration } = JSON.parse(ra
 ```
 
 A command's output is sealed as the command printed it, before what went in is taken out of it: a secret the command
-was given and prints where the seal names is sealed as the secret, not as `[secret]`. Output that is empty or only
-whitespace holds nothing to seal and comes back as it is, so a command that fails without printing still shows its
-`code` and `stderr`.
+was given and prints where the seal names is sealed as the secret, not as `[secret]`. What went in is taken out of the rest, as it is
+and as a JSON string writes it, and never out of a handle the seal made; a capture that takes part of a secret that went
+in seals all of it. Output that is empty or only whitespace holds nothing to seal and comes back as it is, so a command
+that fails without printing still shows its `code` and `stderr`. `process.exec`'s options are an object whose
+`env`, `cwd`, `stdin`, `timeoutMs` and `seal` are its own and of their type; anything else stops the command
+before it runs.
 
 A seal fails closed. One the library can't read (a path that isn't in a list, a list of none, a path it can't
 parse, a labeled value) is a `TypeError`, and so are options it can't see whole: `fs.read`'s options are an

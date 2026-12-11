@@ -7,6 +7,7 @@
 //! finds in it, come back as handles.
 
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use psychoscript::{HostFunction, HostResult, HostValue, Returned};
 use zeroize::Zeroizing;
 
 use crate::convert::{
-    bytes, entries, field, io_error, items, labeled, number, object, text, thrown, type_error,
+    bytes, entries, field, io_error, items, labeled, object, text, thrown, type_error,
 };
 use crate::scope::FsScope;
 use crate::seal::{Seal, Unsealable};
@@ -107,22 +108,74 @@ fn drain(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<(Vec
     receiver
 }
 
-fn redact(mut output: Vec<u8>, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
+/// What is taken out of a command's output: each secret that went in as it is, and as a JSON string writes it, for
+/// output that is JSON (a seal of paths writes it again that way).
+fn needles(secrets: &[Zeroizing<Vec<u8>>]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut out = Vec::with_capacity(secrets.len());
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        let mut out = Vec::with_capacity(output.len());
-        let mut rest = output.as_slice();
-        while let Some(at) = rest
-            .windows(secret.len())
-            .position(|window| window == secret.as_slice())
-        {
-            out.extend_from_slice(&rest[..at]);
-            out.extend_from_slice(REDACTED);
-            rest = &rest[at + secret.len()..];
+        out.push(secret.clone());
+        if let Ok(text) = std::str::from_utf8(secret) {
+            let written = Zeroizing::new(serde_json::Value::from(text).to_string());
+            let escaped = &written.as_bytes()[1..written.len() - 1];
+            if escaped != secret.as_slice() {
+                out.push(Zeroizing::new(escaped.to_vec()));
+            }
         }
-        out.extend_from_slice(rest);
-        output = out;
     }
-    output
+    out
+}
+
+/// Where in the output any of the needles stands, those that overlap or touch made one.
+fn found(output: &[u8], needles: &[Zeroizing<Vec<u8>>]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for needle in needles {
+        let mut from = 0;
+        while let Some(at) = output[from..]
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+        {
+            ranges.push(from + at..from + at + needle.len());
+            from += at + 1;
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match out.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => out.push(range),
+        }
+    }
+    out
+}
+
+/// The output with what went in taken out, except in `kept`: the handles a seal made, which stand for what the
+/// command printed and are no secret's bytes. What of a secret overlaps a handle is taken out around it.
+fn redact(output: &[u8], needles: &[Zeroizing<Vec<u8>>], kept: &[Range<usize>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(output.len());
+    let mut at = 0;
+    for range in found(output, needles) {
+        // The parts of the range outside every kept one.
+        let mut start = range.start;
+        for keep in kept
+            .iter()
+            .filter(|keep| keep.start < range.end && range.start < keep.end)
+        {
+            if start < keep.start {
+                out.extend_from_slice(&output[at..start]);
+                out.extend_from_slice(REDACTED);
+                at = keep.start;
+            }
+            start = start.max(keep.end);
+        }
+        if start < range.end {
+            out.extend_from_slice(&output[at..start]);
+            out.extend_from_slice(REDACTED);
+            at = range.end;
+        }
+    }
+    out.extend_from_slice(&output[at..]);
+    out
 }
 
 fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
@@ -185,16 +238,21 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
         return Ok(timed_out());
     };
     // The output is sealed as the command printed it, before what went in is taken out of it: a secret the command
-    // was given and prints where the seal names is sealed as it is, not as "[secret]".
+    // was given and prints where the seal names is sealed as it is, not as "[secret]". What went in is then taken out
+    // of the rest, and never out of a handle the seal made.
+    let needles = needles(&spec.secrets);
     let (stdout, withheld) = match &spec.seal {
-        None => (stdout, None),
+        None => (redact(&stdout, &needles, &[]), None),
         Some(seal) => {
             let printed = Zeroizing::new(stdout);
             if cut_out {
                 (Vec::new(), Some(Withheld::Cut))
             } else {
-                match seal.apply(&printed, secrets) {
-                    Ok(sealed) => (sealed.into_bytes(), None),
+                match seal.apply_near(&printed, secrets, &found(&printed, &needles)) {
+                    Ok(sealed) => (
+                        redact(sealed.text.as_bytes(), &needles, &sealed.handles),
+                        None,
+                    ),
                     Err(why) => (Vec::new(), Some(Withheld::Unsealable(why))),
                 }
             }
@@ -203,39 +261,98 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
     Ok(Ran {
         code: status.code(),
         signal: signal_of(status),
-        stdout: redact(stdout, &spec.secrets),
-        stderr: redact(stderr, &spec.secrets),
+        stdout,
+        stderr: redact(&stderr, &needles, &[]),
         truncated: cut_out || cut_err,
         timed_out: false,
         withheld,
     })
 }
 
+/// What process.exec's options ask for, each checked before the command runs: a seal, a working directory and a
+/// timeout, and that the environment and the input are what the command can be given. An option the library can't
+/// read, a labeled one or one of the wrong type, is an error, never a command run without it.
+fn exec_options(
+    options: Option<&HostValue>,
+    stdin: Option<&HostValue>,
+) -> Result<(Option<Seal>, Option<String>, Duration), HostValue> {
+    if options.is_some_and(labeled) {
+        return Err(type_error(
+            "the options of process.exec are a labeled value, which it can't read",
+        ));
+    }
+    if !matches!(
+        options,
+        None | Some(HostValue::Undefined | HostValue::Null | HostValue::Object(_))
+    ) {
+        return Err(type_error(
+            "the options of process.exec are an object, such as { env, seal: [\"$.token\"] }",
+        ));
+    }
+    let seal = Seal::of(field(options, "seal"))?;
+    let dir = match field(options, "cwd") {
+        None => None,
+        Some(HostValue::String(dir)) => Some(dir.to_string_lossy().into_owned()),
+        Some(_) => return Err(type_error("process.exec's cwd is a string")),
+    };
+    let timeout = match field(options, "timeoutMs") {
+        None => EXEC_TIMEOUT,
+        Some(HostValue::Number(millis)) if millis.is_finite() => {
+            Duration::from_millis(millis.max(0.0) as u64)
+        }
+        Some(_) => {
+            return Err(type_error(
+                "process.exec's timeoutMs is a finite number of milliseconds",
+            ));
+        }
+    };
+    match field(options, "env") {
+        None | Some(HostValue::Object(_)) => {}
+        Some(_) => {
+            return Err(type_error(
+                "process.exec's env is an object of names and string values",
+            ));
+        }
+    }
+    match stdin {
+        None
+        | Some(
+            HostValue::String(_)
+            | HostValue::Bytes(_)
+            | HostValue::Buffer(_)
+            | HostValue::TypedArray(_),
+        ) => {}
+        Some(_) => {
+            return Err(type_error(
+                "process.exec's stdin is a string, an ArrayBuffer or a view of one",
+            ));
+        }
+    }
+    Ok((seal, dir, timeout))
+}
+
 pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsScope) -> HostValue {
     let (cwd, secrets, fs_scope) = (cwd.to_path_buf(), secrets.clone(), fs_scope.clone());
     let exec = HostFunction::new(move |args, _| -> Returned {
         let options = args.get(1);
-        // An option that keeps a secret and can't be read is an error, never a command run without it.
-        if options.is_some_and(labeled) {
-            return Returned::Now(Err(type_error(
-                "the options of process.exec are a labeled value, which it can't read",
-            )));
-        }
-        let seal = match Seal::of(field(options, "seal")) {
-            Ok(seal) => seal,
+        // The input as the JavaScript half made it bytes, when it was an ArrayBuffer or a view, or as it was given.
+        let stdin = match args.get(2) {
+            None | Some(HostValue::Undefined) => field(options, "stdin"),
+            converted => converted,
+        };
+        let (seal, dir, timeout) = match exec_options(options, stdin) {
+            Ok(read) => read,
             Err(error) => return Returned::Now(Err(error)),
         };
         let mut spec = Spec {
             argv: Vec::new(),
             env: Vec::new(),
-            cwd: match text(field(options, "cwd")) {
+            cwd: match dir {
                 Some(dir) => cwd.join(dir),
                 None => cwd.clone(),
             },
             stdin: None,
-            timeout: number(field(options, "timeoutMs")).map_or(EXEC_TIMEOUT, |millis| {
-                Duration::from_millis(millis.max(0.0) as u64)
-            }),
+            timeout,
             secrets: Vec::new(),
             seal,
         };
@@ -281,7 +398,7 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
                 }
                 spec.env.push((name, revealed));
             }
-            if let Some(input) = bytes(field(options, "stdin")) {
+            if let Some(input) = bytes(stdin) {
                 spec.stdin =
                     Some(reveal(&input, &mut kept).map_err(|error| type_error(error.to_string()))?);
             }
@@ -302,7 +419,7 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
             .argv
             .first()
             .map(|program| {
-                let safe = redact(program.to_vec(), &spec.secrets);
+                let safe = redact(program, &needles(&spec.secrets), &[]);
                 String::from_utf8_lossy(&safe).into_owned()
             })
             .unwrap_or_default();
