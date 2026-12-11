@@ -983,6 +983,17 @@ fn a_seal_fs_read_cannot_keep_is_an_error_and_never_the_file() {
               secretAsOne: ['token.json', { secret: 1 }],
               both: ['token.json', { secret: true, seal: ['$.token'] }],
               notUtf8: ['token.json', { seal: ['$.token'], encoding: 'latin1' }],
+              // Options that aren't an encoding or an object, and seals the host can't see, once read as none.
+              pathsAsOptions: ['token.json', ['$.token']],
+              patternAsOptions: ['token.json', /token\":\"([^\"]+)\"/],
+              trueAsOptions: ['token.json', true],
+              inheritedSeal: ['token.json', Object.create({ seal: ['$.token'] })],
+              inheritedSecret: ['token.json', Object.create({ secret: true })],
+              hiddenSeal: ['token.json', Object.defineProperty({}, 'seal', { value: ['$.token'] })],
+              getterSeal: ['token.json', { get seal() { return ['$.token'] } }],
+              encodingAsNumber: ['token.json', { encoding: 5 }],
+              noPaths: ['token.json', { seal: [] }],
+              afterDollar: ['token.json', { seal: ['$foo.token'] }],
             }
             const out = {}
             for (const [name, [path, options]] of Object.entries(attempts)) {
@@ -1019,6 +1030,16 @@ fn a_seal_fs_read_cannot_keep_is_an_error_and_never_the_file() {
         ("secretAsOne", "TypeError"),
         ("both", "TypeError"),
         ("notUtf8", "TypeError"),
+        ("pathsAsOptions", "TypeError"),
+        ("patternAsOptions", "TypeError"),
+        ("trueAsOptions", "TypeError"),
+        ("inheritedSeal", "TypeError"),
+        ("inheritedSecret", "TypeError"),
+        ("hiddenSeal", "TypeError"),
+        ("getterSeal", "TypeError"),
+        ("encodingAsNumber", "TypeError"),
+        ("noPaths", "TypeError"),
+        ("afterDollar", "TypeError"),
     ] {
         assert_eq!(got[name][0], kind, "{name}: {}", got[name]);
     }
@@ -1038,6 +1059,106 @@ fn a_seal_fs_read_cannot_keep_is_an_error_and_never_the_file() {
     );
     // Nothing sealed: the plain fields read as they are.
     assert_eq!(got["nothing"]["n"], 1);
+}
+
+#[test]
+fn fs_read_seals_paths_into_an_array_and_each_value_once() {
+    let bench = bench(&[]);
+    std::fs::write(
+        bench.dir.join("arr.json"),
+        r#"[{"secret":"ROOT_ARR_SECRET_0","id":"a"},{"secret":"ROOT_ARR_SECRET_1","id":"b"}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bench.dir.join("login.json"),
+        r#"{"credentials":{"accessToken":"sk_live_overlap"},"a":"sk_live_twice"}"#,
+    )
+    .unwrap();
+    std::fs::write(bench.dir.join("plain.txt"), "nothing to seal").unwrap();
+    let got = bench
+        .run(
+            "const every = JSON.parse(await fs.read('arr.json', { seal: ['$[*].secret'] }))
+            const first = JSON.parse(await fs.read('arr.json', { seal: ['$[0].secret'] }))
+            const overlap = JSON.parse(await fs.read('login.json', { seal: ['$.credentials', '$.credentials.accessToken', '$.a', '$.a'] }))
+            return { every, first, overlap, empty: await fs.read('plain.txt', { seal: /(.*?)/ }) }",
+        )
+        .unwrap();
+    let shown = got.to_string();
+    assert!(
+        !shown.contains("ROOT_ARR_SECRET_0") && !shown.contains("sk_live_"),
+        "a secret reached the program: {shown}"
+    );
+    assert_eq!(
+        bench.reveal(got["every"][0]["secret"].as_str().unwrap()),
+        "ROOT_ARR_SECRET_0"
+    );
+    assert_eq!(
+        bench.reveal(got["every"][1]["secret"].as_str().unwrap()),
+        "ROOT_ARR_SECRET_1"
+    );
+    assert_eq!(got["every"][1]["id"], "b");
+    assert_eq!(got["first"][1]["secret"], "ROOT_ARR_SECRET_1");
+    // Sealed once: the handle stands for the value, never for another handle.
+    assert_eq!(
+        bench.reveal(
+            got["overlap"]["credentials"]["accessToken"]
+                .as_str()
+                .unwrap()
+        ),
+        "sk_live_overlap"
+    );
+    assert_eq!(
+        bench.reveal(got["overlap"]["a"].as_str().unwrap()),
+        "sk_live_twice"
+    );
+    // A pattern that matches nothing at every offset seals nothing.
+    assert_eq!(got["empty"], "nothing to seal");
+}
+
+/// A file larger than a seal takes is read no further than that: a FIFO a writer keeps filling finds its reader gone.
+#[cfg(unix)]
+#[test]
+fn fs_read_with_a_seal_stops_reading_past_what_it_can_seal() {
+    let bench = bench(&[]);
+    let fifo = bench.dir.join("big.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let writer = {
+        let fifo = fifo.clone();
+        thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            let chunk = vec![b'x'; 1024 * 1024];
+            let mut written = 0usize;
+            for _ in 0..70 {
+                if std::io::Write::write_all(&mut file, &chunk).is_err() {
+                    break;
+                }
+                written += chunk.len();
+            }
+            written
+        })
+    };
+    let got = bench
+        .run(
+            "try { await fs.read('big.fifo', { seal: /(x)/ }); return 'read' } catch (error) { return error.message }",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        format!(
+            "{} is larger than 64 MiB, so it can't be sealed",
+            fifo.display()
+        )
+    );
+    assert!(
+        writer.join().unwrap() < 70 * 1024 * 1024,
+        "the whole FIFO was read"
+    );
 }
 
 /// A runtime with labels on, and a host function `label(value)` that gives the value back labeled.
@@ -1068,7 +1189,7 @@ fn a_labeled_option_that_keeps_a_secret_is_refused_and_not_read_past() {
     .unwrap();
     let outcome = labeled_runtime(&bench).execute(
         "const out = []
-        const attempts = [label({ seal: ['$.token'] }), { seal: label(['$.token']) }, { seal: [label('$.token')] }, { secret: label(true) }]
+        const attempts = [label({ seal: ['$.token'] }), { seal: label(['$.token']) }, { seal: [label('$.token')] }, { secret: label(true) }, { encoding: label('utf8') }]
         for (const options of attempts) {
           try {
             out.push(await fs.read('token.json', options))
@@ -1087,6 +1208,7 @@ fn a_labeled_option_that_keeps_a_secret_is_refused_and_not_read_past() {
             "seal is a list of JSON paths, such as [\"$.token\"], or a RegExp",
             "seal is a list of JSON paths, such as [\"$.token\"], or a RegExp",
             "fs.read's secret is true or false",
+            "fs.read's encoding is a string, such as \"utf8\"",
         ])
     );
 }
@@ -1921,7 +2043,9 @@ fn fetch_refuses_a_seal_it_cannot_read_and_seals_what_a_pattern_finds() {
             const text = await (await fetch(base, { seal: /client_secret=(.+)/ })).text()
             let withheld
             try { await (await fetch(base, { seal: ['$.client_secret'] })).text() } catch (error) { withheld = error.message }
-            return { refused, text, withheld }",
+            let rootless
+            try { await fetch(base, { seal: ['$client_secret'] }) } catch (error) { rootless = error.name }
+            return { refused, text, withheld, rootless }",
             json!({ "base": base }),
         )
         .unwrap();
@@ -1929,6 +2053,8 @@ fn fetch_refuses_a_seal_it_cannot_read_and_seals_what_a_pattern_finds() {
         !got.to_string().contains("cs_live_abc"),
         "the secret reached the program: {got}"
     );
+    // A path whose first step doesn't follow "$" used to read as "$", or as a path to something else.
+    assert_eq!(got["rootless"], "TypeError");
     // A seal that isn't a list or a RegExp used to be no seal, and the answer came in as it is.
     assert_eq!(got["refused"][0], "TypeError");
     let text = got["text"].as_str().unwrap();
@@ -1944,8 +2070,32 @@ fn fetch_refuses_a_seal_it_cannot_read_and_seals_what_a_pattern_finds() {
             .contains("the response is not JSON, so its paths can't be sealed"),
         "{got}"
     );
-    // The refused one never left.
+    // The refused ones never left.
     assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn fetch_seals_a_path_into_a_response_that_is_an_array() {
+    let (base, _log) = serve(|_| Reply::text(200, r#"[{"secret":"ROOT_ARR_SECRET_0","id":"a"}]"#));
+    let bench = bench(&[]);
+    let got = bench
+        .run_with(
+            "const every = await (await fetch(base, { seal: ['$[*].secret'] })).json()
+            const first = await (await fetch(base, { seal: ['$[0].secret'] })).json()
+            return { every, first }",
+            json!({ "base": base }),
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("ROOT_ARR_SECRET_0"),
+        "the secret reached the program: {got}"
+    );
+    assert_eq!(got["every"][0]["id"], "a");
+    assert_eq!(
+        bench.reveal(got["first"][0]["secret"].as_str().unwrap()),
+        "ROOT_ARR_SECRET_0"
+    );
 }
 
 #[cfg(feature = "fetch")]

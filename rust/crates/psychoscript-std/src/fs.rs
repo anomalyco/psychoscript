@@ -7,7 +7,7 @@
 //! the [`FsScope`] the embedder picked: every one, as the trusted driver that first had this library wants, or the
 //! roots it names.
 
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ use crate::convert::{
     bytes, choice, field, flag, io_error, labeled, number, object, text, thrown, type_error,
 };
 use crate::scope::FsScope;
-use crate::seal::Seal;
+use crate::seal::{MAX_SEALED, Seal, Unsealable};
 use crate::secrets::Secrets;
 use crate::task::blocking;
 
@@ -152,7 +152,26 @@ fn read_options(
             "the options of fs.read are a labeled value, which it can't read",
         ));
     }
-    let encoding = text(options).or_else(|| text(field(options, "encoding")));
+    // An encoding's name or an object of options. Anything else, a list of paths or a RegExp given as the options
+    // and not as their seal too, would read as no options at all.
+    let encoding = match options {
+        None | Some(HostValue::Undefined | HostValue::Null) => None,
+        Some(HostValue::String(_)) => text(options),
+        Some(HostValue::Object(_)) => match field(options, "encoding") {
+            None => None,
+            Some(HostValue::String(name)) => Some(name.to_string_lossy().into_owned()),
+            Some(_) => {
+                return Err(type_error(
+                    "fs.read's encoding is a string, such as \"utf8\"",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(type_error(
+                "the options of fs.read are an encoding, such as \"utf8\", or an object, such as { seal: [\"$.token\"] }",
+            ));
+        }
+    };
     let secret = choice(field(options, "secret"), "fs.read's secret")?.unwrap_or(false);
     let seal = Seal::of(field(options, "seal"))?;
     if secret && seal.is_some() {
@@ -164,6 +183,23 @@ fn read_options(
         return Err(type_error("a file read with a seal is text, in utf8"));
     }
     Ok((encoding, secret, seal))
+}
+
+/// What fs.read's worker read: the whole file, or what a seal made of it.
+enum Read {
+    Whole(std::io::Result<Zeroizing<Vec<u8>>>),
+    Sealed(std::io::Result<Result<String, Unsealable>>),
+}
+
+/// A file to seal, read no further than one byte past what a seal takes, so a larger one is never read whole.
+fn read_to_seal(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let limit = MAX_SEALED as u64 + 1;
+    // Room for all of it up front, as far as its size says, so the bytes aren't left behind in a smaller buffer.
+    let size = file.metadata().map_or(0, |meta| meta.len()).min(limit);
+    let mut data = Zeroizing::new(Vec::with_capacity(size as usize + 1));
+    file.take(limit).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope) -> HostValue {
@@ -183,22 +219,28 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope)
             let (sealer, secrets) = (secrets.clone(), secrets.clone());
             pending(
                 move || {
-                    let read = std::fs::read(&path).map(Zeroizing::new);
-                    // A seal is applied here, off the run's thread. The file's bytes are zeroed when they go.
-                    let sealed = match (&read, &seal) {
-                        (Ok(data), Some(seal)) => Some(seal.apply(data, sealer.as_ref())),
-                        _ => None,
+                    // A seal is applied here, off the run's thread, to no more than it can seal: the file's bytes
+                    // are zeroed and gone before the answer goes back.
+                    let read = match &seal {
+                        None => Read::Whole(std::fs::read(&path).map(Zeroizing::new)),
+                        Some(seal) => Read::Sealed(
+                            read_to_seal(&path).map(|data| seal.apply(&data, sealer.as_ref())),
+                        ),
                     };
-                    (read, sealed, path)
+                    (read, path)
                 },
-                move |(read, sealed, path)| {
+                move |(read, path)| {
                     let what = path.display().to_string();
+                    let read = match read {
+                        Read::Whole(read) => read,
+                        Read::Sealed(sealed) => {
+                            return sealed
+                                .map_err(|error| io_error(&error, &what))?
+                                .map(HostValue::from)
+                                .map_err(|why| thrown("Error", why.message(&what)));
+                        }
+                    };
                     let mut data = read.map_err(|error| io_error(&error, &what))?;
-                    if let Some(sealed) = sealed {
-                        return sealed
-                            .map(HostValue::from)
-                            .map_err(|why| thrown("Error", why.message(&what)));
-                    }
                     if secret {
                         return Ok(HostValue::from(secrets.seal(data)));
                     }

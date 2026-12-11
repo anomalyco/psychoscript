@@ -3,8 +3,8 @@
 //!
 //! A secret is often one field of something a program also needs to read: a token in a JSON file next to when it
 //! expires, a key on one line of a configuration file, the credentials in a command's or an API's answer. A `seal`
-//! names where the secrets are, and the host seals them before the VM sees the rest. fetch takes one for a response,
-//! fs.read for a file and process.exec for a command's output: the same paths and patterns everywhere.
+//! names where the secrets are, and the host seals them before the VM sees the rest. fetch takes one for a response and
+//! fs.read one for a file: the same paths and patterns everywhere.
 //!
 //! It fails closed. A `seal` the library can't read is an error, never a read without it, and text that isn't what
 //! the seal needs (JSON for paths, UTF-8 for a pattern) is withheld, with an error that says nothing of it.
@@ -29,81 +29,136 @@ pub(crate) enum Step {
     Any,
 }
 
+/// The steps of a path: "$" and then ".key", ".*", "[0]" or "[*]", as many as it has. A key is any text up to the
+/// next "." or "[", and an index is ASCII digits. Anything else is no path, so a path the library reads differently
+/// from how it was meant never seals less than was asked.
 fn parse_path(path: &str) -> Option<Vec<Step>> {
     let mut steps = Vec::new();
-    let rest = path.strip_prefix('$')?;
-    for part in rest.split('.').skip(1) {
-        let (name, indexes) = match part.find('[') {
-            Some(at) => part.split_at(at),
-            None => (part, ""),
-        };
-        match name {
-            "" if indexes.is_empty() => return None,
-            "" => {}
-            "*" => steps.push(Step::Any),
-            key => steps.push(Step::Key(key.to_owned())),
-        }
-        for index in indexes.split('[').skip(1) {
-            match index.strip_suffix(']')? {
+    let mut rest = path.strip_prefix('$')?;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[', ']']).unwrap_or(after.len());
+            match &after[..end] {
+                "" => return None,
                 "*" => steps.push(Step::Any),
-                number => steps.push(Step::Index(number.parse().ok()?)),
+                key => steps.push(Step::Key(key.to_owned())),
             }
+            rest = &after[end..];
+        } else {
+            let (index, after) = rest.strip_prefix('[')?.split_once(']')?;
+            match index {
+                "*" => steps.push(Step::Any),
+                digits
+                    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    steps.push(Step::Index(digits.parse().ok()?));
+                }
+                _ => return None,
+            }
+            rest = after;
         }
     }
     Some(steps)
 }
 
-/// Seals every value at or under a path. A string is sealed as its text, a number or a boolean as its JSON; null,
-/// and the keys of an object, stay.
-fn seal_at(value: &mut Value, path: &[Step], secrets: &dyn Secrets) {
-    let Some((step, rest)) = path.split_first() else {
+/// The most values one read seals. A file or a response with more secrets than this is not what a seal is for, and
+/// each handle takes more room than what it stands for.
+pub(crate) const MAX_SEALS: usize = 64 * 1024;
+
+/// Counts the values a seal makes handles of, and refuses past [`MAX_SEALS`].
+struct Sealer<'a> {
+    secrets: &'a dyn Secrets,
+    count: usize,
+}
+
+impl Sealer<'_> {
+    fn seal(&mut self, secret: Zeroizing<Vec<u8>>) -> Result<String, Unsealable> {
+        self.count += 1;
+        if self.count > MAX_SEALS {
+            return Err(Unsealable::TooMany);
+        }
+        Ok(self.secrets.seal(secret))
+    }
+
+    /// Seals every value under a node: a string as its text, a number or a boolean as its JSON. Null, and the keys of
+    /// an object, stay.
+    fn seal_all(&mut self, value: &mut Value) -> Result<(), Unsealable> {
         match value {
             Value::String(text) => {
                 let secret = Zeroizing::new(std::mem::take(text).into_bytes());
-                *text = secrets.seal(secret);
+                *text = self.seal(secret)?;
             }
             Value::Number(_) | Value::Bool(_) => {
                 let secret = Zeroizing::new(value.to_string().into_bytes());
-                *value = Value::String(secrets.seal(secret));
+                *value = Value::String(self.seal(secret)?);
             }
-            Value::Array(items) => items
-                .iter_mut()
-                .for_each(|item| seal_at(item, &[], secrets)),
-            Value::Object(map) => map
-                .values_mut()
-                .for_each(|item| seal_at(item, &[], secrets)),
+            Value::Array(items) => {
+                for item in items {
+                    self.seal_all(item)?;
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values_mut() {
+                    self.seal_all(item)?;
+                }
+            }
             Value::Null => {}
         }
-        return;
-    };
-    match (step, value) {
-        (Step::Key(key), Value::Object(map)) => {
-            if let Some(inner) = map.get_mut(key) {
-                seal_at(inner, rest, secrets);
-            }
+        Ok(())
+    }
+
+    /// Seals every value at or under any of the paths, each once: the paths are followed together, in one walk, so
+    /// paths that overlap or repeat never seal a handle again.
+    fn seal_at(&mut self, value: &mut Value, paths: &[&[Step]]) -> Result<(), Unsealable> {
+        if paths.iter().any(|path| path.is_empty()) {
+            return self.seal_all(value);
         }
-        (Step::Index(index), Value::Array(items)) => {
-            if let Some(inner) = items.get_mut(*index) {
-                seal_at(inner, rest, secrets);
+        let next = |found: &dyn Fn(&Step) -> bool| -> Vec<&[Step]> {
+            paths
+                .iter()
+                .filter(|path| found(&path[0]))
+                .map(|path| &path[1..])
+                .collect()
+        };
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map.iter_mut() {
+                    let inner_paths = next(&|step| match step {
+                        Step::Key(name) => name == key,
+                        Step::Any => true,
+                        Step::Index(_) => false,
+                    });
+                    if !inner_paths.is_empty() {
+                        self.seal_at(inner, &inner_paths)?;
+                    }
+                }
             }
+            Value::Array(items) => {
+                for (index, inner) in items.iter_mut().enumerate() {
+                    let inner_paths = next(&|step| match step {
+                        Step::Index(at) => *at == index,
+                        Step::Any => true,
+                        Step::Key(_) => false,
+                    });
+                    if !inner_paths.is_empty() {
+                        self.seal_at(inner, &inner_paths)?;
+                    }
+                }
+            }
+            _ => {}
         }
-        (Step::Any, Value::Object(map)) => map
-            .values_mut()
-            .for_each(|inner| seal_at(inner, rest, secrets)),
-        (Step::Any, Value::Array(items)) => items
-            .iter_mut()
-            .for_each(|inner| seal_at(inner, rest, secrets)),
-        _ => {}
+        Ok(())
     }
 }
 
 /// What a match seals: the ranges its groups captured, or the whole match when the pattern has no groups. A group
-/// that took no part in the match seals nothing.
+/// that took no part in the match, or matched nothing, seals nothing: an empty handle would stand for no secret.
 fn captured(found: &regress::Match) -> impl Iterator<Item = Range<usize>> + '_ {
     let whole = found.captures.is_empty().then(|| found.range());
     whole
         .into_iter()
         .chain(found.captures.iter().flatten().cloned())
+        .filter(|range| !range.is_empty())
 }
 
 /// The ranges in order, those that overlap made one: a group inside another, or a lookaround's group that reaches
@@ -130,6 +185,8 @@ pub(crate) enum Unsealable {
     NotText,
     /// The text is longer than [`MAX_SEALED`].
     TooLarge,
+    /// There is more to seal than [`MAX_SEALS`] values.
+    TooMany,
 }
 
 impl Unsealable {
@@ -142,6 +199,9 @@ impl Unsealable {
                 "{what} is larger than {} MiB, so it can't be sealed",
                 MAX_SEALED / 1024 / 1024
             ),
+            Unsealable::TooMany => {
+                format!("{what} has more than {MAX_SEALS} values to seal, so it isn't sealed")
+            }
         }
     }
 }
@@ -158,30 +218,38 @@ pub(crate) enum Seal {
 impl Seal {
     /// The `seal` option, when the program gave one (`field` makes undefined and null no option): a list of paths,
     /// or a RegExp. Anything else is an error, a labeled value too, so a seal the library can't read never lets
-    /// the text through without it.
+    /// the text through without it. So is a list of no paths, and a path or a pattern with an unpaired surrogate,
+    /// which has no UTF-8 form to read it in as it was written.
     pub(crate) fn of(value: Option<&HostValue>) -> Result<Option<Seal>, HostValue> {
         let refused =
             || type_error("seal is a list of JSON paths, such as [\"$.token\"], or a RegExp");
         match value {
             None => Ok(None),
+            Some(HostValue::Array(items)) if items.is_empty() => Err(type_error(
+                "seal is a list of at least one JSON path, such as [\"$.token\"]",
+            )),
             Some(HostValue::Array(items)) => {
                 let mut paths = Vec::with_capacity(items.len());
                 for item in items {
                     let Some(HostValue::String(path)) = item else {
                         return Err(refused());
                     };
-                    let path = path.to_string_lossy();
-                    paths.push(parse_path(&path).ok_or_else(|| {
+                    let steps = path.as_str().and_then(parse_path).ok_or_else(|| {
                         type_error(format!(
-                            "{path:?} is not a path such as $.a.b[0] or $.items[*].secret"
+                            "{:?} is not a path such as $.a.b[0], $[*].secret or $.items[*].secret",
+                            path.to_string_lossy()
                         ))
-                    })?);
+                    })?;
+                    paths.push(steps);
                 }
                 Ok(Some(Seal::Paths(paths)))
             }
             // The flags that say how to match; "g", "y" and "d" say nothing here, as every match is sealed.
             Some(HostValue::RegExp { source, flags }) => {
-                regress::Regex::with_flags(&source.to_string_lossy(), flags.as_str())
+                let source = source.as_str().ok_or_else(|| {
+                    type_error("the pattern has an unpaired surrogate, so it can't seal")
+                })?;
+                regress::Regex::with_flags(source, flags.as_str())
                     .map(|pattern| Some(Seal::Pattern(pattern)))
                     .map_err(|error| type_error(format!("the pattern can't seal: {error}")))
             }
@@ -196,6 +264,7 @@ impl Seal {
         if data.len() > MAX_SEALED {
             return Err(Unsealable::TooLarge);
         }
+        let mut sealer = Sealer { secrets, count: 0 };
         match self {
             Seal::Paths(paths) => {
                 if data.iter().all(u8::is_ascii_whitespace) {
@@ -203,25 +272,25 @@ impl Seal {
                 }
                 let mut document: Value =
                     serde_json::from_slice(data).map_err(|_| Unsealable::NotJson)?;
-                for path in paths {
-                    seal_at(&mut document, path, secrets);
-                }
+                let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
+                sealer.seal_at(&mut document, &paths)?;
                 Ok(document.to_string())
             }
             Seal::Pattern(pattern) => {
                 let text = std::str::from_utf8(data).map_err(|_| Unsealable::NotText)?;
-                let ranges = merged(
-                    pattern
-                        .find_iter(text)
-                        .flat_map(|found| captured(&found).collect::<Vec<_>>())
-                        .collect(),
-                );
+                let mut ranges = Vec::new();
+                for found in pattern.find_iter(text) {
+                    ranges.extend(captured(&found));
+                    if ranges.len() > MAX_SEALS {
+                        return Err(Unsealable::TooMany);
+                    }
+                }
                 let mut out = Vec::with_capacity(data.len());
                 let mut at = 0;
-                for range in ranges {
+                for range in merged(ranges) {
                     out.extend_from_slice(&data[at..range.start]);
                     let secret = Zeroizing::new(data[range.clone()].to_vec());
-                    out.extend_from_slice(secrets.seal(secret).as_bytes());
+                    out.extend_from_slice(sealer.seal(secret)?.as_bytes());
                     at = range.end;
                 }
                 out.extend_from_slice(&data[at..]);
@@ -235,6 +304,7 @@ impl Seal {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecrets;
+    use psychoscript::HostString;
 
     #[test]
     fn a_path_names_keys_indexes_and_wildcards() {
@@ -254,6 +324,120 @@ mod tests {
         );
         assert_eq!(parse_path("a.b"), None);
         assert_eq!(parse_path("$.a[x]"), None);
+        // A path into a document that is an array starts with an index, and nothing between "$" and its first step
+        // is skipped.
+        assert_eq!(
+            parse_path("$[*].secret"),
+            Some(vec![Step::Any, Step::Key("secret".to_owned())])
+        );
+        assert_eq!(
+            parse_path("$[0].secret"),
+            Some(vec![Step::Index(0), Step::Key("secret".to_owned())])
+        );
+        assert_eq!(parse_path("$[0]"), Some(vec![Step::Index(0)]));
+        assert_eq!(
+            parse_path("$[*][1].secret"),
+            Some(vec![
+                Step::Any,
+                Step::Index(1),
+                Step::Key("secret".to_owned())
+            ])
+        );
+        for wrong in [
+            "$foo.bar", "$secret", "$.", "$..a", "$.a.", "$[+0]", "$[-1]", "$[ 0]", "$[]", "$[0",
+            "$.a]", "$[0]x", "$.a[0]b", "$a[0]",
+        ] {
+            assert_eq!(parse_path(wrong), None, "{wrong}");
+        }
+    }
+
+    fn paths(list: &[&str]) -> Seal {
+        Seal::of(Some(&HostValue::array(
+            list.iter().map(|path| HostValue::from(*path)),
+        )))
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_path_into_an_array_document_seals_its_items() {
+        let secrets = MemorySecrets::new();
+        for path in ["$[*].secret", "$[0].secret"] {
+            let sealed = paths(&[path])
+                .apply(br#"[{"secret":"ROOT_ARR_SECRET_0","id":1}]"#, &secrets)
+                .unwrap();
+            assert!(!sealed.contains("ROOT_ARR_SECRET_0"), "{path}: {sealed}");
+            assert!(sealed.contains(r#""id":1"#), "{path}: {sealed}");
+        }
+        // "$[0]" seals the first item, not the whole document.
+        let first = paths(&["$[0]"]).apply(br#"["S0","P1"]"#, &secrets).unwrap();
+        assert!(!first.contains("S0") && first.contains("\"P1\""), "{first}");
+    }
+
+    #[test]
+    fn paths_that_overlap_or_repeat_seal_each_value_once() {
+        let secrets = MemorySecrets::new();
+        for list in [
+            &["$.credentials", "$.credentials.accessToken"][..],
+            &["$.credentials.accessToken", "$.credentials"],
+            &["$.a", "$.a"],
+            &["$.*", "$.a", "$.credentials.*"],
+        ] {
+            let sealed = paths(list)
+                .apply(
+                    br#"{"a":"A_SECRET","credentials":{"accessToken":"TOKEN","n":7}}"#,
+                    &secrets,
+                )
+                .unwrap();
+            let document: Value = serde_json::from_str(&sealed).unwrap();
+            let reveal = |value: &Value| {
+                secrets
+                    .reveal(value.as_str().unwrap().as_bytes())
+                    .unwrap()
+                    .bytes
+                    .to_vec()
+            };
+            assert_eq!(
+                reveal(&document["credentials"]["accessToken"]),
+                b"TOKEN",
+                "{list:?}"
+            );
+            if list.contains(&"$.a") {
+                assert_eq!(reveal(&document["a"]), b"A_SECRET", "{list:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_of_nothing_seals_nothing() {
+        let secrets = MemorySecrets::new();
+        let whole = pattern(r"(.*)", "").apply(b"SECRET", &secrets).unwrap();
+        assert_eq!(whole.matches("__secret_").count(), 1, "{whole}");
+        assert_eq!(
+            secrets.reveal(whole.as_bytes()).unwrap().bytes.as_slice(),
+            b"SECRET"
+        );
+        let twice = pattern(r"()()", "").apply(b"abc", &secrets).unwrap();
+        assert_eq!(twice, "abc");
+        let empty = pattern("", "").apply(b"abc", &secrets).unwrap();
+        assert_eq!(empty, "abc");
+    }
+
+    #[test]
+    fn more_values_than_a_seal_makes_handles_of_is_an_error() {
+        let secrets = MemorySecrets::new();
+        let text = "x".repeat(MAX_SEALS + 1);
+        assert_eq!(
+            pattern(r".", "").apply(text.as_bytes(), &secrets),
+            Err(Unsealable::TooMany)
+        );
+        let document = serde_json::to_string(&vec!["s"; MAX_SEALS + 1]).unwrap();
+        assert_eq!(
+            paths(&["$[*]"]).apply(document.as_bytes(), &secrets),
+            Err(Unsealable::TooMany)
+        );
+        let fits = serde_json::to_string(&vec!["s"; MAX_SEALS]).unwrap();
+        assert!(paths(&["$[*]"]).apply(fits.as_bytes(), &secrets).is_ok());
     }
 
     #[test]
@@ -263,16 +447,24 @@ mod tests {
             r#"{"id":"we_1","secret":"whsec_abc","keys":[{"value":"k1","n":1},{"value":"k2","n":2}],"fields":{"a":"x","b":{"c":"y"}},"pin":4711,"on":true,"none":null}"#,
         )
         .unwrap();
-        for path in [
+        let paths: Vec<Vec<Step>> = [
             "$.secret",
             "$.keys[*].value",
             "$.fields",
             "$.pin",
             "$.on",
             "$.none",
-        ] {
-            seal_at(&mut document, &parse_path(path).unwrap(), &secrets);
+        ]
+        .into_iter()
+        .map(|path| parse_path(path).unwrap())
+        .collect();
+        let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
+        Sealer {
+            secrets: &secrets,
+            count: 0,
         }
+        .seal_at(&mut document, &paths)
+        .unwrap();
         let text = document.to_string();
         for plain in ["whsec_abc", "k1", "k2", "\"x\"", "\"y\"", "4711", "true"] {
             assert!(!text.contains(plain), "{plain} is still in {text}");
@@ -386,6 +578,17 @@ mod tests {
             HostValue::array([HostValue::from("$.a"), HostValue::from(1.0)]),
             HostValue::Array(vec![None]),
             HostValue::object([("pattern", HostValue::from("x=(.*)"))]),
+            HostValue::Array(Vec::new()),
+            HostValue::array([HostValue::from("$foo.bar")]),
+            HostValue::array([HostValue::String(HostString::from_utf16(&[
+                u16::from(b'$'),
+                u16::from(b'.'),
+                0xd800,
+            ]))]),
+            HostValue::RegExp {
+                source: HostString::from_utf16(&[0xd800, u16::from(b'(')]),
+                flags: String::new(),
+            },
         ] {
             assert!(Seal::of(Some(&value)).is_err(), "{value:?}");
         }

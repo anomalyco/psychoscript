@@ -87,12 +87,15 @@ revealed on the way out, and what a program reads can have its secrets sealed on
 A `seal` is a list of JSON paths or a RegExp:
 
 - `{ seal: ["$.accessToken", "$.items[*].secret"] }`: the text is a JSON document, and every value at or under each
-  path becomes a handle, a string as its text and a number or a boolean as its JSON. A path names keys (`.key`),
-  indexes (`[0]`) and every member (`.*`, `[*]`); one that names nothing seals nothing, so name a secret's path
-  exactly. What comes back is the document written again, for `JSON.parse`.
+  path becomes a handle, a string as its text and a number or a boolean as its JSON. A path is `$` and then keys
+  (`.key`), indexes (`[0]`) and every member (`.*`, `[*]`), so `$[*].secret` reaches into a document that is
+  an array; one that names nothing seals nothing, so name a secret's path exactly. Paths that overlap seal each
+  value once. What comes back is the document written again, for `JSON.parse`.
 - `{ seal: /^aws_secret_access_key\s*=\s*(.+)$/m }`: the text is UTF-8, and what each match's groups capture
-  becomes a handle, or the whole match when the pattern has no groups. Every match counts, whatever the flags. What
-  comes back is the text with a handle where each capture was.
+  becomes a handle, or the whole match when the pattern has no groups. Every match counts, whatever the flags, and
+  a capture of nothing seals nothing. What comes back is the text with a handle where each capture was. The pattern
+  runs in the host, off the run's thread and with no step budget, so the run's timeout doesn't stop one that
+  backtracks for long: a program that takes its patterns from someone it doesn't trust should not pass them here.
 
 ```js
 // A login cache: the token is a secret, when it expires isn't.
@@ -101,9 +104,12 @@ if (Date.parse(login.expiresAt) < Date.now()) throw new Error("the login expired
 await fetch(portal, { headers: { authorization: "Bearer " + login.accessToken } })
 ```
 
-A seal fails closed. One the library can't read (a path that isn't in a list, a labeled value) is a `TypeError`,
-and text that isn't what it needs (JSON for paths, UTF-8 for a pattern, at most 64 MiB) is an error that says nothing
-of it. Neither ever brings the text in as it is.
+A seal fails closed. One the library can't read (a path that isn't in a list, a list of none, a path it can't
+parse, a labeled value) is a `TypeError`, and so are options it can't see whole: `fs.read`'s options are an
+encoding's name or an object whose `encoding`, `secret` and `seal` are its own, not inherited or a getter. Text
+that isn't what a seal needs (JSON for paths, UTF-8 for a pattern, at most 64 MiB, at most 65536 values to seal) is
+an error that says nothing of it, and a file is read no further than that. None of these ever brings the text in as
+it is.
 
 ## Leaving a part out
 
