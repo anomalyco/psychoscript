@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Rust: `Limits::max_result_bytes` gives the run's result a limit of its own. Set, a result up to it comes back whole
+  whatever `max_output_bytes` is, which then bounds the logs alone, and a larger one fails the run with the new kind
+  `ResultLimitExceeded` ("The result is N bytes of JSON, over its limit of M bytes") instead of becoming a truncated
+  string. Unset (the default), nothing changes: the result shares `max_output_bytes` with the logs, as in the
+  reference. Saved with a run when set.
+
 - Snapshots write and read the bytes of an `ArrayBuffer` (and the typed arrays and `DataView`s over it) with the
   engine's `Uint8Array.prototype.toBase64` and `Uint8Array.fromBase64` where it has them: saving a session that holds
   8 MiB of bytes took about 1.5 ms instead of 75 ms on Bun 1.4.4. The text is the same, so snapshots and the format
