@@ -9,11 +9,12 @@ namespace ps;
 /// Every number MUST enter a slot through val_num (or val_int / val_u32): a negative NaN
 /// has raw bits at or above TAG_BASE and would otherwise read as a tag.
 const QNAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
-const TAG_BASE: u64 = 0xfff7_0000_0000_0000u64
+const TAG_BASE: u64 = 0xfff6_0000_0000_0000u64
 const TAG_SHIFT: u64 = 48u64
 const PAYLOAD_MASK32: u64 = 0x0000_0000_ffff_ffffu64
 const PAYLOAD_MASK48: u64 = 0x0000_ffff_ffff_ffffu64
 
+const TAG_LBL: u64 = 0xfff6u64
 const TAG_TOKEN: u64 = 0xfff7u64
 const TAG_BIG: u64 = 0xfff8u64
 const TAG_UNDEF: u64 = 0xfff9u64
@@ -83,6 +84,9 @@ fn val_sym(id: u32) -> Slot { Slot { raw: (TAG_SYM << TAG_SHIFT) | id.to_u64() }
 fn val_big(id: u32) -> Slot { Slot { raw: (TAG_BIG << TAG_SHIFT) | id.to_u64() } }
 
 @inline
+fn val_lbl(id: u32) -> Slot { Slot { raw: (TAG_LBL << TAG_SHIFT) | id.to_u64() } }
+
+@inline
 fn val_token(t: u64) -> Slot { Slot { raw: (TAG_TOKEN << TAG_SHIFT) | (t & PAYLOAD_MASK48) } }
 
 /// The tag of a non-number slot, or 0 for a number.
@@ -119,6 +123,9 @@ fn val_is_sym(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_SYM }
 
 @inline
 fn val_is_big(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BIG }
+
+@inline
+fn val_is_lbl(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_LBL }
 
 @inline
 fn val_is_token(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_TOKEN }

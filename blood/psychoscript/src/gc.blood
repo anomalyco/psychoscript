@@ -402,7 +402,7 @@ priv fn gc_mark_str(mut gc: GcState, id: u32) {
 /// Numbers, symbols, booleans, `undefined`, `null`, and tokens refer to nothing.
 @inline
 priv fn gc_mark_slot(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, s: Slot) {
-    if val_is_obj(s) {
+    if val_is_obj(s) || val_is_lbl(s) {
         gc_mark_obj(mut gc, mut grey, val_as_id(s))
     } else if val_is_str(s) {
         gc_mark_str(mut gc, val_as_id(s))
@@ -419,7 +419,7 @@ priv fn gc_mark_slot(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>
 /// that was already marked (or an id outside its arena, which marks nothing) cannot make the loop
 /// spin. That is what bounds `gc_ephemerons` to at most one round per newly reachable value.
 priv fn gc_mark_slot_changed(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, s: Slot) -> bool {
-    if val_is_obj(s) {
+    if val_is_obj(s) || val_is_lbl(s) {
         let at: u64 = val_as_id(s).to_u64()
         if at >= gc.colors.len() { return false }
         if gc.colors[at] != GC_WHITE { return false }
@@ -721,6 +721,16 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         }
         return
     }
+    if kind == KIND_LABELED {
+        if p < heap.labeled.len() {
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.labeled[p].inner)
+            let ni: u64 = heap.labeled[p].inputs.len()
+            for i in 0..ni {
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.labeled[p].inputs[i].val)
+            }
+        }
+        return
+    }
 }
 
 // --- ephemeron fixpoint ------------------------------------------------------------------------
@@ -788,7 +798,7 @@ priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Ve
 /// An id past its arena is treated as live. A stale or hostile slot cannot then look like a fresh
 /// value the ephemeron fixpoint has to mark, so the loop always finishes in bounded steps.
 priv fn gc_slot_live(gc: GcState, big_marks: Vec<u8>, big_count: u64, s: Slot) -> bool {
-    if val_is_obj(s) {
+    if val_is_obj(s) || val_is_lbl(s) {
         let at: u64 = val_as_id(s).to_u64()
         if at >= gc.colors.len() { return true }
         let color: u8 = gc.colors[at]
@@ -977,6 +987,15 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         if p < heap.boxed_prims.len() { heap.boxed_prims[p] = SLOT_UNDEF }
         return
     }
+    if kind == KIND_LABELED {
+        if p < heap.labeled.len() {
+            heap.labeled[p].inner = SLOT_UNDEF
+            heap.labeled[p].parts = []
+            heap.labeled[p].op = ""
+            heap.labeled[p].inputs = []
+        }
+        return
+    }
 }
 
 /// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand
@@ -1078,6 +1097,14 @@ priv fn gc_kind_bytes(heap: Heap, kind: u8, p: u64, mut counted: Vec<u32>) -> u6
     }
     if kind == KIND_TYPED_VIEW {
         if p < heap.typed_views.len() { return gc_store_bytes(heap, heap.typed_views[p].store_id, mut counted) }
+        return 0u64
+    }
+    if kind == KIND_LABELED {
+        if p < heap.labeled.len() {
+            return heap.labeled[p].parts.len() * HEAP_ELEMENT_BYTES
+                + heap.labeled[p].inputs.len() * HEAP_ELEMENT_BYTES
+                + heap.labeled[p].op.len
+        }
         return 0u64
     }
     0u64

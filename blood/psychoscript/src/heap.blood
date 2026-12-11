@@ -36,6 +36,7 @@ const KIND_NAMESPACE: u8 = 22u8
 const KIND_TEXT_DECODER: u8 = 23u8
 const KIND_BOXED_PRIM: u8 = 24u8
 const KIND_COMBINATOR: u8 = 25u8
+const KIND_LABELED: u8 = 26u8
 
 // -- TypedArray / Buffer / DataView element kinds -----------------------------------------
 
@@ -93,6 +94,7 @@ const REACT_COMB_SETTLED: u8 = 4u8
 const REACT_COMB_ANY: u8 = 5u8
 const REACT_FINALLY: u8 = 6u8
 const REACT_RESOLVE: u8 = 7u8
+const REACT_RELABEL: u8 = 8u8
 
 const GEN_SUSPENDED_START: u8 = 0u8
 const GEN_SUSPENDED_YIELD: u8 = 1u8
@@ -107,6 +109,11 @@ const ITER_TYPED: u8 = 4u8
 const ITER_HELPER: u8 = 5u8
 const ITER_ASYNC_FROM_SYNC: u8 = 6u8
 const ITER_KEYS: u8 = 7u8
+const ITER_LABEL: u8 = 8u8
+
+const LBL_KIND_PLAIN: u8 = 0u8
+const LBL_KIND_TEXT: u8 = 1u8
+const LBL_KIND_FROM: u8 = 2u8
 
 // -- structs ------------------------------------------------------------------------------
 
@@ -348,6 +355,30 @@ struct TextDecoderObj {
     pending: Vec<u8>,
 }
 
+/// One labeled span inside a LBL_KIND_TEXT value, measured in UTF-16 code units.
+copy struct TextPart {
+    start: u32,
+    end: u32,
+    set: u32,
+}
+
+/// One input recorded on a LBL_KIND_FROM derivation origin: unlabeled value + its label set.
+copy struct OriginInput {
+    val: Slot,
+    set: u32,
+}
+
+/// A heap-allocated labeled value wrapper (TAG_LBL -> KIND_LABELED -> heap.labeled).
+/// inner is never itself TAG_LBL.
+struct LabeledVal {
+    kind: u8,
+    inner: Slot,
+    set: u32,
+    parts: Vec<TextPart>,
+    op: str,
+    inputs: Vec<OriginInput>,
+}
+
 /// The runtime's whole object graph. Only `Portable` owners live here, so a heap snapshot is
 /// just this value serialized.
 struct Heap {
@@ -375,6 +406,7 @@ struct Heap {
     namespaces: Vec<NamespaceObj>,
     text_decoders: Vec<TextDecoderObj>,
     boxed_prims: Vec<Slot>,
+    labeled: Vec<LabeledVal>,
     visit_stamp: u32,
     builtin_watermark: u32,
     /// The object ids of every live `WeakMap` / `WeakSet`, so the collector can find the two weak
@@ -421,6 +453,7 @@ fn heap_new() -> Heap {
         namespaces: [],
         text_decoders: [],
         boxed_prims: [],
+        labeled: [],
         visit_stamp: 0u32,
         builtin_watermark: 0u32,
         weak_objs: [],

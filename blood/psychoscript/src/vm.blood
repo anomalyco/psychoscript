@@ -262,6 +262,10 @@ struct Vm {
     glob_cache_val: Slot
     /// Cached yield pc for the active `gen_fast_gid` loop-local generator cache.
     gen_fast_yield_pc: u64
+    /// Value-label propagation, control-flow & derivation hook state.
+    labels: LabelState
+    /// psychoscript-std host library state (secrets, crypto keys, scopes, config).
+    std_state: StdState
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +471,8 @@ fn vm_new(limits: Limits, translate: TranslateCfg) -> Vm needs { std.sys.Clock }
         glob_cache_idx: 0xffff_ffffu32
         glob_cache_val: SLOT_UNDEF
         gen_fast_yield_pc: 0u64
+        labels: lbl_state_new()
+        std_state: std_state_new()
     }
 }
 
@@ -814,9 +820,15 @@ fn vm_take_args(mut vm: Vm, argc: u64) -> Vec<Slot> {
 }
 
 /// Pops one array-or-arguments slot and copies its elements out as call arguments.
-fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> {
+fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { PsHostAbi } {
     let out: Vec<Slot> = []
-    let arr: Slot = vm_pop(mut vm)
+    let raw_arr: Slot = vm_pop(mut vm)
+    let arr_set: u32 = lbl_set_of(vm, raw_arr)
+    let arr: Slot = lbl_see_through(vm, raw_arr)
+    if arr_set != 0u32 {
+        let _ = lbl_decide(mut vm, DEC_ITERATE, arr_set, "")
+        if vm.has_exception || vm.has_fatal { return out }
+    }
     if !val_is_obj(arr) {
         return out
     }
@@ -836,7 +848,8 @@ fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> {
         // `SLOT_UNINIT` sentinel: it would otherwise reach a parameter slot as an uninitialised
         // value the compiler only uses for its own temporaries.
         let raw: Slot = vm.heap.arrays[payload][i]
-        out.push(if val_is_uninit(raw) { SLOT_UNDEF } else { raw })
+        let elem: Slot = if val_is_uninit(raw) { SLOT_UNDEF } else { raw }
+        out.push(if arr_set != 0u32 { lbl_relabel(mut vm, elem, arr_set) } else { elem })
         i += 1u64
     }
     out
@@ -1529,6 +1542,7 @@ fn vm_call_fast4(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot, a3: Slo
 /// semantics: the shortcut only ever replaces the dispatching of a numeric expression, a local
 /// read or a comparison, never the meaning of one.
 priv fn vm_exec_fast_cb(mut vm: Vm, stop: u64, at: u64, base: u64) -> bool {
+    if vm.labels.live { return false }
     // A wall-clock or slice budget is charged in the dispatch loop's batches, which is the only
     // place that knows how to stop a run on one: both budgets leave the whole callback to it.
     if vm.limits.has_timeout_ms || vm.limits.has_slice_ms {
@@ -2491,6 +2505,12 @@ fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<
         return .None
     }
     let target: Slot = callee
+    if val_is_lbl(target) {
+        let cp: (Slot, u32) = lbl_unlabel(vm, target)
+        let _ = lbl_decide(mut vm, DEC_CALLEE, cp.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        target = cp.0
+    }
     let recv: Slot = this_val
     // Only a bound wrapper needs an argument list of its own: it puts its bound arguments in front
     // of the call's. A call that unwraps nothing dispatches the list it was given, uncopied.
@@ -2607,7 +2627,11 @@ fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) 
             return .None
         }
         vm.native_depth += 1u32
-        let out: Slot = vm_dispatch_native(mut vm, native_id, data, recv, call_args, false)
+        let out: Slot = if vm.labels.live {
+            lbl_dispatch_native(mut vm, id, native_id, data, recv, call_args, false)
+        } else {
+            vm_dispatch_native(mut vm, native_id, data, recv, call_args, false)
+        }
         vm.native_depth -= 1u32
         if vm.has_exception || vm.has_fatal {
             return .None
@@ -2654,6 +2678,12 @@ fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs {
         return .None
     }
     let target: Slot = ctor
+    if val_is_lbl(target) {
+        let cp: (Slot, u32) = lbl_unlabel(vm, target)
+        let _ = lbl_decide(mut vm, DEC_CALLEE, cp.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        target = cp.0
+    }
     let call_args: Vec<Slot> = args.clone()
     let links: u32 = 0u32
     let unwrapping: bool = true
@@ -2713,7 +2743,11 @@ fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs {
             vm_throw_type(mut vm, "value is not a constructor")
             return .None
         }
-        let out: Slot = vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
+        let out: Slot = if vm.labels.live {
+            lbl_dispatch_native(mut vm, id, native_id, data, SLOT_UNDEF, call_args, true)
+        } else {
+            vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
+        }
         if vm.has_exception || vm.has_fatal {
             return .None
         }
@@ -3022,7 +3056,8 @@ fn vm_gc_if_needed(mut vm: Vm) {
     }
     let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued)
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued + lbytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
     if over {
         vm_set_heap_fatal(mut vm)
@@ -3045,7 +3080,8 @@ fn vm_check_heap_limit(mut vm: Vm) -> bool {
         return true
     }
     let queued: u64 = vm_job_queue_bytes(vm)
-    let log_bytes: u64 = vm.log_bytes + queued
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    let log_bytes: u64 = vm.log_bytes + queued + lbytes
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, log_bytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
@@ -3154,6 +3190,9 @@ fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
 
 /// Routes a built-in call to the module that owns its native-id range.
 fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if native_id >= 800u32 {
+        return std_host_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
     if native_id >= 700u32 {
         return bi_re_web_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
     }
@@ -4279,11 +4318,6 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 }
             }
             43u8 => { // OP_GET_METHOD
-                // `obj.m(...)`: the receiver stays where it is and the method is pushed over it, so
-                // the call site finds both. The receiver is only peeked, never popped, and a resolved
-                // data property (a method on the object, or one inherited from its prototype) keeps
-                // this loop's registers alive; anything else - an accessor, a proxy, a primitive -
-                // takes the flushed general path.
                 let n: u64 = vm.stack.len()
                 let obj: Slot = SLOT_UNDEF
                 if n > 0u64 {
@@ -4296,13 +4330,24 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                let out: Option<Slot> = if b.to_u64() < vm.ic.len() {
-                    ops_get_prop_ic(mut vm, obj, a, false, b)
+                if val_is_lbl(obj) {
+                    let op_pair: (Slot, u32) = lbl_unlabel(vm, obj)
+                    let inner: Slot = op_pair.0
+                    let own: bool = val_is_obj(inner) && (obj_get_own(vm.heap, val_as_id(inner), a, false) is .Some(_))
+                    let out: Option<Slot> = ops_get_prop(mut vm, inner, a, false)
+                    if out is .Some(r) {
+                        let pushed: Slot = if own { lbl_relabel(mut vm, r, op_pair.1) } else { r }
+                        vm.stack.push(pushed)
+                    }
                 } else {
-                    ops_get_prop(mut vm, obj, a, false)
-                }
-                if out is .Some(r) {
-                    vm.stack.push(r)
+                    let out: Option<Slot> = if b.to_u64() < vm.ic.len() {
+                        ops_get_prop_ic(mut vm, obj, a, false, b)
+                    } else {
+                        ops_get_prop(mut vm, obj, a, false)
+                    }
+                    if out is .Some(r) {
+                        vm.stack.push(r)
+                    }
                 }
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -4673,17 +4718,37 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
             }
             106u8 => { // OP_JUMP_IF_FALSE
                 let cond: Slot = vm_pop(mut vm)
-                if !ops_truthy(vm, cond) {
-                    pc = a.to_u64()
+                if val_is_lbl(cond) {
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    let take_true: bool = lbl_branch(mut vm, cond, DEC_BRANCH, "")
+                    if !vm.has_exception && !vm.has_fatal {
+                        if !take_true { pc = a.to_u64() }
+                        continue
+                    }
+                } else {
+                    if !ops_truthy(vm, cond) {
+                        pc = a.to_u64()
+                    }
+                    continue
                 }
-                continue
             }
             107u8 => { // OP_JUMP_IF_TRUE
                 let cond: Slot = vm_pop(mut vm)
-                if ops_truthy(vm, cond) {
-                    pc = a.to_u64()
+                if val_is_lbl(cond) {
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    let take_true: bool = lbl_branch(mut vm, cond, DEC_BRANCH, "")
+                    if !vm.has_exception && !vm.has_fatal {
+                        if take_true { pc = a.to_u64() }
+                        continue
+                    }
+                } else {
+                    if ops_truthy(vm, cond) {
+                        pc = a.to_u64()
+                    }
+                    continue
                 }
-                continue
             }
             140u8 => { // OP_JUMP_IF_FALSE_LT_LOCAL
                 let s1: u64 = base + (a & 0xffffu32).to_u64()
@@ -5549,7 +5614,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                                     frame_dirty = true
                                     continue
                                 }
-                            } else if ckind == KIND_NATIVE {
+                            } else if ckind == KIND_NATIVE && !vm.labels.live {
                             let np: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
                             if np < vm.heap.natives.len() && !vm.heap.natives[np].is_host {
                                 let nid: u32 = vm.heap.natives[np].native_id
@@ -6667,7 +6732,18 @@ fn vm_slow_bin_cmp(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { PsH
         ops_lt(mut vm, lhs, rhs)
     }
     if out is .Some(r) {
-        vm_set_bin(mut vm, n, val_bool(r))
+        if val_is_lbl(lhs) || val_is_lbl(rhs) {
+            let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+            let op_s: str = if op == OP_LE { "<=" } else if op == OP_GT { ">" } else if op == OP_GE { ">=" } else { "<" }
+            let d: Slot = lbl_derived(mut vm, op_s, [lhs, rhs], val_bool(r), set)
+            if vm.has_exception || vm.has_fatal {
+                vm_drop_bin(mut vm, n)
+                return
+            }
+            vm_set_bin(mut vm, n, d)
+        } else {
+            vm_set_bin(mut vm, n, val_bool(r))
+        }
     } else {
         vm_drop_bin(mut vm, n)
     }
@@ -6727,7 +6803,16 @@ fn vm_slow_arith_top(mut vm: Vm, kind: u32, n: u64, lhs: Slot, rhs: Slot) needs 
 
 /// One `BC_CMP_*` comparison of two values, `.false` when the comparison raised.
 fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    vm_cmp_slots(mut vm, cmp, lhs, rhs)
+    let raw: bool = vm_cmp_slots(mut vm, cmp, lhs, rhs)
+    if vm.has_exception || vm.has_fatal { return false }
+    if val_is_lbl(lhs) || val_is_lbl(rhs) {
+        let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+        let op_s: str = if cmp == BC_CMP_LT { "<" } else if cmp == BC_CMP_LE { "<=" } else if cmp == BC_CMP_GT { ">" } else if cmp == BC_CMP_GE { ">=" } else if cmp == BC_CMP_EQ { "===" } else { "!==" }
+        let d: Slot = lbl_derived(mut vm, op_s, [lhs, rhs], val_bool(raw), set)
+        if vm.has_exception || vm.has_fatal { return false }
+        return lbl_branch(mut vm, d, DEC_BRANCH, "")
+    }
+    raw
 }
 
 /// `obj[key]` through the general property path, pushing the receiver first when the site asked for
@@ -7328,17 +7413,19 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
             name_id = vm.program.globals[idx]
         }
         let found: Option<Slot> = vm.globals.lookup(name_id)
-        let t: u32 = 0u32
-        if found is .Some(v) {
-            if !val_is_uninit(v) {
-                t = ops_typeof(mut vm, v)
-            } else {
-                t = ops_typeof(mut vm, SLOT_UNDEF)
-            }
+        let val_g: Slot = if found is .Some(v) {
+            if !val_is_uninit(v) { v } else { SLOT_UNDEF }
         } else {
-            t = ops_typeof(mut vm, SLOT_UNDEF)
+            SLOT_UNDEF
         }
-        vm.stack.push(val_str(t))
+        let t: u32 = ops_typeof(mut vm, val_g)
+        let r: Slot = val_str(t)
+        if val_is_lbl(val_g) {
+            let d: Slot = lbl_derived(mut vm, "typeof", [val_g], r, lbl_set_of(vm, val_g))
+            if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+        } else {
+            vm.stack.push(r)
+        }
     } else if op == OP_CALLEE {
         vm.stack.push(vm.frames[fi].callee_val)
     } else if op == OP_ARGUMENTS {
@@ -7376,33 +7463,54 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
     } else if op == OP_DEL_PROP {
         let obj: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_del_prop(mut vm, obj, a, false)
-        if out is .Some(r) {
-            vm.stack.push(val_bool(r))
-        } else {
-            vm.stack.push(SLOT_FALSE)
+        let r: bool = if out is .Some(b) { b } else { false }
+        if !vm.has_exception && !vm.has_fatal {
+            if val_is_lbl(obj) {
+                let d: Slot = lbl_derived(mut vm, "delete", [obj, val_str(a)], val_bool(r), lbl_set_of(vm, obj))
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(val_bool(r))
+            }
         }
     } else if op == OP_DEL_ELEM {
         let key: Slot = vm_pop(mut vm)
         let obj: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_del_elem(mut vm, obj, key)
-        if out is .Some(r) {
-            vm.stack.push(val_bool(r))
-        } else {
-            vm.stack.push(SLOT_FALSE)
+        let r: bool = if out is .Some(b) { b } else { false }
+        if !vm.has_exception && !vm.has_fatal {
+            if val_is_lbl(obj) || val_is_lbl(key) {
+                let set: u32 = lbl_union(mut vm, lbl_set_of(vm, obj), lbl_set_of(vm, key))
+                let d: Slot = lbl_derived(mut vm, "delete", [obj, key], val_bool(r), set)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(val_bool(r))
+            }
         }
     } else if op == OP_IN {
         let obj: Slot = vm_pop(mut vm)
         let key: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_in(mut vm, key, obj)
         if out is .Some(r) {
-            vm.stack.push(val_bool(r))
+            if val_is_lbl(obj) || val_is_lbl(key) {
+                let set: u32 = lbl_union(mut vm, lbl_set_of(vm, key), lbl_set_of(vm, obj))
+                let d: Slot = lbl_derived(mut vm, "in", [key, obj], val_bool(r), set)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(val_bool(r))
+            }
         }
     } else if op == OP_INSTANCEOF {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_instanceof(mut vm, lhs, rhs)
         if out is .Some(r) {
-            vm.stack.push(val_bool(r))
+            if val_is_lbl(lhs) || val_is_lbl(rhs) {
+                let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+                let d: Slot = lbl_derived(mut vm, "instanceof", [lhs, rhs], val_bool(r), set)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(val_bool(r))
+            }
         }
     } else if op == OP_TO_KEY {
         let v: Slot = vm_pop(mut vm)
@@ -7464,7 +7572,12 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
     } else if op == OP_OBJECT_SPREAD {
         let src: Slot = vm_pop(mut vm)
         let target: Slot = vm_peek(vm)
-        ops_object_spread(mut vm, target, src)
+        let ok: bool = ops_object_spread(mut vm, target, src)
+        if ok && val_is_lbl(src) && vm.stack.len() > 0u64 {
+            let top_i: u64 = vm.stack.len() - 1u64
+            let sset: u32 = lbl_set_of(vm, src)
+            vm.stack[top_i] = lbl_relabel(mut vm, vm.stack[top_i], sset)
+        }
     } else if op == OP_OBJ_REST {
         let src: Slot = vm_pop(mut vm)
         let keys: Slot = vm_pop(mut vm)
@@ -7474,13 +7587,13 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         }
     } else if op == OP_DEFINE_FIELD {
         let value: Slot = vm_pop(mut vm)
-        let obj: Slot = vm_peek(vm)
+        let obj: Slot = lbl_see_through(vm, vm_peek(vm))
         vm_define_data_field(mut vm, obj, a, false, value)
         vm_stack_note_home(mut vm, value, obj)
     } else if op == OP_DEFINE_ELEM {
         let value: Slot = vm_pop(mut vm)
         let key: Slot = vm_pop(mut vm)
-        let obj: Slot = vm_peek(vm)
+        let obj: Slot = lbl_see_through(vm, vm_peek(vm))
         let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
         if out is .Some(k) {
             vm_define_data_key(mut vm, obj, k, value)
@@ -7488,12 +7601,12 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         }
     } else if op == OP_DEFINE_ACCESSOR {
         let fn_slot: Slot = vm_pop(mut vm)
-        let obj: Slot = vm_peek(vm)
+        let obj: Slot = lbl_see_through(vm, vm_peek(vm))
         vm_define_accessor(mut vm, obj, a, false, fn_slot, b == 1u32)
     } else if op == OP_DEFINE_ACCESSOR_ELEM {
         let fn_slot: Slot = vm_pop(mut vm)
         let key: Slot = vm_pop(mut vm)
-        let obj: Slot = vm_peek(vm)
+        let obj: Slot = lbl_see_through(vm, vm_peek(vm))
         let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
         if out is .Some(k) {
             vm_define_accessor_key(mut vm, obj, k, fn_slot, b == 1u32)
@@ -7733,71 +7846,149 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         let lhs: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_loose_eq(mut vm, lhs, rhs)
         if out is .Some(r) {
-            vm.stack.push(val_bool(r))
+            if val_is_lbl(lhs) || val_is_lbl(rhs) {
+                let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+                let d: Slot = lbl_derived(mut vm, "==", [lhs, rhs], val_bool(r), set)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(val_bool(r))
+            }
         }
     } else if op == OP_NE {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_loose_eq(mut vm, lhs, rhs)
         if out is .Some(r) {
-            vm.stack.push(val_bool(!r))
+            if val_is_lbl(lhs) || val_is_lbl(rhs) {
+                let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+                let d: Slot = lbl_derived(mut vm, "!=", [lhs, rhs], val_bool(!r), set)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(val_bool(!r))
+            }
         }
     } else if op == OP_STRICT_EQ {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
-        vm.stack.push(val_bool(ops_strict_eq(vm, lhs, rhs)))
+        let r: bool = ops_strict_eq(vm, lhs, rhs)
+        if val_is_lbl(lhs) || val_is_lbl(rhs) {
+            let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+            let d: Slot = lbl_derived(mut vm, "===", [lhs, rhs], val_bool(r), set)
+            if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+        } else {
+            vm.stack.push(val_bool(r))
+        }
     } else if op == OP_STRICT_NE {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
-        vm.stack.push(val_bool(!ops_strict_eq(vm, lhs, rhs)))
+        let r: bool = !ops_strict_eq(vm, lhs, rhs)
+        if val_is_lbl(lhs) || val_is_lbl(rhs) {
+            let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+            let d: Slot = lbl_derived(mut vm, "!==", [lhs, rhs], val_bool(r), set)
+            if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+        } else {
+            vm.stack.push(val_bool(r))
+        }
     } else if op == OP_POS {
         let v: Slot = vm_pop(mut vm)
         let num: Option<f64> = ops_to_number(mut vm, v)
         if num is .Some(x) {
-            vm.stack.push(val_num(x))
+            if val_is_lbl(v) {
+                let inner: Slot = lbl_see_through(vm, v)
+                if val_is_num(inner) {
+                    vm.stack.push(v)
+                } else {
+                    let d: Slot = lbl_derived(mut vm, "+", [v], val_num(x), lbl_set_of(vm, v))
+                    if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+                }
+            } else {
+                vm.stack.push(val_num(x))
+            }
         }
     } else if op == OP_BIT_NOT {
         let v: Slot = vm_pop(mut vm)
-        if val_is_big(v) {
-            let bi: u64 = val_as_id(v).to_u64()
+        let vset: u32 = lbl_set_of(vm, v)
+        let pv: Slot = lbl_see_through(vm, v)
+        let res_slot: Option<Slot> = .None
+        if val_is_big(pv) {
+            let bi: u64 = val_as_id(pv).to_u64()
             if bi < vm.heap.bigints.len() {
                 let nb: BigIntVal = big_bitnot(vm.heap.bigints[bi].clone())
                 let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
-                vm.stack.push(val_big(nid))
+                res_slot = .Some(val_big(nid))
             }
         } else {
-            let num_slot: Option<Slot> = ops_to_numeric(mut vm, v)
+            let num_slot: Option<Slot> = ops_to_numeric(mut vm, pv)
             if num_slot is .Some(ns) {
                 if val_is_big(ns) {
                     let bi: u64 = val_as_id(ns).to_u64()
                     let nb: BigIntVal = big_bitnot(vm.heap.bigints[bi].clone())
                     let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
-                    vm.stack.push(val_big(nid))
+                    res_slot = .Some(val_big(nid))
                 } else {
-                    vm.stack.push(val_int(~val_to_int32(val_as_num(ns))))
+                    res_slot = .Some(val_int(~val_to_int32(val_as_num(ns))))
                 }
+            }
+        }
+        if res_slot is .Some(rs) {
+            if vset != 0u32 {
+                let d: Slot = lbl_derived(mut vm, "~", [v], rs, vset)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(rs)
             }
         }
     } else if op == OP_TYPEOF {
         let v: Slot = vm_pop(mut vm)
-        vm.stack.push(val_str(ops_typeof(mut vm, v)))
+        let r: Slot = val_str(ops_typeof(mut vm, v))
+        if val_is_lbl(v) {
+            let d: Slot = lbl_derived(mut vm, "typeof", [v], r, lbl_set_of(vm, v))
+            if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+        } else {
+            vm.stack.push(r)
+        }
     } else if op == OP_INC {
         let v: Slot = vm_pop(mut vm)
-        let out: Option<Slot> = ops_add(mut vm, v, val_int(1i32))
-        if out is .Some(r) {
-            vm.stack.push(r)
+        if val_is_lbl(v) {
+            let vp: (Slot, u32) = lbl_unlabel(vm, v)
+            let out: Option<Slot> = ops_add(mut vm, vp.0, val_int(1i32))
+            if out is .Some(r) {
+                let d: Slot = lbl_derived(mut vm, "++", [v], r, vp.1)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            }
+        } else {
+            let out: Option<Slot> = ops_add(mut vm, v, val_int(1i32))
+            if out is .Some(r) { vm.stack.push(r) }
         }
     } else if op == OP_DEC {
         let v: Slot = vm_pop(mut vm)
-        let out: Option<Slot> = ops_sub(mut vm, v, val_int(1i32))
-        if out is .Some(r) {
-            vm.stack.push(r)
+        if val_is_lbl(v) {
+            let vp: (Slot, u32) = lbl_unlabel(vm, v)
+            let out: Option<Slot> = ops_sub(mut vm, vp.0, val_int(1i32))
+            if out is .Some(r) {
+                let d: Slot = lbl_derived(mut vm, "--", [v], r, vp.1)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            }
+        } else {
+            let out: Option<Slot> = ops_sub(mut vm, v, val_int(1i32))
+            if out is .Some(r) { vm.stack.push(r) }
         }
     } else if op == OP_TO_NUMERIC {
         let v: Slot = vm_pop(mut vm)
-        let out: Option<Slot> = ops_to_numeric(mut vm, v)
-        if out is .Some(r) {
-            vm.stack.push(r)
+        if val_is_lbl(v) {
+            let vp: (Slot, u32) = lbl_unlabel(vm, v)
+            if val_is_num(vp.0) || val_is_big(vp.0) {
+                vm.stack.push(v)
+            } else {
+                let out: Option<Slot> = ops_to_numeric(mut vm, vp.0)
+                if out is .Some(r) {
+                    let d: Slot = lbl_derived(mut vm, "+", [v], r, vp.1)
+                    if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+                }
+            }
+        } else {
+            let out: Option<Slot> = ops_to_numeric(mut vm, v)
+            if out is .Some(r) { vm.stack.push(r) }
         }
     } else if op == OP_CONCAT {
         let rhs: Slot = vm_pop(mut vm)
@@ -7807,52 +7998,69 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
             let right: Option<u32> = ops_to_string(mut vm, rhs)
             if right is .Some(rid) {
                 let joined: u32 = str_concat(mut vm.strs, lid, rid)
-                vm.stack.push(val_str(joined))
+                let r: Slot = val_str(joined)
+                if val_is_lbl(lhs) || val_is_lbl(rhs) {
+                    let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
+                    let parts: Vec<TextPart> = lbl_joined_parts(mut vm, [lhs, rhs], r)
+                    let d: Slot = lbl_derived_text(mut vm, "template", [lhs, rhs], r, set, move parts)
+                    if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+                } else {
+                    vm.stack.push(r)
+                }
             }
         }
     } else if op == OP_JUMP_IF_FALSE_KEEP {
         let cond: Slot = vm_peek(vm)
-        if !ops_truthy(vm, cond) {
-            vm.frames[fi].pc = a
-            return 1u8
-        } else {
-            let _ = vm_pop(mut vm)
+        let keep: bool = if val_is_lbl(cond) { lbl_branch(mut vm, cond, DEC_LOGICAL, "") } else { ops_truthy(vm, cond) }
+        if !vm.has_exception && !vm.has_fatal {
+            if !keep {
+                vm.frames[fi].pc = a
+                return 1u8
+            } else {
+                let _ = vm_pop(mut vm)
+            }
         }
     } else if op == OP_JUMP_IF_TRUE_KEEP {
         let cond: Slot = vm_peek(vm)
-        if ops_truthy(vm, cond) {
-            vm.frames[fi].pc = a
-            return 1u8
-        } else {
-            let _ = vm_pop(mut vm)
+        let keep: bool = if val_is_lbl(cond) { lbl_branch(mut vm, cond, DEC_LOGICAL, "") } else { ops_truthy(vm, cond) }
+        if !vm.has_exception && !vm.has_fatal {
+            if keep {
+                vm.frames[fi].pc = a
+                return 1u8
+            } else {
+                let _ = vm_pop(mut vm)
+            }
         }
     } else if op == OP_JUMP_IF_NOT_NULLISH_KEEP {
         let cond: Slot = vm_peek(vm)
-        if !val_is_nullish(cond) {
-            // comp_chain lowers an optional chain as keep-and-jump, landing on the OP_POP that
-            // drops the receiver the chain no longer needs; the member read that follows wants
-            // that receiver. Land on the read itself when that is the shape.
-            let pidx: u64 = vm.frames[fi].proto_id.to_u64()
-            let cnt: u64 = if pidx < vm.program.protos.len() { vm.program.protos[pidx].code.len() } else { 0u64 }
-            let tgt: u64 = a.to_u64()
-            let land: u64 = tgt
-            if tgt < cnt && vm.program.protos[pidx].code[tgt].op == OP_POP && tgt + 1u64 < cnt {
-                let nxt: u8 = vm.program.protos[pidx].code[tgt + 1u64].op
-                if nxt == OP_GET_PROP || nxt == OP_GET_ELEM || nxt == OP_GET_METHOD || nxt == OP_GET_SUPER {
-                    land = tgt + 1u64
+        let is_null: bool = if val_is_lbl(cond) { lbl_nullish(mut vm, cond, false) } else { val_is_nullish(cond) }
+        if !vm.has_exception && !vm.has_fatal {
+            if !is_null {
+                let pidx: u64 = vm.frames[fi].proto_id.to_u64()
+                let cnt: u64 = if pidx < vm.program.protos.len() { vm.program.protos[pidx].code.len() } else { 0u64 }
+                let tgt: u64 = a.to_u64()
+                let land: u64 = tgt
+                if tgt < cnt && vm.program.protos[pidx].code[tgt].op == OP_POP && tgt + 1u64 < cnt {
+                    let nxt: u8 = vm.program.protos[pidx].code[tgt + 1u64].op
+                    if nxt == OP_GET_PROP || nxt == OP_GET_ELEM || nxt == OP_GET_METHOD || nxt == OP_GET_SUPER {
+                        land = tgt + 1u64
+                    }
                 }
+                vm.frames[fi].pc = land.to_u32()
+                return 1u8
             }
-            vm.frames[fi].pc = land.to_u32()
-            return 1u8
+            let _ = vm_pop(mut vm)
         }
-        let _ = vm_pop(mut vm)
     } else if op == OP_JUMP_IF_NOT_UNDEF {
         let cond: Slot = vm_peek(vm)
-        if !val_is_undef(cond) {
-            vm.frames[fi].pc = a
-            return 1u8
-        } else {
-            let _ = vm_pop(mut vm)
+        let is_u: bool = if val_is_lbl(cond) { lbl_nullish(mut vm, cond, true) } else { val_is_undef(cond) }
+        if !vm.has_exception && !vm.has_fatal {
+            if !is_u {
+                vm.frames[fi].pc = a
+                return 1u8
+            } else {
+                let _ = vm_pop(mut vm)
+            }
         }
     } else if op == OP_CALL_SPREAD {
         let args: Vec<Slot> = vm_take_args_array(mut vm)
@@ -8020,6 +8228,10 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         }
     } else if op == OP_THROW {
         let v: Slot = vm_pop(mut vm)
+        if val_is_lbl(v) {
+            let _ = lbl_decide(mut vm, DEC_THROW, lbl_set_of(vm, v), "")
+            if vm.has_exception || vm.has_fatal { return 0u8 }
+        }
         vm_throw(mut vm, v)
     } else if op == OP_THROW_CONST {
         let msg: str = str_get_utf8(vm.strs, a)
@@ -8068,31 +8280,48 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         }
     } else if op == OP_NEG {
         let v: Slot = vm_pop(mut vm)
-        if val_is_num(v) {
-            vm.stack.push(val_num(-val_as_num(v)))
-        } else if val_is_big(v) {
-            let bi: u64 = val_as_id(v).to_u64()
+        let vset: u32 = lbl_set_of(vm, v)
+        let pv: Slot = lbl_see_through(vm, v)
+        let res_slot: Option<Slot> = .None
+        if val_is_num(pv) {
+            res_slot = .Some(val_num(-val_as_num(pv)))
+        } else if val_is_big(pv) {
+            let bi: u64 = val_as_id(pv).to_u64()
             if bi < vm.heap.bigints.len() {
                 let nb: BigIntVal = big_neg(vm.heap.bigints[bi].clone())
                 let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
-                vm.stack.push(val_big(nid))
+                res_slot = .Some(val_big(nid))
             }
         } else {
-            let num_slot: Option<Slot> = ops_to_numeric(mut vm, v)
+            let num_slot: Option<Slot> = ops_to_numeric(mut vm, pv)
             if num_slot is .Some(ns) {
                 if val_is_big(ns) {
                     let bi: u64 = val_as_id(ns).to_u64()
                     let nb: BigIntVal = big_neg(vm.heap.bigints[bi].clone())
                     let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
-                    vm.stack.push(val_big(nid))
+                    res_slot = .Some(val_big(nid))
                 } else {
-                    vm.stack.push(val_num(-val_as_num(ns)))
+                    res_slot = .Some(val_num(-val_as_num(ns)))
                 }
+            }
+        }
+        if res_slot is .Some(rs) {
+            if vset != 0u32 {
+                let d: Slot = lbl_derived(mut vm, "-", [v], rs, vset)
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(rs)
             }
         }
     } else if op == OP_NOT {
         let v: Slot = vm_pop(mut vm)
-        vm.stack.push(val_bool(!ops_truthy(vm, v)))
+        let r: Slot = val_bool(!ops_truthy(vm, v))
+        if val_is_lbl(v) {
+            let d: Slot = lbl_derived(mut vm, "!", [v], r, lbl_set_of(vm, v))
+            if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+        } else {
+            vm.stack.push(r)
+        }
     } else if op == OP_FOR_LOOP_LT {
         let bound: Slot = vm_pop(mut vm)
         let slot: u64 = base + a.to_u64()

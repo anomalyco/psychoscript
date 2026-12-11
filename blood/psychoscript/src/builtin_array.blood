@@ -2544,7 +2544,9 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
                 break
             }
             let keep: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
-            if ops_truthy(vm, keep) {
+            let kept_b: bool = if val_is_lbl(keep) { lbl_branch(mut vm, keep, DEC_BRANCH, "Array.prototype.filter") } else { ops_truthy(vm, keep) }
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if kept_b {
                 if !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) {
                     ok = false
                     break
@@ -2669,7 +2671,9 @@ priv fn bi_arr_some(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
                 break
             }
             let r: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
-            if ops_truthy(vm, r) {
+            let hit_b: bool = if val_is_lbl(r) { lbl_branch(mut vm, r, DEC_BRANCH, "Array.prototype.some") } else { ops_truthy(vm, r) }
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if hit_b {
                 answer = SLOT_TRUE
                 break
             }
@@ -2713,7 +2717,9 @@ priv fn bi_arr_every(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
                 break
             }
             let r: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
-            if !ops_truthy(vm, r) {
+            let ok_b: bool = if val_is_lbl(r) { lbl_branch(mut vm, r, DEC_BRANCH, "Array.prototype.every") } else { ops_truthy(vm, r) }
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if !ok_b {
                 answer = SLOT_FALSE
                 break
             }
@@ -2765,7 +2771,9 @@ priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, wan
             break
         }
         let r: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
-        if ops_truthy(vm, r) {
+        let fnd_b: bool = if val_is_lbl(r) { lbl_branch(mut vm, r, DEC_BRANCH, "Array.prototype.find") } else { ops_truthy(vm, r) }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if fnd_b {
             found = true
             answer = if want_index { val_num(idx.to_f64()) } else { v }
             break
@@ -3068,6 +3076,10 @@ priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, 
         if !(res is .Some(_)) { return Option.None }
         let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         // The usual comparator answers with a number: compare it as one, with no conversion.
+        if val_is_lbl(r) {
+            let _ = lbl_decide(mut vm, DEC_SORT, lbl_set_of(vm, r), "Array.prototype.sort")
+            if vm.has_exception || vm.has_fatal { return Option.None }
+        }
         if val_is_num(r) {
             let d: f64 = val_as_num(r)
             return Option.Some(d <= 0.0 || std.f64.is_nan(d))

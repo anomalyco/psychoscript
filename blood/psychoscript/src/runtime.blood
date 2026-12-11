@@ -30,6 +30,8 @@ struct PsRuntime {
     closed: bool
     session_failed: bool
     session_fatal: Diagnostic
+    label_cfg: LabelConfig
+    std_cfg: StdConfig
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
@@ -50,7 +52,46 @@ fn rt_new() -> PsRuntime needs { std.sys.Clock, std.sys.Time } {
         closed: false
         session_failed: false
         session_fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
+        label_cfg: lbl_config_default()
+        std_cfg: std_config_default()
     }
+}
+
+/// Replaces the psychoscript-std configuration for every later run.
+fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
+    rt.std_cfg = std_config_clone(cfg)
+    if rt.has_active_vm {
+        rt.active_vm.std_state.cfg = std_config_clone(cfg)
+    }
+}
+
+/// Replaces the label & derivation hook configuration for every later run.
+fn rt_set_label_config(mut rt: PsRuntime, cfg: LabelConfig) {
+    rt.label_cfg = lbl_config_clone(cfg)
+    if rt.has_active_vm {
+        rt.active_vm.labels.cfg = lbl_config_clone(cfg)
+        lbl_table_recompute_picked(mut rt.active_vm.labels.table, rt.active_vm.labels.cfg)
+    }
+}
+
+/// Returns the label decisions recorded during the most recent active run/session.
+fn rt_label_decisions(rt: PsRuntime) -> Vec<DecisionRecord> {
+    let out: Vec<DecisionRecord> = []
+    for i in 0..rt.active_vm.labels.decisions.len() {
+        let d: DecisionRecord = rt.active_vm.labels.decisions[i].clone()
+        out.push(move d)
+    }
+    out
+}
+
+/// Returns the derivations recorded during the most recent active run/session.
+fn rt_label_derivations(rt: PsRuntime) -> Vec<DerivationRecord> {
+    let out: Vec<DerivationRecord> = []
+    for i in 0..rt.active_vm.labels.derivations.len() {
+        let d: DerivationRecord = rt.active_vm.labels.derivations[i].clone()
+        out.push(move d)
+    }
+    out
 }
 
 /// Replaces the budgets of every later run. `.Some(msg)` means `lim` was refused and nothing
@@ -246,6 +287,11 @@ fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> needs {
         .Ok(v) => v,
         .Err(e) => return .Some(e.clone()),
     }
+    if vm.labels.live && !rt.label_cfg.enabled {
+        return .Some("This state was saved by a run with labels on; resume it with a runtime that has them.")
+    }
+    vm.labels.cfg = lbl_config_clone(rt.label_cfg)
+    lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
     rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
     rt.is_session = !val_is_undef(vm.session_exports)
     rt.session_failed = false
@@ -434,7 +480,12 @@ priv fn rt_blank_outcome() -> OutcomeData {
 priv fn rt_boot_vm(mut rt: PsRuntime) -> Vm needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let lim: Limits = vm_limits_copy(rt.limits)
     let vm: Vm = vm_new(lim, rt.translate)
+    vm.labels.cfg = lbl_config_clone(rt.label_cfg)
+    vm.std_state.cfg = std_config_clone(rt.std_cfg)
     vm_init_builtins(mut vm)
+    if vm.std_state.cfg.enabled {
+        std_install_globals(mut vm)
+    }
     let installed: Option<str> = host_install_all(mut vm, rt.host_fns.clone(), rt.host_nss.clone(), rt.bindings_json)
     if installed is .Some(msg) {
         vm.has_fatal = true
@@ -665,7 +716,8 @@ priv fn rt_args_from_json(mut vm: Vm, json: str) -> Option<Vec<Slot>> {
 /// The reachable heap size of `vm`, the number `rt_heap_bytes` reports.
 priv fn rt_measure(mut vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes)
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes + lbytes)
 }
 
 /// Collects `vm`'s garbage and returns the measured heap size afterwards.
@@ -673,17 +725,36 @@ priv fn rt_gc_vm(mut vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
     let again: Vec<Slot> = vm_collect_roots(vm)
-    gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes)
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + lbytes)
 }
 
 /// Turns a finished (or fatal) VM into an `OutcomeData`, applying the output budget when set.
 priv fn rt_outcome_for(mut vm: Vm, lim: Limits) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if vm.labels.has_aborted {
+        let ab: Diagnostic = vm.labels.aborted.clone()
+        return diag_outcome_err(ab, vm.logs.clone(), [], false, vm.metadata_json)
+    }
     if vm.has_fatal {
         let fatal: Diagnostic = vm.fatal.clone()
         return diag_outcome_err(fatal, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
     }
     if vm.program_rejected || vm.has_exception {
         let thrown: Slot = rt_outcome_thrown(mut vm)
+        if vm.labels.live {
+            vm.labels.crossed = 0u32
+            let clean_thrown: Slot = lbl_strip_and_collect(mut vm, thrown, 0u32)
+            if !lbl_result_crossing(mut vm, "uncaught") {
+                if vm.labels.has_aborted {
+                    return diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+                }
+                let ex_slot: Slot = vm.exception
+                let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
+                vm.has_exception = false
+                return diag_outcome_err(ref_err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+            }
+            thrown = clean_thrown
+        }
         let err: Diagnostic = if vm.program_rejected && !vm.has_exception && val_is_undef(thrown) {
             diag_new(DIAG_EXECUTION_FAILURE, "The program's promise was rejected without a reason.")
         } else {
@@ -697,10 +768,26 @@ priv fn rt_outcome_for(mut vm: Vm, lim: Limits) -> OutcomeData needs { PsHostAbi
         return diag_outcome_err(err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
     }
     let value: Slot = vm.program_result
+    if vm.labels.live {
+        vm.labels.crossed = 0u32
+        value = lbl_strip_and_collect(mut vm, value, 0u32)
+        if !lbl_result_crossing(mut vm, "") {
+            if vm.labels.has_aborted {
+                return diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+            }
+            let ex_slot: Slot = vm.exception
+            let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
+            vm.has_exception = false
+            return diag_outcome_err(ref_err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        }
+    }
     let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, value, lim.max_value_depth)
     let text: str = match conv {
         .Ok(s) => s,
-        .Err(e) => return diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json),
+        .Err(e) => {
+            vm.labels.crossed = 0u32
+            return diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        },
     }
     let out: OutcomeData = diag_outcome_ok(text, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
     if lim.has_max_output_bytes {

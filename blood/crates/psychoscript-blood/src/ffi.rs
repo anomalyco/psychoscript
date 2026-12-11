@@ -22,6 +22,8 @@ pub const PS_ERR_ARG: i64 = -3;
 pub const PS_ERR_STATE: i64 = -4;
 /// An output length would not fit in `i64`.
 pub const PS_ERR_OVERFLOW: i64 = -5;
+/// A Blood runtime trap was caught at the `--cdylib` C-ABI boundary without killing the host.
+pub const PS_ERR_TRAP: i64 = -6;
 
 /// `ps_runtime_set_limits` flag: `max_steps` is set (bit 0).
 pub const LIMIT_MAX_STEPS: u32 = 1;
@@ -256,4 +258,36 @@ unsafe extern "C" {
 
     /// Collects the active run's garbage and answers the measured heap size afterwards.
     pub fn ps_runtime_gc_collect(rt: u64) -> u64;
+
+    /// Enables/disables value labels and installs the control-flow decision callback.
+    pub fn ps_runtime_set_label_hook(
+        rt: u64,
+        enabled: u32,
+        decide_cb: u64,
+        decide_user_data: u64,
+    ) -> i32;
+
+    /// Configures picked label prefixes (JSON array of strings) and installs the derivation callback.
+    pub fn ps_runtime_set_derive_hook(
+        rt: u64,
+        pick_prefixes_json_ptr: *const u8,
+        pick_prefixes_json_len: usize,
+        derive_cb: u64,
+        derive_user_data: u64,
+    ) -> i32;
+
+    /// Enables `psychoscript-std` from a JSON configuration object plus an optional fetch hook.
+    pub fn ps_runtime_enable_std(
+        rt: u64,
+        config_json_ptr: *const u8,
+        config_json_len: usize,
+        fetch_cb: u64,
+        fetch_user_data: u64,
+    ) -> i32;
+
+    /// Copies the calling thread's last `--cdylib` trap diagnostic into `out_ptr`.
+    pub fn ps_last_trap_error(out_ptr: *mut u8, out_len: usize) -> i64;
+
+    /// Synthetic trap-isolation self-test (`0` succeeds, `1` triggers a caught Blood bounds trap).
+    pub fn ps_runtime_trap_self_test(kind: u32) -> i64;
 }

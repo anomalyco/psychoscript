@@ -528,6 +528,21 @@ fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> O
 /// [[Get]] for a property key. Reading a property of null or undefined is a TypeError that names
 /// the key, and a promise refuses a name it does not have so a forgotten await cannot hide.
 fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, obj)
+        let inner: Slot = pair.0
+        let set: u32 = pair.1
+        let got: Option<Slot> = ops_get_prop(mut vm, inner, key, is_sym)
+        if got is .None { return .None }
+        let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+        if val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_)) {
+            let kslot: Slot = val_str(key)
+            let d: Slot = lbl_derived(mut vm, "get", [obj, kslot], r, set)
+            if vm.has_exception || vm.has_fatal { return .None }
+            return .Some(d)
+        }
+        return .Some(lbl_relabel(mut vm, r, set))
+    }
     if val_is_nullish(obj) {
         let what: str = if val_is_null(obj) { "null" } else { "undefined" }
         let name: str = ops_key_text(vm, key, is_sym)
@@ -568,6 +583,35 @@ fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> n
 /// [[Get]] for a computed key: the key converts to a property key, and a canonical index reaches
 /// the exotic element storage of arrays, arguments objects, typed arrays and strings.
 fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) || val_is_lbl(key) {
+        let op: (Slot, u32) = lbl_unlabel(vm, obj)
+        let kp: (Slot, u32) = lbl_unlabel(vm, key)
+        if kp.1 != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_KEY, kp.1, "")
+            if vm.has_exception || vm.has_fatal { return .None }
+        }
+        let got: Option<Slot> = ops_get_elem(mut vm, op.0, kp.0)
+        if got is .None { return .None }
+        let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, op.1, kp.1)
+        if val_is_str(op.0) {
+            let own: bool = false
+            if val_is_num(kp.0) {
+                own = true
+            } else if val_is_str(kp.0) {
+                let ksid: u32 = str_intern_id(mut vm.strs, val_as_id(kp.0))
+                own = ksid == ATOM_LENGTH || str_parse_array_index(vm.strs, ksid) is .Some(_)
+            } else if val_is_big(kp.0) {
+                own = true
+            }
+            if own {
+                let d: Slot = lbl_derived(mut vm, "get", [obj, key], r, set)
+                if vm.has_exception || vm.has_fatal { return .None }
+                return .Some(d)
+            }
+        }
+        return .Some(lbl_relabel(mut vm, r, set))
+    }
     if val_is_nullish(obj) {
         ops_throw_nullish_read(mut vm, obj, key)
         return .None
@@ -931,6 +975,7 @@ fn ops_fn_text(vm: Vm, s: Slot) -> str {
 
 /// ToString. A symbol shows its description, as `String(sym)` does; a function shows its source.
 fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_to_string(mut vm, lbl_see_through(vm, s)) }
     if val_is_str(s) { return .Some(val_as_id(s)) }
     if val_is_num(s) {
         let x: f64 = val_as_num(s)
@@ -980,6 +1025,7 @@ fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { PsHostAbi, std.sys.
 
 /// ToNumber. Symbol and BigInt refuse with the reference's messages; an opaque value is NaN.
 fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_to_number(mut vm, lbl_see_through(vm, s)) }
     if val_is_num(s) { return .Some(val_as_num(s)) }
     if val_is_undef(s) { return .Some(std.f64.NAN) }
     if val_is_null(s) { return .Some(0.0) }
@@ -1006,6 +1052,7 @@ fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { PsHostAbi, std.sys.
 /// ToNumeric: a BigInt stays one, everything else becomes a number. An opaque value refuses, so a
 /// unary operator on a promise cannot silently produce NaN.
 fn ops_to_numeric(mut vm: Vm, s: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_to_numeric(mut vm, lbl_see_through(vm, s)) }
     if val_is_big(s) { return .Some(s) }
     let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_NUMBER)
     if prim is .None { return .None }
@@ -1022,6 +1069,12 @@ fn ops_to_numeric(mut vm: Vm, s: Slot) -> Option<Slot> needs { PsHostAbi, std.sy
 
 /// ToPropertyKey: a symbol stays a symbol, everything else becomes a string.
 fn ops_to_prop_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) {
+        let kp: (Slot, u32) = lbl_unlabel(vm, s)
+        let _ = lbl_decide(mut vm, DEC_KEY, kp.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        return ops_to_prop_key(mut vm, kp.0)
+    }
     let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_STRING)
     if prim is .None { return .None }
     let p: Slot = if prim is .Some(x) { x } else { SLOT_UNDEF }
@@ -1052,6 +1105,7 @@ fn ops_to_object(mut vm: Vm, s: Slot) -> Option<u32> {
 /// ToBoolean: false for undefined, null, false, +0, -0, NaN, the empty string and 0n.
 @inline
 fn ops_truthy(vm: Vm, s: Slot) -> bool {
+    if val_is_lbl(s) { return ops_truthy(vm, lbl_see_through(vm, s)) }
     if val_is_undef(s) || val_is_null(s) { return false }
     if val_is_bool(s) { return val_as_bool(s) }
     if val_is_num(s) {
@@ -1070,6 +1124,7 @@ fn ops_truthy(vm: Vm, s: Slot) -> bool {
 
 /// `typeof`: a string id for the operator's word.
 fn ops_typeof(mut vm: Vm, s: Slot) -> u32 {
+    if val_is_lbl(s) { return ops_typeof(mut vm, lbl_see_through(vm, s)) }
     if val_is_obj(s) {
         let kind: u8 = ops_obj_kind(vm, val_as_id(s))
         // A namespace reference reports "function": the host hands one out where the reference
@@ -1111,6 +1166,18 @@ fn ops_big_zero(b: BigIntVal) -> bool {
 
 /// `a op b` for `-`, `*`, `/`, `%` and `**`, on numbers or on a matching pair of BigInts.
 fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        let ap: (Slot, u32) = lbl_unlabel(vm, a)
+        let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let res: Option<Slot> = ops_arith(mut vm, ap.0, bp.0, op)
+        if res is .None { return .None }
+        let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, ap.1, bp.1)
+        let op_s: str = if op == OP_SUB { "-" } else if op == OP_MUL { "*" } else if op == OP_DIV { "/" } else if op == OP_MOD { "%" } else { "**" }
+        let d: Slot = lbl_derived(mut vm, op_s, [a, b], r, set)
+        if vm.has_exception || vm.has_fatal { return .None }
+        return .Some(d)
+    }
     // Two numbers need neither ToPrimitive nor ToNumeric: each is already the primitive and the
     // numeric it converts to, and a number is neither opaque nor a symbol nor a BigInt, so the
     // three guarded steps below answer here with one test each.
@@ -1192,6 +1259,23 @@ fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { PsHos
 
 /// The `+` operator: string concatenation when either primitive is a string, otherwise addition.
 fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        let ap: (Slot, u32) = lbl_unlabel(vm, a)
+        let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let res: Option<Slot> = ops_add(mut vm, ap.0, bp.0)
+        if res is .None { return .None }
+        let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, ap.1, bp.1)
+        if val_is_str(r) {
+            let parts: Vec<TextPart> = lbl_joined_parts(mut vm, [a, b], r)
+            let d: Slot = lbl_derived_text(mut vm, "+", [a, b], r, set, move parts)
+            if vm.has_exception || vm.has_fatal { return .None }
+            return .Some(d)
+        }
+        let d: Slot = lbl_derived(mut vm, "+", [a, b], r, set)
+        if vm.has_exception || vm.has_fatal { return .None }
+        return .Some(d)
+    }
     // Two numbers add here: ToPrimitive of a number is the number itself and neither is a string,
     // a symbol, an opaque value or a BigInt, so no conversion and no concatenation is involved.
     if val_is_num(a) && val_is_num(b) { return .Some(val_num(val_as_num(a) + val_as_num(b))) }
@@ -1293,6 +1377,18 @@ fn ops_pow(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.
 /// operators, and `>>>` has no BigInt form.
 @overflow(wrap)
 fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        let ap: (Slot, u32) = lbl_unlabel(vm, a)
+        let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let res: Option<Slot> = ops_bitop(mut vm, op, ap.0, bp.0)
+        if res is .None { return .None }
+        let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, ap.1, bp.1)
+        let op_s: str = if op == OP_BIT_AND { "&" } else if op == OP_BIT_OR { "|" } else if op == OP_BIT_XOR { "^" } else if op == OP_SHL { "<<" } else if op == OP_SHR { ">>" } else { ">>>" }
+        let d: Slot = lbl_derived(mut vm, op_s, [a, b], r, set)
+        if vm.has_exception || vm.has_fatal { return .None }
+        return .Some(d)
+    }
     let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
     if pa is .None { return .None }
     let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
@@ -1771,6 +1867,7 @@ fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> boo
 /// TypeError unless an inherited setter takes it; a namespace is never data; a promise refuses a
 /// name it does not have.
 fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_set_prop(mut vm, lbl_see_through(vm, obj), key, is_sym, val) }
     if val_is_nullish(obj) {
         let what: str = if val_is_null(obj) { "null" } else { "undefined" }
         let name: str = ops_key_text(vm, key, is_sym)
@@ -1864,6 +1961,7 @@ fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, 
 
 /// [[Set]] for a computed key.
 fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_set_elem(mut vm, lbl_see_through(vm, obj), key, val) }
     if val_is_nullish(obj) {
         ops_throw_nullish_read(mut vm, obj, key)
         return false
@@ -1877,6 +1975,7 @@ fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { PsH
 /// [[Delete]] for a property key. A non-configurable property refuses, and so does every delete on
 /// a primitive or a namespace.
 fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> {
+    if val_is_lbl(obj) { return ops_del_prop(mut vm, lbl_see_through(vm, obj), key, is_sym) }
     if val_is_nullish(obj) {
         let what: str = if val_is_null(obj) { "null" } else { "undefined" }
         let name: str = ops_key_text(vm, key, is_sym)
@@ -1968,6 +2067,7 @@ fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> {
 
 /// [[Delete]] for a computed key.
 fn ops_del_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_del_elem(mut vm, lbl_see_through(vm, obj), key) }
     if val_is_nullish(obj) {
         ops_throw_nullish_read(mut vm, obj, key)
         return .None
@@ -1983,6 +2083,8 @@ fn ops_del_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<bool> needs { PsHost
 /// `super.key` in a method: the lookup starts at the home object's prototype and keeps `recv` as
 /// the receiver, so an inherited getter sees the instance rather than the prototype.
 fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let kset: u32 = lbl_set_of(vm, key)
+    let rset: u32 = lbl_set_of(vm, recv)
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
     if pk is .None { return .None }
     let k: PropKey = if pk is .Some(x) { x } else { return .None }
@@ -1990,8 +2092,14 @@ fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<Slot> 
         vm_throw_type(mut vm, "Cannot use 'super' outside a method.")
         return .None
     }
-    let start: i32 = ops_obj_proto(vm, val_as_id(home))
-    ops_get_from(mut vm, start, recv, k.key, k.is_sym)
+    let start: i32 = ops_obj_proto(vm, val_as_id(lbl_see_through(vm, home)))
+    let got: Option<Slot> = ops_get_from(mut vm, start, recv, k.key, k.is_sym)
+    let total: u32 = lbl_union(mut vm, kset, rset)
+    if total == 0u32 { return got }
+    match got {
+        .Some(v) => .Some(lbl_relabel(mut vm, v, total))
+        .None => .None
+    }
 }
 
 /// `super.key = value` in a method: an accessor on the home object's chain runs with `recv` as
@@ -2291,6 +2399,9 @@ fn ops_fn_length(vm: Vm, s: Slot) -> u64 {
 /// true. SameValueZero, which treats NaN as equal to itself, is Map/Set key equality alone.
 @inline
 fn ops_strict_eq(vm: Vm, a: Slot, b: Slot) -> bool {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        return ops_strict_eq(vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
+    }
     if val_is_num(a) && val_is_num(b) { return val_as_num(a) == val_as_num(b) }
     if val_is_str(a) && val_is_str(b) { return str_eq(vm.strs, val_as_id(a), val_as_id(b)) }
     if val_is_big(a) && val_is_big(b) {
@@ -2327,6 +2438,9 @@ fn ops_string_to_big(s: str) -> Option<BigIntVal> {
 /// IsLooselyEqual, complete: null == undefined, string/number/BigInt mixing, and ToPrimitive for
 /// an object facing a primitive. An opaque value facing a primitive is a TypeError.
 fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        return ops_loose_eq(mut vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
+    }
     if val_is_num(a) && val_is_num(b) { return .Some(val_as_num(a) == val_as_num(b)) }
     if val_is_str(a) && val_is_str(b) { return .Some(str_eq(vm.strs, val_as_id(a), val_as_id(b))) }
     if val_is_big(a) && val_is_big(b) { return .Some(big_eq(ops_big_val(vm, a), ops_big_val(vm, b))) }
@@ -2450,7 +2564,7 @@ fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { PsHostAbi
 
 /// `a < b`.
 fn ops_lt(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let c: Option<i32> = ops_relational(mut vm, a, b)
+    let c: Option<i32> = ops_relational(mut vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
     if c is .None { return .None }
     let r: i32 = if c is .Some(v) { v } else { -2i32 }
     .Some(r != -2i32 && r < 0i32)
@@ -2458,7 +2572,7 @@ fn ops_lt(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { PsHostAbi, std.s
 
 /// `a <= b`, which is `!(b < a)` and false when the comparison is undefined.
 fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let c: Option<i32> = ops_relational(mut vm, b, a)
+    let c: Option<i32> = ops_relational(mut vm, lbl_see_through(vm, b), lbl_see_through(vm, a))
     if c is .None { return .None }
     let r: i32 = if c is .Some(v) { v } else { -2i32 }
     .Some(r != -2i32 && r >= 0i32)
@@ -2467,6 +2581,7 @@ fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { PsHostAbi, std.s
 /// The `in` operator: the right side must be an object, the left side becomes a property key, and
 /// the key is looked up on the object and its prototypes.
 fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_in(mut vm, key, lbl_see_through(vm, obj)) }
     if !val_is_obj(obj) {
         vm_throw_type(mut vm, "The 'in' operator requires a data object on the right-hand side.")
         return .None
@@ -2498,6 +2613,9 @@ fn ops_unwrap_bound(vm: Vm, s: Slot) -> Slot {
 
 /// OrdinaryHasInstance: walk the left value's prototype chain looking for `rhs.prototype`.
 fn ops_instanceof(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(lhs) || val_is_lbl(rhs) {
+        return ops_instanceof(mut vm, lbl_see_through(vm, lhs), lbl_see_through(vm, rhs))
+    }
     if !ops_is_callable(vm, rhs) {
         vm_throw_type(mut vm, "The right-hand side of 'instanceof' is not callable.")
         return .None
@@ -2726,6 +2844,30 @@ fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs
     let excluded: Option<Vec<PropKey>> = ops_key_list(mut vm, excluded_arr)
     if excluded is .None { return .None }
     let skip: Vec<PropKey> = if excluded is .Some(x) { x } else { Vec.new<PropKey>() }
+    let src_set: u32 = lbl_set_of(vm, src)
+    let plain_src: Slot = lbl_see_through(vm, src)
+    if val_is_nullish(plain_src) {
+        let what: str = if val_is_null(plain_src) { "null" } else { "undefined" }
+        vm_throw_type(mut vm, "Cannot destructure ${what} as it is ${what}.")
+        return .None
+    }
+    if src_set != 0u32 {
+        let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, plain_src)
+        if keys_opt is .None { return .None }
+        let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+        let oproto: i32 = vm.protos.object_proto.to_i32()
+        let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
+        for i in 0..keys.len() {
+            let k: PropKey = keys[i]
+            if !ops_key_list_has(skip, k) {
+                let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
+                if v_opt is .None { return .None }
+                let v: Slot = if v_opt is .Some(x) { lbl_relabel(mut vm, x, src_set) } else { lbl_relabel(mut vm, SLOT_UNDEF, src_set) }
+                obj_define_prop(mut vm.heap, result, k.key, k.is_sym, v, PROP_DEFAULT)
+            }
+        }
+        return .Some(lbl_relabel(mut vm, val_obj(result), src_set))
+    }
     if val_is_nullish(src) {
         let what: str = if val_is_null(src) { "null" } else { "undefined" }
         vm_throw_type(mut vm, "Cannot destructure ${what} as it is ${what}.")
@@ -2766,7 +2908,34 @@ fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs
 
 /// Object spread `{ ...src }`: copies each own enumerable property, running getters, into `target`.
 fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !val_is_obj(target) { return false }
+    let plain_target: Slot = lbl_see_through(vm, target)
+    if !val_is_obj(plain_target) { return false }
+    if val_is_lbl(src) {
+        let sp: (Slot, u32) = lbl_unlabel(vm, src)
+        let inner: Slot = sp.0
+        let sset: u32 = sp.1
+        if val_is_nullish(inner) { return true }
+        let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, inner)
+        if keys_opt is .None { return false }
+        let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+        let tid: u32 = val_as_id(plain_target)
+        for i in 0..keys.len() {
+            let k: PropKey = keys[i]
+            let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
+            if v_opt is .None { return false }
+            let v: Slot = if v_opt is .Some(x) { lbl_relabel(mut vm, x, sset) } else { lbl_relabel(mut vm, SLOT_UNDEF, sset) }
+            let own: Option<Prop> = obj_get_own(vm.heap, tid, k.key, k.is_sym)
+            if own is .Some(prop) {
+                if (prop.flags & PROP_ACCESSOR) == 0u8 && (prop.flags & PROP_WRIT) != 0u8 {
+                    let _ = obj_set_prop_val(mut vm.heap, tid, k.key, k.is_sym, v)
+                }
+            } else {
+                let _ = obj_define_prop(mut vm.heap, tid, k.key, k.is_sym, v, PROP_DEFAULT)
+            }
+        }
+        return true
+    }
+    let target: Slot = plain_target
     if val_is_nullish(src) { return true }
     if val_is_obj(src) {
         let sid: u32 = val_as_id(src)

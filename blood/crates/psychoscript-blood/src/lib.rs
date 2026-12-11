@@ -51,6 +51,30 @@ pub fn abi_version() -> u32 {
     unsafe { ffi::ps_abi_version() }
 }
 
+/// Returns the calling thread's last `--cdylib` trap diagnostic, if any.
+pub fn last_trap_error() -> Option<String> {
+    let mut buf = vec![0u8; 1024];
+    let n = unsafe { ffi::ps_last_trap_error(buf.as_mut_ptr(), buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    let take = (n as usize).min(buf.len());
+    Some(String::from_utf8_lossy(&buf[..take]).into_owned())
+}
+
+/// Triggers the `--cdylib` trap-isolation self-test (`0` succeeds, `1` triggers a caught Blood
+/// bounds-check trap and returns `Err(trap_diagnostic)` without killing the host process).
+pub fn trap_self_test(kind: u32) -> Result<(), String> {
+    let rc = unsafe { ffi::ps_runtime_trap_self_test(kind) };
+    if rc == 0 {
+        Ok(())
+    } else if rc == ffi::PS_ERR_TRAP {
+        Err(last_trap_error().unwrap_or_else(|| "caught Blood trap".to_owned()))
+    } else {
+        Err(abi_message(rc))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Outcomes and diagnostics
 // ---------------------------------------------------------------------------
@@ -961,6 +985,165 @@ struct NamespaceBinding {
 
 /// One handle to a `PsRuntime`, and the boxed Rust callbacks its registrations point at. The
 /// callbacks' boxes must outlive the runtime, and are dropped after it is freed.
+/// Decision returned by a control-flow label hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LabelVerdict {
+    /// Proceed using the value's own truthiness/nullishness.
+    Allow,
+    /// Override a Branch/Logical/Nullish decision with `bool` (ignored on other kinds).
+    Take(bool),
+    /// Throw a catchable, located error at the decision site.
+    Err { kind: String, message: String },
+    /// Halt execution immediately, skipping all `catch` and `finally` blocks.
+    Abort { kind: String, message: String },
+}
+
+/// Answer returned by a label derivation hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivedVerdict {
+    /// Keep derived labels (recording 1-step origin or text parts).
+    Allow,
+    /// Replace the operation's result with a JSON value (plain to declassify, or `__ps_labeled`).
+    Give(String),
+    /// Throw a catchable error at the operation site.
+    Err { kind: String, message: String },
+    /// Halt execution uncatchably at the operation site.
+    Abort { kind: String, message: String },
+}
+
+/// Configuration for enabling `psychoscript-std` (`env`, `fs`, `process`, `crypto`, `sealedBox`, `fetch`, `time`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StdOptions {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    pub fs_restricted: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fs_roots: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    pub inherit_env: bool,
+    pub http_restricted: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub http_allowed_hosts: Vec<String>,
+    pub http_deny_private_ips: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
+}
+
+type DecideHookBox = Box<dyn Fn(&str) -> LabelVerdict>;
+type DeriveHookBox = Box<dyn Fn(&str) -> DerivedVerdict>;
+
+struct LabelHookBinding {
+    cb: DecideHookBox,
+}
+
+struct DeriveHookBinding {
+    cb: DeriveHookBox,
+}
+
+unsafe extern "C" fn label_decide_trampoline(
+    user_data: u64,
+    json_ptr: *const u8,
+    json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    if user_data == 0 {
+        return 0;
+    }
+    let binding = unsafe { &*(user_data as *const LabelHookBinding) };
+    let slice = if json_ptr.is_null() || json_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(json_ptr, json_len) }
+    };
+    let text = String::from_utf8_lossy(slice);
+    let verdict =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (binding.cb)(&text))) {
+            Ok(v) => v,
+            Err(_) => LabelVerdict::Abort {
+                kind: "HostPanic".to_owned(),
+                message: "label decide hook panicked".to_owned(),
+            },
+        };
+    match verdict {
+        LabelVerdict::Allow => 0,
+        LabelVerdict::Take(true) => 1,
+        LabelVerdict::Take(false) => 2,
+        LabelVerdict::Err { kind, message } => {
+            write_hook_failure(&kind, &message, out_ptr, out_len);
+            3
+        }
+        LabelVerdict::Abort { kind, message } => {
+            write_hook_failure(&kind, &message, out_ptr, out_len);
+            4
+        }
+    }
+}
+
+unsafe extern "C" fn label_derive_trampoline(
+    user_data: u64,
+    json_ptr: *const u8,
+    json_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i64 {
+    if user_data == 0 {
+        return 0;
+    }
+    let binding = unsafe { &*(user_data as *const DeriveHookBinding) };
+    let slice = if json_ptr.is_null() || json_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(json_ptr, json_len) }
+    };
+    let text = String::from_utf8_lossy(slice);
+    let verdict =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (binding.cb)(&text))) {
+            Ok(v) => v,
+            Err(_) => DerivedVerdict::Abort {
+                kind: "HostPanic".to_owned(),
+                message: "label derive hook panicked".to_owned(),
+            },
+        };
+    match verdict {
+        DerivedVerdict::Allow => 0,
+        DerivedVerdict::Give(json) => {
+            let bytes = json.as_bytes();
+            if !out_ptr.is_null() && bytes.len() <= out_len && !bytes.is_empty() {
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()) };
+                bytes.len() as i64
+            } else {
+                0
+            }
+        }
+        DerivedVerdict::Err { kind, message } => {
+            write_hook_failure(&kind, &message, out_ptr, out_len);
+            -1
+        }
+        DerivedVerdict::Abort { kind, message } => {
+            write_hook_failure(&kind, &message, out_ptr, out_len);
+            -2
+        }
+    }
+}
+
+fn write_hook_failure(kind: &str, message: &str, out_ptr: *mut u8, out_len: usize) {
+    if out_ptr.is_null() || out_len == 0 {
+        return;
+    }
+    let combined = format!(
+        "{kind}
+{message}"
+    );
+    let bytes = combined.as_bytes();
+    let n = bytes.len().min(out_len - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+        *out_ptr.add(n) = 0;
+    }
+}
+
 struct Handle {
     rt: u64,
     // Boxed, so each binding's address (the callback's `user_data`) never moves when a later
@@ -969,6 +1152,10 @@ struct Handle {
     host_fns: RefCell<Vec<Box<HostBinding>>>,
     #[allow(clippy::vec_box)]
     namespaces: RefCell<Vec<Box<NamespaceBinding>>>,
+    #[allow(clippy::vec_box)]
+    label_hooks: RefCell<Vec<Box<LabelHookBinding>>>,
+    #[allow(clippy::vec_box)]
+    derive_hooks: RefCell<Vec<Box<DeriveHookBinding>>>,
     /// The run's `timeout_ms` budget in milliseconds, `0` for none, shared with every binding so an
     /// async host call parks against the same deadline the Blood VM enforces.
     timeout_ms: Arc<AtomicU64>,
@@ -1033,6 +1220,8 @@ impl Runtime {
                 rt,
                 host_fns: RefCell::new(Vec::new()),
                 namespaces: RefCell::new(Vec::new()),
+                label_hooks: RefCell::new(Vec::new()),
+                derive_hooks: RefCell::new(Vec::new()),
                 timeout_ms: Arc::new(AtomicU64::new(0)),
                 scratch: RefCell::new(vec![0u8; OUT_BUF_SCRATCH]),
             }),
@@ -1218,6 +1407,55 @@ impl Runtime {
     ///
     /// # Panics
     /// When the value is not an object or the runtime refuses it.
+    /// Enables value labels and installs a control-flow decision hook.
+    pub fn label_hook(self, hook: impl Fn(&str) -> LabelVerdict + 'static) -> Self {
+        let boxed = Box::new(LabelHookBinding { cb: Box::new(hook) });
+        let user_data = (&*boxed as *const LabelHookBinding) as u64;
+        self.handle.label_hooks.borrow_mut().push(boxed);
+        let rc = unsafe {
+            ffi::ps_runtime_set_label_hook(
+                self.handle.rt,
+                1,
+                label_decide_trampoline as *const () as usize as u64,
+                user_data,
+            )
+        };
+        assert_eq!(rc, 0, "ps_runtime_set_label_hook failed: {rc}");
+        self
+    }
+
+    /// Configures picked label prefixes and installs a derivation hook.
+    pub fn derive_hook(
+        self,
+        pick_prefixes: &[&str],
+        hook: impl Fn(&str) -> DerivedVerdict + 'static,
+    ) -> Self {
+        let json = serde_json::to_string(pick_prefixes).expect("serialize pick prefixes");
+        let boxed = Box::new(DeriveHookBinding { cb: Box::new(hook) });
+        let user_data = (&*boxed as *const DeriveHookBinding) as u64;
+        self.handle.derive_hooks.borrow_mut().push(boxed);
+        let rc = unsafe {
+            ffi::ps_runtime_set_derive_hook(
+                self.handle.rt,
+                json.as_ptr(),
+                json.len(),
+                label_derive_trampoline as *const () as usize as u64,
+                user_data,
+            )
+        };
+        assert_eq!(rc, 0, "ps_runtime_set_derive_hook failed: {rc}");
+        self
+    }
+
+    /// Enables `psychoscript-std` (`env`, `fs`, `process`, `crypto`, `sealedBox`, `fetch`, `time`).
+    pub fn enable_std(self, opts: &StdOptions) -> Self {
+        let json = serde_json::to_string(opts).expect("serialize StdOptions");
+        let rc =
+            unsafe { ffi::ps_runtime_enable_std(self.handle.rt, json.as_ptr(), json.len(), 0, 0) };
+        assert_eq!(rc, 0, "ps_runtime_enable_std failed: {rc}");
+        self
+    }
+
     pub fn bindings(self, bindings: impl Into<Json>) -> Self {
         let json = bindings.into();
         assert!(
@@ -1364,6 +1602,14 @@ impl Runtime {
         let code =
             unsafe { ffi::ps_runtime_snapshot_from_bytes(self.raw(), bytes.as_ptr(), bytes.len()) };
         abi_result(code as i64)
+    }
+
+    /// Restores a saved session onto this runtime (preserving its label hooks, host bindings, and std config).
+    pub fn restore_session(&mut self, bytes: &[u8]) -> Result<Session, String> {
+        self.from_bytes(bytes)?;
+        Ok(Session {
+            handle: Rc::clone(&self.handle),
+        })
     }
 
     /// Starts a session: runs `source`, whose top-level value becomes the exports [`Session`] calls
@@ -2920,6 +3166,8 @@ fn abi_message(code: i64) -> String {
         ffi::PS_ERR_ARG => "an argument was refused".to_owned(),
         ffi::PS_ERR_STATE => "the runtime is not in a state this call allows".to_owned(),
         ffi::PS_ERR_OVERFLOW => "the output length does not fit in i64".to_owned(),
+        ffi::PS_ERR_TRAP => last_trap_error()
+            .unwrap_or_else(|| "a Blood runtime trap was caught at the C-ABI boundary".to_owned()),
         other => format!("the runtime answered {other}"),
     }
 }

@@ -41,6 +41,57 @@ extern service PsHostAbi {
         path: [u8],
         mut out_buf: [u8],
     ) -> i64 = "ps_c_invoke_ns_keys";
+    fn label_decide(
+        fp: u64,
+        user_data: u64,
+        decision_json: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_label_decide";
+    fn label_derive(
+        fp: u64,
+        user_data: u64,
+        derivation_json: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_label_derive";
+    fn fetch_hook(
+        fp: u64,
+        user_data: u64,
+        req_json: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_fetch";
+    fn sys_random(mut out_buf: [u8]) -> i64 = "ps_sys_random";
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_env_get";
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 = "ps_sys_fs_read_bounded";
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 = "ps_sys_fs_write_atomic";
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_fs_stat";
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_fs_list";
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 = "ps_sys_fs_remove";
+    fn sys_proc_exec(
+        argv_buf: [u8], argv_count: u32,
+        env_buf: [u8], env_count: u32,
+        cwd: [u8],
+        stdin_buf: [u8], has_stdin: i32,
+        timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+        mut out_buf: [u8],
+    ) -> i64 = "ps_sys_proc_exec";
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_dns_resolve";
+    fn sys_http_exchange(
+        ip: [u8], port: u32, is_ipv6: i32,
+        req: [u8], timeout_ms: u32, max_resp: u64,
+        mut out_buf: [u8],
+    ) -> i64 = "ps_sys_http_exchange";
+    fn read_last_trap(mut out_buf: [u8]) -> i64 = "ps_c_read_last_trap";
+    fn guard_eval(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval";
+    fn guard_compile(rt: u64, src: [u8]) -> i64 = "ps_c_guard_compile";
+    fn guard_eval_compiled(rt: u64, prog_id: u32, mut out_buf: [u8]) -> i64 = "ps_c_guard_eval_compiled";
+    fn guard_eval_resumable(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval_resumable";
+    fn guard_resume_call(rt: u64, call_id: u64, is_err: u32, ek: [u8], vj: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_resume_call";
+    fn guard_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 = "ps_c_guard_snapshot_to_bytes";
+    fn guard_snapshot_from_bytes(rt: u64, snap: [u8]) -> i32 = "ps_c_guard_snapshot_from_bytes";
+    fn guard_session_start(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_start";
+    fn guard_session_call(rt: u64, nm: [u8], aj: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_call";
+    fn guard_session_eval_module(rt: u64, nm: [u8], src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_eval_module";
+    fn guard_trap_self_test(kind: u32) -> i64 = "ps_c_guard_trap_self_test";
 }
 
 // -- native bench tools -------------------------------------------------------------------
@@ -526,7 +577,18 @@ fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot n
         let bad: Slot = vm_make_error(mut vm, "TypeError", "Host function returned invalid JSON.")
         return host_finish_error(mut vm, bad, is_async)
     }
-    let value: Slot = if parsed is .Some(x) { x } else { SLOT_UNDEF }
+    let raw_value: Slot = if parsed is .Some(x) { x } else { SLOT_UNDEF }
+    let value: Slot = if text.contains("__ps_labeled") {
+        let h: Slot = lbl_hydrate_from_host_slot(mut vm, raw_value, "Host function", 0u32)
+        if vm.has_exception {
+            let err: Slot = vm.exception
+            vm.has_exception = false
+            return host_finish_error(mut vm, err, is_async)
+        }
+        h
+    } else {
+        raw_value
+    }
     if !is_async { return value }
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
@@ -539,16 +601,32 @@ fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot n
 /// A clean ASCII document - one primitive, a string, or a plain object or array of them - is built
 /// straight into the heap from the bytes, with no copy and no parser state, which is what most host
 /// calls answer. Anything else is decoded once and handed to [[host_finish_value]], exactly as before.
-priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let fast: Option<Slot> = host_fast_json(mut vm.heap, mut vm.strs, vm.protos.object_proto.to_i32(), vm.protos.array_proto.to_i32(), vm.limits.max_value_depth, vm.host_out.view_of()[0u64..nbytes])
-    if fast is .Some(v) {
-        if !is_async { return v }
-        let pid: u32 = prom_new(mut vm)
-        if pid == PROM_BAD { return SLOT_UNDEF }
-        prom_resolve(mut vm, pid, v)
-        return val_obj(pid)
+priv fn host_bytes_has_lbl_marker(b: [u8]) -> bool {
+    // Fast scan for "__ps_labeled" (starts with two underscores '_' = 95)
+    if b.len < 16u64 { return false }
+    let lim: u64 = b.len - 12u64
+    for i in 0..lim {
+        if b[i] == 95u8 && b[i + 1u64] == 95u8 && b[i + 2u64] == 112u8 && b[i + 3u64] == 115u8 && b[i + 4u64] == 95u8 && b[i + 5u64] == 108u8 {
+            return true
+        }
     }
-    let text: str = std.text.from_utf8_lossy(vm.host_out.view_of()[0u64..nbytes])
+    false
+}
+
+priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let slice: [u8] = vm.host_out.view_of()[0u64..nbytes]
+    let maybe_lbl: bool = host_bytes_has_lbl_marker(slice)
+    if !maybe_lbl {
+        let fast: Option<Slot> = host_fast_json(mut vm.heap, mut vm.strs, vm.protos.object_proto.to_i32(), vm.protos.array_proto.to_i32(), vm.limits.max_value_depth, slice)
+        if fast is .Some(v) {
+            if !is_async { return v }
+            let pid: u32 = prom_new(mut vm)
+            if pid == PROM_BAD { return SLOT_UNDEF }
+            prom_resolve(mut vm, pid, v)
+            return val_obj(pid)
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(slice)
     host_finish_value(mut vm, text, nbytes.to_i64(), is_async)
 }
 
@@ -879,6 +957,14 @@ fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs 
     let i: u64 = 0u64
     while i < n {
         if i > 0u64 { out.push_byte(0x2cu8) }
+        if vm.labels.live && lbl_tree_has_labels(vm, args[i], 0u32) {
+            if !lbl_slot_to_host_json(vm, args[i], 0u32, max_depth, mut out) {
+                vm_throw_type(mut vm, "Argument exceeds maximum value depth.")
+                return .None
+            }
+            i = i + 1u64
+            continue
+        }
         let from: u64 = out.len()
         if !host_write_fast_json(vm, args[i], 0u32, max_depth, mut out) {
             out.truncate(from)
@@ -1657,8 +1743,19 @@ fn host_install_bindings(mut vm: Vm, json: str) -> Option<str> needs { PsHostAbi
     if text.byte(0u64) != 0x7bu8 { return .Some("Bindings must be a JSON object.") }
     let parsed: Option<Slot> = bi_json_parse_str(mut vm, text)
     if parsed is .None { return .Some("Bindings are not valid JSON.") }
-    let obj: Slot = if parsed is .Some(x) { x } else { return .Some("Bindings are not valid JSON.") }
-    if !val_is_obj(obj) { return .Some("Bindings must be a JSON object.") }
+    let raw_obj: Slot = if parsed is .Some(x) { x } else { return .Some("Bindings are not valid JSON.") }
+    if !val_is_obj(raw_obj) { return .Some("Bindings must be a JSON object.") }
+    let obj: Slot = if text.contains("__ps_labeled") {
+        let h: Slot = lbl_hydrate_from_host_slot(mut vm, raw_obj, "Bindings", 0u32)
+        if vm.has_exception {
+            let emsg: str = rt_show_err_msg(vm, vm.exception)
+            vm.has_exception = false
+            return .Some(emsg)
+        }
+        h
+    } else {
+        raw_obj
+    }
     let id: u32 = val_as_id(obj)
     if ops_obj_kind(vm, id) != KIND_ORDINARY { return .Some("Bindings must be a JSON object.") }
     let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false)
