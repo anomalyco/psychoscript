@@ -309,7 +309,7 @@ defects become an `ExecutionFailure`.
 
 | Option           | Default | Meaning                                                                                      |
 | ---------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
+| `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps and as it ends.  |
 | `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
 | `maxValueDepth`  | 32      | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
 

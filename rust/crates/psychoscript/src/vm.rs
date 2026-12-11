@@ -2137,6 +2137,20 @@ impl Vm {
         if self.fatal.is_some() {
             return Err(Value::Undef);
         }
+        self.check_timeout()?;
+        if self.slice.is_some() && self.slice_over() {
+            let ms = self.limits.slice_ms.unwrap_or_default();
+            self.fatal = Some((
+                DiagnosticKind::SliceExceeded,
+                format!("The program ran longer than {ms}ms without awaiting."),
+            ));
+            return Err(Value::Undef);
+        }
+        Ok(())
+    }
+
+    /// `Limits::timeout_ms` alone, without the slice.
+    pub(crate) fn check_timeout(&mut self) -> Result<(), Value> {
         if let Some(ms) = self.limits.timeout_ms
             && match self.cpu.is_some() {
                 false => self.start.elapsed().as_millis() as u64 >= ms,
@@ -2146,14 +2160,6 @@ impl Vm {
             self.fatal = Some((
                 DiagnosticKind::TimeoutExceeded,
                 format!("Execution timed out after {ms}ms."),
-            ));
-            return Err(Value::Undef);
-        }
-        if self.slice.is_some() && self.slice_over() {
-            let ms = self.limits.slice_ms.unwrap_or_default();
-            self.fatal = Some((
-                DiagnosticKind::SliceExceeded,
-                format!("The program ran longer than {ms}ms without awaiting."),
             ));
             return Err(Value::Undef);
         }

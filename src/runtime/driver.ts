@@ -98,6 +98,10 @@ export class Driver {
   // Blocking host work interrupted on its own, which interrupts the execution.
   private interrupted = false
   private done = false
+  /** Whether `run` notes when it returns, in `endedAt`: a run with a timeout checks it against that. */
+  timed = false
+  /** When `run` last returned (`performance.now()`), noted before its promise settles. */
+  endedAt = 0
   /** Called at every slice and host stop, before queued calls start: the round-trip test mode swaps the VM. */
   checkpoint: (() => void) | undefined
 
@@ -208,6 +212,7 @@ export class Driver {
       }
     } finally {
       this.done = true
+      if (this.timed) this.endedAt = performance.now()
     }
   }
 

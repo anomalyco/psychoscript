@@ -703,7 +703,12 @@ impl Program {
                     continue;
                 }
             }
-            if r.vm.outcome.is_some() || r.vm.fatal.is_some() {
+            if r.vm.fatal.is_some() {
+                break;
+            }
+            if r.vm.outcome.is_some() {
+                // One long native step can take the run past its timeout without reaching a check on the way.
+                let _ = r.vm.check_timeout();
                 break;
             }
             // A stop to move only: the stretch continues on the worker, and the next one starts here again. A suspend at

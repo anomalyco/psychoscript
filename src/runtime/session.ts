@@ -534,7 +534,7 @@ export class CellSession<R = never> {
     cell.attached = true
     cell.context = options?.context
     cell.signal = options?.signal
-    cell.startedAt = Date.now()
+    cell.startedAt = performance.now()
     const timeoutMs = this.setup.limits.timeoutMs
     if (timeoutMs !== undefined) {
       cell.timer = setTimeout(() => void this.settleCell(cell, { kind: "timeout" }, true), Math.max(0, timeoutMs - cell.activeBefore))
@@ -633,6 +633,8 @@ export class CellSession<R = never> {
     clearFrameNow = false,
   ): Promise<void> {
     if (cell.done) return
+    // Noted before anything is awaited: a cell's end calls this synchronously.
+    const endedAt = this.setup.limits.timeoutMs === undefined ? 0 : performance.now()
     cell.done = true
     this.clearCellHooks(cell)
     const driver = this.driver
@@ -670,6 +672,16 @@ export class CellSession<R = never> {
         return cell.settled.resolve(this.bound({ ok: false, error: normalizeError(reason.error), ...logs, metadata }))
       }
       const completion = reason.completion
+      // One long native step can take the cell past its timeout without the VM yielding, so the cell ends before its
+      // timer can run: check the time again, so an overrun is reported as one.
+      const timeoutMs = this.setup.limits.timeoutMs
+      if (
+        timeoutMs !== undefined &&
+        cell.activeBefore + (cell.attached ? endedAt - cell.startedAt : 0) > timeoutMs &&
+        (completion.ok || !(completion.error instanceof Interruption))
+      ) {
+        return fail({ kind: "TimeoutExceeded", message: `Execution timed out after ${timeoutMs}ms.` })
+      }
       if (!completion.ok) {
         this.cleanupCell(cell, false)
         if (completion.error instanceof Interruption) return cell.settled.reject(new Interrupted())
@@ -784,10 +796,10 @@ export class CellSession<R = never> {
     const prevActiveTag = vm.activeTag
     vm.setActiveTag(undefined)
     for (const binding of this.bindingsMap.values()) binding.lastUsedCell = lastUsed(binding)
-    const now = Date.now()
+    const now = performance.now()
     const saved = captureSuspended(vm, this.setup.limits, {
       label: "session",
-      activeMs: live.reduce((max, c) => Math.max(max, c.activeBefore + (c.attached ? now - c.startedAt : 0)), 0),
+      activeMs: Math.round(live.reduce((max, c) => Math.max(max, c.activeBefore + (c.attached ? now - c.startedAt : 0)), 0)),
       metadata: this.run.metadata,
       maxBytes: options?.maxBytes,
       session: {
@@ -1204,7 +1216,7 @@ const encodePendingCells = (
           tag: cell.tag,
           runId: cell.runId,
           currentCell: cell.currentCell,
-          activeMs: cell.activeBefore + (cell.attached ? now - cell.startedAt : 0),
+          activeMs: Math.round(cell.activeBefore + (cell.attached ? now - cell.startedAt : 0)),
           logs: [...cell.logs],
           added: cell.added.map((item) => ({ ...item })),
           rekinded: cell.rekinded.map((item) => ({ ...item })),

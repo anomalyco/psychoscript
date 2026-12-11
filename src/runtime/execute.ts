@@ -466,8 +466,9 @@ export class Running<R> {
     this.ctx = ctx
     this.run_ = run
     this.driver = new Driver(ctx.vm, options?.context)
+    this.driver.timed = this.setup.limits.timeoutMs !== undefined
     if (roundTrip) this.driver.checkpoint = () => this.trip()
-    this.startedAt = Date.now()
+    this.startedAt = performance.now()
     return this.execute(options?.signal)
   }
 
@@ -505,6 +506,13 @@ export class Running<R> {
         if (outcome === CANCELLED) return CANCELLED
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
+        // One long native step (a built-in, a RegExp, a synchronous host call) can take the body past its timeout
+        // without the VM yielding: the body then ends before the timer can run. Measured to when the body ended, so
+        // neither the caller's own work nor interrupting host work afterwards counts. An overrun body keeps its
+        // runtime (`settled` stays false), as a timeout does, and its value is never returned.
+        if (limits.timeoutMs !== undefined && this.activeBefore + driver.endedAt - this.startedAt > limits.timeoutMs) {
+          return failed({ kind: "TimeoutExceeded", message: `Execution timed out after ${limits.timeoutMs}ms.` })
+        }
         // Read before the run's host work is interrupted below.
         this.settled = driver.idle
         if (!outcome.ok) return failed(normalizeError(outcome.error))
@@ -599,7 +607,7 @@ export class Running<R> {
   private save(maxBytes: number | undefined): Suspended | SuspendError {
     return captureSuspended(this.ctx.vm, this.setup.limits, {
       label: "run",
-      activeMs: this.activeBefore + Date.now() - this.startedAt,
+      activeMs: Math.round(this.activeBefore + performance.now() - this.startedAt),
       metadata: this.run_.metadata,
       maxBytes,
     })
