@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Host, Runtime, SnapshotError, toBytes } from "../src/index.js"
+import { Host, type Json, Runtime, SnapshotError, toBytes } from "../src/index.js"
 
 // `globalObject`: an ordinary object bound to a name, whose own data properties names nothing declares fall back to.
 
@@ -149,6 +149,47 @@ describe("in a run", () => {
       ok: true,
       value: ["undefined", "undefined", 1],
     })
+  })
+
+  test("a resumed run's binding of that name must be a plain object no host global shadows", async () => {
+    const suspendWith = async (globals: Record<string, Json>, bindings?: Record<string, Json>) => {
+      const started = Promise.withResolvers<void>()
+      const runtime = Runtime.make({
+        globals: () => ({
+          ...globals,
+          wait: Host.fn(
+            () => {
+              started.resolve()
+              return new Promise(() => {})
+            },
+            { type: "async", idempotent: true },
+          ),
+        }),
+      })
+      const program = runtime.program("await wait(); typeof missing", bindings === undefined ? undefined : { bindings })
+      void program.run()
+      await started.promise
+      const suspended = await program.suspend()
+      if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
+      return toBytes(suspended.state)
+    }
+    const resumeWith = (state: Uint8Array, globals: Record<string, Json> = {}) =>
+      Runtime.make({
+        globalObject,
+        globals: () => ({ ...globals, wait: Host.fn(() => Promise.resolve(null), { type: "async", idempotent: true }) }),
+      })
+        .resume(state)
+        .run()
+    // A binding that isn't a plain object.
+    await expect(resumeWith(await suspendWith({}, { globalThis: [1] }))).rejects.toThrow(
+      "The run's 'globalThis' binding can't be the global object: it isn't a plain object.",
+    )
+    // A plain-object binding is taken, as a session's is.
+    expect(await resumeWith(await suspendWith({}, { globalThis: { kept: 1 } }))).toMatchObject({ ok: true, value: "undefined" })
+    // A host global of that name.
+    const hosted = await suspendWith({ globalThis: 1 })
+    await expect(resumeWith(hosted, { globalThis: 1 })).rejects.toThrow(SnapshotError)
+    await expect(resumeWith(hosted, { globalThis: 1 })).rejects.toThrow("globalObject.name 'globalThis' is already a global")
   })
 
   test("invalid options are refused", () => {

@@ -60,4 +60,27 @@ describe("fault progress", () => {
     `)
     expect(result).toEqual({ cancelled: true, faulted: true })
   })
+
+  test("timeoutMs stops a cell loading many bindings from an async wrapper over a synchronous store", async () => {
+    // Loading all 3,000 takes several times the 30 ms timeout; `get` is `async`, so each load settles in microtasks.
+    const result = await inChild(`
+      import { Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: async (key) => blobs.get(key),
+      }
+      const n = 3000
+      const session = Runtime.make({ limits: { timeoutMs: 30 } }).experimental.session({ store })
+      for (let c = 0; c < n; c += 250) {
+        const r = await session.eval(Array.from({ length: 250 }, (_, j) => "const b" + (c + j) + " = [" + (c + j) + ", {}]").join("\\n"))
+        if (!r.ok) throw new Error(r.error.message)
+      }
+      await session.unload()
+      const sum = Array.from({ length: n }, (_, i) => "total += b" + i + "[0]").join("\\n")
+      const r = await session.eval("let total = 0\\n" + sum + "\\ntotal")
+      console.log(JSON.stringify(r.ok ? { value: r.value } : { kind: r.error.kind }))
+    `)
+    expect(result).toEqual({ kind: "TimeoutExceeded" })
+  })
 })

@@ -168,7 +168,6 @@ export class Driver {
                 }).finally(() => {
                   this.wake = undefined
                 })
-                yielded = performance.now()
                 if (this.interrupted || this.suspending || this.cancelled) continue
               }
             } catch (error) {
@@ -183,8 +182,9 @@ export class Driver {
               if (this.interrupted || this.suspending || this.cancelled) continue
               this.vm.unwind(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
             }
-            // Loads a store answers at once never reach the event loop, so timeouts and aborts couldn't fire: yield once
-            // a slice's worth of time has gone by without it.
+            // Loads a store answers at once, or with a promise that settles in microtasks (an `async` wrapper over a
+            // synchronous database), never reach the event loop, so timeouts and aborts couldn't fire: yield once a slice's
+            // worth of time has gone by since the last real yield.
             if (performance.now() - yielded >= FAULT_SLICE_MS) {
               await yieldToHost()
               yielded = performance.now()
@@ -200,7 +200,6 @@ export class Driver {
             if (stop.calls.length === 0) {
               parking.onPark?.()
               await this.settled()
-              yielded = performance.now()
               continue
             }
             this.checkpoint?.()
@@ -213,7 +212,6 @@ export class Driver {
               const action = this.hooks.onStuck(stop.node)
               if (action === "wait") {
                 await this.settled()
-                yielded = performance.now()
                 continue
               }
               return CANCELLED

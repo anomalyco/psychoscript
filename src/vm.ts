@@ -177,6 +177,10 @@ const INITIAL_FUEL = 10_000
 const NATIVE_FUEL = 50
 const SLICE_MS = 1
 
+// An unloaded global object's recorded keys (`globalKeys`) as a set, made on the first miss. A new unload records a
+// new array, so an entry never goes stale.
+const globalKeySets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>()
+
 export const Mode = {
   CALLER: 0,
   ASYNC: 1,
@@ -1976,15 +1980,18 @@ export class Vm {
   // Whether the global object may have own property `name`, so a miss never loads it: an unloaded one answers from the
   // keys recorded when it was unloaded. One unloaded by an older version has no record, and only loading it tells.
   private mayHaveGlobal(name: string): boolean {
-    const binding = this.sessionCells?.get(this.globalObject!.name)
-    if (binding?.globalKeys === undefined || !(binding.cell.v instanceof UnloadedCell)) return true
-    return binding.globalKeys.includes(name)
+    if (!(this.globalCell?.v instanceof UnloadedCell)) return true
+    const keys = this.sessionCells!.get(this.globalObject!.name)!.globalKeys
+    if (keys === undefined) return true
+    let set = globalKeySets.get(keys)
+    if (set === undefined) globalKeySets.set(keys, (set = new Set(keys)))
+    return set.has(name)
   }
 
   // The global object: its session binding (loaded first when unloaded), or the run's global binding.
   private globalTarget(frame: Frame, pc: number, sp: number): Obj {
     const name = this.globalObject!.name
-    const cell = this.sessionCells?.get(name)?.cell
+    const cell = this.globalCell
     const value = cell === undefined ? this.ctx.globalScope.get(name)?.value : cell.v
     if (cell !== undefined) {
       if (this.unloadedCount > 0 && value instanceof UnloadedCell) {

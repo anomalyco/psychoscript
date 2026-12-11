@@ -167,7 +167,7 @@ type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] exten
  * values on a scratch runtime of its own, so the engine compiles the loop for all of them and not only for the first
  * programs a process happens to run. On JavaScriptCore (Bun) a long-lived process that skips it can get 2-4x slower on
  * kinds of programs it runs later. Call it at startup, before the first run, after any `Runtime.make({ engine })`
- * (the engine picks the program). It takes about 15 ms, never touches a runtime or session, never fails, and later
+ * (the engine picks the program). It takes about 35 ms, never touches a runtime or session, never fails, and later
  * runs wait for the first one.
  */
 export const warmup: Effect.Effect<void> = Effect.promise(() => warmupVm())

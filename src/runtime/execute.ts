@@ -7,7 +7,7 @@ import { normalizeError } from "./errors.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
-import type { Value } from "./objects.js"
+import { isPlainObject, type Value } from "./objects.js"
 import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
@@ -289,14 +289,11 @@ export const resumeProgram = <R>(
         },
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
-      const fresh = instantiate(resumed, run)
+      const hostNames = new Set<string>()
+      const fresh = instantiate(resumed, run, undefined, false, hostNames)
       const snapshot = restoreInto(state, fresh.vm)
       checkDurableCalls(fresh)
-      // A run saved without a global object (started before `globalObject` was set, or by a version without it) gets a
-      // new one on resume, as a new run would; the program never saw one, so it can't depend on its contents.
-      if (setup.globalObject !== undefined && !fresh.globalScope.has(setup.globalObject.name)) {
-        bindGlobalObject(fresh, setup.globalObject)
-      }
+      if (setup.globalObject !== undefined) resumeGlobalObject(fresh, setup.globalObject, hostNames)
       return new Running(resumed, snapshot.header.budget.activeMs, () => [fresh, run] as const, true)
   } catch (error) {
     throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
@@ -340,6 +337,26 @@ export const instantiate = <R>(
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
   ctx.vm.globalObject = setup.globalObject
   return ctx
+}
+
+/**
+ * A resumed run's global object: the one it was saved with, which must still be a plain object no host global shadows,
+ * or a new one when it was saved without one (by a runtime without `globalObject`, or a version before it), as a new
+ * run would get. The program never saw one then, so it can't depend on its contents.
+ */
+const resumeGlobalObject = <R>(
+  ctx: Interpreter<R>,
+  option: NonNullable<Setup<R>["globalObject"]>,
+  hostNames: ReadonlySet<string>,
+): void => {
+  if (hostNames.has(option.name)) {
+    throw new SnapshotError(`globalObject.name '${option.name}' is already a global: a host global.`)
+  }
+  const saved = ctx.globalScope.get(option.name)
+  if (saved === undefined) return bindGlobalObject(ctx, option)
+  if (!isPlainObject(saved.value)) {
+    throw new SnapshotError(`The run's '${option.name}' binding can't be the global object: it isn't a plain object.`)
+  }
 }
 
 /** A new run's global object, bound beside its host globals, which it may not shadow. */

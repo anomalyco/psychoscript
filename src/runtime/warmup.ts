@@ -6,7 +6,8 @@ import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
 import { Source } from "./source.js"
 
-// The warm-up program ends in a few milliseconds; past this, something is wrong and it stops.
+// A cooperative cap on running the warm-up program (parsing and compiling it come first): the driver stops at its next
+// slice once this has passed. The program ends in a few milliseconds; past this, something is wrong.
 const WARMUP_LIMIT_MS = 2_000
 
 let warming: Promise<void> | undefined
@@ -18,13 +19,19 @@ let warming: Promise<void> | undefined
 export const warmupVm = (): Promise<void> => (warming ??= run())
 
 const run = async () => {
-  const source = warmupSource(currentEngine() !== "v8")
-  const ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true })
-  const scratch = new Interpreter<unknown>({ builtins: createBuiltins() })
-  scratch.vm.start(new Source("<warmup>", source, ast))
-  const driver = new Driver(scratch.vm, undefined)
-  const timer = typeof setTimeout === "function" ? setTimeout(() => driver.cancel(), WARMUP_LIMIT_MS) : undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
+    const source = warmupSource(currentEngine() !== "v8")
+    const ast = parse(source, { ecmaVersion: "latest", sourceType: "script", allowReturnOutsideFunction: true })
+    const scratch = new Interpreter<unknown>({ builtins: createBuiltins() })
+    scratch.vm.start(new Source("<warmup>", source, ast))
+    const driver = new Driver(scratch.vm, undefined)
+    // Some hosts have no timers, or throw when one is set outside a request (Cloudflare Workers' global scope).
+    if (typeof setTimeout === "function") {
+      try {
+        timer = setTimeout(() => driver.cancel(), WARMUP_LIMIT_MS)
+      } catch {}
+    }
     await driver.run()
   } catch {
   } finally {

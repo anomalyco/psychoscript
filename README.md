@@ -335,7 +335,7 @@ warm-up.
 with a short program on a scratch runtime of its own, once per process: a wider one on JavaScriptCore and SpiderMonkey,
 so a process that runs many different programs stays fast, a smaller one on V8, which doesn't need it. A long-lived host
 should call it at startup, before its first run: on Bun, a process that skips it and then runs many kinds of programs
-runs later ones up to about 4x slower. It takes about 15 ms, never touches a runtime or session, and never fails.
+runs later ones up to about 4x slower. It takes about 35 ms, never touches a runtime or session, and never fails.
 Nothing runs it implicitly.
 
 ### Reusing built-ins
