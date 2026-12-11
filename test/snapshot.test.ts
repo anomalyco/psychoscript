@@ -673,7 +673,9 @@ describe("string interning and array probe", () => {
 
 describe("bytes in snapshots", () => {
   test("the built-in base64 and the loop for engines without it write and read the same text", () => {
-    expect(typeof Uint8Array.prototype.toBase64).toBe("function")
+    // Bun has the built-ins, so the codec must use them, not the loop.
+    expect(base64).not.toBe(base64Loop)
+    expect(fromBase64).not.toBe(fromBase64Loop)
     let seed = 7
     for (const length of [0, 1, 2, 3, 4, 5, 0x7fff, 0x8000, 0x8001, 100_003]) {
       const bytes = new Uint8Array(length)
