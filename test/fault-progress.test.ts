@@ -84,7 +84,7 @@ describe("fault progress", () => {
     expect(result).toEqual({ kind: "TimeoutExceeded" })
   })
 
-  test("a cell redeclaring unloaded bindings loads them all at once, and prepares once more after", async () => {
+  test("a cell redeclaring unloaded bindings loads them in concurrent batches, and prepares once more after", async () => {
     const result = await inChild(`
       import { Runtime } from ${src("index.ts")}
       const blobs = new Map()
@@ -100,8 +100,9 @@ describe("fault progress", () => {
       const r = await session.eval(Array.from({ length: 50 }, (_, i) => "const b" + i + " = " + i).join("\\n") + "\\nb49")
       console.log(JSON.stringify({ value: r.ok ? r.value : r.error.message, gets, firstSettledAfter: issued[0] }))
     `)
-    // One at a time, the first load would settle before the second started, and the cell would be prepared 51 times.
-    expect(result).toEqual({ value: 49, gets: 50, firstSettledAfter: 50 })
+    // A batch of 16 reads starts before the first settles. One at a time, the first would settle before the second
+    // started, and the cell would be prepared 51 times.
+    expect(result).toEqual({ value: 49, gets: 50, firstSettledAfter: 16 })
   })
 
   for (const stop of ["timeoutMs", "abort"] as const) {
@@ -146,6 +147,120 @@ describe("fault progress", () => {
       console.log(JSON.stringify({ first: first.ok ? first.value : first.error.kind, second: second.ok ? second.value : second.error.kind, gets }))
     `)
     expect(result).toEqual({ first: "TimeoutExceeded", second: 1, gets: 2 })
+  })
+
+
+  // A cell redeclaring 3,000 unloaded bindings: loading them all takes several times its 30 ms timeout or 10 ms abort.
+  const redeclaring = (store: "sync" | "async", stop: "timeoutMs" | "abort") => `
+    import { Runtime } from ${src("index.ts")}
+    const blobs = new Map()
+    let gets = 0
+    const store = {
+      put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+      get: ${store === "sync" ? "(key) => (gets++, blobs.get(key))" : "async (key) => (gets++, blobs.get(key))"},
+    }
+    const n = 3000
+    const session = Runtime.make(${stop === "timeoutMs" ? "{ limits: { timeoutMs: 30 } }" : "{}"}).experimental.session({ store })
+    for (let c = 0; c < n; c += 10) {
+      await session.eval(Array.from({ length: 10 }, (_, j) => "const b" + (c + j) + " = { v: " + (c + j) + " }").join("\\n"))
+    }
+    await session.unload()
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 10)
+    const code = Array.from({ length: n }, (_, i) => "const b" + i + " = " + i).join("\\n") + "\\nb0"
+    const r = await session.eval(code, ${stop === "abort" ? "{ signal: controller.signal }" : "{}"}).then(
+      (r) => (r.ok ? "completed" : r.error.kind),
+      (e) => e.name,
+    )
+    const next = await session.eval("1 + 1")
+    console.log(JSON.stringify({ r, stoppedEarly: gets < n, next: next.ok ? next.value : next.error.message }))
+  `
+  for (const store of ["sync", "async"] as const) {
+    for (const stop of ["timeoutMs", "abort"] as const) {
+      test(`${stop} stops a cell redeclaring many unloaded bindings from a ${store} store between batches`, async () => {
+        expect(await inChild(redeclaring(store, stop))).toEqual({
+          r: stop === "timeoutMs" ? "TimeoutExceeded" : "AbortError",
+          stoppedEarly: true,
+          next: 2,
+        })
+      })
+    }
+  }
+
+  for (const first of ["rejects", "settles late"] as const) {
+    test(`a store read that throws while another ${first} fails the cell, observed and with nothing loaded later`, async () => {
+      const result = await inChild(`
+        import { Runtime } from ${src("index.ts")}
+        const blobs = new Map()
+        let calls = 0
+        const store = {
+          put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+          get: (key) => {
+            calls++
+            if (calls === 1) {
+              return ${first === "rejects" ? 'Promise.reject(new Error("first fails"))' : "new Promise((resolve) => setTimeout(() => resolve(blobs.get(key)), 50))"}
+            }
+            if (calls === 2) throw new Error("second throws")
+            return blobs.get(key)
+          },
+        }
+        const unhandled = []
+        process.on("unhandledRejection", (error) => unhandled.push(String(error)))
+        const session = Runtime.make().experimental.session({ store })
+        await session.eval("const a = { v: 1 }")
+        await session.eval("const b = { v: 2 }")
+        await session.unload()
+        const r = await session.eval("const a = 1; const b = 2; a + b")
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        const loaded = session.bindings().map((binding) => binding.name + ":" + binding.loaded)
+        console.log(JSON.stringify({ failed: !r.ok, unhandled, loaded }))
+      `)
+      expect(result).toEqual({ failed: true, unhandled: [], loaded: ["a:false", "b:false"] })
+    })
+  }
+
+  test("waiting on a store read leaves no abort listener or deadline timer behind, whichever ends it", async () => {
+    const result = await inChild(`
+      import { Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: () => new Promise(() => {}),
+      }
+      const listening = (signal) => {
+        let count = 0
+        const add = signal.addEventListener.bind(signal)
+        const remove = signal.removeEventListener.bind(signal)
+        signal.addEventListener = (...args) => (count++, add(...args))
+        signal.removeEventListener = (...args) => (count--, remove(...args))
+        return () => count
+      }
+      // Deadline timers (the 5 s one) still pending.
+      const pending = new Set()
+      const setTimer = globalThis.setTimeout
+      const clearTimer = globalThis.clearTimeout
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        const id = setTimer(() => (pending.delete(id), fn()), ms, ...args)
+        if (ms >= 1000) pending.add(id)
+        return id
+      }
+      globalThis.clearTimeout = (id) => (pending.delete(id), clearTimer(id))
+      const timing = Runtime.make({ limits: { timeoutMs: 20 } }).experimental.session({ store })
+      const aborting = Runtime.make({ limits: { timeoutMs: 5000 } }).experimental.session({ store })
+      for (const session of [timing, aborting]) {
+        for (let i = 0; i < 4; i++) await session.eval("const a" + i + " = { v: 1 }")
+        await session.unload()
+      }
+      const signal = new AbortController().signal
+      const listeners = listening(signal)
+      for (let i = 0; i < 4; i++) await timing.eval("const a" + i + " = 2", { signal })
+      const controller = new AbortController()
+      const aborted = listening(controller.signal)
+      setTimer(() => controller.abort(), 10)
+      const r = await aborting.eval("const a0 = 2", { signal: controller.signal }).then(() => "completed", (e) => e.name)
+      console.log(JSON.stringify({ afterTimeouts: listeners(), r, afterAbort: aborted(), timers: pending.size }))
+    `)
+    expect(result).toEqual({ afterTimeouts: 0, r: "AbortError", afterAbort: 0, timers: 0 })
   })
 
 })

@@ -29,10 +29,12 @@
   (`Loading the session binding 'x' from the store left it unloaded, so the cell can't continue.`) instead of loading
   it again forever, and a run of loads the store answers at once (or from an `async` wrapper that settles in
   microtasks) yields to the event loop, so `timeoutMs` and abort signals still stop it. A cell that redeclares unloaded
-  bindings starts loading them all at once and is prepared once more after, where it used to parse and compile again
-  after each one (180 bindings: 0.5-3 s of a blocked event loop, now ~15 ms); that wait counts toward its `timeoutMs`
-  and yields to the event loop, so a store read that never settles fails the cell with `TimeoutExceeded` instead of
-  waiting forever. A cell after one that timed out on a store read that never settles reads the store again, where it
+  bindings loads them in batches of 16 concurrent reads and is prepared once more after, where it used to parse and
+  compile again after each one (180 bindings: 0.5-3 s of a blocked event loop, now ~15 ms). Loading counts toward its
+  `timeoutMs`: between batches it yields to the event loop and checks its abort signal and deadline, and an expired
+  cell fails before it starts, so neither a store that answers at once nor one that never answers holds it past them.
+  A store that throws for one read while another fails or is still pending fails the cell with every read observed (no
+  unhandled rejection), and a read that settles later loads nothing. A cell after one that timed out on a store read that never settles reads the store again, where it
   used to wait on the same read.
 
 - Rust (std modules): a call of a named import that starts a statement after a line with no semicolon

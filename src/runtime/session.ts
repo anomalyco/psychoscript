@@ -356,16 +356,19 @@ export class CellSession<R = never> {
 
   /** Returns a one-shot suspendable program that executes one cell against this session's bindings. */
   cellProgram(code: string, options?: ProgramOptions): CellProgramHandle {
-    return this.programHandle(undefined, () => {
+    return this.programHandle(undefined, (stop) => {
       if (this.suspended) {
         throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
       }
       if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
-      return this.prepareCell(code, options)
+      return this.prepareCell(code, options, stop)
     })
   }
 
-  private programHandle(resumed: LiveCell | undefined, resolveCell: () => PrepareOutcome): CellProgramHandle {
+  private programHandle(
+    resumed: LiveCell | undefined,
+    resolveCell: (stop: (() => void) | undefined) => PrepareOutcome,
+  ): CellProgramHandle {
     let claimed = false
     let cell = resumed
     let immediate: Outcome | undefined
@@ -391,37 +394,42 @@ export class CellSession<R = never> {
         // The cell's time starts now: loading the bindings it redeclares counts toward its `timeoutMs`.
         const startedAt = Date.now()
         const timeoutMs = this.setup.limits.timeoutMs
+        const signal = runOptions?.signal
+        const deadline = timeoutMs === undefined ? undefined : startedAt + timeoutMs
+        // Checked once the bindings are loaded, right before the cell starts: loading may have used up its time.
+        const stop = () => {
+          if (signal?.aborted) throw new Interrupted()
+          if (deadline !== undefined && Date.now() >= deadline) throw new PreparationTimeout()
+        }
         let loaded: ReadonlySet<string> | undefined
         let target: PrepareOutcome
         try {
           while (true) {
-            target = resolveCell()
-            if (!("fault" in target)) break
+            try {
+              target = resolveCell(loaded === undefined ? undefined : stop)
+            } catch (error) {
+              if (!(error instanceof PreparationTimeout)) throw error
+              target = timedOut(timeoutMs!, this.run.metadata)
+              break
+            }
+            if (!("unloaded" in target)) break
             // Preparing again after loading found a group still unloaded: loading it again would change nothing.
             const again = target.unloaded.find((unloaded) => loaded?.has(unloaded.key))
             if (again !== undefined) throw stillUnloaded(again)
             loaded = new Set(target.unloaded.map((unloaded) => unloaded.key))
             this.preparingFaults++
             try {
-              await raceStop(target.fault, runOptions?.signal, timeoutMs === undefined ? undefined : startedAt + timeoutMs)
-              // A store that answers in microtasks never lets the event loop run: let it, so timers and aborts fire.
-              await yieldToHost()
-              if (runOptions?.signal?.aborted) throw new Interrupted()
-              if (timeoutMs !== undefined && Date.now() - startedAt >= timeoutMs) throw new PreparationTimeout()
+              await this.loadGroups(target.unloaded, target.currentCell, signal, deadline)
             } catch (error) {
               if (this.active.size === 0 && this.preparingFaults === 1) {
                 this.faultEpoch++
                 this.inflightFaults.clear()
               }
               if (error instanceof Interrupted || error instanceof SnapshotError) throw error
-              target = {
-                ok: false,
-                error:
-                  error instanceof PreparationTimeout
-                    ? { kind: "TimeoutExceeded", message: `Execution timed out after ${timeoutMs!}ms.` }
-                    : normalizeError(error),
-                metadata: this.run.metadata,
-              }
+              target =
+                error instanceof PreparationTimeout
+                  ? timedOut(timeoutMs!, this.run.metadata)
+                  : { ok: false, error: normalizeError(error), metadata: this.run.metadata }
               break
             } finally {
               this.preparingFaults--
@@ -459,7 +467,35 @@ export class CellSession<R = never> {
     }
   }
 
-  private prepareCell(code: string, options: ProgramOptions | undefined): PrepareOutcome {
+  /**
+   * Loads the groups a cell redeclares, `LOAD_BATCH` at a time. Between batches the event loop runs and the cell's
+   * abort signal and deadline are checked, so neither a store that answers at once nor one that never answers holds the
+   * cell past them. A store's synchronous throw joins the batch's promise like a rejection, so every failure is observed.
+   */
+  private async loadGroups(
+    groups: ReadonlyArray<UnloadedCell>,
+    currentCell: number,
+    signal: AbortSignal | undefined,
+    deadline: number | undefined,
+  ): Promise<void> {
+    const epoch = this.faultEpoch
+    for (let start = 0; start < groups.length; start += LOAD_BATCH) {
+      const batch = groups.slice(start, start + LOAD_BATCH).map((group) => {
+        try {
+          return Promise.resolve(this.faultIn(group, epoch, currentCell))
+        } catch (error) {
+          return Promise.reject(error)
+        }
+      })
+      await raceStop(Promise.all(batch).then(() => {}), signal, deadline)
+      // A store that answers in microtasks never lets the event loop run: let it, so timers and aborts fire.
+      await yieldToHost()
+      if (signal?.aborted) throw new Interrupted()
+      if (deadline !== undefined && Date.now() >= deadline) throw new PreparationTimeout()
+    }
+  }
+
+  private prepareCell(code: string, options: ProgramOptions | undefined, stop: (() => void) | undefined): PrepareOutcome {
     const ctx = this.ctx
     const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
     if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })
@@ -494,23 +530,19 @@ export class CellSession<R = never> {
           })
         }
       }
-      // Fault in any unloaded binding before replacing it so live closures never hold a detached UnloadedCell. Every
-      // load starts at once: after waiting, the cell is parsed and compiled again against the bindings as they are then.
-      const loading: Array<Promise<void>> = []
-      const unloaded: Array<UnloadedCell> = []
-      for (const [name, kind] of compiled.declarations) {
-        const existing = this.bindingsMap.get(name)
-        if (existing === undefined || (isHoistedKind(existing.kind) && isHoistedKind(kind))) continue
-        if (existing.cell.v instanceof UnloadedCell) {
-          const group = existing.cell.v
-          const fault = this.faultIn(group, this.faultEpoch, id.counter)
-          if (fault instanceof Promise) {
-            loading.push(fault)
-            unloaded.push(group)
-          }
-        }
-      }
-      if (loading.length > 0) return { fault: Promise.all(loading).then(() => {}), unloaded }
+      // Load any unloaded binding before replacing it so live closures never hold a detached UnloadedCell. The caller
+      // loads them all (`loadGroups`), then prepares the cell again against the bindings as they are then.
+      const unloaded = [
+        ...new Set(
+          [...compiled.declarations].flatMap(([name, kind]) => {
+            const existing = this.bindingsMap.get(name)
+            if (existing === undefined || (isHoistedKind(existing.kind) && isHoistedKind(kind))) return []
+            return existing.cell.v instanceof UnloadedCell ? [existing.cell.v] : []
+          }),
+        ),
+      ]
+      if (unloaded.length > 0) return { unloaded, currentCell: id.counter }
+      stop?.()
       const added: Array<AddedEntry> = []
       const rekinded: Array<RekindedEntry> = []
       for (const [name, kind] of compiled.declarations) {
@@ -563,7 +595,7 @@ export class CellSession<R = never> {
         activeBefore: 0,
       })
     } catch (error) {
-      if (error instanceof Interrupted || error instanceof SnapshotError) throw error
+      if (error instanceof Interrupted || error instanceof SnapshotError || error instanceof PreparationTimeout) throw error
       return failed(normalizeError(error))
     }
   }
@@ -1169,10 +1201,19 @@ const lastUsed = (binding: SavedCellBinding): number =>
 type PrepareOutcome =
   | LiveCell
   | Result
-  | { readonly fault: Promise<void>; readonly unloaded: ReadonlyArray<UnloadedCell> }
+  | { readonly unloaded: ReadonlyArray<UnloadedCell>; readonly currentCell: number }
+
+// How many groups a cell that redeclares unloaded bindings loads between yields to the event loop.
+const LOAD_BATCH = 16
 
 // A cell's `timeoutMs` passing while it waits on the store to load the bindings it redeclares.
 class PreparationTimeout extends Error {}
+
+const timedOut = (timeoutMs: number, metadata: Json): Result => ({
+  ok: false,
+  error: { kind: "TimeoutExceeded", message: `Execution timed out after ${timeoutMs}ms.` },
+  metadata,
+})
 
 // Waits on `promise` unless `signal` aborts first (`Interrupted`) or `deadline` (a `Date.now()` time) passes first
 // (`PreparationTimeout`).
@@ -1181,22 +1222,21 @@ const raceStop = (promise: Promise<void>, signal: AbortSignal | undefined, deadl
   if (signal === undefined && deadline === undefined) return promise
   if (signal?.aborted) return Promise.reject(new Interrupted())
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new Interrupted())
-    const timer = deadline === undefined ? undefined : setTimeout(() => reject(new PreparationTimeout()), Math.max(0, deadline - Date.now()))
-    signal?.addEventListener("abort", onAbort, { once: true })
-    const done = () => {
+    // Whichever comes first settles it and removes the others, so no listener or timer outlives the wait.
+    const settle = (outcome: () => void) => {
       signal?.removeEventListener("abort", onAbort)
       if (timer !== undefined) clearTimeout(timer)
+      outcome()
     }
+    const onAbort = () => settle(() => reject(new Interrupted()))
+    const timer =
+      deadline === undefined
+        ? undefined
+        : setTimeout(() => settle(() => reject(new PreparationTimeout())), Math.max(0, deadline - Date.now()))
+    signal?.addEventListener("abort", onAbort, { once: true })
     promise.then(
-      () => {
-        done()
-        resolve()
-      },
-      (error) => {
-        done()
-        reject(error)
-      },
+      () => settle(resolve),
+      (error) => settle(() => reject(error)),
     )
   })
 }
