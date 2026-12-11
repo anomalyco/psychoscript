@@ -58,7 +58,8 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       `console` messages), arrays up to
       10,000,000 elements (`Array(n)`, `length =`, `Array.from`, `split`, `matchAll`, `concat`, `flat`; below the JS
       maximum of 2^32 - 1), and 10,000 pending promises at once. Exceeding one throws a `RangeError`. A single regular
-      expression match can still run long on a pathological pattern; the host regex engine has no interrupt hook.
+      expression match can still run long on a pathological pattern; the host regex engine has no interrupt hook. A run
+      or session cell that one long step takes past its timeout still ends with `TimeoutExceeded`, not its value.
 - [x] A trailing comma after a rest parameter is a syntax error, with or without `"use strict"`.
 - [x] A program that begins with `"use strict"` rejects `yield` as an identifier and duplicate parameter names at
       parse time. Without it, `yield` is an ordinary binding.

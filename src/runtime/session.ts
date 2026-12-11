@@ -633,6 +633,7 @@ export class CellSession<R = never> {
     clearFrameNow = false,
   ): Promise<void> {
     if (cell.done) return
+    const endedAt = Date.now()
     cell.done = true
     this.clearCellHooks(cell)
     const driver = this.driver
@@ -670,6 +671,16 @@ export class CellSession<R = never> {
         return cell.settled.resolve(this.bound({ ok: false, error: normalizeError(reason.error), ...logs, metadata }))
       }
       const completion = reason.completion
+      // One long native step can take the cell past its timeout without the VM yielding, so the cell ends before its
+      // timer can run: check the time again, so an overrun is reported as one.
+      const timeoutMs = this.setup.limits.timeoutMs
+      if (
+        timeoutMs !== undefined &&
+        cell.activeBefore + (cell.attached ? endedAt - cell.startedAt : 0) > timeoutMs &&
+        (completion.ok || !(completion.error instanceof Interruption))
+      ) {
+        return fail({ kind: "TimeoutExceeded", message: `Execution timed out after ${timeoutMs}ms.` })
+      }
       if (!completion.ok) {
         this.cleanupCell(cell, false)
         if (completion.error instanceof Interruption) return cell.settled.reject(new Interrupted())

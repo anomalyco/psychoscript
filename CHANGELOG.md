@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A run or session cell that one long native step (a built-in such as `JSON.stringify` of a large `Uint8Array`, a
+  spread, a regular expression, a synchronous host call) takes past `timeoutMs` now ends with `TimeoutExceeded`.
+  Before, the step ended the body before the timer could fire, so the run returned `ok: true` well past its timeout.
+  A resumed run counts the active time it was saved with. Runs that end in time, suspend, are aborted, or return with
+  host work still running are unchanged, and there is still no default timeout.
+
 - Snapshots write and read the bytes of an `ArrayBuffer` (and the typed arrays and `DataView`s over it) with the
   engine's `Uint8Array.prototype.toBase64` and `Uint8Array.fromBase64` where it has them: saving a session that holds
   8 MiB of bytes took about 1.5 ms instead of 75 ms on Bun 1.4.4. The text is the same, so snapshots and the format
