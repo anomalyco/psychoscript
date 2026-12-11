@@ -124,6 +124,10 @@ copy struct PropKey {
     is_sym: bool,
 }
 
+/// Sentinel `Obj.prop_idx` value meaning the object has no out-of-line property hash index
+/// (every object with `<= OBJ_PROP_LINEAR_MAX` properties uses linear scan and pays zero Map overhead).
+const OBJ_NO_PROP_IDX: u32 = 0xffff_ffffu32
+
 /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
 struct Obj {
     proto: i32,
@@ -133,7 +137,7 @@ struct Obj {
     alive: bool,
     visit: u32,
     props: Vec<Prop>,
-    prop_idx: Map<u64, u32>,
+    prop_idx: u32,
 }
 
 /// What a function object holds. `bound_this` is `SLOT_UNINIT` unless the function is an arrow,
@@ -182,14 +186,14 @@ copy struct MapEntry {
     val: Slot,
     key_hash: u64,
     seq: u64,
+    next: i32,
     alive: bool,
 }
 
 /// An insertion-ordered Map or Set (weak variants share it).
 ///
 /// `buckets` is an open-addressed table of entry indices (power-of-two length, `-1` empty) and
-/// `next_link[i]` is the next entry index in entry `i`'s bucket (`-1` ends the chain). Both are
-/// kept the same length as `entries` (`buckets` is sized by load, `next_link` by entries).
+/// `entries[i].next` is the next entry index in entry `i`'s bucket (`-1` ends the chain).
 ///
 /// `next_seq` is the sequence number the next appended entry takes. It is monotonic for the life
 /// of the object and is deliberately not reset by `omap_clear`, so entries added after `clear()`
@@ -199,7 +203,6 @@ struct OrderedMapObj {
     entries: Vec<MapEntry>,
     live_count: u64,
     buckets: Vec<i32>,
-    next_link: Vec<i32>,
     next_seq: u64,
 }
 
@@ -391,6 +394,10 @@ struct Heap {
     prom_r0_set: Vec<bool>,
     /// Side table of the ids of builtin objects created after `builtin_watermark` was frozen.
     builtin_extra: Vec<u32>,
+    /// Out-of-line property hash indices for wide objects (`props.len() > OBJ_PROP_LINEAR_MAX`).
+    prop_idxs: Vec<Map<u64, u32>>,
+    /// Recycled indices into `prop_idxs`.
+    free_prop_idxs: Vec<u32>,
 }
 
 // -- construction -------------------------------------------------------------------------
@@ -428,6 +435,22 @@ fn heap_new() -> Heap {
         prom_r0: [],
         prom_r0_set: [],
         builtin_extra: [],
+        prop_idxs: [],
+        free_prop_idxs: [],
+    }
+}
+
+/// Releases an object's out-of-line property hash index back to `free_prop_idxs`, if it has one.
+@inline
+fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
+    let px: u32 = heap.objs[oid].prop_idx
+    if px != OBJ_NO_PROP_IDX {
+        heap.objs[oid].prop_idx = OBJ_NO_PROP_IDX
+        let pxi: u64 = px.to_u64()
+        if pxi < heap.prop_idxs.len() {
+            heap.prop_idxs[pxi] = Map.new<u64, u32>()
+            heap.free_prop_idxs.push(px)
+        }
     }
 }
 
@@ -442,7 +465,7 @@ fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
         alive: true,
         visit: 0u32,
         props: [],
-        prop_idx: Map.new<u64, u32>(),
+        prop_idx: OBJ_NO_PROP_IDX,
     }
 }
 
@@ -473,7 +496,15 @@ fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u32 {
     if free_n > 0u64 {
         let id: u32 = heap.free_objs[free_n - 1u64]
         heap.free_objs.truncate(free_n - 1u64)
-        heap.objs[id.to_u64()] = heap_obj_new(kind, proto, payload)
+        let at: u64 = id.to_u64()
+        heap.objs[at].proto = proto
+        heap.objs[at].flags = 0u8
+        heap.objs[at].kind = kind
+        heap.objs[at].payload = payload
+        heap.objs[at].alive = true
+        heap.objs[at].visit = 0u32
+        heap.objs[at].props.clear()
+        heap_drop_prop_idx(mut heap, at)
         return id
     }
     let id: u32 = heap.objs.len().to_u32()
@@ -494,7 +525,7 @@ fn heap_free_obj(mut heap: Heap, id: u32) {
     }
     heap.objs[at].alive = false
     heap.objs[at].props.clear()
-    heap.objs[at].prop_idx.clear()
+    heap_drop_prop_idx(mut heap, at)
     heap.free_objs.push(id)
 }
 
@@ -1009,17 +1040,21 @@ fn obj_prop_key_u64(key: u32, is_sym: bool) -> u64 {
 /// The index of the own property `key`/`is_sym` in `obj.props`, or `-1`. Linear for a small
 /// object, through `prop_idx` once the object holds more than `OBJ_PROP_LINEAR_MAX` properties.
 @inline
-fn obj_find_prop(obj: Obj, key: u32, is_sym: bool) -> i64 {
-    let n: u64 = obj.props.len()
+fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
+    let oid: u64 = id.to_u64()
+    let n: u64 = heap.objs[oid].props.len()
     if n > OBJ_PROP_LINEAR_MAX {
-        match obj.prop_idx.lookup(obj_prop_key_u64(key, is_sym)) {
-            .Some(i) => return i.to_i64(),
-            .None => return -1i64,
+        let px: u32 = heap.objs[oid].prop_idx
+        if px != OBJ_NO_PROP_IDX && px.to_u64() < heap.prop_idxs.len() {
+            match heap.prop_idxs[px.to_u64()].lookup(obj_prop_key_u64(key, is_sym)) {
+                .Some(i) => return i.to_i64(),
+                .None => return -1i64,
+            }
         }
     }
     let i: u64 = 0
     while i < n {
-        let p: Prop = obj.props[i]
+        let p: Prop = heap.objs[oid].props[i]
         if p.key == key && p.is_sym == is_sym {
             return i.to_i64()
         }
@@ -1033,30 +1068,48 @@ fn obj_find_prop(obj: Obj, key: u32, is_sym: bool) -> i64 {
 /// compare, and otherwise the full lookup runs. Never returns a wrong index: the key and the
 /// symbol bit must both match.
 @inline
-fn obj_find_prop_hint(obj: Obj, key: u32, is_sym: bool, hint: u32) -> i64 {
+fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u32) -> i64 {
+    let oid: u64 = id.to_u64()
     let at: u64 = hint.to_u64()
-    if at < obj.props.len() {
-        let p: Prop = obj.props[at]
+    if at < heap.objs[oid].props.len() {
+        let p: Prop = heap.objs[oid].props[at]
         if p.key == key && p.is_sym == is_sym {
             return at.to_i64()
         }
     }
-    obj_find_prop(obj, key, is_sym)
+    obj_find_prop(heap, id, key, is_sym)
 }
 
-/// Rebuilds `obj.prop_idx` from the object's current property list, or clears it when the object
+/// Rebuilds `obj.prop_idx` from the object's current property list, or releases it when the object
 /// is small enough to scan linearly. Called when the list crosses the linear limit and after a
 /// delete shifts every later index.
 fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
-    let n: u64 = heap.objs[id.to_u64()].props.len()
-    heap.objs[id.to_u64()].prop_idx = Map.new<u64, u32>()
+    let oid: u64 = id.to_u64()
+    let n: u64 = heap.objs[oid].props.len()
     if n <= OBJ_PROP_LINEAR_MAX {
+        heap_drop_prop_idx(mut heap, oid)
         return
     }
+    let px: u32 = heap.objs[oid].prop_idx
+    if px == OBJ_NO_PROP_IDX {
+        let fn_len: u64 = heap.free_prop_idxs.len()
+        if fn_len > 0u64 {
+            px = heap.free_prop_idxs[fn_len - 1u64]
+            heap.free_prop_idxs.truncate(fn_len - 1u64)
+            heap.prop_idxs[px.to_u64()] = Map.new<u64, u32>()
+        } else {
+            px = heap.prop_idxs.len().to_u32()
+            heap.prop_idxs.push(Map.new<u64, u32>())
+        }
+        heap.objs[oid].prop_idx = px
+    } else {
+        heap.prop_idxs[px.to_u64()] = Map.new<u64, u32>()
+    }
+    let pxi: u64 = px.to_u64()
     let i: u64 = 0
     while i < n {
-        let p: Prop = heap.objs[id.to_u64()].props[i]
-        heap.objs[id.to_u64()].prop_idx.insert(obj_prop_key_u64(p.key, p.is_sym), i.to_u32())
+        let p: Prop = heap.objs[oid].props[i]
+        heap.prop_idxs[pxi].insert(obj_prop_key_u64(p.key, p.is_sym), i.to_u32())
         i += 1u64
     }
 }
@@ -1064,7 +1117,7 @@ fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
 /// The own property `key` of object `id`, if it has one (inherited ones are not considered).
 @inline
 fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
-    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx >= 0i64 {
         return .Some(heap.objs[id.to_u64()].props[idx.to_u64()])
     }
@@ -1074,9 +1127,10 @@ fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
 /// Defines (or redefines) the own property `key` of object `id` with value `val` and `flags`,
 /// keeping insertion order and building `prop_idx` when the object crosses the linear limit.
 fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
-    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    let idx: i64 = obj_find_prop(heap, id, key, is_sym)
+    let oid: u64 = id.to_u64()
     if idx >= 0i64 {
-        heap.objs[id.to_u64()].props[idx.to_u64()] = Prop {
+        heap.objs[oid].props[idx.to_u64()] = Prop {
             key: key,
             is_sym: is_sym,
             flags: flags,
@@ -1084,16 +1138,17 @@ fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, f
         }
         return
     }
-    heap.objs[id.to_u64()].props.push(Prop {
+    heap.objs[oid].props.push(Prop {
         key: key,
         is_sym: is_sym,
         flags: flags,
         val: val,
     })
-    let n: u64 = heap.objs[id.to_u64()].props.len()
+    let n: u64 = heap.objs[oid].props.len()
     if n > OBJ_PROP_LINEAR_MAX {
-        if heap.objs[id.to_u64()].prop_idx.len() + 1u64 == n {
-            heap.objs[id.to_u64()].prop_idx.insert(obj_prop_key_u64(key, is_sym), (n - 1u64).to_u32())
+        let px: u32 = heap.objs[oid].prop_idx
+        if px != OBJ_NO_PROP_IDX && px.to_u64() < heap.prop_idxs.len() && heap.prop_idxs[px.to_u64()].len() + 1u64 == n {
+            heap.prop_idxs[px.to_u64()].insert(obj_prop_key_u64(key, is_sym), (n - 1u64).to_u32())
         } else {
             heap_rebuild_prop_idx(mut heap, id)
         }
@@ -1103,7 +1158,7 @@ fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, f
 /// Writes `val` to an existing own property. `1` written, `0` no such property, `-1` read-only
 /// (`PROP_WRIT` clear), `-2` accessor (the caller must run its setter).
 fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot) -> i32 {
-    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx < 0i64 {
         return 0i32
     }
@@ -1146,24 +1201,25 @@ fn obj_set_prop_at(mut heap: Heap, id: u32, at: u64, val: Slot) -> bool {
 /// Removes an own property. `1` deleted, `0` no such property, `-1` non-configurable
 /// (`PROP_FIXED` set).
 fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 {
-    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx < 0i64 {
         return 0i32
     }
+    let oid: u64 = id.to_u64()
     let at: u64 = idx.to_u64()
-    let p: Prop = heap.objs[id.to_u64()].props[at]
+    let p: Prop = heap.objs[oid].props[at]
     if (p.flags & PROP_FIXED) != 0u8 {
         return -1i32
     }
-    let n: u64 = heap.objs[id.to_u64()].props.len()
+    let n: u64 = heap.objs[oid].props.len()
     let j: u64 = at
     while j + 1u64 < n {
-        let moved: Prop = heap.objs[id.to_u64()].props[j + 1u64]
-        heap.objs[id.to_u64()].props[j] = moved
+        let moved: Prop = heap.objs[oid].props[j + 1u64]
+        heap.objs[oid].props[j] = moved
         j += 1u64
     }
-    heap.objs[id.to_u64()].props.truncate(n - 1u64)
-    if heap.objs[id.to_u64()].prop_idx.len() > 0u64 {
+    heap.objs[oid].props.truncate(n - 1u64)
+    if heap.objs[oid].prop_idx != OBJ_NO_PROP_IDX {
         heap_rebuild_prop_idx(mut heap, id)
     }
     1i32
@@ -1229,7 +1285,6 @@ fn omap_new() -> OrderedMapObj {
         entries: [],
         live_count: 0u64,
         buckets: Vec.filled(OMAP_INITIAL_BUCKETS, -1i32),
-        next_link: [],
         next_seq: 0u64,
     }
 }
@@ -1301,7 +1356,8 @@ fn omap_key_eq_bigints(strs: StrTable, bigints: Vec<BigIntVal>, a: Slot, b: Slot
     false
 }
 
-/// Pushes `idx` onto the chain of `h`'s bucket. `next_link` must already have a slot for `idx`.
+/// Pushes `idx` onto the chain of `h`'s bucket.
+@inline
 fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
     let n: u64 = m.buckets.len()
     if n == 0u64 {
@@ -1309,7 +1365,7 @@ fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
     }
     let b: u64 = h & (n - 1u64)
     let head: i32 = m.buckets[b]
-    m.next_link[idx] = head
+    m.entries[idx].next = head
     m.buckets[b] = idx.to_i32()
 }
 
@@ -1317,12 +1373,13 @@ fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
 fn omap_rehash(mut m: OrderedMapObj, size: u64) {
     let n: u64 = m.entries.len()
     m.buckets = Vec.filled(size, -1i32)
-    m.next_link = Vec.filled(n, -1i32)
     let i: u64 = 0
     while i < n {
-        let e: MapEntry = m.entries[i]
-        if e.alive {
-            omap_link(mut m, i, e.key_hash)
+        if m.entries[i].alive {
+            let h: u64 = m.entries[i].key_hash
+            omap_link(mut m, i, h)
+        } else {
+            m.entries[i].next = -1i32
         }
         i += 1u64
     }
@@ -1351,13 +1408,12 @@ fn omap_find_slot(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, h: 
     let at: i32 = m.buckets[b]
     while at >= 0i32 {
         let idx: u64 = at.to_u64()
-        let e: MapEntry = m.entries[idx]
-        if e.alive && e.key_hash == h {
-            if omap_key_eq_bigints(strs, bigints, e.key, key) {
+        if m.entries[idx].alive && m.entries[idx].key_hash == h {
+            if omap_key_eq_bigints(strs, bigints, m.entries[idx].key, key) {
                 return at.to_i64()
             }
         }
-        at = m.next_link[idx]
+        at = m.entries[idx].next
     }
     -1i64
 }
@@ -1380,9 +1436,9 @@ fn omap_set_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal
         val: val,
         key_hash: h,
         seq: seq,
+        next: -1i32,
         alive: true,
     })
-    m.next_link.push(-1i32)
     omap_link(mut m, idx, h)
     m.live_count += 1u64
 }
@@ -1442,18 +1498,20 @@ fn omap_maybe_compact(mut m: OrderedMapObj) {
 /// the bucket table at the same size. Each survivor is moved whole, so its `seq` is unchanged and
 /// the list stays strictly ascending by it.
 fn omap_compact(mut m: OrderedMapObj) {
-    let kept: Vec<MapEntry> = []
-    let i: u64 = 0
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
     let n: u64 = m.entries.len()
     while i < n {
-        let e: MapEntry = m.entries[i]
-        if e.alive {
-            kept.push(e)
+        if m.entries[i].alive {
+            if dst != i {
+                m.entries[dst] = m.entries[i]
+            }
+            dst += 1u64
         }
         i += 1u64
     }
+    m.entries.truncate(dst)
     let cap: u64 = m.buckets.len()
-    m.entries = kept
     omap_rehash(mut m, cap)
 }
 
@@ -1461,7 +1519,6 @@ fn omap_clear(mut m: OrderedMapObj) {
     m.entries.clear()
     m.live_count = 0u64
     m.buckets = Vec.filled(OMAP_INITIAL_BUCKETS, -1i32)
-    m.next_link.clear()
     // `next_seq` is not reset: ES2015 says entries added after `clear()` are visited by a live
     // iterator, which this file's cursor model gets by keeping their seq above everything seen.
 }

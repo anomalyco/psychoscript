@@ -504,9 +504,17 @@ fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> O
         let kind: u8 = vm.heap.objs[cid.to_u64()].kind
         if kind == KIND_NAMESPACE {
             if is_sym { return .Some(SLOT_UNDEF) }
+            if vm.ns_last_oid == cid && vm.ns_last_key == key {
+                return .Some(vm.ns_last_val)
+            }
             let name: str = str_get_utf8(vm.strs, key)
             let got: Option<Slot> = host_ns_get(mut vm, cid, name)
-            if got is .Some(v) { return .Some(v) }
+            if got is .Some(v) {
+                vm.ns_last_oid = cid
+                vm.ns_last_key = key
+                vm.ns_last_val = v
+                return .Some(v)
+            }
             if vm.has_exception { return .None }
             return .Some(SLOT_UNDEF)
         }
@@ -641,7 +649,7 @@ fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) 
             }
             // A miss on the hint is a miss on the site, not on the object: resolve the own property
             // once and remember where it was. An accessor is left to the slow path, which runs it.
-            let idx: i64 = obj_find_prop(vm.heap.objs[at], key, is_sym)
+            let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, is_sym)
             if idx >= 0i64 {
                 let pi: u64 = idx.to_u64()
                 let p: Prop = vm.heap.objs[at].props[pi]
@@ -708,7 +716,7 @@ fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option<Slot
                     }
                 }
             }
-            let idx: i64 = obj_find_prop(vm.heap.objs[at], key, false)
+            let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, false)
             if idx >= 0i64 {
                 let pi: u64 = idx.to_u64()
                 let p: Prop = vm.heap.objs[at].props[pi]
@@ -770,7 +778,7 @@ fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option<Slot
             }
         }
     }
-    let idx: i64 = obj_find_prop(vm.heap.objs[pat], key, false)
+    let idx: i64 = obj_find_prop(vm.heap, pat.to_u32(), key, false)
     if idx >= 0i64 {
         let pi: u64 = idx.to_u64()
         let p: Prop = vm.heap.objs[pat].props[pi]
@@ -1840,7 +1848,7 @@ fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, 
             }
         }
         // The hint missed, so find the own property once and keep its index for the next write.
-        let idx: i64 = obj_find_prop(vm.heap.objs[at], key, is_sym)
+        let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, is_sym)
         if idx >= 0i64 {
             let pi: u64 = idx.to_u64()
             let p: Prop = vm.heap.objs[at].props[pi]

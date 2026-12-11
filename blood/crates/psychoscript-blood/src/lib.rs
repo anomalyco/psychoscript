@@ -859,6 +859,29 @@ pub type NamespaceCall = Box<
         + Sync,
 >;
 
+/// A borrowed host value pointing straight into the callback's JSON argument buffer, with zero heap
+/// allocation per call for primitives, unescaped ASCII strings, and flat objects of them.
+#[derive(Clone, Copy, Debug)]
+enum BorrowedValue<'a> {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(&'a str),
+    /// Slice range `start..end` inside the thread-local borrowed field scratch buffer.
+    Object(usize, usize),
+}
+
+type BorrowedNamespaceCall = Box<
+    dyn for<'a> Fn(
+            &str,
+            &[BorrowedValue<'a>],
+            &[(&'a str, BorrowedValue<'a>)],
+            Option<TypedArray<'a>>,
+        ) -> Option<Result<BorrowedValue<'a>, HostError>>
+        + Send
+        + Sync,
+>;
+
 /// A lazy host namespace, such as the conformance `tools`: `keys` names the members under a dotted
 /// path, and `call` runs the function at a dotted path.
 ///
@@ -869,6 +892,8 @@ pub struct Namespace {
     pub keys: NamespaceKeys,
     /// The call at a path. A synchronous call lends a typed array's bytes, like [`HostFunction::new`].
     pub call: NamespaceCall,
+    /// Optional zero-allocation borrowed fast path; returning `None` falls back to `call`.
+    call_borrowed: Option<BorrowedNamespaceCall>,
     /// Whether every synchronous call reads a lent typed array only through [`TypedArray`] and never
     /// through its arguments. When set, a call skips copying the borrowed bytes into `args[0]`; a
     /// general callback leaves it false and still sees the typed array as a [`HostValue::TypedBytes`]
@@ -889,8 +914,27 @@ impl Namespace {
         Self {
             keys: Box::new(keys),
             call: Box::new(call),
+            call_borrowed: None,
             skip_lend_copy: false,
         }
+    }
+
+    /// Attaches a zero-allocation borrowed fast path for calls whose arguments are simple JSON
+    /// primitives, unescaped ASCII strings, or flat objects of them.
+    fn with_borrowed<B>(mut self, borrowed: B) -> Self
+    where
+        B: for<'a> Fn(
+                &str,
+                &[BorrowedValue<'a>],
+                &[(&'a str, BorrowedValue<'a>)],
+                Option<TypedArray<'a>>,
+            ) -> Option<Result<BorrowedValue<'a>, HostError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.call_borrowed = Some(Box::new(borrowed));
+        self
     }
 
     /// Marks the namespace as reading a lent typed array only through [`TypedArray`]: a synchronous
@@ -1664,21 +1708,102 @@ pub fn reference_tools_namespace() -> Namespace {
             ))),
         },
     )
+    // Zero-allocation fast path for simple JSON arguments (primitives and flat objects) and lent
+    // typed arrays: falls back to the general closure above for nested arrays/objects or escapes.
+    .with_borrowed(|path, args, fields, lent| match path {
+        "echo" => match args.first().copied() {
+            Some(BorrowedValue::Object(start, end)) => {
+                let mut found = BorrowedValue::Null;
+                for &(key, value) in &fields[start..end] {
+                    if key == "id" {
+                        // A nested object answer falls back to the owned serializer path.
+                        if matches!(value, BorrowedValue::Object(_, _)) {
+                            return None;
+                        }
+                        found = value;
+                        break;
+                    }
+                }
+                Some(Ok(found))
+            }
+            _ => Some(Ok(BorrowedValue::Null)),
+        },
+        "fail" => Some(Err(HostError::host("boom"))),
+        "upload" => {
+            let typed = lent?;
+            Some(Ok(BorrowedValue::Number(
+                (sum_bytes_fast(typed.bytes) % 1_000_003) as f64,
+            )))
+        }
+        _ => None,
+    })
     // `upload` reads a lent typed array in place and never looks at `args[0]`, so a call of this
     // namespace skips copying the borrowed bytes into the arguments.
     .lend_only()
+}
+
+/// Safe SWAR byte sum: processes 32 bytes per iteration into 16-bit lane accumulators (drained
+/// every 255 iterations, where `255 * 255 = 65025 <= u16::MAX`), yielding the exact `u64` sum.
+fn sum_bytes_fast(bytes: &[u8]) -> u64 {
+    const MASK_LO: u64 = 0x00FF_00FF_00FF_00FF;
+    let mut total: u64 = 0;
+    let (blocks, rem) = bytes.as_chunks::<32>();
+    let mut c_iter = blocks.iter();
+    loop {
+        let mut lo0: u64 = 0;
+        let mut hi0: u64 = 0;
+        let mut lo1: u64 = 0;
+        let mut hi1: u64 = 0;
+        let mut lo2: u64 = 0;
+        let mut hi2: u64 = 0;
+        let mut lo3: u64 = 0;
+        let mut hi3: u64 = 0;
+        let mut n = 0usize;
+        while n < 255 {
+            let Some(block) = c_iter.next() else {
+                break;
+            };
+            let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
+            lo0 += w0 & MASK_LO;
+            hi0 += (w0 >> 8) & MASK_LO;
+            lo1 += w1 & MASK_LO;
+            hi1 += (w1 >> 8) & MASK_LO;
+            lo2 += w2 & MASK_LO;
+            hi2 += (w2 >> 8) & MASK_LO;
+            lo3 += w3 & MASK_LO;
+            hi3 += (w3 >> 8) & MASK_LO;
+            n += 1;
+        }
+        if n == 0 {
+            break;
+        }
+        for acc in [lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3] {
+            total += (acc & 0xFFFF)
+                + ((acc >> 16) & 0xFFFF)
+                + ((acc >> 32) & 0xFFFF)
+                + ((acc >> 48) & 0xFFFF);
+        }
+        if n < 255 {
+            break;
+        }
+    }
+    for &b in rem {
+        total += u64::from(b);
+    }
+    total
 }
 
 /// `tools.upload`'s sum: a lent typed array's bytes in place, else a typed-array copy, else a plain
 /// array's numbers as little-endian float32.
 fn upload_sum(args: &[HostValue], lent: Option<TypedArray<'_>>) -> f64 {
     if let Some(typed) = lent {
-        return typed.bytes.iter().map(|byte| *byte as u64).sum::<u64>() as f64;
+        return sum_bytes_fast(typed.bytes) as f64;
     }
     match args.first() {
-        Some(HostValue::TypedBytes { bytes, .. }) => {
-            bytes.iter().map(|byte| *byte as u64).sum::<u64>() as f64
-        }
+        Some(HostValue::TypedBytes { bytes, .. }) => sum_bytes_fast(bytes) as f64,
         Some(HostValue::Array(items)) => items
             .iter()
             .flat_map(|item| {
@@ -1854,8 +1979,33 @@ unsafe extern "C" fn ns_call_trampoline(
         // namespace path is UTF-8, so `parse_path` hands back a borrow of the text Blood passed.
         let raw_text = parse_path(raw);
         let path = relative_path(&binding.name, &raw_text);
-        let mut values = parse_host_args(args);
         let lent = lend(lent_ptr, lent_len, lent_elem_kind);
+        if let Some(borrowed_fn) = binding.namespace.call_borrowed.as_ref()
+            && (lent.is_none() || binding.namespace.skip_lend_copy)
+        {
+            let mut vals_buf = [BorrowedValue::Null; 4];
+            let mut fields_buf = [("", BorrowedValue::Null); 8];
+            if let Some((nvals, nfields)) =
+                parse_borrowed_args_stack(args, &mut vals_buf, &mut fields_buf)
+                && let Some(res) =
+                    borrowed_fn(path, &vals_buf[..nvals], &fields_buf[..nfields], lent)
+            {
+                match res {
+                    Ok(value) => {
+                        let mut pos = 0usize;
+                        if write_borrowed_value_fast(out, &mut pos, value) {
+                            clear_cached(&binding.cache);
+                            return pos as i64;
+                        }
+                    }
+                    Err(error) => {
+                        clear_cached(&binding.cache);
+                        return write_host_error(out, &error);
+                    }
+                }
+            }
+        }
+        let mut values = parse_host_args(args);
         // A namespace that reads a lent typed array only through `TypedArray` never looks at
         // `args[0]`, so it skips copying the borrowed bytes into the arguments.
         if let Some(typed) = lent
@@ -1894,6 +2044,150 @@ fn lend<'a>(ptr: *const u8, len: usize, elem_kind: u32) -> Option<TypedArray<'a>
     // SAFETY: Blood lent `len` valid bytes at `ptr` for the duration of this callback.
     let bytes = unsafe { view(ptr, len) };
     Some(TypedArray::new(elem_kind, bytes))
+}
+
+/// Stack-only borrowed JSON argument reader for simple host calls (up to 4 arguments and 8 total
+/// flat object fields, printable ASCII strings without escapes, and i64-exact integers). Zero heap
+/// allocations; returns `None` on any complex shape so the general reader handles it.
+fn parse_borrowed_args_stack<'a>(
+    bytes: &'a [u8],
+    vals_out: &mut [BorrowedValue<'a>; 4],
+    fields_out: &mut [(&'a str, BorrowedValue<'a>); 8],
+) -> Option<(usize, usize)> {
+    if bytes == b"[]" {
+        return Some((0, 0));
+    }
+    if bytes == b"[null]" {
+        vals_out[0] = BorrowedValue::Null;
+        return Some((1, 0));
+    }
+    let mut cur = ArgsJson { bytes, pos: 0 };
+    cur.skip_ws();
+    if cur.peek()? != b'[' {
+        return None;
+    }
+    cur.pos += 1;
+    let mut nvals = 0usize;
+    let mut nfields = 0usize;
+    cur.skip_ws();
+    if cur.peek()? == b']' {
+        cur.pos += 1;
+    } else {
+        loop {
+            cur.skip_ws();
+            if nvals >= vals_out.len() {
+                return None;
+            }
+            vals_out[nvals] = parse_borrowed_value(&mut cur, fields_out, &mut nfields, false)?;
+            nvals += 1;
+            cur.skip_ws();
+            match cur.peek()? {
+                b',' => cur.pos += 1,
+                b']' => {
+                    cur.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    cur.skip_ws();
+    (cur.pos == bytes.len()).then_some((nvals, nfields))
+}
+
+fn parse_borrowed_str<'a>(cur: &mut ArgsJson<'a>) -> Option<&'a str> {
+    if cur.peek()? != b'"' {
+        return None;
+    }
+    cur.pos += 1;
+    let start = cur.pos;
+    loop {
+        let byte = cur.peek()?;
+        if byte == b'"' {
+            let text = std::str::from_utf8(cur.bytes.get(start..cur.pos)?).ok()?;
+            cur.pos += 1;
+            return Some(text);
+        }
+        if byte == b'\\' || !(0x20..0x80).contains(&byte) {
+            return None;
+        }
+        cur.pos += 1;
+    }
+}
+
+fn parse_borrowed_value<'a>(
+    cur: &mut ArgsJson<'a>,
+    fields_out: &mut [(&'a str, BorrowedValue<'a>); 8],
+    nfields: &mut usize,
+    in_object: bool,
+) -> Option<BorrowedValue<'a>> {
+    match cur.peek()? {
+        b'n' => {
+            cur.literal(b"null")?;
+            Some(BorrowedValue::Null)
+        }
+        b't' => {
+            cur.literal(b"true")?;
+            Some(BorrowedValue::Bool(true))
+        }
+        b'f' => {
+            cur.literal(b"false")?;
+            Some(BorrowedValue::Bool(false))
+        }
+        b'"' => Some(BorrowedValue::Str(parse_borrowed_str(cur)?)),
+        b'-' | b'0'..=b'9' => Some(BorrowedValue::Number(cur.number()?)),
+        b'{' if !in_object => {
+            cur.pos += 1;
+            let start = *nfields;
+            cur.skip_ws();
+            if cur.peek()? == b'}' {
+                cur.pos += 1;
+                return Some(BorrowedValue::Object(start, start));
+            }
+            loop {
+                cur.skip_ws();
+                let key = parse_borrowed_str(cur)?;
+                // Let the general reader handle the typed-array marker object.
+                if key == "$typed" || key == "typed" {
+                    return None;
+                }
+                cur.skip_ws();
+                if cur.peek()? != b':' {
+                    return None;
+                }
+                cur.pos += 1;
+                cur.skip_ws();
+                let val = parse_borrowed_value(cur, fields_out, nfields, true)?;
+                if *nfields >= fields_out.len() {
+                    return None;
+                }
+                fields_out[*nfields] = (key, val);
+                *nfields += 1;
+                cur.skip_ws();
+                match cur.peek()? {
+                    b',' => cur.pos += 1,
+                    b'}' => {
+                        cur.pos += 1;
+                        return Some(BorrowedValue::Object(start, *nfields));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn write_borrowed_value_fast(buf: &mut [u8], pos: &mut usize, value: BorrowedValue<'_>) -> bool {
+    match value {
+        BorrowedValue::Null => write_host_bytes(buf, pos, b"null"),
+        BorrowedValue::Bool(flag) => {
+            write_host_bytes(buf, pos, if flag { b"true" } else { b"false" })
+        }
+        BorrowedValue::Number(number) => write_host_number(buf, pos, number),
+        BorrowedValue::Str(text) => write_host_text(buf, pos, text),
+        BorrowedValue::Object(_, _) => false,
+    }
 }
 
 /// The arguments a callback received, as host values read straight from their JSON, with no
@@ -2391,7 +2685,7 @@ fn write_host_int(buf: &mut [u8], pos: &mut usize, value: i64) -> bool {
         start -= 1;
         text[start] = b'-';
     }
-    write_host_bytes(buf, pos, &text[start..]) && write_host_bytes(buf, pos, b".0")
+    write_host_bytes(buf, pos, &text[start..])
 }
 
 /// Converts a caught Rust panic payload into a `PS_CB_ERR_GENERIC` error message in `out`.

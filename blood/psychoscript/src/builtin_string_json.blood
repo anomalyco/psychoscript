@@ -1869,6 +1869,11 @@ struct BiJsonAsciiState {
     key_words: Vec<u64>,
     key_wlens: Vec<u8>,
     key_wids: Vec<u32>,
+    /// Direct-mapped 64-slot cache for short unescaped ASCII string values (2..8 bytes),
+    /// avoiding repeated `StrEntry` allocations for recurring document values without pinning them.
+    val_words: Vec<u64>,
+    val_wlens: Vec<u8>,
+    val_wids: Vec<u32>,
 }
 
 /// A zeroed key-cache column.
@@ -1898,6 +1903,12 @@ priv fn bi_json_word_u8() -> Vec<u8> {
 /// A zeroed packed-key column.
 priv fn bi_json_word_u32() -> Vec<u32> {
     std.Vec.filled<u32>(BI_JSON_KEY_WORD_CACHE, 0u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn bi_json_val_word_slot(word: u64) -> u64 {
+    ((word * 0x9e37_79b9_7f4a_7c15u64) >> 58u64) & 63u64
 }
 
 /// Skips the four JSON whitespace bytes.
@@ -2028,6 +2039,8 @@ priv fn bi_json_a_scan_string(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<u32
         let i: u64 = start;
         let goal: u64 = start + 16u64;
         let quoted: bool = false;
+        let word: u64 = 0u64;
+        let shift: u64 = 0u64;
         loop {
             if i >= goal || i >= len { break };
             let b: u8 = p.bytes.byte(i);
@@ -2036,11 +2049,29 @@ priv fn bi_json_a_scan_string(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<u32
                 break;
             };
             if b == 0x5cu8 || b < 0x20u8 || b >= 0x80u8 { break };
+            if shift < 64u64 {
+                word = word | (b.to_u64() << shift);
+                shift = shift + 8u64;
+            };
             i = i + 1u64;
         };
         if quoted {
             p.pos = i + 1u64;
-            if i == start { return .Some(ATOM_EMPTY) };
+            let slen: u64 = i - start;
+            if slen == 0u64 { return .Some(ATOM_EMPTY) };
+            if slen == 1u64 { return .Some(str_from_ascii_byte(mut vm.strs, (word & 0xffu64).to_u8())) };
+            if slen <= 8u64 {
+                let slot: u64 = bi_json_val_word_slot(word);
+                if p.val_wlens[slot] == slen.to_u8() && p.val_words[slot] == word {
+                    let hit: u32 = p.val_wids[slot];
+                    if str_entry_ok(vm.strs, hit) { return .Some(hit) };
+                };
+                let made: u32 = str_alloc_from_ascii_bytes(mut vm.strs, p.bytes.view_range(start, i));
+                p.val_words[slot] = word;
+                p.val_wlens[slot] = slen.to_u8();
+                p.val_wids[slot] = made;
+                return .Some(made);
+            };
             return .Some(str_alloc_from_ascii_bytes(mut vm.strs, p.bytes.view_range(start, i)));
         };
         let stop: u64 = perf_json_find_escape_ascii(p.bytes.view_of(), i, len);
@@ -2444,6 +2475,7 @@ priv fn bi_json_a_parse_object(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Sl
         p.depth = p.depth - 1u32;
         return .Some(val_obj(oid));
     };
+    let seen_mask: u64 = 0u64;
     loop {
         if p.pos < p.bytes.len() && p.bytes.byte(p.pos) <= 0x20u8 { p.pos = perf_json_skip_ws(p.bytes.view_of(), p.pos, p.bytes.len()) };
         if p.pos >= p.bytes.len() || p.bytes.byte(p.pos) != 0x22u8 {
@@ -2468,24 +2500,29 @@ priv fn bi_json_a_parse_object(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Sl
         // A full list goes through obj_define_prop so `prop_idx` stays exact past the limit.
         let oidn: u64 = oid.to_u64();
         let plen: u64 = vm.heap.objs[oidn].props.len();
-        if plen == 0u64 {
-            vm.heap.objs[oidn].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v });
-        } else if plen < OBJ_PROP_LINEAR_MAX {
-            let found: bool = false;
-            let at: u64 = 0u64;
-            let ki: u64 = 0u64;
-            while ki < plen {
-                let q: Prop = vm.heap.objs[oidn].props[ki];
-                if !q.is_sym && q.key == key {
-                    found = true;
-                    at = ki;
-                };
-                ki = ki + 1u64;
-            };
-            if found {
-                vm.heap.objs[oidn].props[at].val = v;
-            } else {
+        let kbit: u64 = 1u64 << (key & 63u32).to_u64();
+        if plen < OBJ_PROP_LINEAR_MAX {
+            if (seen_mask & kbit) == 0u64 {
+                seen_mask = seen_mask | kbit;
                 vm.heap.objs[oidn].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v });
+            } else {
+                let found: bool = false;
+                let at: u64 = 0u64;
+                let ki: u64 = 0u64;
+                while ki < plen {
+                    let q: Prop = vm.heap.objs[oidn].props[ki];
+                    if !q.is_sym && q.key == key {
+                        found = true;
+                        at = ki;
+                        break;
+                    };
+                    ki = ki + 1u64;
+                };
+                if found {
+                    vm.heap.objs[oidn].props[at].val = v;
+                } else {
+                    vm.heap.objs[oidn].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v });
+                };
             };
         } else {
             obj_define_prop(mut vm.heap, oid, key, false, v, PROP_DEFAULT);
@@ -2568,6 +2605,9 @@ priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise:
         key_words: bi_json_word_u64(),
         key_wlens: bi_json_word_u8(),
         key_wids: bi_json_word_u32(),
+        val_words: bi_json_word_u64(),
+        val_wlens: bi_json_word_u8(),
+        val_wids: bi_json_word_u32(),
     };
     let parsed: Option<Slot> = bi_json_a_parse_value(mut vm, mut st);
     if parsed is .Some(slot) {
@@ -3007,6 +3047,7 @@ priv fn bi_json_push_escape_byte(mut out: std.bytes.Bytes, b: u8) {
 @overflow(wrap)
 priv fn bi_json_quote(mut out: std.bytes.Bytes, tbl: StrTable, id: u32) -> bool {
     if str_is_ascii_fast(tbl, id) {
+        if str_push_json_quoted(tbl, id, mut out) { return false };
         let s: str = str_get_utf8(tbl, id);
         let n: u64 = s.len;
         let esc: i64 = bi_json_ascii_first_escape(s, 0u64, n);
@@ -3595,15 +3636,19 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
             let calls_before: u64 = st.user_calls;
             let item: Slot = raw;
             if !(val_is_num(raw) || val_is_str(raw) || val_is_bool(raw) || val_is_null(raw)) {
-                let prep: Option<Slot> = bi_json_resolve_member(mut vm, mut st, raw, p.key);
-                let got: Slot = match prep { .Some(v) => v, .None => return false };
-                if val_is_undef(got) {
-                    // The member is dropped, but user code may still have run for it: the key
-                    // just visited is relocated before the walk moves on.
-                    if st.user_calls != calls_before { pi = bi_json_resume_after(vm, id, p.key, pi - 1u64) };
-                    continue;
+                if bi_json_elem_keyless(vm, st.plain_obj_no_tojson, st.plain_arr_no_tojson, raw) {
+                    if ops_is_callable(vm, raw) { continue };
+                } else {
+                    let prep: Option<Slot> = bi_json_resolve_member(mut vm, mut st, raw, p.key);
+                    let got: Slot = match prep { .Some(v) => v, .None => return false };
+                    if val_is_undef(got) {
+                        // The member is dropped, but user code may still have run for it: the key
+                        // just visited is relocated before the walk moves on.
+                        if st.user_calls != calls_before { pi = bi_json_resume_after(vm, id, p.key, pi - 1u64) };
+                        continue;
+                    };
+                    item = got;
                 };
-                item = got;
             };
             if emitted > 0u64 { st.out.push_byte(0x2cu8) };
             let slot: u64 = (p.key & BI_JSON_CLEAN_KEY_MASK).to_u64();
@@ -3765,7 +3810,7 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
     if st.has_non_ascii {
         return .Some(str_alloc(mut vm.strs, std.text.from_utf8_lossy(st.out.view_of())));
     };
-    .Some(str_alloc_from_ascii_bytes(mut vm.strs, st.out.view_of()))
+    .Some(str_alloc_adopt_ascii_bytes(mut vm.strs, move st.out))
 }
 
 /// JSON.stringify(value, replacer, space): the public serializer with the default policy.

@@ -787,6 +787,21 @@ priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, t
     let plain: bool = bi_arr_plain_length_only(vm, items)
     if !bi_arr_reserve_ok(mut vm, len) { return false }
     if !bi_arr_charge(mut vm, bi_arr_bytes(len)) { return false }
+    if plain && has_map && fast_cb.valid {
+        // Common `Array.from({ length: N }, (_, i) => ...)`: allocate result once at exact length
+        // and store directly by index, avoiding the 10-arg helper and per-element push.
+        vm.heap.arrays[op] = Vec.filled<Slot>(len, SLOT_UNDEF)
+        let i: u64 = 0u64
+        while i < len {
+            if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 512u64) { return false }
+            let mapped: Option<Slot> = vm_call_fast2(mut vm, fast_cb, SLOT_UNDEF, val_u32(i.to_u32()))
+            if !(mapped is .Some(_)) { return false }
+            let out_v: Slot = if mapped is .Some(x) { x } else { SLOT_UNDEF }
+            vm.heap.arrays[op][i] = out_v
+            i += 1u64
+        }
+        return true
+    }
     // The length is known, so the result is reserved once instead of grown per element.
     vm.heap.arrays[op].reserve(len)
     let dense: bool = bi_arr_is_dense(vm, items)
@@ -2140,9 +2155,71 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
     }
     let sep_ascii: bool = if has_sep { str_is_ascii_fast(vm.strs, sep) } else { true }
     if bi_arr_is_dense(vm, this_val) && sep_ascii {
+        let ap: u64 = bi_arr_payload(vm, this_val)
+        let sep_len: u64 = if has_sep { str_len_utf16(vm.strs, sep) } else { 1u64 }
+        let sep_one: bool = !has_sep || sep_len == 1u64
+        let sep_byte: u8 = if !has_sep { 0x2cu8 } else if sep_len == 1u64 { str_ascii_view(vm.strs, sep)[0u64] } else { 0u8 }
+        // Two-pass exact-size fast path when every element is an ASCII string or nullish/hole:
+        // zero reallocs, hoisted 1-byte separator, and zero-copy buffer adoption into the string table.
+        if len >= 16u64 {
+            let total: u64 = if sep_len > 0u64 { sep_len * (len - 1u64) } else { 0u64 }
+            let all_ascii_str: bool = total <= MAX_STRING_LEN
+            if all_ascii_str {
+                let si: u64 = 0u64
+                while si < len {
+                    let sv: Slot = bi_arr_dense_at(vm, ap, si)
+                    if !(val_is_uninit(sv) || val_is_nullish(sv)) {
+                        if !val_is_str(sv) {
+                            all_ascii_str = false
+                            break
+                        }
+                        let ssid: u32 = val_as_id(sv)
+                        if !str_is_ascii_fast(vm.strs, ssid) {
+                            all_ascii_str = false
+                            break
+                        }
+                        let sl: u64 = str_len_utf16(vm.strs, ssid)
+                        if sl > MAX_STRING_LEN - total {
+                            all_ascii_str = false
+                            break
+                        }
+                        total += sl
+                    }
+                    si += 1u64
+                }
+            }
+            if all_ascii_str {
+                if !vm_check_limits(mut vm, len) {
+                    bi_arr_drop(mut vm, this_val, keep_recv)
+                    return SLOT_UNDEF
+                }
+                if total == 0u64 {
+                    bi_arr_drop(mut vm, this_val, keep_recv)
+                    return val_str(ATOM_EMPTY)
+                }
+                let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+                let wi: u64 = 0u64
+                while wi < len {
+                    if wi > 0u64 {
+                        if sep_one {
+                            exact.push_byte(sep_byte)
+                        } else if sep_len > 0u64 {
+                            exact.push_bytes(str_ascii_view(vm.strs, sep))
+                        }
+                    }
+                    let wv: Slot = bi_arr_dense_at(vm, ap, wi)
+                    if val_is_str(wv) {
+                        exact.push_bytes(str_ascii_view(vm.strs, val_as_id(wv)))
+                    }
+                    wi += 1u64
+                }
+                let adopted: u32 = str_alloc_adopt_ascii_bytes(mut vm.strs, move exact)
+                bi_arr_drop(mut vm, this_val, keep_recv)
+                return val_str(adopted)
+            }
+        }
         // Dense array with an ASCII (or omitted) separator: append UTF-8 bytes straight into one
         // buffer, with no code-unit vector and no per-element string conversion.
-        let ap: u64 = bi_arr_payload(vm, this_val)
         let est: u64 = if len < 131072u64 { len * 8u64 } else { 1048576u64 }
         let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
         let i: u64 = 0
@@ -2165,10 +2242,10 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
                 break
             }
             if i > 0u64 {
-                if has_sep {
+                if sep_one {
+                    bytes.push_byte(sep_byte)
+                } else if has_sep {
                     str_push_to_bytes(vm.strs, sep, mut bytes)
-                } else {
-                    bytes.push_byte(0x2cu8)
                 }
             }
             if is_str {
@@ -2198,7 +2275,7 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
             // The last element can carry the byte buffer past the cap, and the code-unit path
             // stops at exactly MAX_STRING_LEN, so the ASCII path trims to the same cap first.
             if bytes.len() > MAX_STRING_LEN { bytes.truncate(MAX_STRING_LEN) }
-            let ascii: u32 = str_alloc_from_ascii_bytes(mut vm.strs, bytes.view_of())
+            let ascii: u32 = str_alloc_adopt_ascii_bytes(mut vm.strs, move bytes)
             bi_arr_drop(mut vm, this_val, keep_recv)
             return val_str(ascii)
         }

@@ -380,6 +380,7 @@ fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeD
     let kept_coroutines: u64 = rt.active_vm.coroutines.len()
     let kept_pending: u64 = rt.active_vm.pending_calls.len()
     rt.active_vm.program = comp.program.clone()
+    vm_rebuild_code_flat(mut rt.active_vm)
     rt_reset_templates(mut rt.active_vm)
     vm_run_program(mut rt.active_vm)
     let failed: bool = rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected
@@ -518,6 +519,7 @@ priv fn rt_reset_templates(mut vm: Vm) {
 /// left behind, since a module's own continuations never outlive it).
 priv fn rt_active_restore_program(mut vm: Vm, move kept: ProgramData, jobs: u64, coroutines: u64, pending: u64) {
     vm.program = kept
+    vm_rebuild_code_flat(mut vm)
     rt_reset_templates(mut vm)
     if vm.jobs.len() > jobs { vm.jobs.truncate(jobs) }
     if vm.jobs_head > vm.jobs.len() { vm.jobs_head = vm.jobs.len() }
@@ -579,6 +581,9 @@ priv fn rt_promise_reason(vm: Vm, id: u32) -> Slot {
 }
 /// Releases the active VM and returns the runtime to its idle state.
 priv fn rt_drop_run(mut rt: PsRuntime) needs { std.sys.Clock } {
+    if !rt.has_active_vm && !rt.is_session && !rt.session_failed {
+        return
+    }
     let lim: Limits = vm_limits_copy(rt.limits)
     rt.active_vm = vm_new(lim, rt.translate)
     rt.has_active_vm = false
@@ -672,6 +677,7 @@ priv fn rt_measure(mut vm: Vm) -> u64 {
 priv fn rt_gc_vm(mut vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    vm.ns_last_oid = 0xffff_ffffu32
     let again: Vec<Slot> = vm_collect_roots(vm)
     gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes)
 }
@@ -764,9 +770,11 @@ priv fn rt_show_value(mut vm: Vm, s: Slot) -> str needs { PsHostAbi, std.sys.Clo
 }
 
 /// Saves `out` as the runtime's last outcome and returns it.
+/// The JSON envelope is built lazily on first read (`abi_outcome_out` / `rt_outcome_envelope`),
+/// so callers that read `OutcomeData` directly never pay for serializing an unused envelope.
 priv fn rt_store(mut rt: PsRuntime, out: OutcomeData) -> OutcomeData {
     rt.last_outcome = out.clone()
-    rt.last_outcome_json = diag_outcome_to_json(out.clone())
+    rt.last_outcome_json = ""
     out.clone()
 }
 
@@ -802,11 +810,17 @@ priv fn rt_fail_not_callable(mut rt: PsRuntime, name: str) -> OutcomeData {
     rt_fail(mut rt, msg)
 }
 
+/// Fast O(1) heap size estimate for a finished one-shot VM when no `max_heap_bytes` budget is active.
+priv fn rt_estimate_heap_bytes(vm: Vm) -> u64 {
+    let est: u64 = vm.heap.objs.len() * 64u64 + vm.strs.entries.len() * 32u64 + vm.log_bytes
+    if est > 0u64 { est } else { 64u64 }
+}
+
 /// Finishes a one-shot VM at `rt_eval`'s call site: the outcome, the measured heap, and the record.
 priv fn rt_finish_vm(mut rt: PsRuntime, mut vm: Vm) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let lim: Limits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut vm, lim)
-    rt.last_heap_bytes = rt_measure(mut vm)
+    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(mut vm) } else { rt_estimate_heap_bytes(vm) }
     rt_store(mut rt, out)
 }
 

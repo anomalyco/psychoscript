@@ -356,6 +356,14 @@ const OP_YIELD_LOCAL: u8 = 172u8
 /// local[arr][local[idx]]`, the element read and the in-place add of a statement-position
 /// `x += arr[i]` in one dispatch.
 const OP_ADD_ELEM_LOCAL: u8 = 173u8
+/// `a = iter_slot`, `b = done_pc`: step `local[a]` and destructure a 2-element pair `[k, v]`,
+/// pushing `v` then `k` (so `k` is on top) or jumping to `b` when done. Elides the temporary
+/// pair array and nested iterator when stepping a Map entries cursor with untouched `Array.prototype[Symbol.iterator]`.
+const OP_ITER_STEP_PAIR: u8 = 174u8
+/// `a = iter_slot | (dst_slot << 16)`, `b = done_pc`: step `local[iter_slot]` and store the
+/// yielded value directly into `local[dst_slot]`, or jump to `b` when done. Eliminates the
+/// operand-stack push and `OP_SET_LOCAL` pop on every `for (const/let/var x of iter)` step.
+const OP_ITER_STEP_LOCAL: u8 = 175u8
 
 // Sub-operation kinds, packed into the `a` operand (or the `kind` bits of it) of the fused
 // arithmetic, comparison and local-store opcodes.
@@ -383,6 +391,8 @@ const BC_LSTORE_SUB_I: u32 = 6u32
 const BC_LSTORE_MUL_I: u32 = 7u32
 const BC_LSTORE_DIV_I: u32 = 8u32
 const BC_LSTORE_MOD_I: u32 = 9u32
+/// `dst = dst + src * imm_i32` (multiply-accumulate of a plain local times an integer constant).
+const BC_LSTORE_FMA_I: u32 = 10u32
 
 // ---------------------------------------------------------------- builders
 
@@ -495,7 +505,7 @@ fn bc_assign_ic_slots(mut prog: ProgramData) -> u64 {
     for pi in 0..prog.protos.len() {
         for ci in 0..prog.protos[pi].code.len() {
             let op: u8 = prog.protos[pi].code[ci].op
-            if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD {
+            if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD || op == OP_DEFINE_FIELD {
                 prog.protos[pi].code[ci].b = ic_count.to_u32()
                 ic_count = ic_count + 1u64
             } else if op == OP_GET_PROP_LOCAL {
@@ -512,7 +522,7 @@ fn bc_assign_ic_slots(mut prog: ProgramData) -> u64 {
 // ---------------------------------------------------------------- disassembly
 
 /// The mnemonic of each opcode, indexed by opcode value.
-priv const BC_OP_NAMES: [str; 174] = [
+priv const BC_OP_NAMES: [str; 176] = [
     "OP_NOP", "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP", "OP_ROT3", "OP_UNDEF", "OP_NULL",
     "OP_TRUE", "OP_FALSE", "OP_UNINIT", "OP_INT", "OP_CONST", "OP_STR", "OP_BIGINT", "OP_REGEXP",
     "OP_TEMPLATE",
@@ -548,13 +558,13 @@ priv const BC_OP_NAMES: [str; 174] = [
     "OP_SET_ELEM_DROP", "OP_SET_LOCAL_DROP",
     "OP_GET_ELEM_K", "OP_SET_ELEM_K", "OP_JUMP_UNLESS_LOCAL_I", "OP_LOCAL_SUB_I", "OP_LOCAL_MUL_I",
     "OP_CALL_UPVAL_1", "OP_CALL_LOCAL_1", "OP_MUL_CONST",
-    "OP_LOCAL_MUL_CONST", "OP_YIELD_LOCAL", "OP_ADD_ELEM_LOCAL",
+    "OP_LOCAL_MUL_CONST", "OP_YIELD_LOCAL", "OP_ADD_ELEM_LOCAL", "OP_ITER_STEP_PAIR", "OP_ITER_STEP_LOCAL",
 ]
 
 /// The disassembly mnemonic for an opcode (`"OP_UNKNOWN"` past the defined range), so a trace or a
 /// compiler dump reads `OP_JUMP_IF_FALSE` instead of a bare number.
 fn bc_op_name(op: u8) -> str {
-    if op.to_u32() < 174u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
+    if op.to_u32() < 176u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
 }
 
 /// A readable dump of one prototype: its shape, its captures, then one line per instruction with

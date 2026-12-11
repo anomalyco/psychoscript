@@ -323,6 +323,36 @@ fn iter_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Ve
 
 // -- the iteration protocol ----------------------------------------------------------------
 
+/// General fallback for `OP_ITER_STEP_PAIR`: steps `iter`, and when not done runs the exact
+/// two-element array destructuring protocol (`iter_get`, 2x `iter_next`, `iter_close`), returning
+/// `(elem0, elem1, done)`.
+fn iter_step_pair_slow(mut vm: Vm, iter: Slot) -> Option<(Slot, Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let stepped: Option<(Slot, bool)> = iter_next(mut vm, iter, SLOT_UNDEF)
+    if stepped is .None { return .None }
+    let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
+    if pair.1 { return .Some((SLOT_UNDEF, SLOT_UNDEF, true)) }
+    let sub_opt: Option<Slot> = iter_get(mut vm, pair.0)
+    if sub_opt is .None { return .None }
+    let sub: Slot = match sub_opt { .Some(s) => s, .None => return .None }
+    let v0: Slot = SLOT_UNDEF
+    let v1: Slot = SLOT_UNDEF
+    let s0: Option<(Slot, bool)> = iter_next(mut vm, sub, SLOT_UNDEF)
+    if s0 is .None { return .None }
+    let p0: (Slot, bool) = match s0 { .Some(p) => p, .None => return .None }
+    if !p0.1 {
+        v0 = p0.0
+        let s1: Option<(Slot, bool)> = iter_next(mut vm, sub, SLOT_UNDEF)
+        if s1 is .None { return .None }
+        let p1: (Slot, bool) = match s1 { .Some(p) => p, .None => return .None }
+        if !p1.1 {
+            v1 = p1.0
+            iter_close(mut vm, sub)
+            if vm.has_exception || vm.has_fatal { return .None }
+        }
+    }
+    .Some((v0, v1, false))
+}
+
 /// The iterator of `iterable`: its `[Symbol.iterator]()` result.
 ///
 /// The fast path avoids a call when a built-in collection still resolves `[Symbol.iterator]` to a
@@ -1518,9 +1548,11 @@ fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32) -> u8 {
         let need: u64 = gi + 1u64
         while vm.gen_resumer_exit.len() < need {
             vm.gen_resumer_exit.push(0u32)
+            vm.gen_resumer_dst.push(0xffff_ffffu32)
         }
     }
     vm.gen_resumer_exit[gi] = exit_pc
+    vm.gen_resumer_dst[gi] = 0xffff_ffffu32
 
     let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
     let pc: u32 = vm.heap.generators[gi].saved.pc

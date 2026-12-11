@@ -2353,6 +2353,27 @@ priv fn comp_orderly_expr(c: Comp, a: AstArena, eid: u32, depth: u32) -> bool {
     false
 }
 
+/// Like `comp_orderly_expr`, plus `EXPR_CALL` whose callee and arguments are orderly.
+/// Safe for `local += rhs` when `local` is a plain non-cell, non-TDZ local of this frame:
+/// no callee can read or mutate a non-captured local slot of this frame, so evaluating `rhs`
+/// before loading `local` is unobservable.
+priv fn comp_orderly_call_rhs(c: Comp, a: AstArena, eid: u32, depth: u32) -> bool {
+    if comp_orderly_expr(c, a, eid, depth) { return true }
+    if eid == AST_NONE || depth > 64u32 { return false }
+    if a.exprs[eid].kind == EXPR_CALL {
+        if comp_orderly_expr(c, a, a.exprs[eid].a, depth + 1u32) == false { return false }
+        let start: u32 = a.exprs[eid].c
+        let len: u32 = a.exprs[eid].d
+        let i: u32 = 0u32
+        while i < len {
+            if comp_orderly_expr(c, a, a.id_pool[start + i], depth + 1u32) == false { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    false
+}
+
 /// True when `eid` is a numeric constant: an `i32` literal, a negated one, a float
 /// literal, or a `const` bound to one.
 priv fn comp_is_num_const(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> bool {
@@ -2940,8 +2961,32 @@ priv fn comp_assign_accum(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32
     if comp_is_same_local(c, a, mut strs, a.exprs[inner].a, hit) == false { return false }
     let add: u32 = a.exprs[inner].b
     if comp_orderly_expr(c, a, add, 0u32) == false { return false }
-    comp_expr(mut c, a, mut strs, add)
-    comp_emit(mut c, OP_ADD_LOCAL, lv.slot, 0u32, pos)
+    // Fuse `x = (x + y * m) op k` into `BC_LSTORE_FMA_I` + `OP_LOCAL_STORE`: zero stack traffic.
+    let fma_done: bool = false
+    if add != AST_NONE && a.exprs[add].kind == EXPR_BINARY && a.exprs[add].op == TOK_STAR {
+        let ml: u32 = comp_plain_local(c, a, mut strs, a.exprs[add].a)
+        if ml != COMP_NONE && ml < 4096u32 {
+            let mlit: Option<i32> = comp_int_lit(c, a, mut strs, a.exprs[add].b)
+            if mlit is .Some(mk) {
+                comp_emit(mut c, OP_LOCAL_STORE, BC_LSTORE_FMA_I | (lv.slot << 8u32) | (ml << 20u32), mk.to_u32(), pos)
+                fma_done = true
+            }
+        }
+        if !fma_done {
+            let mr: u32 = comp_plain_local(c, a, mut strs, a.exprs[add].b)
+            if mr != COMP_NONE && mr < 4096u32 {
+                let mlit2: Option<i32> = comp_int_lit(c, a, mut strs, a.exprs[add].a)
+                if mlit2 is .Some(mk2) {
+                    comp_emit(mut c, OP_LOCAL_STORE, BC_LSTORE_FMA_I | (lv.slot << 8u32) | (mr << 20u32), mk2.to_u32(), pos)
+                    fma_done = true
+                }
+            }
+        }
+    }
+    if !fma_done {
+        comp_expr(mut c, a, mut strs, add)
+        comp_emit(mut c, OP_ADD_LOCAL, lv.slot, 0u32, pos)
+    }
     comp_emit(mut c, OP_LOCAL_STORE, (kind + BC_LSTORE_ADD_I) | (lv.slot << 8u32) | (lv.slot << 20u32), k.to_u32(), pos)
     true
 }
@@ -3023,9 +3068,9 @@ priv fn comp_assign_drop(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32,
         // local of this frame is not a cell, so `expr` cannot write it, and `expr`
         // itself is orderly (it may not assign anything). The fused op adds numbers
         // and appends strings, exactly as the long form's `OP_ADD` does.
-        if op == TOK_PLUSEQ && comp_orderly_expr(c, a, val, 0u32) {
+        if op == TOK_PLUSEQ && comp_orderly_call_rhs(c, a, val, 0u32) {
             comp_expr(mut c, a, mut strs, val)
-            comp_emit(mut c, OP_ADD_LOCAL, lv.slot, 0u32, pos)
+            comp_emit(mut c, OP_STR_APPEND_LOCAL, lv.slot, 0u32, pos)
             c.fns[hit.level].locals[hit.li].num_ok = false
             return true
         }
@@ -3250,8 +3295,12 @@ priv fn comp_template(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     while i < el {
         comp_expr(mut c, a, mut strs, a.id_pool[es + i])
         comp_emit(mut c, OP_CONCAT, 0u32, 0u32, pos)
-        comp_quasi(mut c, a, mut strs, qs + i + 1u32, pos)
-        comp_emit(mut c, OP_CONCAT, 0u32, 0u32, pos)
+        let nqi: u32 = qs + i + 1u32
+        // An empty cooked-valid quasi after an OP_CONCAT is a provable identity on the string TOS.
+        if a.quasis[nqi].cooked_invalid || a.quasis[nqi].has_utf16 || a.quasis[nqi].cooked.len > 0u64 {
+            comp_quasi(mut c, a, mut strs, nqi, pos)
+            comp_emit(mut c, OP_CONCAT, 0u32, 0u32, pos)
+        }
         i = i + 1u32
     }
     let _ = ql
@@ -3314,9 +3363,9 @@ priv fn comp_template_site(mut c: Comp, a: AstArena, mut strs: StrTable, qs: u32
 /// An array literal: `OP_ARRAY_PUSH` per element, `OP_ARRAY_PUSH a=1` for a hole.
 priv fn comp_array(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
-    comp_emit(mut c, OP_NEW_ARRAY, 0u32, 0u32, pos)
     let start: u32 = a.exprs[eid].c
     let len: u32 = a.exprs[eid].d
+    comp_emit(mut c, OP_NEW_ARRAY, 0u32, len, pos)
     let i: u32 = 0u32
     while i < len {
         let el: u32 = a.id_pool[start + i]
@@ -3337,9 +3386,9 @@ priv fn comp_array(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// An object literal.
 priv fn comp_object(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
-    comp_emit(mut c, OP_NEW_OBJECT, 0u32, 0u32, pos)
     let start: u32 = a.exprs[eid].c
     let len: u32 = a.exprs[eid].d
+    comp_emit(mut c, OP_NEW_OBJECT, len, 0u32, pos)
     let i: u32 = 0u32
     while i < len {
         let at: u32 = start + i
@@ -4827,8 +4876,51 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
     }
     comp_emit(mut c, OP_SET_LOCAL, it, 0u32, pos)
     let labels: Vec<u32> = comp_take_labels(mut c)
+    let pair_fast: bool = false
+    let pair_el0: u32 = AST_NONE
+    let pair_el1: u32 = AST_NONE
+    let pair_mode: u8 = COMP_BIND_DECL
+    let pair_fresh: bool = true
+    let local_fast: bool = false
+    let local_slot: u32 = 0u32
+    let local_hit_level: u32 = 0u32
+    let local_hit_li: u32 = 0u32
+    if is_of && !is_await && decl != AST_NONE && a.stmts[decl].kind == STMT_VAR {
+        let sub: u8 = a.stmts[decl].sub_kind
+        let dp: u32 = a.var_decls[a.stmts[decl].a].pat
+        if dp != AST_NONE && a.pats[dp].kind == PAT_IDENT && it < 65536u32 {
+            let nm: u32 = str_intern(mut strs, a.pats[dp].str_val)
+            let hit: RefHit = comp_find(c, nm)
+            if hit.found && hit.level == c.cur_fn {
+                let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+                if !lv.is_cell && lv.slot < 65536u32 && (sub != VAR_VAR || !lv.is_const) {
+                    local_fast = true
+                    local_slot = lv.slot
+                    local_hit_level = hit.level
+                    local_hit_li = hit.li
+                }
+            }
+        } else if dp != AST_NONE && a.pats[dp].kind == PAT_ARRAY && a.pats[dp].b == 2u32 {
+            let ps: u32 = a.pats[dp].a
+            let e0: u32 = a.id_pool[ps]
+            let e1: u32 = a.id_pool[ps + 1u32]
+            if a.pats[e0].kind == PAT_IDENT && a.pats[e1].kind == PAT_IDENT {
+                pair_fast = true
+                pair_el0 = e0
+                pair_el1 = e1
+                if sub == VAR_VAR {
+                    pair_mode = COMP_BIND_ASSIGN
+                    pair_fresh = false
+                }
+            }
+        }
+    }
     let top: u32 = comp_here(c)
-    let step: u32 = if is_of {
+    let step: u32 = if local_fast {
+        comp_emit_at(mut c, OP_ITER_STEP_LOCAL, it | (local_slot << 16u32), COMP_NONE, pos)
+    } else if pair_fast {
+        comp_emit_at(mut c, OP_ITER_STEP_PAIR, it, COMP_NONE, pos)
+    } else if is_of {
         comp_emit_at(mut c, OP_ITER_STEP, it, COMP_NONE, pos)
     } else {
         comp_emit_at(mut c, OP_FOR_IN, it, COMP_NONE, pos)
@@ -4837,7 +4929,15 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
         comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
     }
     comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, it, COMP_ITER_SYNC)
-    comp_bind_loop(mut c, a, mut strs, decl, left_expr, pos)
+    if local_fast {
+        c.fns[local_hit_level].locals[local_hit_li].initialized = true
+        c.fns[local_hit_level].locals[local_hit_li].num_ok = false
+    } else if pair_fast {
+        comp_bind_pat(mut c, a, mut strs, pair_el0, pair_mode, pair_fresh)
+        comp_bind_pat(mut c, a, mut strs, pair_el1, pair_mode, pair_fresh)
+    } else {
+        comp_bind_loop(mut c, a, mut strs, decl, left_expr, pos)
+    }
     comp_stmt_noval(mut c, a, mut strs, body)
     comp_loop_set_cont_here(mut c)
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)

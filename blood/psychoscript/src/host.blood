@@ -172,37 +172,61 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
             }
         }
     }
-    let args_opt: Option<std.bytes.Bytes> = if lend_store >= 0i64 {
-        if ready.len() <= 1u64 {
-            let only_null: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
-            only_null.push_str("[null]")
-            .Some(only_null)
-        } else {
-            let rest: Vec<Slot> = []
-            rest.push(SLOT_NULL)
-            let ri: u64 = 1u64
-            while ri < ready.len() {
-                rest.push(ready[ri])
-                ri += 1u64
+    let used_scratch: bool = false
+    let args_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    let use_static_null: bool = lend_store >= 0i64 && ready.len() <= 1u64
+    if !use_static_null {
+        if !vm.host_args_busy {
+            vm.host_args_busy = true
+            let ok_args: bool = if lend_store >= 0i64 {
+                let rest: Vec<Slot> = []
+                rest.push(SLOT_NULL)
+                let ri: u64 = 1u64
+                while ri < ready.len() {
+                    rest.push(ready[ri])
+                    ri += 1u64
+                }
+                host_args_json_to_vm_scratch(mut vm, rest)
+            } else {
+                host_args_json_to_vm_scratch(mut vm, ready)
             }
-            host_args_json(mut vm, rest)
+            if !ok_args {
+                vm.host_args_busy = false
+                return host_arg_failed(mut vm, is_async)
+            }
+            used_scratch = true
+        } else {
+            let args_opt: Option<std.bytes.Bytes> = if lend_store >= 0i64 {
+                let rest: Vec<Slot> = []
+                rest.push(SLOT_NULL)
+                let ri: u64 = 1u64
+                while ri < ready.len() {
+                    rest.push(ready[ri])
+                    ri += 1u64
+                }
+                host_args_json(mut vm, rest)
+            } else {
+                host_args_json(mut vm, ready)
+            }
+            if args_opt is .None {
+                return host_arg_failed(mut vm, is_async)
+            }
+            args_bytes = match args_opt { .Some(x) => x, .None => return SLOT_UNDEF }
         }
-    } else {
-        host_args_json(mut vm, ready)
     }
-    if args_opt is .None {
-        return host_arg_failed(mut vm, is_async)
-    }
-    // The argument array stays the byte buffer the serializer wrote: the callback reads it as a
-    // slice of bytes in place, so no text is built for a call that never suspends.
-    let args_bytes: std.bytes.Bytes = match args_opt { .Some(x) => x, .None => return SLOT_UNDEF }
-    let args_b: [u8] = args_bytes.view_of()
     let call_id: u64 = host_next_call_id(mut vm)
     host_out_ensure(mut vm)
+    let static_null: [u8] = "[null]"
     // Nothing here reads the path: the native tree above does not, and the C ABI borrows it
     // straight from the function table, so a plain call clones no name at all - only the
     // suspension below makes an owned text, to record it in the pending call.
-    let rc: i64 = host_invoke_host_out(mut vm, cb_fn, user_data, call_id, at, args_b, lend_store, lend_from, lend_to, lend_kind)
+    let rc: i64 = if used_scratch {
+        host_invoke_host_out_scratch(mut vm, cb_fn, user_data, call_id, at, lend_store, lend_from, lend_to, lend_kind)
+    } else if use_static_null {
+        host_invoke_host_out(mut vm, cb_fn, user_data, call_id, at, static_null, lend_store, lend_from, lend_to, lend_kind)
+    } else {
+        host_invoke_host_out(mut vm, cb_fn, user_data, call_id, at, args_bytes.view_of(), lend_store, lend_from, lend_to, lend_kind)
+    }
     let code: i64 = rc
     let text: str = ""
     if rc > 65536i64 {
@@ -218,7 +242,8 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
         } else {
             let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
             let big_b: [u8] = big.slice_mut(0u64, total)
-            code = host_invoke_raw(vm, cb_fn, user_data, call_id, at, args_b, lend_store, lend_from, lend_to, lend_kind, mut big_b)
+            let retry_b: [u8] = if used_scratch { vm.host_args.view_of() } else if use_static_null { static_null } else { args_bytes.view_of() }
+            code = host_invoke_raw(vm, cb_fn, user_data, call_id, at, retry_b, lend_store, lend_from, lend_to, lend_kind, mut big_b)
             if code >= 0i64 {
                 let wrote: u64 = code.to_u64()
                 let cap: u64 = if wrote > total { total } else { wrote }
@@ -228,6 +253,10 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
             }
         }
     } else if rc >= 0i64 {
+        if used_scratch {
+            if vm.host_args.cap() > 4096u64 { vm.host_args = std.bytes.Bytes.with_capacity(0u64) }
+            vm.host_args_busy = false
+        }
         // The answer is read where the callback wrote it: a lone primitive is its value with no
         // copy at all, and only a structured answer is decoded and parsed.
         return host_finish_out(mut vm, rc.to_u64(), is_async)
@@ -236,8 +265,17 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
     }
     if code == PS_CB_SUSPEND {
         let name: str = vm.host_fns[at].name.clone()
-        let args_text: str = std.text.from_utf8_lossy(args_b)
+        let susp_b: [u8] = if used_scratch { vm.host_args.view_of() } else if use_static_null { static_null } else { args_bytes.view_of() }
+        let args_text: str = std.text.from_utf8_lossy(susp_b)
+        if used_scratch {
+            if vm.host_args.cap() > 4096u64 { vm.host_args = std.bytes.Bytes.with_capacity(0u64) }
+            vm.host_args_busy = false
+        }
         return host_suspend(mut vm, call_id, name, args_text, flags)
+    }
+    if used_scratch {
+        if vm.host_args.cap() > 4096u64 { vm.host_args = std.bytes.Bytes.with_capacity(0u64) }
+        vm.host_args_busy = false
     }
     if code >= 0i64 {
         return host_finish_value(mut vm, text, code, is_async)
@@ -510,6 +548,24 @@ priv fn host_invoke_host_out(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u6
     rc
 }
 
+/// Same as [[host_invoke_host_out]], borrowing `vm.host_args` directly as a disjoint place of `vm`.
+priv fn host_invoke_host_out_scratch(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32) -> i64 needs { PsHostAbi } {
+    let out_b: [u8] = vm.host_out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
+    let path_b: [u8] = vm.host_fns[path_at].name
+    let args_b: [u8] = vm.host_args.view_of()
+    if lend_store >= 0i64 {
+        let sid: u64 = lend_store.to_u64()
+        if sid < vm.heap.storages.len() {
+            let data: [u8] = vm.heap.storages[sid].data.view_of()
+            if lend_to <= data.len {
+                return PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
+            }
+        }
+    }
+    let none_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
+}
+
 /// The next durable-call id. Ids are never reused, so a resume cannot settle a later call.
 @overflow(wrap)
 fn host_next_call_id(mut vm: Vm) -> u64 {
@@ -608,12 +664,58 @@ priv fn host_fast_value(mut heap: Heap, mut strs: StrTable, object_proto: i32, a
     }
     let (ok, iv, next): (bool, i64, u64) = perf_json_parse_int_fast(b, at, n)
     if ok { return (true, val_num(iv.to_f64()), next) }
+    // Also accept whole-number floats like "42.0" or "0.0" (emitted by JSON serializers for f64).
+    let (ok2, iv2, next2): (bool, i64, u64) = host_fast_parse_whole_float(b, at, n)
+    if ok2 { return (true, val_num(iv2.to_f64()), next2) }
     (false, SLOT_UNDEF, pos)
 }
 
 /// The bytes between the quotes of the clean ASCII string at `at`, or `ok` false when it holds an
 /// escape, a control byte or a byte at or above 0x80, or never closes. Nothing is allocated, so the
 /// caller can read the text, or its key, straight out of the buffer.
+/// Parses an integer with a trailing ".0" (e.g. "0.0", "42.0", "-7.0") as an exact integer f64.
+/// Rejects "-0.0", non-zero fractional digits, exponents, and >15-digit mantissas so the general parser handles them.
+@inline
+priv fn host_fast_parse_whole_float(b: [u8], pos: u64, n: u64) -> (bool, i64, u64) {
+    let at: u64 = pos
+    if at >= n { return (false, 0i64, pos) }
+    let neg: bool = false
+    if b[at] == 0x2du8 {
+        neg = true
+        at += 1u64
+        if at >= n { return (false, 0i64, pos) }
+    }
+    let acc: u64 = 0u64
+    let c0: u8 = b[at]
+    if c0 == 0x30u8 {
+        if neg { return (false, 0i64, pos) }
+        at += 1u64
+    } else if c0 >= 0x31u8 && c0 <= 0x39u8 {
+        let nd: u64 = 0u64
+        while at < n && nd < 15u64 {
+            let d: u8 = b[at]
+            if d < 0x30u8 || d > 0x39u8 { break }
+            acc = acc * 10u64 + (d - 0x30u8).to_u64()
+            at += 1u64
+            nd += 1u64
+        }
+    } else {
+        return (false, 0i64, pos)
+    }
+    if at + 1u64 >= n || b[at] != 0x2eu8 || b[at + 1u64] != 0x30u8 {
+        return (false, 0i64, pos)
+    }
+    at += 2u64
+    if at < n {
+        let tail: u8 = b[at]
+        if (tail >= 0x30u8 && tail <= 0x39u8) || tail == 0x65u8 || tail == 0x45u8 || tail == 0x2eu8 {
+            return (false, 0i64, pos)
+        }
+    }
+    if neg { return (true, 0i64 - acc.to_i64(), at) }
+    (true, acc.to_i64(), at)
+}
+
 priv fn host_fast_string(b: [u8], at: u64) -> (bool, u64, u64) {
     let n: u64 = b.len
     let from: u64 = at + 1u64
@@ -871,27 +973,60 @@ priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Cloc
 /// else is truncated off and written by [[ops_value_to_json]], byte for byte what it wrote before,
 /// the run's value depth limit included: a record at or past `vm.limits.max_value_depth` is never
 /// taken by the fast writer, so the serializer reports that limit exactly as it always has.
-fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let max_depth: u32 = vm.limits.max_value_depth
     let n: u64 = args.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    if vm.host_args.cap() < 64u64 {
+        vm.host_args = std.bytes.Bytes.with_capacity(64u64)
+    } else {
+        vm.host_args.clear()
+    }
+    vm.host_args.push_byte(0x5bu8)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { vm.host_args.push_byte(0x2cu8) }
+        let from: u64 = vm.host_args.len()
+        if !host_write_fast_json(vm.heap, vm.strs, args[i], 0u32, max_depth, mut vm.host_args) {
+            vm.host_args.truncate(from)
+            let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], max_depth)
+            if r is .Err(e) {
+                vm_throw_type(mut vm, e.message.clone())
+                return false
+            }
+            if r is .Ok(item) { vm.host_args.push_str(item) }
+        }
+        i = i + 1u64
+    }
+    vm.host_args.push_byte(0x5du8)
+    true
+}
+
+priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, mut out: std.bytes.Bytes) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let max_depth: u32 = vm.limits.max_value_depth
+    let n: u64 = args.len()
     out.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
         if i > 0u64 { out.push_byte(0x2cu8) }
         let from: u64 = out.len()
-        if !host_write_fast_json(vm, args[i], 0u32, max_depth, mut out) {
+        if !host_write_fast_json(vm.heap, vm.strs, args[i], 0u32, max_depth, mut out) {
             out.truncate(from)
             let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], max_depth)
             if r is .Err(e) {
                 vm_throw_type(mut vm, e.message.clone())
-                return .None
+                return false
             }
             if r is .Ok(item) { out.push_str(item) }
         }
         i = i + 1u64
     }
     out.push_byte(0x5du8)
+    true
+}
+
+fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    if !host_args_json_into(mut vm, args, mut out) { return .None }
     .Some(out)
 }
 
@@ -912,7 +1047,7 @@ fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs 
 /// writes exactly the bytes the serializer writes - `val_f64_to_str` for a number, and
 /// [[str_push_json_quoted]] for a string, which both have the same ASCII spelling - so the two
 /// paths cannot disagree.
-priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut out: std.bytes.Bytes) -> bool {
+priv fn host_write_fast_json(heap: Heap, strs: StrTable, s: Slot, depth: u32, max_depth: u32, mut out: std.bytes.Bytes) -> bool {
     if val_is_undef(s) {
         out.push_str("null")
         return true
@@ -933,33 +1068,33 @@ priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut ou
         if val_as_bool(s) { out.push_str("true") } else { out.push_str("false") }
         return true
     }
-    if val_is_str(s) { return str_push_json_quoted(vm.strs, val_as_id(s), mut out) }
+    if val_is_str(s) { return str_push_json_quoted(strs, val_as_id(s), mut out) }
     if !val_is_obj(s) { return false }
     let id: u32 = val_as_id(s)
-    if !ops_obj_live(vm, id) { return false }
-    if ops_obj_kind(vm, id) != KIND_ORDINARY { return false }
+    if id.to_u64() >= heap.objs.len() || !heap.objs[id.to_u64()].alive { return false }
+    if heap.objs[id.to_u64()].kind != KIND_ORDINARY { return false }
     if depth > HOST_FAST_WRITE_DEPTH || depth >= max_depth { return false }
-    if host_json_has_to_json(vm, id) { return false }
-    let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+    if host_json_has_to_json(heap, id) { return false }
+    let nprops: u64 = heap.objs[id.to_u64()].props.len()
     if nprops > HOST_FAST_WRITE_PROPS { return false }
     let k: u64 = 0u64
     while k < nprops {
-        let prop: Prop = vm.heap.objs[id.to_u64()].props[k]
+        let prop: Prop = heap.objs[id.to_u64()].props[k]
         if prop.is_sym { return false }
         if (prop.flags & (PROP_ENUM | PROP_ACCESSOR)) != PROP_ENUM { return false }
-        if !str_is_plain_non_index_ascii(vm.strs, prop.key) { return false }
+        if !str_is_plain_non_index_ascii(strs, prop.key) { return false }
         k = k + 1u64
     }
     out.push_byte(0x7bu8)
     let first: bool = true
     k = 0u64
     while k < nprops {
-        let prop: Prop = vm.heap.objs[id.to_u64()].props[k]
+        let prop: Prop = heap.objs[id.to_u64()].props[k]
         if !val_is_undef(prop.val) {
             if !first { out.push_byte(0x2cu8) }
-            if !str_push_json_quoted(vm.strs, prop.key, mut out) { return false }
+            if !str_push_json_quoted(strs, prop.key, mut out) { return false }
             out.push_byte(0x3au8)
-            if !host_write_fast_json(vm, prop.val, depth + 1u32, max_depth, mut out) { return false }
+            if !host_write_fast_json(heap, strs, prop.val, depth + 1u32, max_depth, mut out) { return false }
             first = false
         }
         k = k + 1u64
@@ -972,18 +1107,18 @@ priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut ou
 /// serializer that can call it. The walk stops at the first link it cannot read - a dead slot or a
 /// prototype that is not a plain object, whose own property table says nothing about its lookup - and
 /// answers that a `toJSON` is there, so no chain is ever taken for a clean one by accident.
-priv fn host_json_has_to_json(vm: Vm, id: u32) -> bool {
+priv fn host_json_has_to_json(heap: Heap, id: u32) -> bool {
     let at: u64 = id.to_u64()
     let guard: u32 = 0u32
     while guard < 64u32 {
-        if at >= vm.heap.objs.len() { return true }
-        if !vm.heap.objs[at].alive { return true }
-        if vm.heap.objs[at].kind != KIND_ORDINARY { return true }
-        let got: Option<Prop> = obj_get_own(vm.heap, at.to_u32(), ATOM_TO_JSON, false)
+        if at >= heap.objs.len() { return true }
+        if !heap.objs[at].alive { return true }
+        if heap.objs[at].kind != KIND_ORDINARY { return true }
+        let got: Option<Prop> = obj_get_own(heap, at.to_u32(), ATOM_TO_JSON, false)
         if got is .Some(p) {
             if p.key == ATOM_TO_JSON { return true }
         }
-        let proto: i32 = vm.heap.objs[at].proto
+        let proto: i32 = heap.objs[at].proto
         if proto < 0i32 { return false }
         at = proto.to_u64()
         guard = guard + 1u32

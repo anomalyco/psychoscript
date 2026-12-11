@@ -2004,7 +2004,7 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
     }
     if ascii {
         let h: u64 = str_hash_ascii(text)
-        snap_intern_add(mut tbl, text, id.to_u32())
+        let key_copy: str = text.clone()
         tbl.entries.push(StrEntry {
             utf8: text
             utf16: Vec.new<u16>()
@@ -2012,14 +2012,14 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
             has_lone_surrogates: false
             hash: h
             alive: true
+            interned: false
         })
+        snap_intern_add(mut tbl, key_copy, id.to_u32())
         return true
     }
     let lone: bool = str_units_have_lone_surrogate(units)
     let h: u64 = str_hash_units(units)
-    if !lone {
-        snap_intern_add(mut tbl, text, id.to_u32())
-    }
+    let key_copy: str = if !lone { text.clone() } else { "" }
     tbl.entries.push(StrEntry {
         utf8: text
         utf16: units
@@ -2027,7 +2027,11 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
         has_lone_surrogates: lone
         hash: h
         alive: true
+        interned: false
     })
+    if !lone {
+        snap_intern_add(mut tbl, key_copy, id.to_u32())
+    }
     true
 }
 
@@ -2218,7 +2222,7 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
             alive: false
             visit: 0u32
             props: props
-            prop_idx: Map.new<u64, u32>()
+            prop_idx: OBJ_NO_PROP_IDX
         })
         if !placed {
             r.ok = false
@@ -2238,7 +2242,7 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
         alive: true
         visit: 0u32
         props: props
-        prop_idx: Map.new<u64, u32>()
+        prop_idx: OBJ_NO_PROP_IDX
     })
     if !placed {
         r.ok = false

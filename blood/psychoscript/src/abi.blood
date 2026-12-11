@@ -174,11 +174,11 @@ priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 needs { std.sys
 /// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
 /// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
 /// precedes the first run has no JSON text banked yet, and only that path builds it.
-priv fn abi_outcome_out(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
-    if held.last_outcome_json.len > 0u64 {
-        return abi_write_out(held.last_outcome_json, mut out_buf)
+priv fn abi_outcome_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+    if held.last_outcome_json.len == 0u64 {
+        held.last_outcome_json = diag_outcome_to_json(held.last_outcome.clone())
     }
-    abi_write_out(diag_outcome_to_json(held.last_outcome.clone()), mut out_buf)
+    abi_write_out(held.last_outcome_json, mut out_buf)
 }
 
 priv fn abi_eval(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -188,7 +188,7 @@ priv fn abi_eval(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 ne
     }
     let ran: OutcomeData = rt_eval(mut held, s)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 priv fn abi_eval_compiled(mut held: PsRuntime, prog_id: u32, mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -196,7 +196,7 @@ priv fn abi_eval_compiled(mut held: PsRuntime, prog_id: u32, mut out_buf: [u8]) 
     if prog_id.to_u64() >= count { return PS_ERR_ARG }
     let ran: OutcomeData = rt_eval_compiled(mut held, prog_id)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 priv fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -206,7 +206,7 @@ priv fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8])
     }
     let ran: OutcomeData = rt_eval_resumable(mut held, s)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 priv fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
@@ -237,7 +237,7 @@ priv fn abi_resume(mut held: PsRuntime, call_id: u64, is_err: u32, err_kind: [u8
     }
     let ran: OutcomeData = rt_resume_call(mut held, call_id, is_err != 0u32, kind, json)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 /// Writes the active run's snapshot, after flushing the heap's inline promise reactions back into
@@ -271,7 +271,7 @@ priv fn abi_session_start(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) 
     }
     let ran: OutcomeData = rt_session_start(mut held, s)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 priv fn abi_session_call(mut held: PsRuntime, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -285,7 +285,7 @@ priv fn abi_session_call(mut held: PsRuntime, name: [u8], args_json: [u8], mut o
     }
     let ran: OutcomeData = rt_session_call(mut held, fn_name, json)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 priv fn abi_session_module(mut held: PsRuntime, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -299,7 +299,7 @@ priv fn abi_session_module(mut held: PsRuntime, name: [u8], source: [u8], mut ou
     }
     let ran: OutcomeData = rt_session_eval_module(mut held, module_name, s)
     let _ = ran
-    abi_outcome_out(held, mut out_buf)
+    abi_outcome_out(mut held, mut out_buf)
 }
 
 /// The ABI version this library was built for: a C host refuses a different number.
@@ -405,7 +405,7 @@ fn ps_runtime_last_outcome(rt: u64, mut out_buf: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } { abi_outcome_out(held, mut out_buf) }
+    let code: i64 = provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } { abi_outcome_out(mut held, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 

@@ -881,7 +881,7 @@ priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 
         let payload: u64 = heap.objs[oid].payload.to_u64()
         heap.objs[oid].alive = false
         heap.objs[oid].props = Vec.new<Prop>()
-        heap.objs[oid].prop_idx = Map.new<u64, u32>()
+        heap_drop_prop_idx(mut heap, oid)
         gc_release_kind(mut heap, kind, payload, stores)
         heap.free_objs.push(oid.to_u32())
         gc.colors[oid] = GC_FREE
@@ -902,7 +902,6 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         if p < heap.maps.len() {
             heap.maps[p].entries = Vec.new<MapEntry>()
             heap.maps[p].buckets = Vec.new<i32>()
-            heap.maps[p].next_link = Vec.new<i32>()
             heap.maps[p].live_count = 0u64
         }
         return

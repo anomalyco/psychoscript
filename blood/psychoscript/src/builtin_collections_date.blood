@@ -562,6 +562,14 @@ priv fn bi_col_key_hash(vm: Vm, key: Slot) -> u64 {
     omap_key_hash_bigints(vm.strs, vm.heap.bigints, key)
 }
 
+/// Mutable-VM variant of `bi_col_key_hash` that caches computed string hashes into `StrEntry.hash`.
+@inline
+priv fn bi_col_key_hash_mut(mut vm: Vm, key: Slot) -> u64 {
+    if val_is_num(key) { return bi_col_num_hash(val_as_num(key)) }
+    if val_is_str(key) { return omap_mix(str_hash_cache(mut vm.strs, val_as_id(key)) ^ 0x9e37_79b9_7f4a_7c15u64) }
+    omap_key_hash_bigints(vm.strs, vm.heap.bigints, key)
+}
+
 /// Whether `h`'s bucket chain holds an entry for `key` whose liveness is `want`. A tombstone stays
 /// chained until a rehash drops it, so this finds both twins of a delete-then-re-insert.
 priv fn bi_col_chain_twin(vm: Vm, mi: u64, h: u64, key: Slot, want: bool) -> bool {
@@ -570,12 +578,12 @@ priv fn bi_col_chain_twin(vm: Vm, mi: u64, h: u64, key: Slot, want: bool) -> boo
     let at: i32 = vm.heap.maps[mi].buckets[h & (nb - 1u64)]
     while at >= 0i32 {
         let ci: u64 = at.to_u64()
-        if ci >= vm.heap.maps[mi].entries.len() || ci >= vm.heap.maps[mi].next_link.len() { return false }
+        if ci >= vm.heap.maps[mi].entries.len() { return false }
         if vm.heap.maps[mi].entries[ci].alive == want && vm.heap.maps[mi].entries[ci].key_hash == h {
             let ek: Slot = vm.heap.maps[mi].entries[ci].key
             if omap_key_eq_bigints(vm.strs, vm.heap.bigints, ek, key) { return true }
         }
-        at = vm.heap.maps[mi].next_link[ci]
+        at = vm.heap.maps[mi].entries[ci].next
     }
     false
 }
@@ -605,9 +613,8 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
         let nan_key: bool = std.f64.is_nan(val_as_num(key))
         while at >= 0i32 {
             let idx: u64 = at.to_u64()
-            let e: MapEntry = vm.heap.maps[mi].entries[idx]
-            if e.alive && e.key_hash == h {
-                let ek: Slot = e.key
+            if vm.heap.maps[mi].entries[idx].alive && vm.heap.maps[mi].entries[idx].key_hash == h {
+                let ek: Slot = vm.heap.maps[mi].entries[idx].key
                 let hit: bool = if nan_key {
                     val_is_num(ek) && std.f64.is_nan(val_as_num(ek))
                 } else {
@@ -615,7 +622,7 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
                 }
                 if hit { return at.to_i64() }
             }
-            at = vm.heap.maps[mi].next_link[idx]
+            at = vm.heap.maps[mi].entries[idx].next
         }
         return -1i64
     }
@@ -636,15 +643,11 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
         let k_grow: bool = k_ref.buf_id != STR_NO_GROW && k_buf < vm.strs.grow_bufs.len() && k_off + k_len <= vm.strs.grow_bufs[k_buf].len()
         while at >= 0i32 {
             let idx: u64 = at.to_u64()
-            let e: MapEntry = vm.heap.maps[mi].entries[idx]
-            if e.alive && e.key_hash == h {
-                let ek: Slot = e.key
+            if vm.heap.maps[mi].entries[idx].alive && vm.heap.maps[mi].entries[idx].key_hash == h {
+                let ek: Slot = vm.heap.maps[mi].entries[idx].key
                 if val_is_str(ek) {
                     let eid: u32 = val_as_id(ek)
                     if eid == kid { return at.to_i64() }
-                    // Grow vs grow: both sides are ASCII by construction, so a byte-length reject
-                    // and one memcmp settle exactly what `str_eq` would, without its per-entry
-                    // checks. A stale ref falls through to `str_eq`, which degrades the same way.
                     if k_grow {
                         let e_at: u64 = eid.to_u64()
                         if e_at < vm.strs.grow_refs.len() {
@@ -655,14 +658,14 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
                             let e_ok: bool = e_ref.buf_id != STR_NO_GROW && e_buf < vm.strs.grow_bufs.len() && e_off + e_len <= vm.strs.grow_bufs[e_buf].len()
                             if e_ok {
                                 if e_len != k_len {
-                                    at = vm.heap.maps[mi].next_link[idx]
+                                    at = vm.heap.maps[mi].entries[idx].next
                                     continue
                                 }
                                 if e_at < vm.strs.entries.len() && vm.strs.entries[e_at].alive {
                                     let x: [u8] = vm.strs.grow_bufs[e_buf].view_range(e_off, e_off + e_len)
                                     let y: [u8] = vm.strs.grow_bufs[k_buf].view_range(k_off, k_off + k_len)
                                     if std.bytes.eq(x, y) { return at.to_i64() }
-                                    at = vm.heap.maps[mi].next_link[idx]
+                                    at = vm.heap.maps[mi].entries[idx].next
                                     continue
                                 }
                             }
@@ -671,17 +674,16 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
                     if str_eq(vm.strs, eid, kid) { return at.to_i64() }
                 }
             }
-            at = vm.heap.maps[mi].next_link[idx]
+            at = vm.heap.maps[mi].entries[idx].next
         }
         return -1i64
     }
     while at >= 0i32 {
         let idx: u64 = at.to_u64()
-        let e: MapEntry = vm.heap.maps[mi].entries[idx]
-        if e.alive && e.key_hash == h && omap_key_eq_bigints(vm.strs, vm.heap.bigints, e.key, key) {
+        if vm.heap.maps[mi].entries[idx].alive && vm.heap.maps[mi].entries[idx].key_hash == h && omap_key_eq_bigints(vm.strs, vm.heap.bigints, vm.heap.maps[mi].entries[idx].key, key) {
             return at.to_i64()
         }
-        at = vm.heap.maps[mi].next_link[idx]
+        at = vm.heap.maps[mi].entries[idx].next
     }
     -1i64
 }
@@ -701,8 +703,7 @@ priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) 
     // last entry it visited even once compaction has shifted the indices under it.
     let seq: u64 = vm.heap.maps[mi].next_seq
     vm.heap.maps[mi].next_seq += 1u64
-    vm.heap.maps[mi].entries.push(MapEntry { key: key, val: val, key_hash: h, seq: seq, alive: true })
-    vm.heap.maps[mi].next_link.push(-1i32)
+    vm.heap.maps[mi].entries.push(MapEntry { key: key, val: val, key_hash: h, seq: seq, next: -1i32, alive: true })
     omap_link(mut vm.heap.maps[mi], idx, h)
     vm.heap.maps[mi].live_count += 1u64
     true
@@ -712,7 +713,7 @@ priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) 
 priv fn bi_col_omap_set_fast(mut vm: Vm, mp: u32, key: Slot, val: Slot) {
     let mi: u64 = mp.to_u64()
     if mi >= vm.heap.maps.len() { return }
-    let h: u64 = bi_col_key_hash(vm, key)
+    let h: u64 = bi_col_key_hash_mut(mut vm, key)
     // An overwrite appends nothing, so it cannot leave a dead twin of its own key behind: a delete
     // that left one compacted the map and an insert that made one tidied it, so only a fresh insert
     // carries on to the tombstone compare.
@@ -745,7 +746,7 @@ priv fn bi_col_omap_has_fast(vm: Vm, mp: u32, key: Slot) -> bool {
 priv fn bi_col_omap_delete_fast(mut vm: Vm, mp: u32, key: Slot) -> bool {
     let mi: u64 = mp.to_u64()
     if mi >= vm.heap.maps.len() { return false }
-    let h: u64 = bi_col_key_hash(vm, key)
+    let h: u64 = bi_col_key_hash_mut(mut vm, key)
     let slot: i64 = bi_col_omap_find_fast(vm, mi, h, key)
     if slot < 0i64 { return false }
     let idx: u64 = slot.to_u64()
@@ -1282,7 +1283,6 @@ priv fn bi_col_set_copy(mut vm: Vm, sp: u32) -> u32 {
     let n: u64 = vm.heap.maps[si].entries.len()
     let live: u64 = vm.heap.maps[si].live_count
     vm.heap.maps[np.to_u64()].entries.reserve(live)
-    vm.heap.maps[np.to_u64()].next_link.reserve(live)
     let i: u64 = 0u64
     while i < n {
         if vm.heap.maps[si].entries[i].alive {

@@ -103,6 +103,7 @@ struct StrEntry {
     has_lone_surrogates: bool,
     hash: u64,
     alive: bool,
+    interned: bool,
 }
 
 /// The table: a dense id space, a dedup map for well-formed text, and the recycled ids.
@@ -127,15 +128,17 @@ struct StrTable {
     grow_free: Vec<u32>,
     /// The shared block small concatenations append to, or `STR_NO_GROW` before the first one.
     arena_id: u32,
-    /// `1` when the entry's `utf8` is a key in `intern`, `0` when it is not. Only a slot with a key
-    /// to drop pays for the lookup when it is recycled.
-    interned_flags: Vec<u8>,
+
     /// The id of the one-character string for each ASCII byte, filled in on first use so the atom
     /// table stays the `ATOM_BASE_COUNT` entries the rest of the runtime indexes.
     ascii_chars: Vec<u32>,
     /// Grow buffers allocated since the last reclamation pass, so a long run of one-shot
     /// concatenations does not pay for a scan on every one of them.
     grow_allocs_since_gc: u32,
+    /// Lazy direct-mapped non-pinning memo for `str_concat_str_i64(prefix, n)`.
+    /// Every hit is verified against `alive` and exact bytes; entries are never GC roots.
+    ci_tag: Vec<u64>,
+    ci_id: Vec<u32>,
 }
 
 /// The table with all `ATOM_BASE_COUNT` atoms interned as ids `0..52`.
@@ -149,9 +152,10 @@ fn str_table_new() -> StrTable {
         grow_bufs: std.Vec.new<std.bytes.Bytes>(),
         grow_free: std.Vec.new<u32>(),
         arena_id: STR_NO_GROW,
-        interned_flags: std.Vec.new<u8>(),
         ascii_chars: std.Vec.filled<u32>(128u64, STR_NO_GROW),
         grow_allocs_since_gc: 0u32,
+        ci_tag: std.Vec.new<u64>(),
+        ci_id: std.Vec.new<u32>(),
     };
     str_seed_atoms(mut tbl);
     tbl
@@ -234,9 +238,9 @@ fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
     if !str_entry_ok(tbl, id) { return ATOM_EMPTY };
     if str_len_utf16(tbl, id) == 0u64 { return ATOM_EMPTY };
     if tbl.entries[id].has_lone_surrogates { return id };
-    str_sync_meta(mut tbl);
     let at: u64 = id.to_u64();
-    if tbl.interned_flags[at] != 0u8 { return id };
+    if tbl.entries[at].interned { return id };
+    str_sync_meta(mut tbl);
     let text: str = str_get_utf8(tbl, id);
     if tbl.intern.lookup_str(text) is .Some(hit) {
         if str_entry_ok(tbl, hit) { return hit };
@@ -249,7 +253,7 @@ fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
         tbl.grow_refs[at] = str_no_grow_ref();
     };
     tbl.intern.insert(text, id);
-    tbl.interned_flags[at] = 1u8;
+    tbl.entries[at].interned = true;
     id
 }
 
@@ -279,8 +283,7 @@ priv fn str_intern_text(mut tbl: StrTable, text: str) -> u32 {
     // not hold, so an interned atom takes the flat form.
     let id: u32 = str_alloc_flat_ascii(mut tbl, text);
     tbl.intern.insert(text.clone(), id);
-    let at: u64 = id.to_u64();
-    if at < tbl.interned_flags.len() { tbl.interned_flags[at] = 1u8 };
+    tbl.entries[id.to_u64()].interned = true;
     id
 }
 
@@ -391,7 +394,6 @@ priv fn str_no_grow_ref() -> StrGrowRef {
 priv fn str_sync_meta(mut tbl: StrTable) {
     let n: u64 = tbl.entries.len();
     while tbl.grow_refs.len() < n { tbl.grow_refs.push(str_no_grow_ref()) };
-    while tbl.interned_flags.len() < n { tbl.interned_flags.push(0u8) };
 }
 
 /// The buffer `id` reads its text from, or `STR_NO_GROW` when it stores the text itself.
@@ -426,7 +428,8 @@ priv fn str_is_grow(tbl: StrTable, id: u32) -> bool {
 }
 
 /// The ASCII bytes of a live `id`, wherever they are stored: a view of the table, never a copy.
-priv fn str_ascii_view(tbl: StrTable, id: u32) -> [u8] {
+@inline
+fn str_ascii_view(tbl: StrTable, id: u32) -> [u8] {
     let g: u32 = str_grow_buf(tbl, id);
     if g != STR_NO_GROW {
         let off: u64 = str_grow_off(tbl, id);
@@ -491,6 +494,8 @@ fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32 {
 /// result is a new id over the same bytes. A loop that builds one string a piece at a time is
 /// linear, where copying both sides per step made it quadratic.
 fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {
+    if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a };
+    if a == ATOM_EMPTY && str_entry_ok(tbl, b) { return b };
     // The shape a builder loop hits most: `a` is the tail of its own grow buffer and `b` is one
     // ASCII byte (a separator, a digit, a closing brace). The byte goes onto that buffer and one
     // slot names it, with no length read, no buffer search and no copy of either side.
@@ -748,7 +753,7 @@ fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
             tbl.grow_refs[at] = str_no_grow_ref();
         };
     };
-    if at < tbl.interned_flags.len() { tbl.interned_flags[at] = 0u8 };
+    tbl.entries[at].interned = false;
     tbl.entries[at].alive = false;
     tbl.entries[at].utf8 = "";
     tbl.entries[at].utf16 = std.Vec.new<u16>();
@@ -764,8 +769,7 @@ fn str_gc_after_sweep(mut tbl: StrTable) {
 /// Record that `id` owns a key in `intern` (used by snapshot restore after inserting into `intern`).
 fn str_mark_interned_flag(mut tbl: StrTable, id: u32) {
     let at: u64 = id.to_u64();
-    while tbl.interned_flags.len() <= at { tbl.interned_flags.push(0u8) };
-    tbl.interned_flags[at] = 1u8;
+    if at < tbl.entries.len() { tbl.entries[at].interned = true };
 }
 
 /// Count one grow buffer allocation toward the next reclamation pass.
@@ -877,6 +881,21 @@ fn str_hash(tbl: StrTable, id: u32) -> u64 {
         return hv;
     };
     str_hash_units(tbl.entries[at].utf16)
+}
+
+/// Like `str_hash`, caching the computed hash into `entries[at].hash` on a miss so repeated
+/// Map/Set lookups on the same string id pay zero hashing.
+@inline
+@overflow(wrap)
+fn str_hash_cache(mut tbl: StrTable, id: u32) -> u64 {
+    let at: u64 = id.to_u64();
+    if at >= tbl.entries.len() { return 0u64 };
+    if !tbl.entries[at].alive { return 0u64 };
+    let h: u64 = tbl.entries[at].hash;
+    if h != 0u64 { return h };
+    let hv: u64 = str_hash(tbl, id);
+    if hv != 0u64 { tbl.entries[at].hash = hv };
+    hv
 }
 
 /// Every code unit of `id`, as a fresh `Vec`.
@@ -1000,14 +1019,20 @@ priv fn str_push_dec_small(mut b: std.bytes.Bytes, n: u64) {
     };
 }
 
-/// The bytes `push_i64` writes, with the small non-negative case written a digit at a time.
+/// The bytes `push_i64` writes, using `push_u64` (two-digit table) for non-negative integers.
 @inline
 priv fn str_push_i64_fast(mut b: std.bytes.Bytes, n: i64) {
-    if n >= 0i64 && n < 1_000_000i64 {
-        str_push_dec_small(mut b, n.to_u64());
+    if n >= 0i64 {
+        b.push_u64(n.to_u64());
     } else {
         b.push_i64(n);
     };
+}
+
+@inline
+@overflow(wrap)
+priv fn str_ci_slot(ai: u64, nu: u64) -> u64 {
+    ((ai * 0x9e37_79b9_7f4a_7c15u64) ^ (nu * 0x517c_c1b7_2722_0a95u64)) & 8191u64
 }
 
 /// `a` ++ the decimal spelling of `n`, with the digits appended where `a` already lives: a builder
@@ -1016,8 +1041,7 @@ priv fn str_push_i64_fast(mut b: std.bytes.Bytes, n: i64) {
 fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
     // The commonest builder shape: `a` is a short flat ASCII string held in its entry and `n` is a
     // small non-negative number, so the pair fits the shared arena block as it stands. Both pieces
-    // go onto that block and one slot names them, with no length read and no buffer lookup for
-    // `a`: the entry holds its whole text and has no grow ref to win over it.
+    // go onto that block and one slot names them in a single pass with no separate decimal_len walk.
     let ai: u64 = a.to_u64();
     if n >= 0i64 && n < 1_000_000i64 && tbl.arena_id != STR_NO_GROW && ai < tbl.entries.len() {
         let ar: u32 = tbl.arena_id;
@@ -1025,12 +1049,48 @@ fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
         if ag < tbl.grow_bufs.len() && tbl.grow_bufs[ag].len() < STR_ARENA_MAX {
             if tbl.entries[a].alive && tbl.entries[a].is_ascii && (ai >= tbl.grow_refs.len() || tbl.grow_refs[ai].buf_id == STR_NO_GROW) {
                 let an: u64 = tbl.entries[a].utf8.len;
-                let plen: u64 = an + std.text.decimal_len(n.to_u64());
-                if plen < STR_GROW_MIN {
+                if an + 6u64 < STR_GROW_MIN {
+                    let nu: u64 = n.to_u64();
+                    let tag: u64 = (ai << 24u64) | nu | 0x8000_0000_0000_0000u64;
+                    let slot: u64 = str_ci_slot(ai, nu);
+                    if tbl.ci_tag.len() == 8192u64 && tbl.ci_tag[slot] == tag {
+                        let cid: u32 = tbl.ci_id[slot];
+                        let ci: u64 = cid.to_u64();
+                        if ci < tbl.entries.len() && tbl.entries[ci].alive && ci < tbl.grow_refs.len() {
+                            let cr: StrGrowRef = tbl.grow_refs[ci];
+                            let cg: u64 = cr.buf_id.to_u64();
+                            let cl: u64 = cr.len.to_u64();
+                            if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
+                                let v: [u8] = tbl.grow_bufs[cg].view_range(cr.off.to_u64(), cr.off.to_u64() + cl);
+                                let pa: [u8] = tbl.entries[a].utf8;
+                                if std.bytes.eq(v[0u64..an], pa) {
+                                    // Verify exact decimal suffix matches `nu` (handles any recycled id safely).
+                                    let acc: u64 = 0u64;
+                                    let d_ok: bool = true;
+                                    let di: u64 = an;
+                                    if cl - an > 1u64 && v[an] == 0x30u8 { d_ok = false };
+                                    while di < cl && d_ok {
+                                        let ch: u8 = v[di];
+                                        if ch < 0x30u8 || ch > 0x39u8 { d_ok = false } else { acc = acc * 10u64 + (ch - 0x30u8).to_u64() };
+                                        di += 1u64;
+                                    };
+                                    if d_ok && acc == nu { return cid };
+                                }
+                            }
+                        }
+                    };
                     let base: u64 = tbl.grow_bufs[ag].len();
                     tbl.grow_bufs[ag].push_str(tbl.entries[a].utf8);
-                    str_push_dec_small(mut tbl.grow_bufs[ag], n.to_u64());
-                    return str_push_grow_fast(mut tbl, ar, base.to_u32(), plen.to_u32())
+                    tbl.grow_bufs[ag].push_u64(nu);
+                    let plen: u64 = tbl.grow_bufs[ag].len() - base;
+                    let nid: u32 = str_push_grow_fast(mut tbl, ar, base.to_u32(), plen.to_u32());
+                    if tbl.ci_tag.len() == 0u64 {
+                        tbl.ci_tag = std.Vec.filled<u64>(8192u64, 0u64);
+                        tbl.ci_id = std.Vec.filled<u32>(8192u64, STR_NO_GROW);
+                    };
+                    tbl.ci_tag[slot] = tag;
+                    tbl.ci_id[slot] = nid;
+                    return nid
                 };
             }
         }
@@ -1151,6 +1211,7 @@ fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
 /// check: `str_intern` put its text in the intern map, which a sweep always keeps, and a snapshot
 /// restore starts the cache empty again. A byte at or above U+0080 is not a whole UTF-8 string on
 /// its own, so it becomes the code unit of that value.
+@inline
 fn str_from_ascii_byte(mut tbl: StrTable, b: u8) -> u32 {
     if b >= 0x80u8 {
         let units: Vec<u16> = std.Vec.with_capacity<u16>(1u64);
@@ -1345,6 +1406,36 @@ fn str_alloc_from_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
     str_push_entry(mut tbl, std.text.from_utf8_lossy(xs), std.Vec.new<u16>(), true, false, 0u64)
 }
 
+/// Adopts an already-validated clean ASCII `Bytes` buffer straight into the string table with
+/// zero copy when its length qualifies for a grow buffer (`>= STR_GROW_MIN` and `<= MAX_STRING_LEN`).
+fn str_alloc_adopt_ascii_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes) -> u32 {
+    let n: u64 = buf.len();
+    if n == 0u64 { return ATOM_EMPTY };
+    if n == 1u64 {
+        let b0: u8 = buf.view_of()[0u64];
+        if b0 < 0x80u8 { return str_from_ascii_byte(mut tbl, b0) };
+    };
+    if n >= STR_GROW_MIN && n <= MAX_STRING_LEN {
+        str_grow_maybe_gc(mut tbl);
+        let g: u32 = 0u32;
+        if !tbl.grow_free.is_empty() {
+            let last: u64 = tbl.grow_free.len() - 1u64;
+            g = tbl.grow_free[last];
+            tbl.grow_free.truncate(last);
+            if g.to_u64() < tbl.grow_bufs.len() {
+                tbl.grow_bufs[g.to_u64()] = buf;
+                str_grow_tick(mut tbl);
+                return str_push_grow_fast(mut tbl, g, 0u32, n.to_u32())
+            }
+        };
+        g = tbl.grow_bufs.len().to_u32();
+        tbl.grow_bufs.push(buf);
+        str_grow_tick(mut tbl);
+        return str_push_grow_fast(mut tbl, g, 0u32, n.to_u32())
+    };
+    str_alloc_from_ascii_bytes(mut tbl, buf.view_of())
+}
+
 /// The id of the ASCII `xs`, sharing the id of equal text already in the table.
 fn str_intern_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
     if xs.len == 0u64 { return ATOM_EMPTY };
@@ -1418,6 +1509,7 @@ priv fn str_blank_entry() -> StrEntry {
         has_lone_surrogates: false,
         hash: STR_HASH_OFFSET,
         alive: false,
+        interned: false,
     }
 }
 
@@ -1434,8 +1526,7 @@ priv fn str_take_slot(mut tbl: StrTable) -> u32 {
     let id: u32 = tbl.free_ids[last];
     tbl.free_ids.truncate(last);
     if id.to_u64() < tbl.entries.len() {
-        let at: u64 = id.to_u64();
-        if !tbl.entries[id].alive && at < tbl.interned_flags.len() && tbl.interned_flags[at] != 0u8 {
+        if !tbl.entries[id].alive && tbl.entries[id].interned {
             str_unmap_id(mut tbl, id)
         };
         return id;
@@ -1446,15 +1537,11 @@ priv fn str_take_slot(mut tbl: StrTable) -> u32 {
 }
 
 /// Drop the intern key `id` owned, if it owned one.
-///
-/// Only a slot `interned_flags` marks holds a key, and `gc.blood` never frees an entry whose text
-/// is a key, so a recycled slot without the flag has nothing to drop.
 priv fn str_unmap_id(mut tbl: StrTable, id: u32) {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() { return };
-    if at >= tbl.interned_flags.len() { return };
-    if tbl.interned_flags[at] == 0u8 { return };
-    tbl.interned_flags[at] = 0u8;
+    if !tbl.entries[at].interned { return };
+    tbl.entries[at].interned = false;
     if tbl.entries[id].has_lone_surrogates { return };
     let key: str = tbl.entries[id].utf8.clone();
     if tbl.intern.lookup_str(key) is .Some(hit) {
@@ -1486,18 +1573,17 @@ priv fn str_push_entry(
     tbl.entries[id].alive = true;
     // A recycled slot drops whatever grow ref and key the entry before it left behind.
     tbl.grow_refs[at] = str_no_grow_ref();
-    tbl.interned_flags[at] = 0u8;
+    tbl.entries[id].interned = false;
     id
 }
 
 /// A new live id whose text is the `len` bytes of buffer `buf_id` at `off`.
 ///
-/// The common case appends a slot: the side tables are already in step with `entries`, so the
-/// entry goes in whole instead of a blank one being pushed, caught up and then overwritten. The
-/// slot a sweep freed already holds empty text, so no drop glue runs for text that is not there.
+/// The common case appends a slot: `grow_refs` is already in step with `entries`, so the
+/// entry goes in whole instead of a blank one being pushed, caught up and then overwritten.
 @inline
 priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -> u32 {
-    if tbl.free_ids.is_empty() && tbl.grow_refs.len() == tbl.entries.len() && tbl.interned_flags.len() == tbl.entries.len() {
+    if tbl.free_ids.is_empty() && tbl.grow_refs.len() == tbl.entries.len() {
         tbl.entries.push(StrEntry {
             utf8: "",
             utf16: std.Vec.new<u16>(),
@@ -1505,9 +1591,9 @@ priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -
             has_lone_surrogates: false,
             hash: 0u64,
             alive: true,
+            interned: false,
         });
         tbl.grow_refs.push(StrGrowRef { buf_id: buf_id, off: off, len: len });
-        tbl.interned_flags.push(0u8);
         return (tbl.entries.len() - 1u64).to_u32()
     };
     let id: u32 = str_take_slot(mut tbl);
@@ -1519,8 +1605,8 @@ priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -
     tbl.entries[id].has_lone_surrogates = false;
     tbl.entries[id].hash = 0u64;
     tbl.entries[id].alive = true;
+    tbl.entries[id].interned = false;
     tbl.grow_refs[at] = StrGrowRef { buf_id: buf_id, off: off, len: len };
-    tbl.interned_flags[at] = 0u8;
     id
 }
 
