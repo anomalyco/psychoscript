@@ -9,14 +9,15 @@
 
 - `globalObject` fixes: a one-shot run suspended without a global object (by a runtime without the option, or an
   earlier version) and resumed with it gets a new one, where reading an undeclared name used to fail with `The global
-  object 'globalThis' isn't a plain object`. A name an unloaded session global object doesn't have resolves without
+  object 'globalThis' isn't a plain object`; one whose binding of that name isn't a plain object, or that a host global
+  shadows, fails to resume with a `SnapshotError`. A name an unloaded session global object doesn't have resolves without
   loading it: unloading records the object's own keys with the binding (saved in snapshots as `globalKeys`; older
   snapshots without it load the object as before). Closure writes are as fast as before 0.17.1 again.
 
 - Fix (sessions): a load from `SessionStore` that leaves the binding unloaded fails the cell with a `SnapshotError`
   (`Loading the session binding 'x' from the store left it unloaded, so the cell can't continue.`) instead of loading
-  it again forever, and a run of loads the store answers at once yields to the event loop, so `timeoutMs` and abort
-  signals still stop it.
+  it again forever, and a run of loads the store answers at once (or from an `async` wrapper that settles in
+  microtasks) yields to the event loop, so `timeoutMs` and abort signals still stop it.
 
 - Rust (std modules): a call of a named import that starts a statement after a line with no semicolon
   (`const x = a()` then `b()`) is a statement of its own, as automatic semicolon insertion makes it in the reference and
