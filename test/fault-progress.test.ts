@@ -263,4 +263,99 @@ describe("fault progress", () => {
     expect(result).toEqual({ afterTimeouts: 0, r: "AbortError", afterAbort: 0, timers: 0 })
   })
 
+
+  test("reads a failed redeclaration gave up on aren't reused by a later cell while another cell runs", async () => {
+    const result = await inChild(`
+      import { Host, Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      let gets = 0
+      let failing = true
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: (key) => {
+          gets++
+          if (!failing) return Promise.resolve(blobs.get(key))
+          return key === "k0" ? Promise.reject(new Error("store unavailable")) : new Promise(() => {})
+        },
+      }
+      const release = Promise.withResolvers()
+      const runtime = Runtime.make({
+        globals: () => ({ wait: Host.fn(() => release.promise, { type: "async", idempotent: true }) }),
+      })
+      const session = runtime.experimental.session({ store })
+      await session.eval("const a = { v: 1 }")
+      await session.eval("const b = { v: 2 }")
+      await session.unload()
+      // Keeps a cell running, so the session never goes idle.
+      const other = session.eval("await wait(); 5")
+      const failed = await session.eval("const a = 1; const b = 2")
+      failing = false
+      const getsBefore = gets
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(), 1000)
+      const read = await session.eval("b.v", { signal: controller.signal }).then((r) => (r.ok ? r.value : r.error.message), (e) => e.name)
+      const released = performance.now()
+      release.resolve(null)
+      const done = await other
+      console.log(JSON.stringify({
+        failed: failed.ok ? "completed" : failed.error.message,
+        read,
+        freshRead: gets > getsBefore,
+        other: done.ok ? done.value : done.error.message,
+        otherPromptly: performance.now() - released < 100,
+      }))
+    `)
+    expect(result).toEqual({ failed: "store unavailable", read: 2, freshRead: true, other: 5, otherPromptly: true })
+  })
+
+  test("a redeclaration whose time runs out while it's prepared reads nothing", async () => {
+    // Parsing and compiling this cell takes longer than its 10 ms, so no store read should start.
+    const result = await inChild(`
+      import { Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      let gets = 0
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: async (key) => (gets++, blobs.get(key)),
+      }
+      const session = Runtime.make({ limits: { timeoutMs: 10 } }).experimental.session({ store })
+      await session.eval("const a = { v: 1 }")
+      await session.unload()
+      const filler = Array.from({ length: 10000 }, (_, i) => "function f" + i + "(x) { return [x, { y: x + " + i + " }] }").join("\\n")
+      const r = await session.eval("const a = 1\\n" + filler + "\\na")
+      console.log(JSON.stringify({ r: r.ok ? r.value : r.error.kind, gets }))
+    `)
+    expect(result).toEqual({ r: "TimeoutExceeded", gets: 0 })
+  })
+
+  test("a redeclaration whose time runs out after its last read never starts", async () => {
+    // The read takes the cell to 5 ms before its deadline, then preparing it again (a large source, parsed, compiled and
+    // hashed) takes it past: the cell must fail without calling the host.
+    const result = await inChild(`
+      import { Host, Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      let started
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: (key) => {
+          while (Date.now() < started + 25) {}
+          return blobs.get(key)
+        },
+      }
+      let called = 0
+      const runtime = Runtime.make({
+        limits: { timeoutMs: 30 },
+        globals: () => ({ called: Host.fn(() => (called++, null)) }),
+      })
+      const session = runtime.experimental.session({ store })
+      await session.eval("const a = { v: 1 }")
+      await session.unload()
+      const code = "const a = 1\\nconst text = '" + "x".repeat(8_000_000) + "'\\ncalled()"
+      started = Date.now()
+      const r = await session.eval(code)
+      console.log(JSON.stringify({ r: r.ok ? "completed" : r.error.kind, called }))
+    `)
+    expect(result).toEqual({ r: "TimeoutExceeded", called: 0 })
+  })
+
 })

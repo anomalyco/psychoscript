@@ -479,19 +479,32 @@ export class CellSession<R = never> {
     deadline: number | undefined,
   ): Promise<void> {
     const epoch = this.faultEpoch
-    for (let start = 0; start < groups.length; start += LOAD_BATCH) {
-      const batch = groups.slice(start, start + LOAD_BATCH).map((group) => {
-        try {
-          return Promise.resolve(this.faultIn(group, epoch, currentCell))
-        } catch (error) {
-          return Promise.reject(error)
-        }
-      })
-      await raceStop(Promise.all(batch).then(() => {}), signal, deadline)
-      // A store that answers in microtasks never lets the event loop run: let it, so timers and aborts fire.
-      await yieldToHost()
-      if (signal?.aborted) throw new Interrupted()
-      if (deadline !== undefined && Date.now() >= deadline) throw new PreparationTimeout()
+    const reads: Array<readonly [string, Promise<void>]> = []
+    try {
+      for (let start = 0; start < groups.length; start += LOAD_BATCH) {
+        // Preparing the cell (parsing and compiling it) or the last batch may have used up its time.
+        if (signal?.aborted) throw new Interrupted()
+        if (deadline !== undefined && Date.now() >= deadline) throw new PreparationTimeout()
+        const batch = groups.slice(start, start + LOAD_BATCH).map((group) => {
+          try {
+            const read = this.faultIn(group, epoch, currentCell)
+            if (read === undefined) return Promise.resolve()
+            reads.push([group.key, read])
+            return read
+          } catch (error) {
+            return Promise.reject(error)
+          }
+        })
+        await raceStop(Promise.all(batch).then(() => {}), signal, deadline)
+        // A store that answers in microtasks never lets the event loop run: let it, so timers and aborts fire.
+        await yieldToHost()
+      }
+    } catch (error) {
+      // Reads this cell gave up on, such as one that never settles, must not be joined by a later fault, which would
+      // wait on them too: drop them, so the next fault reads the store again. One a running cell already joined keeps
+      // that waiter; a read that settles later and finds its group still unloaded loads it.
+      for (const [key, read] of reads) if (this.inflightFaults.get(key) === read) this.inflightFaults.delete(key)
+      throw error
     }
   }
 
@@ -542,6 +555,8 @@ export class CellSession<R = never> {
         ),
       ]
       if (unloaded.length > 0) return { unloaded, currentCell: id.counter }
+      const textHash = hash(code)
+      // The last check before the cell changes any binding or starts: after every expensive step of preparing it.
       stop?.()
       const added: Array<AddedEntry> = []
       const rekinded: Array<RekindedEntry> = []
@@ -579,7 +594,7 @@ export class CellSession<R = never> {
       const tag = this.nextTag++
       const runId = options?.runId ?? this.baseRunId
       this.nextSource = id.counter
-      this.sources.set(id.name, { id: id.name, code, textHash: hash(code), outer: compiled.outer })
+      this.sources.set(id.name, { id: id.name, code, textHash, outer: compiled.outer })
       ctx.vm.hosts.cellRunIds.set(tag, runId)
       ctx.vm.hosts.cellNextIds.set(tag, 0)
       ctx.vm.startCell(tag, parsed.source, compiled.codes, cells)

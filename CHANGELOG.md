@@ -31,10 +31,12 @@
   microtasks) yields to the event loop, so `timeoutMs` and abort signals still stop it. A cell that redeclares unloaded
   bindings loads them in batches of 16 concurrent reads and is prepared once more after, where it used to parse and
   compile again after each one (180 bindings: 0.5-3 s of a blocked event loop, now ~15 ms). Loading counts toward its
-  `timeoutMs`: between batches it yields to the event loop and checks its abort signal and deadline, and an expired
-  cell fails before it starts, so neither a store that answers at once nor one that never answers holds it past them.
+  `timeoutMs`: before each batch it checks its abort signal and deadline (so a cell whose parse and compile used up its
+  time reads nothing), between batches it yields to the event loop, and a cell that expires while it's prepared again
+  fails before it starts, so neither a store that answers at once nor one that never answers holds it past them.
   A store that throws for one read while another fails or is still pending fails the cell with every read observed (no
-  unhandled rejection), and a read that settles later loads nothing. A cell after one that timed out on a store read that never settles reads the store again, where it
+  unhandled rejection), and a read that settles later loads nothing. Reads a failed cell gave up on are never joined by
+  a later fault, even while other cells keep the session busy: the next fault reads the store again. A cell after one that timed out on a store read that never settles reads the store again, where it
   used to wait on the same read.
 
 - Rust (std modules): a call of a named import that starts a statement after a line with no semicolon
