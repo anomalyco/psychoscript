@@ -82,7 +82,7 @@
     "inherited": {
       "read": [
         "inherited",
-        false,
+        true,
         false,
         true,
         "1,,3"

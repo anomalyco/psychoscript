@@ -1,0 +1,27 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    [
+      true,
+      false,
+      false,
+      false,
+      false
+    ],
+    [
+      "p",
+      true,
+      true,
+      true,
+      false
+    ],
+    [
+      "q",
+      true,
+      4
+    ]
+  ],
+  "logs": [],
+  "metadata": null
+}

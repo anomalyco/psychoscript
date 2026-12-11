@@ -1080,8 +1080,10 @@ export class Vm {
             // Op.IN
             const rhs = ld(regs, sp - 1)
             const lhs = ld(regs, sp - 2)
+            // Only an element the array has answers here: a hole or past the end looks at the program's prototypes.
             if (typeof lhs !== "number" || lhs < 0 || (lhs | 0) !== lhs || !(rhs instanceof ArrCtor)) break
-            regs[--sp - 1] = lhs in rhs.items
+            if (!(lhs in rhs.items)) break
+            regs[--sp - 1] = true
             pc++
             continue
           }

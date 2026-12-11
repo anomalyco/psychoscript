@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { runInNewContext } from "node:vm"
 import { emptyNamespace, execute, search } from "./run.js"
 
 // These tests pin the JS-parity behaviors for the "99% of ordinary defensive JavaScript just works" goal: cases where
@@ -2022,5 +2023,41 @@ describe("WeakMap and WeakSet", () => {
     expect((await error(`WeakMap()`)).message).toContain("new")
     expect((await error(`WeakMap.prototype.get.call(new Map(), {})`)).message).toContain("incompatible receiver")
     expect((await error(`structuredClone(new WeakSet())`)).message).toContain("DataCloneError")
+  })
+})
+
+// Checked against the host engine in a realm of its own, so a program's prototype changes stay out of this process's.
+describe("matches JavaScript", () => {
+  const native = (code: string) => {
+    const result = runInNewContext(`(() => { ${code} })()`)
+    return result === undefined ? null : JSON.parse(JSON.stringify(result))
+  }
+  const same = async (code: string) => expect(await value(code)).toEqual(native(code))
+
+  test("JSON.stringify leaves out a symbol, or writes null for one in an array", async () => {
+    for (const code of [
+      "return [JSON.stringify(Symbol.iterator) === undefined, JSON.stringify([Symbol.iterator]), JSON.stringify({ a: Symbol.iterator, b: 1 })]",
+      "return JSON.stringify({ a: [Symbol.asyncIterator, 1], b: { c: Symbol.toPrimitive } }, null, 2)",
+      "return JSON.stringify({ a: Symbol.iterator, b: [Symbol.iterator] }, (k, v) => v)",
+      "return JSON.stringify({ a: Symbol.iterator, b: [Symbol.iterator] }, ['a', 'b'])",
+      "return JSON.stringify({ a: 1, b: [2] }, (k, v) => (k === 'a' || k === '0' ? Symbol.iterator : v))",
+      "return JSON.stringify({ toJSON() { return { s: Symbol.iterator, n: 1 } } })",
+      "return JSON.stringify({ get g() { return Symbol.iterator }, x: [Symbol.iterator] })",
+      "return { a: Symbol.iterator, b: [Symbol.iterator], c: 1 }",
+    ]) {
+      await same(code)
+    }
+  })
+
+  test("the in operator on an array sees indexes its prototypes have", async () => {
+    for (const code of [
+      "Array.prototype[7] = 'proto'; const a = [1]; return [a[7], 7 in a, 8 in a]",
+      "Array.prototype[1] = 'p'; const a = [1, , 3]; return [a[1], 1 in a, 0 in a]",
+      "Object.prototype[1] = 'o'; const a = [1, , 3]; return [a[1], 1 in a, 5 in a]",
+      "const a = [1, , 3]; return [0 in a, 1 in a, 3 in a, -1 in a, 1.5 in a]",
+      "const a = [1, 2]; let n = 0; for (let i = 0; i < 4; i++) if (i in a) n++; return n",
+    ]) {
+      await same(code)
+    }
   })
 })

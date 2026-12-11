@@ -66,9 +66,9 @@
       "The 'in' operator requires a data object on the right-hand side."
     ],
     "[object Symbol]",
-    "{}",
-    "{\"s\":{},\"n\":[{}]}",
-    "[\n {}\n]",
+    null,
+    "{\"n\":[null]}",
+    "[\n null\n]",
     1,
     [],
     {},
@@ -91,9 +91,9 @@
     {},
     true,
     true,
-    {},
+    null,
     [
-      {}
+      null
     ]
   ],
   "logs": [

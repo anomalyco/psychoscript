@@ -428,7 +428,7 @@ export const registerVmIntrinsics = (map: Map<string, unknown>, vm: Vm): void =>
 
   // JSON walk helpers
   add("$JsonClassify", ([val, boundary, ancestors]) => {
-    if (val === undefined) return 0
+    if (val === undefined || typeof val === "symbol") return 0
     // A function the result marks is kept, and `toPlainJson` makes it the marker.
     if (typeofValue(val) === "function") return boundary && vm.markFunctions ? 1 : 0
     if (typeof val === "number") return Number.isFinite(val) ? 1 : 2
@@ -484,7 +484,7 @@ const bigintJson = (boundary: boolean) =>
 
 // A function here is one the result marks: the walk leaves out every other.
 const toPlainJson = (val: Value): Json | undefined => {
-  if (val === undefined) return undefined
+  if (val === undefined || typeof val === "symbol") return undefined
   if (val === null || typeof val === "string" || typeof val === "number" || typeof val === "boolean") return val
   if (val instanceof Arr) return val.items.map((item) => toPlainJson(item) ?? null)
   if (typeofValue(val) === "function") return marker
@@ -574,7 +574,7 @@ export const tryFastBoundaryOrJson = (
     depth: number,
   ): { readonly ok: true; readonly json: Json | undefined } | { readonly ok: false } => {
     if (depth > maxDepth) throw rangeError(`Value exceeds the maximum depth of ${maxDepth}.`)
-    if (cur === undefined) return { ok: true, json: undefined }
+    if (cur === undefined || typeof cur === "symbol") return { ok: true, json: undefined }
     if (typeofValue(cur) === "function") return { ok: true, json: mark ? marker : undefined }
     if (typeof cur === "number") return { ok: true, json: Number.isFinite(cur) ? cur : null }
     if (cur === null || typeof cur === "string" || typeof cur === "boolean") return { ok: true, json: cur }

@@ -192,14 +192,12 @@ impl FastWalk {
             return Err(vm.range_error(&msg));
         }
         let id = match cur {
-            Value::Undef | Value::Uninit => return Ok(Visited::Done(None)),
+            Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(Visited::Done(None)),
             Value::Num(n) => return Ok(Visited::Done(Some(number(*n)))),
             Value::Null => return Ok(Visited::Done(Some(Data::Null))),
             Value::Bool(b) => return Ok(Visited::Done(Some(Data::Bool(*b)))),
             Value::Str(s) => return Ok(Visited::Done(Some(crate::convert::host_data(vm, *s)))),
-            Value::Sym(_) | Value::Token(_) => {
-                return Ok(Visited::Done(Some(Data::Object(Vec::new()))));
-            }
+            Value::Token(_) => return Ok(Visited::Done(Some(Data::Object(Vec::new())))),
             // A BigInt crosses only through the program's `toJSON`, which the walk calls.
             Value::Big(_) if crate::builtins::bigint::has_to_json(vm) => return Ok(Visited::Walk),
             Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
@@ -400,12 +398,12 @@ fn plain_json(vm: &Vm, v: &Value) -> Option<Data> {
 #[cfg_attr(debug_assertions, inline(never))]
 fn plain_scalar(vm: &Vm, v: &Value) -> Option<Data> {
     Some(match v {
-        Value::Undef | Value::Uninit => return None,
+        Value::Undef | Value::Uninit | Value::Sym(_) => return None,
         Value::Null => Data::Null,
         Value::Bool(b) => Data::Bool(*b),
         Value::Num(n) => crate::convert::data_number(*n),
         Value::Str(s) => crate::convert::host_data(vm, *s),
-        Value::Sym(_) | Value::Obj(_) | Value::Big(_) | Value::Token(_) => Data::Object(Vec::new()),
+        Value::Obj(_) | Value::Big(_) | Value::Token(_) => Data::Object(Vec::new()),
         #[cfg(feature = "labels")]
         Value::Lbl(_) => return plain_scalar(vm, &vm.crossed(*v)),
     })
@@ -969,7 +967,7 @@ enum Class {
 /// The reference's `$JsonClassify` at the boundary.
 fn classify(vm: &mut Vm, v: &Value, ancestors: &[Value]) -> Result<Class, Value> {
     let id = match v {
-        Value::Undef | Value::Uninit => return Ok(Class::Undefined),
+        Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(Class::Undefined),
         Value::Num(n) => {
             return Ok(if n.is_finite() {
                 Class::Data
@@ -978,7 +976,7 @@ fn classify(vm: &mut Vm, v: &Value, ancestors: &[Value]) -> Result<Class, Value>
             });
         }
         Value::Null | Value::Str(_) | Value::Bool(_) => return Ok(Class::Data),
-        Value::Sym(_) | Value::Token(_) => return Ok(Class::Special),
+        Value::Token(_) => return Ok(Class::Special),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
         #[cfg(feature = "labels")]
         Value::Lbl(_) => {

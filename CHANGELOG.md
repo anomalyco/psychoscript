@@ -12,6 +12,14 @@
   run made new ones: about 150 µs where a reused set costs 4 µs. A failed run that changed a built-in still keeps its
   own.
 
+- Fix: `JSON.stringify` leaves out a symbol, as JavaScript does: a property whose value is one is skipped, one in an
+  array is `null`, and `JSON.stringify(Symbol.iterator)` is `undefined`. It used to write `{}`. A result that holds one
+  crosses to the host the same way. Rust too.
+
+- Fix: `i in array` for a hole or an index past the end finds an element the program gave `Array.prototype` or
+  `Object.prototype` at that index (`Array.prototype[7] = 1; 7 in [1]` is `true`), as reading `array[i]` already did.
+  Rust too.
+
 - `globalObject` (runtime option, off by default): an ordinary object bound to a name such as `"globalThis"`, like
   Node's `vm.createContext` context object. A name no scope declares and no host global, built-in or session binding
   has is looked up among its own data properties: after `globalThis.x = 1`, `x` reads 1, `typeof x` is `"number"` and

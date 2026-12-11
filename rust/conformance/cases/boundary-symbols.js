@@ -1,5 +1,5 @@
 // The two symbols as the reference's host words them: text where its host's String makes them text, a refusal from
-// its `+` and from ToNumber, no properties, and an object with no fields as JSON.
+// its `+` and from ToNumber, no properties, and nothing as JSON (null in an array), as in JavaScript.
 const t = (f) => { try { return f() } catch (e) { return [e.name, e.message] } }
 const s = Symbol.iterator
 const a = Symbol.asyncIterator

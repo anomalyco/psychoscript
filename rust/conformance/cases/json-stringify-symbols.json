@@ -1,0 +1,23 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    true,
+    "[null,1]",
+    "{\"b\":1}",
+    "{\n  \"a\": [\n    null,\n    1\n  ],\n  \"b\": {}\n}",
+    "{\"b\":[null]}",
+    "{\"b\":[null]}",
+    "{\"b\":[null]}",
+    "{\"n\":1}",
+    "{\"x\":[null]}",
+    {
+      "b": [
+        null
+      ],
+      "c": 1
+    }
+  ],
+  "logs": [],
+  "metadata": null
+}

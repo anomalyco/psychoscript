@@ -1527,18 +1527,32 @@ impl Vm {
                 return self.has_property(&o, &k);
             }
         }
-        // A small non-negative integer in an array is one of its own elements or nothing, as the reference tests it
-        // on the array's items: a hole is not inherited.
+        // A small non-negative integer in an array: one of its own elements, or else whatever its prototypes have at
+        // that index, as a program may give `Array.prototype` elements.
         if let (Value::Obj(id), Value::Num(n)) = (o, k)
             && *n >= 0.0
             && *n == (*n as i32) as f64
             && let Kind::Array(items) = &self.heap[*id as usize].kind
         {
             let i = *n as usize;
-            if items.get(i).is_some_and(|s| !s.is_uninit()) {
+            if items.get(i).is_some_and(|s| !s.is_uninit()) || self.own_far_elem(*id, i).is_some() {
                 return Ok(true);
             }
-            return Ok(self.own_far_elem(*id, i).is_some());
+            // Up the chain in a loop, as a program can make it long.
+            let mut cur = *id;
+            while let Some(p) = self.heap[cur as usize].proto() {
+                cur = p;
+                if !matches!(self.heap[cur as usize].kind, Kind::Array(_)) {
+                    let key = self.key_of(k)?;
+                    return Ok(self.has_key(cur, key));
+                }
+                if self.own_far_elem(cur, i).is_some()
+                    || matches!(&self.heap[cur as usize].kind, Kind::Array(items) if items.get(i).is_some_and(|s| !s.is_uninit()))
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         // The reference's `in`: an object on the right and no opaque value on the left, else an opaque operand is
         // not data, else the right side is no object.
