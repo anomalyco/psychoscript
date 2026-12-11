@@ -517,6 +517,7 @@ impl Program {
 
     fn poll_run(&mut self, cx: &mut Context<'_>) -> Poll<Result<RunOutcome, Interrupted>> {
         let probe = 0u8;
+        let mut overran = false;
         if let State::Failed(_) = self.state {
             let State::Failed(outcome) = std::mem::replace(&mut self.state, State::Done) else {
                 unreachable!()
@@ -703,7 +704,12 @@ impl Program {
                     continue;
                 }
             }
-            if r.vm.outcome.is_some() || r.vm.fatal.is_some() {
+            if r.vm.fatal.is_some() {
+                break;
+            }
+            if r.vm.outcome.is_some() {
+                // One long native step can take the run past its timeout without reaching a check on the way.
+                overran = r.vm.check_timeout().is_err();
                 break;
             }
             // A stop to move only: the stretch continues on the worker, and the next one starts here again. A suspend at
@@ -780,7 +786,12 @@ impl Program {
             let State::Running(r) = &mut self.state else {
                 unreachable!()
             };
-            return Poll::Ready(Ok(RunOutcome::Done(run::outcome(&mut r.vm, &r.code))));
+            let outcome = run::outcome(&mut r.vm, &r.code);
+            // The call ended, so the session can go on.
+            if overran {
+                r.vm.fatal = None;
+            }
+            return Poll::Ready(Ok(RunOutcome::Done(outcome)));
         }
         let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!()
