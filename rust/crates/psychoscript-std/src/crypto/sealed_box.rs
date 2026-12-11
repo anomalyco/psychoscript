@@ -9,7 +9,7 @@
 
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
 use ring::rand::SystemRandom;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// How much longer a box is than its message: the sender's public key and the tag.
 pub(super) const OVERHEAD: usize = 32 + 16;
@@ -117,7 +117,7 @@ fn hsalsa20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
     {
         *chunk = x[index].to_le_bytes();
     }
-    x.fill(0);
+    x.zeroize();
     out
 }
 
@@ -126,13 +126,16 @@ fn salsa20_block(key: &[u8; 32], nonce: &[u8; 8], counter: u64) -> Zeroizing<[u8
     let mut input = [0u8; 16];
     input[..8].copy_from_slice(nonce);
     input[8..].copy_from_slice(&counter.to_le_bytes());
-    let start = salsa_state(key, &input);
+    let mut start = salsa_state(key, &input);
     let mut x = start;
     salsa_rounds(&mut x);
     let mut out = Zeroizing::new([0u8; 64]);
     for ((chunk, word), initial) in out.as_chunks_mut::<4>().0.iter_mut().zip(x).zip(start) {
         *chunk = word.wrapping_add(initial).to_le_bytes();
     }
+    // The key is in both states.
+    start.zeroize();
+    x.zeroize();
     out
 }
 
