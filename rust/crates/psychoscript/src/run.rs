@@ -21,6 +21,7 @@ use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
 /// Internal error produced while compiling a program or module.
+#[derive(Debug)]
 pub(crate) struct CompileError {
     pub kind: DiagnosticKind,
     pub message: String,
