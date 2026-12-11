@@ -225,6 +225,42 @@ pub(crate) struct Sealed {
     pub(crate) handles: Vec<Range<usize>>,
 }
 
+/// Each value of a document that isn't one of the handles `made`, and each key, with what `keep_out` gives back for
+/// its text in its place.
+fn keep_out_of(
+    value: &mut Value,
+    made: &HashSet<String>,
+    keep_out: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) {
+    let kept = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    match value {
+        Value::String(text) => {
+            if !made.contains(text.as_str())
+                && let Some(out) = keep_out(text.as_bytes())
+            {
+                *text = kept(out);
+            }
+        }
+        Value::Number(_) | Value::Bool(_) | Value::Null => {
+            if let Some(out) = keep_out(value.to_string().as_bytes()) {
+                *value = Value::String(kept(out));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                keep_out_of(item, made, keep_out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, mut item) in std::mem::take(map) {
+                keep_out_of(&mut item, made, keep_out);
+                let key = keep_out(key.as_bytes()).map_or(key, kept);
+                map.insert(key, item);
+            }
+        }
+    }
+}
+
 /// A JSON document written as serde_json writes it, noting where each string that is one of `made` stands.
 fn write_json(
     value: &Value,
@@ -321,17 +357,23 @@ impl Seal {
     /// each value sealed. For a pattern it is the text with a handle in place of each capture, and the rest as it
     /// was. Text of nothing but whitespace holds nothing to seal and comes back as it is.
     pub(crate) fn apply(&self, data: &[u8], secrets: &dyn Secrets) -> Result<String, Unsealable> {
-        self.apply_near(data, secrets, &[])
+        self.apply_near(data, secrets, &[], &|_| None)
             .map(|sealed| sealed.text)
     }
 
     /// The text with its secrets sealed, and where its handles stand. A capture of a pattern that overlaps one of
     /// `near` (ranges of `data`) is sealed with all of it, so what the capture leaves of it isn't left in the text.
+    ///
+    /// For paths, `keep_out` is given the text of each value that isn't sealed (a string's, unescaped, or a number's,
+    /// a boolean's or null's JSON) and each key, and what it gives back, when it gives anything, stands in its place
+    /// as a string, before the document is written again. So what it takes out never meets JSON's escapes, and what
+    /// it puts in can't break the document. A pattern's text is the caller's to keep out of, around the handles.
     pub(crate) fn apply_near(
         &self,
         data: &[u8],
         secrets: &dyn Secrets,
         near: &[Range<usize>],
+        keep_out: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
     ) -> Result<Sealed, Unsealable> {
         if data.len() > MAX_SEALED {
             return Err(Unsealable::TooLarge);
@@ -340,7 +382,12 @@ impl Seal {
         match self {
             Seal::Paths(paths) => {
                 if data.iter().all(u8::is_ascii_whitespace) {
-                    let text = String::from_utf8(data.to_vec()).map_err(|_| Unsealable::NotText)?;
+                    let text = match keep_out(data) {
+                        Some(kept) => String::from_utf8_lossy(&kept).into_owned(),
+                        None => {
+                            String::from_utf8(data.to_vec()).map_err(|_| Unsealable::NotText)?
+                        }
+                    };
                     return Ok(Sealed {
                         text,
                         handles: Vec::new(),
@@ -350,6 +397,7 @@ impl Seal {
                     serde_json::from_slice(data).map_err(|_| Unsealable::NotJson)?;
                 let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
                 sealer.seal_at(&mut document, &paths)?;
+                keep_out_of(&mut document, &sealer.made, keep_out);
                 let (mut text, mut handles) = (String::with_capacity(data.len()), Vec::new());
                 write_json(&document, &sealer.made, &mut text, &mut handles);
                 Ok(Sealed { text, handles })
@@ -525,7 +573,7 @@ mod tests {
         let secrets = MemorySecrets::new();
         let data = br#"{"b":1.5,"a":[1,"x\"y\u0001",null,true,{"c":"d\\e"}],"k":"sk","n":-2e3}"#;
         let sealed = paths(&["$.k", "$.a[1]"])
-            .apply_near(data, &secrets, &[])
+            .apply_near(data, &secrets, &[], &|_| None)
             .unwrap();
         let mut document: Value = serde_json::from_slice(data).unwrap();
         document["k"] =

@@ -1458,6 +1458,102 @@ fn a_secret_that_json_escapes_is_taken_out_of_a_sealed_document() {
 }
 
 #[test]
+fn a_secret_that_went_in_is_taken_out_of_a_sealed_document_and_it_stays_json() {
+    // What went in, the document the command prints, and what the program reads of one field of it.
+    let cases: [(&str, &str, &str, Value); 10] = [
+        (
+            ":",
+            r#"{"k":"sk","a":"x:y","n":2}"#,
+            "a",
+            json!("x[secret]y"),
+        ),
+        (
+            "\"",
+            r#"{"k":"sk","q":"say \"hi\""}"#,
+            "q",
+            json!("say [secret]hi[secret]"),
+        ),
+        (
+            "1",
+            r#"{"k":"sk","Count":1,"Other":2}"#,
+            "Count",
+            json!("[secret]"),
+        ),
+        (
+            "foo\\",
+            r#"{"k":"sk","p":"foo\"bar"}"#,
+            "p",
+            json!("foo\"bar"),
+        ),
+        (
+            "foo\\",
+            r#"{"k":"sk","p":"foo\\bar"}"#,
+            "p",
+            json!("[secret]bar"),
+        ),
+        (
+            ",",
+            r#"{"k":"sk","list":"a,b"}"#,
+            "list",
+            json!("a[secret]b"),
+        ),
+        ("}", r#"{"k":"sk","obj":"{x}"}"#, "obj", json!("{x[secret]")),
+        (
+            "é€",
+            r#"{"k":"sk","u":"\u00e9\u20ac!"}"#,
+            "u",
+            json!("[secret]!"),
+        ),
+        (
+            "a\u{1}b",
+            r#"{"k":"sk","c":"a\u0001b"}"#,
+            "c",
+            json!("[secret]"),
+        ),
+        (
+            "sk_key",
+            r#"{"k":"sk","sk_key":"v"}"#,
+            "[secret]",
+            json!("v"),
+        ),
+    ];
+    for (given, document, name, expected) in cases {
+        let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", given)]);
+        std::fs::write(bench.dir.join("doc.json"), document).unwrap();
+        let got = bench
+            .run(
+                "const vars = { PATH: env.get('PATH'), IN: env.get('GIVEN', { secret: true }) }
+                const ran = await process.exec(['cat', 'doc.json'], { env: vars, seal: ['$.k'] })
+                return JSON.parse(ran.stdout)",
+            )
+            .unwrap_or_else(|error| panic!("{given:?}: {error}"));
+        assert_eq!(got[name], expected, "{given:?}: {got}");
+        assert_eq!(
+            bench.reveal(got["k"].as_str().unwrap()),
+            "sk",
+            "{given:?}: {got}"
+        );
+        let shown: Vec<String> = got
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| *key != "k")
+            .flat_map(|(key, value)| [key.clone(), value.to_string()])
+            .collect();
+        for text in shown {
+            let text: String = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or(text);
+            assert!(
+                !text.contains(given),
+                "{given:?} reached the program: {got}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_capture_that_takes_part_of_a_secret_that_went_in_seals_all_of_it() {
     let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "hunter2")]);
     let got = bench

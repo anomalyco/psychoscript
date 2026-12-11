@@ -239,7 +239,8 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
     };
     // The output is sealed as the command printed it, before what went in is taken out of it: a secret the command
     // was given and prints where the seal names is sealed as it is, not as "[secret]". What went in is then taken out
-    // of the rest, and never out of a handle the seal made.
+    // of the rest, and never out of a handle the seal made: for paths out of each value and key of the document before
+    // it is written again, so the document stays JSON, and for a pattern out of the text around its handles.
     let needles = needles(&spec.secrets);
     let (stdout, withheld) = match &spec.seal {
         None => (redact(&stdout, &needles, &[]), None),
@@ -248,7 +249,14 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
             if cut_out {
                 (Vec::new(), Some(Withheld::Cut))
             } else {
-                match seal.apply_near(&printed, secrets, &found(&printed, &needles)) {
+                let keep_out = |text: &[u8]| {
+                    let kept = redact(text, &needles, &[]);
+                    (kept != text).then_some(kept)
+                };
+                match seal.apply_near(&printed, secrets, &found(&printed, &needles), &keep_out) {
+                    Ok(sealed) if matches!(seal, Seal::Paths(_)) => {
+                        (sealed.text.into_bytes(), None)
+                    }
                     Ok(sealed) => (
                         redact(sealed.text.as_bytes(), &needles, &sealed.handles),
                         None,
