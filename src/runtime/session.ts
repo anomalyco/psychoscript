@@ -694,6 +694,7 @@ export class CellSession<R = never> {
   private cleanupCell(cell: LiveCell, succeeded: boolean): void {
     if (!succeeded) {
       for (const item of cell.rekinded) {
+        if (item.name === this.setup.globalObject?.name) continue
         const binding = this.bindingsMap.get(item.name)
         if (binding !== item.binding) continue
         const cur = binding.cell.v

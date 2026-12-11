@@ -919,10 +919,8 @@ export class Vm {
             const v = ld(regs, --sp)
             const cell = cells[idx]!
             if (
-              kind !== 1 &&
-              (cell.v === hole ||
-                kind === 2 ||
-                (this.globalObject !== undefined && cell === this.sessionCells?.get(this.globalObject.name)?.cell))
+              (kind !== 1 && (cell.v === hole || kind === 2)) ||
+              (this.globalObject !== undefined && cell === this.sessionCells?.get(this.globalObject.name)?.cell)
             ) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
             }
@@ -3651,12 +3649,10 @@ export class Vm {
         frame.sp = sp
         const cell = op === Op.PUT_CELL ? (regs[bx] as Cell) : cells[bx]!
         if (
-          a !== PutKind.INIT &&
-          (cell.v === HOLE ||
-            a === PutKind.CONST ||
-            (op === Op.PUT_UPVAL &&
-              this.globalObject !== undefined &&
-              cell === this.sessionCells?.get(this.globalObject.name)?.cell))
+          (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) ||
+          (op === Op.PUT_UPVAL &&
+            this.globalObject !== undefined &&
+            cell === this.sessionCells?.get(this.globalObject.name)?.cell)
         ) {
           this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
         }

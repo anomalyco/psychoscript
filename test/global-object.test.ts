@@ -245,12 +245,37 @@ describe("in a session", () => {
     expect(adopted.bindings().find((b) => b.name === "globalThis")?.loaded).toBe(false)
   })
 
-  test("a legacy closure cannot overwrite an adopted const global object binding", async () => {
+  test("a legacy closure or queued redeclaration cannot overwrite an adopted const global object binding", async () => {
     const plain = Runtime.make().experimental.session()
     await ok(plain.eval("let globalThis = { kept: 1 }; const replace = (v) => { globalThis = v }"))
     const adopted = runtime.experimental.restore(toBytes(plain.save()))
     expect(await failure(adopted.eval("replace([])"))).toContain("Cannot assign to constant 'globalThis'.")
     expect(await ok(adopted.eval("kept"))).toBe(1)
+
+    // Queued var/function redeclaration in a suspended legacy cell emits PUT_UPVAL INIT.
+    const started = Promise.withResolvers<void>()
+    const legacy = Runtime.make({
+      globals: () => ({
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    }).experimental.session()
+    await ok(legacy.eval("var globalThis = { kept: 7 }"))
+    void legacy.program("await wait(); var globalThis = []").run()
+    await started.promise
+    const suspended = await legacy.suspend()
+    const resumed = waiting(true).runtime.experimental.resume(toBytes(suspended.state))
+    const outcome = await resumed.program.run()
+    expect(outcome.ok).toBe(false)
+    if (outcome.ok !== false) throw new Error("expected failure")
+    expect(outcome.error.message).toContain("Cannot assign to constant 'globalThis'.")
+    expect(await ok(resumed.session.eval("kept"))).toBe(7)
+    expect(resumed.session.bindings().find((b) => b.name === "globalThis")?.kind).toBe("const")
   })
 
   test(
