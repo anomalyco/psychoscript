@@ -2044,6 +2044,10 @@ describe("matches JavaScript", () => {
       "return JSON.stringify({ toJSON() { return { s: Symbol.iterator, n: 1 } } })",
       "return JSON.stringify({ get g() { return Symbol.iterator }, x: [Symbol.iterator] })",
       "return { a: Symbol.iterator, b: [Symbol.iterator], c: 1 }",
+      // A replacer sees the symbol before it is left out, and may turn it into text.
+      "return JSON.stringify({ a: Symbol.iterator, b: [Symbol.asyncIterator] }, (k, v) => (typeof v === 'symbol' ? String(v) : v))",
+      "return JSON.stringify({ x: { toJSON() { return Symbol.iterator } } }, (k, v) => (typeof v === 'symbol' ? v.description : v))",
+      "return [JSON.stringify(Symbol.iterator, (k, v) => String(v)), JSON.stringify({ toJSON: () => Symbol.toPrimitive }, (k, v) => String(v))]",
     ]) {
       await same(code)
     }
@@ -2056,6 +2060,9 @@ describe("matches JavaScript", () => {
       "Object.prototype[1] = 'o'; const a = [1, , 3]; return [a[1], 1 in a, 5 in a]",
       "const a = [1, , 3]; return [0 in a, 1 in a, 3 in a, -1 in a, 1.5 in a]",
       "const a = [1, 2]; let n = 0; for (let i = 0; i < 4; i++) if (i in a) n++; return n",
+      // Prototypes a program changed elsewhere still answer a miss through the full lookup.
+      "Array.prototype.extra = 1; Object.prototype.other = 2; const a = [1, , 3]; return [1 in a, 5 in a, 0 in a]",
+      "const keyed = { 5: 1, 6: 2 }; Object.prototype[6] = 'o'; const a = [1]; return [5 in a, 6 in a, 765432 in a, Object.keys(keyed)]",
     ]) {
       await same(code)
     }

@@ -10,4 +10,8 @@ return [
   JSON.stringify({ toJSON() { return { s: Symbol.iterator, n: 1 } } }),
   JSON.stringify({ get g() { return Symbol.iterator }, x: [Symbol.iterator] }),
   { a: Symbol.iterator, b: [Symbol.iterator], c: 1 },
+  JSON.stringify({ a: Symbol.iterator, b: [Symbol.asyncIterator] }, (k, v) => (typeof v === "symbol" ? String(v) : v)),
+  JSON.stringify({ x: { toJSON() { return Symbol.iterator } } }, (k, v) => (typeof v === "symbol" ? v.description : v)),
+  JSON.stringify(Symbol.iterator, (k, v) => String(v)),
+  JSON.stringify({ toJSON: () => Symbol.toPrimitive }, (k, v) => String(v)),
 ]

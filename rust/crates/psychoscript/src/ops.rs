@@ -503,6 +503,40 @@ impl Vm {
         None
     }
 
+    /// Whether one of `id`'s prototypes has element `i` (`k`), as `inherited_elem` finds it: without interning the
+    /// index or running a getter. An index no key was ever made of can only sit in an array prototype's items, or be one
+    /// of an exotic object's own, which the key is made for.
+    #[cold]
+    fn inherited_has_elem(&mut self, id: Id, i: usize, k: &Value) -> Result<bool, Value> {
+        let Some(proto) = self.heap[id as usize].proto() else {
+            return Ok(false);
+        };
+        let mut buf = [0u8; 24];
+        if let Some(key) =
+            crate::strings::format_simple_num(i as f64, &mut buf).and_then(|s| self.atoms.lookup(s))
+        {
+            return Ok(self.has_key(proto, key));
+        }
+        let mut cur = Some(proto);
+        while let Some(p) = cur {
+            let o = &self.heap[p as usize];
+            match &o.kind {
+                Kind::Array(items) => {
+                    if items.get(i).is_some_and(|s| !s.is_uninit()) {
+                        return Ok(true);
+                    }
+                }
+                kind if exotic::is_exotic(kind) => {
+                    let key = self.key_of(k)?;
+                    return Ok(self.has_key(p, key));
+                }
+                _ => {}
+            }
+            cur = o.proto();
+        }
+        Ok(false)
+    }
+
     #[inline(never)]
     pub fn get_elem(&mut self, v: &Value, k: &Value) -> Res {
         match (v, k) {
@@ -1538,21 +1572,7 @@ impl Vm {
             if items.get(i).is_some_and(|s| !s.is_uninit()) || self.own_far_elem(*id, i).is_some() {
                 return Ok(true);
             }
-            // Up the chain in a loop, as a program can make it long.
-            let mut cur = *id;
-            while let Some(p) = self.heap[cur as usize].proto() {
-                cur = p;
-                if !matches!(self.heap[cur as usize].kind, Kind::Array(_)) {
-                    let key = self.key_of(k)?;
-                    return Ok(self.has_key(cur, key));
-                }
-                if self.own_far_elem(cur, i).is_some()
-                    || matches!(&self.heap[cur as usize].kind, Kind::Array(items) if items.get(i).is_some_and(|s| !s.is_uninit()))
-                {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+            return self.inherited_has_elem(*id, i, k);
         }
         // The reference's `in`: an object on the right and no opaque value on the left, else an opaque operand is
         // not data, else the right side is no object.

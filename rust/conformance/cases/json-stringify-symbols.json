@@ -16,7 +16,11 @@
         null
       ],
       "c": 1
-    }
+    },
+    "{\"a\":\"Symbol(Symbol.iterator)\",\"b\":[\"Symbol(Symbol.asyncIterator)\"]}",
+    "{\"x\":\"Symbol.iterator\"}",
+    "\"Symbol(Symbol.iterator)\"",
+    "\"Symbol(Symbol.toPrimitive)\""
   ],
   "logs": [],
   "metadata": null

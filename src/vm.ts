@@ -1080,10 +1080,15 @@ export class Vm {
             // Op.IN
             const rhs = ld(regs, sp - 1)
             const lhs = ld(regs, sp - 2)
-            // Only an element the array has answers here: a hole or past the end looks at the program's prototypes.
+            // A hole or an index past the end is `false` here only while the array's prototypes are the built-in ones as
+            // made; otherwise the full lookup sees what the program gave them.
             if (typeof lhs !== "number" || lhs < 0 || (lhs | 0) !== lhs || !(rhs instanceof ArrCtor)) break
-            if (!(lhs in rhs.items)) break
-            regs[--sp - 1] = true
+            if (lhs in rhs.items) regs[--sp - 1] = true
+            else {
+              const proto = rhs.proto
+              if (proto !== this.ctx.builtins.Array || proto.intrinsic <= 0 || objectProto.intrinsic <= 0) break
+              regs[--sp - 1] = false
+            }
             pc++
             continue
           }
@@ -4266,6 +4271,7 @@ export const warmupSource = (wide: boolean) =>
     "    const total = mapped.reduce((a, b) => a + b, 0)",
     "    const sorted = mapped.slice(0, 4).sort((a, b) => a - b)",
     "    const grown = each(items, (x, i) => (+(x - i) <= 0 || x !== x ? x + 1 : 0))",
+    "    if (items.length in items) sum++",
     '    const obj = { a: 1, b: "two", c: [1, r], d: null, e: sorted }',
     "    if (r >= 2) sum += JSON.stringify(JSON.parse(JSON.stringify(obj))).length",
     "    const pres = await Promise.all(Array.from({ length: 2 }, (_, i) => work(i)))",

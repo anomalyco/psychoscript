@@ -396,7 +396,7 @@ const GROW_MIN: usize = 64;
 /// Formats common JS numbers (`NaN`, `0`, `±Infinity`, safe integers) into a stack buffer with
 /// zero heap allocation, matching `crate::value::write_num` bit-for-bit.
 #[inline]
-fn format_simple_num(x: f64, buf: &mut [u8; 24]) -> Option<&str> {
+pub(crate) fn format_simple_num(x: f64, buf: &mut [u8; 24]) -> Option<&str> {
     if x.is_nan() {
         return Some("NaN");
     }
