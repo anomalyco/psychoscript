@@ -430,9 +430,6 @@ export class Running<R> {
   private settled = false
   // Checkpoints to let pass before the next round trip, so a large state is not saved at every one.
   private skip = 0
-  // When the program's body ended. The timeout is checked against it, so interrupting host work afterwards does not
-  // count against a run that ended in time.
-  private endedAt = 0
   private readonly started = Promise.withResolvers<void>()
   private readonly done = Promise.withResolvers<Outcome>()
 
@@ -469,8 +466,9 @@ export class Running<R> {
     this.ctx = ctx
     this.run_ = run
     this.driver = new Driver(ctx.vm, options?.context)
+    this.driver.timed = this.setup.limits.timeoutMs !== undefined
     if (roundTrip) this.driver.checkpoint = () => this.trip()
-    this.startedAt = Date.now()
+    this.startedAt = performance.now()
     return this.execute(options?.signal)
   }
 
@@ -505,10 +503,16 @@ export class Running<R> {
         if (this.resuming) driver.resume()
         this.started.resolve()
         const outcome = await driver.run()
-        this.endedAt = Date.now()
         if (outcome === CANCELLED) return CANCELLED
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
+        // One long native step (a built-in, a RegExp, a synchronous host call) can take the body past its timeout
+        // without the VM yielding: the body then ends before the timer can run. Measured to when the body ended, so
+        // neither the caller's own work nor interrupting host work afterwards counts. An overrun body keeps its
+        // runtime (`settled` stays false), as a timeout does, and its value is never returned.
+        if (limits.timeoutMs !== undefined && this.activeBefore + driver.endedAt - this.startedAt > limits.timeoutMs) {
+          return failed({ kind: "TimeoutExceeded", message: `Execution timed out after ${limits.timeoutMs}ms.` })
+        }
         // Read before the run's host work is interrupted below.
         this.settled = driver.idle
         if (!outcome.ok) return failed(normalizeError(outcome.error))
@@ -581,16 +585,6 @@ export class Running<R> {
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.
     const outcome = first.outcome as Outcome
-    // One long native step (a built-in, a RegExp, a host copy) can take the run past its timeout without the VM
-    // yielding: the body then ends in a microtask, before the timer can run, and wins the race above. Check the time
-    // again, so an overrun is reported as one rather than as a late success.
-    if (
-      outcome.ok !== "suspended" &&
-      timeoutMs !== undefined &&
-      this.activeBefore + this.endedAt - this.startedAt > timeoutMs
-    ) {
-      return this.bound(failed({ kind: "TimeoutExceeded", message: `Execution timed out after ${timeoutMs}ms.` }))
-    }
     // A run that was stopped, suspended, restored, is a session cell, or left host work running keeps its runtime.
     if (outcome.ok !== "suspended" && this.settled && !this.resuming && this.trips === 0) {
       release(this.setup, this.ctx)
@@ -613,7 +607,7 @@ export class Running<R> {
   private save(maxBytes: number | undefined): Suspended | SuspendError {
     return captureSuspended(this.ctx.vm, this.setup.limits, {
       label: "run",
-      activeMs: this.activeBefore + Date.now() - this.startedAt,
+      activeMs: Math.round(this.activeBefore + performance.now() - this.startedAt),
       metadata: this.run_.metadata,
       maxBytes,
     })

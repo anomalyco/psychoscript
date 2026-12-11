@@ -59,19 +59,21 @@ fn a_run_that_ends_within_its_timeout_succeeds() {
     assert_eq!(o.result.unwrap().to_json(), json!(3188891));
 }
 
+// As for a timeout found mid-call, the session stays failed (see `Session`).
 #[test]
-fn a_session_call_that_ends_past_its_timeout_times_out_and_the_session_goes_on() {
+fn a_session_call_that_ends_past_its_timeout_times_out_and_leaves_the_session_failed() {
     let rt = runtime(10, Clock::Wall);
-    let (mut s, started) = rt.session(
-        "return { bytes() { return JSON.stringify(new Uint8Array(300000)).length }, one: () => 1 }",
-        &ProgramOptions::new(),
-    );
+    let code =
+        "return { bytes() { return JSON.stringify(new Uint8Array(300000)).length }, one: () => 1 }";
+    let (mut s, started) = rt.session(code, &ProgramOptions::new());
     started.result.unwrap();
     timed_out(&s.call("bytes", &[]));
+    timed_out(&s.call("one", &[]));
+    let (mut s, started) = rt.session(code, &ProgramOptions::new());
+    started.result.unwrap();
     timed_out(&s.eval_module("return block(40)", "cell"));
+    timed_out(&s.eval_module("return 2", "next"));
+    let (mut s, started) = runtime(5_000, Clock::Wall).session(code, &ProgramOptions::new());
+    started.result.unwrap();
     assert_eq!(s.call("one", &[]).result.unwrap().to_json(), json!(1));
-    assert_eq!(
-        s.eval_module("return 2", "next").result.unwrap().to_json(),
-        json!(2)
-    );
 }

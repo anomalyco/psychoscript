@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import { Host as EffectHost, Runtime as EffectRuntime } from "../src/effect/index.js"
 import { Host, Runtime } from "../src/index.js"
 
 // A run can overrun its timeout inside one native step (a built-in or a RegExp) that the VM cannot cut short. The
@@ -61,6 +63,52 @@ describe("a run that overruns its timeout in one native step", () => {
       ok: false,
       error: { kind: "TimeoutExceeded", message: "Execution timed out after 300ms." },
     })
+  })
+
+test("an overrun body with host work still to interrupt never returns its value", async () => {
+    // The timer can fire while slow host work is being interrupted; the body itself was already late.
+    const late = EffectRuntime.make({
+      limits: { timeoutMs: 30 },
+      globals: () => ({
+        block: EffectHost.fn(([ms]) => (busy(ms as number), ms)),
+        stubborn: EffectHost.fn(() => Effect.never.pipe(Effect.onInterrupt(() => Effect.sleep(80))), { type: "async" }),
+      }),
+    })
+    expect(await Effect.runPromise(late.execute("stubborn(); block(75); return 42"))).toMatchObject({
+      ok: false,
+      error: { kind: "TimeoutExceeded", message: "Execution timed out after 30ms." },
+    })
+  })
+
+  test("the caller's own work after the body ends doesn't count", async () => {
+    const quick = Runtime.make({ limits: { timeoutMs: 20 } })
+    const running = quick.execute("return 1")
+    busy(60)
+    expect(await running).toMatchObject({ ok: true, value: 1 })
+  })
+
+  test("the wall clock moving back doesn't hide an overrun or make the saved time negative", async () => {
+    const now = Date.now
+    // The clock is set back a second after its first reading.
+    let readings = 0
+    Date.now = () => now() - (readings++ > 0 ? 1000 : 0)
+    try {
+      expect(await runtime.execute("return block(40)")).toMatchObject(timedOut)
+      readings = 0
+      const called = Promise.withResolvers<void>()
+      const program = Runtime.make({
+        globals: () => ({
+          hang: Host.fn(() => (called.resolve(), new Promise(() => {})), { type: "async", idempotent: true }),
+        }),
+      }).program("await hang()")
+      void program.run()
+      await called.promise
+      const suspended = await program.suspend()
+      if (!("state" in suspended)) throw new Error("expected a suspended run")
+      expect(suspended.state.header.budget.activeMs).toBeGreaterThanOrEqual(0)
+    } finally {
+      Date.now = now
+    }
   })
 
   test("an abort during a long synchronous step still interrupts the run", async () => {
