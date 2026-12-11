@@ -8,8 +8,9 @@ use std::time::Duration;
 use rustc_hash::FxHashMap;
 
 use crate::accessors::Read;
-use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
-use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
+use crate::bytecode::{
+    Arith, Capture, DELEGATE_ASYNC, DELEGATE_NO_ARG, FuncProto, Op, Program, TemplateSite,
+};
 use crate::conversion::code;
 use crate::object::*;
 use crate::strings::{StrId, Strings};
@@ -1606,7 +1607,7 @@ impl Vm {
     #[cold]
     fn unsupported_syntax(&mut self, kind: &str) -> Value {
         let p = self.realm.syntax_error_proto;
-        let help = crate::compiler::SUPPORTED_SYNTAX;
+        let help = crate::bytecode::SUPPORTED_SYNTAX;
         // The reference's messages for the features that have one, and a message of its own after `!`.
         let msg = match kind {
             "PrivateIdentifier" => {

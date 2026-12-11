@@ -789,6 +789,15 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
+    /// Starts a live session using only `rt`'s precompiled boot modules (no top-level JavaScript
+    /// source compilation), ready for [`LiveSession::enter`] and [`LiveSession::eval_compiled`].
+    ///
+    /// Works identically whether `psychoscript` is built with or without the `compiler` feature.
+    pub fn start_boot_only(rt: &Runtime, options: &ProgramOptions) -> Result<Self, Diagnostic> {
+        let empty = crate::Compiled::empty();
+        Self::start(rt, Code::Compiled(&empty), options)
+    }
+
     pub(crate) fn start(
         rt: &Runtime,
         code: Code<'_>,
@@ -2753,5 +2762,19 @@ mod tests {
         assert_eq!(session.allocated_bytes().heap_chunks, after_burst_bytes);
 
         session.unroot(&[keep_root]);
+    }
+
+    #[test]
+    fn start_boot_only_runs_without_source_compilation() {
+        let rt = Runtime::make();
+        let mut session =
+            LiveSession::start_boot_only(&rt, &ProgramOptions::new()).expect("start_boot_only");
+        session
+            .enter(|ctx| {
+                let obj = ctx.object();
+                ctx.set(obj, "n", Val::num(42.0)).unwrap();
+                assert_eq!(ctx.get(obj, "n").unwrap().as_f64(), Some(42.0));
+            })
+            .expect("enter");
     }
 }

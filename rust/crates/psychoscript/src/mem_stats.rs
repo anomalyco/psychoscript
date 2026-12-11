@@ -1723,6 +1723,7 @@ mod tests {
         session.unroot(&[root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_thread_caches_releases_compiler_arena_and_recompiles_cleanly() {
         let rt = Runtime::make();
