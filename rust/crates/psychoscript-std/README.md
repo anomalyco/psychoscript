@@ -129,7 +129,9 @@ const payload = hex(await crypto.subtle.digest({ name: "SHA-256", contentType, s
 const signature = hex(await crypto.subtle.sign({ name: "HMAC", seal: false }, key, encode(stringToSign)))
 ```
 
-A `seal` that isn't true or false, or a `contentType` that isn't a string (a labeled one too), is a `TypeError`.
+A `seal` that isn't true or false (`null` too), a `contentType` that isn't a string, and an algorithm that isn't a
+name or an object with a string `name` are a `TypeError`, labeled ones too. `sign` and `verify` take only the
+algorithm their key was imported for, and anything else is an `InvalidAccessError`.
 
 Sealing by default keeps what a program doesn't mean to see out of it, and out of its state, its output and its
 snapshots. A program that means to see a secret can still test guesses at a weak one (a digest it declassifies,

@@ -107,6 +107,41 @@ fn name_of(algorithm: Option<&HostValue>) -> String {
         .to_ascii_uppercase()
 }
 
+/// The algorithm a program passed: a name, or an object the JavaScript half made of one. Anything else, a labeled
+/// algorithm or a labeled name too, is an error: what it holds, a seal among it, would read as not there.
+fn algorithm_of(algorithm: Option<&HostValue>) -> Result<Option<&HostValue>, HostValue> {
+    let refused = || type_error("the algorithm is a name, or an object such as { name: \"HMAC\" }");
+    match algorithm {
+        Some(value) if !std::ptr::eq(value.unlabeled(), value) => Err(type_error(
+            "the algorithm is a labeled value, which crypto can't read",
+        )),
+        Some(HostValue::String(_)) => Ok(algorithm),
+        Some(HostValue::Object(_)) => match algorithm.and_then(|value| value.get("name")) {
+            None | Some(HostValue::String(_)) => Ok(algorithm),
+            Some(_) => Err(type_error("the algorithm's name is a string")),
+        },
+        _ => Err(refused()),
+    }
+}
+
+/// Whether the algorithm a key signs with is the one it was imported for, as Web Crypto requires.
+fn fits(key: &Key, algorithm: Option<&HostValue>) -> Result<(), HostValue> {
+    let wanted = match key {
+        Key::Hmac(_) => "HMAC",
+        Key::Rsa { pss: false, .. } => "RSASSA-PKCS1-V1_5",
+        Key::Rsa { pss: true, .. } => "RSA-PSS",
+        Key::Ecdsa { .. } => "ECDSA",
+    };
+    if name_of(algorithm) == wanted {
+        Ok(())
+    } else {
+        Err(thrown(
+            "InvalidAccessError",
+            format!("the key is a {wanted} key, and signs only as {wanted}"),
+        ))
+    }
+}
+
 /// The first private-key PEM block in `material`, skipping non-key blocks such as certificates.
 fn pem_private_key(material: &[u8]) -> Result<(&str, &[u8]), HostValue> {
     let mut cursor = std::str::from_utf8(material)
@@ -271,13 +306,17 @@ fn sign(key: &Key, algorithm: Option<&HostValue>, data: &[u8]) -> Result<Vec<u8>
                 (true, Hash::Sha512) => &signature::RSA_PSS_SHA512,
                 (true, _) => &signature::RSA_PSS_SHA256,
             };
-            if *pss
-                && let Some(salt) = number(field(algorithm, "saltLength"))
-                && salt as usize != hash.digest().output_len()
-            {
-                return Err(not_supported(
-                    "RSA-PSS signs with a salt as long as the hash: leave saltLength out, or set it to that",
-                ));
+            if *pss {
+                let salt = match field(algorithm, "saltLength") {
+                    None => None,
+                    Some(HostValue::Number(salt)) => Some(*salt),
+                    Some(_) => return Err(type_error("saltLength is a number")),
+                };
+                if salt.is_some_and(|salt| salt != hash.digest().output_len() as f64) {
+                    return Err(not_supported(
+                        "RSA-PSS signs with a salt as long as the hash: leave saltLength out, or set it to that",
+                    ));
+                }
             }
             let mut out = vec![0u8; pair.public().modulus_len()];
             pair.sign(encoding, &SystemRandom::new(), data, &mut out)
@@ -353,8 +392,9 @@ fn syntax_of(algorithm: Option<&HostValue>) -> Result<Syntax, HostValue> {
 /// The algorithm's `seal`: true, false or not given. Anything else is an error and not "not given", so a seal the
 /// program means never reads as none.
 fn seal_of(algorithm: Option<&HostValue>) -> Result<Option<bool>, HostValue> {
-    match field(algorithm, "seal") {
-        None => Ok(None),
+    // Read as it is, not with `field`: null is no more "not given" than any other value that isn't true or false.
+    match algorithm.and_then(|algorithm| algorithm.get("seal")) {
+        None | Some(HostValue::Undefined) => Ok(None),
         Some(HostValue::Bool(seal)) => Ok(Some(*seal)),
         Some(_) => Err(type_error("seal is true or false")),
     }
@@ -426,7 +466,7 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
     let digest_of = {
         let (reveal, secrets) = (reveal.clone(), secrets.clone());
         HostFunction::new(move |args, _| -> HostResult {
-            let algorithm = args.first();
+            let algorithm = algorithm_of(args.first())?;
             let hash = hash_of(algorithm)?;
             let seal = seal_of(algorithm)?;
             let (data, secret) = reveal(args.get(1), &syntax_of(algorithm)?, "the data to digest")?;
@@ -438,8 +478,9 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         let (keys, reveal) = (keys.clone(), reveal.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let format = text(args.first()).unwrap_or_default();
+            let algorithm = algorithm_of(args.get(2))?;
             let (material, secret) = reveal(args.get(1), &Syntax::Raw, "key material")?;
-            let key = import(args.get(2), &format, &material)?;
+            let key = import(algorithm, &format, &material)?;
             let mut keys = lock(&keys);
             keys.push((key, secret));
             Ok(HostValue::from((keys.len() - 1) as f64))
@@ -448,7 +489,7 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
     let sign_with = {
         let (keys, reveal, secrets) = (keys.clone(), reveal.clone(), secrets.clone());
         HostFunction::new(move |args, _| -> HostResult {
-            let algorithm = args.first();
+            let algorithm = algorithm_of(args.first())?;
             let seal = seal_of(algorithm)?;
             let index = number(args.get(1)).unwrap_or(-1.0);
             let (data, secret_data) = reveal(args.get(2), &Syntax::Raw, "the data to sign")?;
@@ -459,6 +500,7 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
                     "the key is not one importKey returned",
                 ));
             };
+            fits(key, algorithm)?;
             let signed = Zeroizing::new(sign(key, algorithm, &data)?);
             // A signature of a secret is a secret, and so is an HMAC with a key made from one: it may be the next key
             // of a chain. An RSA or ECDSA signature of data that is no secret is public, whatever its key: it is what
@@ -470,12 +512,14 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
     let verify = {
         let (keys, reveal) = (keys.clone(), reveal.clone());
         HostFunction::new(move |args, _| -> HostResult {
+            let algorithm = algorithm_of(args.first())?;
             let index = number(args.get(1)).unwrap_or(-1.0);
             let (given, _) = reveal(args.get(2), &Syntax::Raw, "the signature")?;
             let (data, _) = reveal(args.get(3), &Syntax::Raw, "the signed data")?;
             let keys = lock(&keys);
             match keys.get(index as usize).filter(|_| index >= 0.0) {
-                Some((Key::Hmac(key), _)) => {
+                Some((found @ Key::Hmac(key), _)) => {
+                    fits(found, algorithm)?;
                     Ok(HostValue::Bool(hmac::verify(key, &data, &given).is_ok()))
                 }
                 Some(_) => Err(not_supported("verify works with HMAC keys")),

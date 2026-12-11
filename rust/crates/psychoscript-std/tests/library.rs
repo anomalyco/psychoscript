@@ -860,16 +860,87 @@ fn a_labeled_seal_is_refused_and_never_declassifies() {
     let outcome = runtime.execute(
         "const pin = env.get('PIN', { secret: true })
         const out = []
-        for (const algorithm of [{ name: 'SHA-256', seal: label(false) }, label({ name: 'SHA-256', seal: false })]) {
+        for (const algorithm of [{ name: 'SHA-256', seal: label(false) }, label({ name: 'SHA-256', seal: false }), label('SHA-256')]) {
           try {
             out.push(await crypto.subtle.digest(algorithm, pin))
           } catch (error) {
             out.push(error.name)
           }
         }
+        // A key that is no secret: what it signs is bytes unless the algorithm seals it, which a label can't hide.
+        const plain = await crypto.subtle.importKey('raw', new TextEncoder().encode('plain-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+        for (const algorithm of [label({ name: 'HMAC', seal: true }), { name: 'HMAC', seal: label(true) }, label('HMAC'), { name: label('HMAC') }]) {
+          try {
+            out.push(await crypto.subtle.sign(algorithm, plain, 'data'))
+          } catch (error) {
+            out.push(error.name)
+          }
+        }
         return out",
     );
-    assert_eq!(json_of(&outcome), json!(["TypeError", "NotSupportedError"]));
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError"
+        ])
+    );
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn sign_takes_only_the_algorithm_its_key_was_made_for_and_a_seal_that_is_true_or_false() {
+    let bench = bench(&[]);
+    let pem = include_str!("fixtures/rsa-test-key.pem");
+    std::fs::write(bench.dir.join("rsa.pem"), pem).unwrap();
+    let got = bench
+        .run(
+            "const plain = await crypto.subtle.importKey('raw', new TextEncoder().encode('plain-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+            const pss = await crypto.subtle.importKey('pkcs8', await fs.read('rsa.pem'), { name: 'RSA-PSS', hash: 'SHA-256' }, false, ['sign'])
+            const attempt = async (run) => {
+              try {
+                const made = await run()
+                return typeof made === 'string' ? 'handle' : 'bytes'
+              } catch (error) {
+                return error.name
+              }
+            }
+            return {
+              sealed: await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: true }, plain, 'data')),
+              open: await attempt(() => crypto.subtle.sign('HMAC', plain, 'data')),
+              sealNull: await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: null }, plain, 'data')),
+              digestSealNull: await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: null }, 'data')),
+              otherName: await attempt(() => crypto.subtle.sign('RSA-PSS', plain, 'data')),
+              noName: await attempt(() => crypto.subtle.sign({ seal: true }, plain, 'data')),
+              nameNumber: await attempt(() => crypto.subtle.sign({ name: 1 }, plain, 'data')),
+              algorithmNumber: await attempt(() => crypto.subtle.sign(1, plain, 'data')),
+              rsaAsHmac: await attempt(() => crypto.subtle.sign('HMAC', pss, 'data')),
+              saltText: await attempt(() => crypto.subtle.sign({ name: 'RSA-PSS', saltLength: '32' }, pss, 'data')),
+              verifyOther: await attempt(() => crypto.subtle.verify('RSA-PSS', plain, new Uint8Array(32), 'data')),
+            }",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        json!({
+            "sealed": "handle",
+            "open": "bytes",
+            "sealNull": "TypeError",
+            "digestSealNull": "TypeError",
+            "otherName": "InvalidAccessError",
+            "noName": "InvalidAccessError",
+            "nameNumber": "TypeError",
+            "algorithmNumber": "TypeError",
+            "rsaAsHmac": "InvalidAccessError",
+            "saltText": "TypeError",
+            "verifyOther": "InvalidAccessError",
+        })
+    );
 }
 #[cfg(feature = "crypto")]
 #[test]
