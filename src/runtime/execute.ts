@@ -292,6 +292,11 @@ export const resumeProgram = <R>(
       const fresh = instantiate(resumed, run)
       const snapshot = restoreInto(state, fresh.vm)
       checkDurableCalls(fresh)
+      // A run saved without a global object (started before `globalObject` was set, or by a version without it) gets a
+      // new one on resume, as a new run would; the program never saw one, so it can't depend on its contents.
+      if (setup.globalObject !== undefined && !fresh.globalScope.has(setup.globalObject.name)) {
+        bindGlobalObject(fresh, setup.globalObject)
+      }
       return new Running(resumed, snapshot.header.budget.activeMs, () => [fresh, run] as const, true)
   } catch (error) {
     throw error instanceof SnapshotError ? error : new SnapshotError(String(error))

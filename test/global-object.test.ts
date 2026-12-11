@@ -126,6 +126,31 @@ describe("in a run", () => {
     expect(await waiting(true).runtime.resume(toBytes(suspended.state)).run()).toMatchObject({ ok: true, value: 3 })
   })
 
+  test("a run suspended without one gets a new one on resume", async () => {
+    // As a run suspended by a runtime without `globalObject` (or a version before it), resumed by one with it.
+    const started = Promise.withResolvers<void>()
+    const before = Runtime.make({
+      globals: () => ({
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+    const program = before.program("const early = typeof globalThis; await wait(); globalThis.x = 1; [early, typeof missing, x]")
+    void program.run()
+    await started.promise
+    const suspended = await program.suspend()
+    if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
+    expect(await waiting(true).runtime.resume(toBytes(suspended.state)).run()).toMatchObject({
+      ok: true,
+      value: ["undefined", "undefined", 1],
+    })
+  })
+
   test("invalid options are refused", () => {
     expect(() => Runtime.make({ globalObject: { name: "not a name" } })).toThrow("globalObject.name must be an identifier.")
     expect(() => Runtime.make({ globalObject: { name: "Math" } })).toThrow("globalObject.name 'Math' is a built-in global.")
@@ -195,6 +220,73 @@ describe("in a session", () => {
     await session.unload(["globalThis"])
     const restored = runtime.experimental.restore(session.save(), { store })
     expect(await ok(restored.eval("[typeof x, x]"))).toEqual(["number", 2])
+  })
+
+  test("a name an unloaded global object doesn't have resolves without loading it", async () => {
+    const blobs = memoryStore()
+    let gets = 0
+    const store: Runtime.SessionStore = { put: blobs.put, get: (key) => (gets++, blobs.get(key)) }
+    const session = runtime.experimental.session({ store })
+    await ok(session.eval("globalThis.x = 1; globalThis.gone = 2"))
+    await session.unload(["globalThis"])
+    expect(await ok(session.eval("[typeof missing, typeof gone]"))).toEqual(["undefined", "number"])
+    expect(gets).toBe(1)
+    await ok(session.eval("delete globalThis.gone"))
+    await session.unload(["globalThis"])
+    const restored = runtime.experimental.restore(toBytes(session.save()), { store })
+    expect(await ok(restored.eval("[typeof missing, typeof gone]"))).toEqual(["undefined", "undefined"])
+    expect(await failure(restored.eval("missing"))).toContain("Unknown identifier 'missing'.")
+    expect(await failure(restored.eval("missing = 1"))).toContain("Unknown identifier 'missing'.")
+    expect(gets).toBe(1)
+    expect(restored.bindings().find((binding) => binding.name === "globalThis")?.loaded).toBe(false)
+    // A name it has loads it.
+    expect(await ok(restored.eval("x"))).toBe(1)
+    expect(gets).toBe(2)
+    // Adding a name under "create" needs the object.
+    const creating = Runtime.make({ globalObject: { ...globalObject, undeclaredAssignment: "create" } })
+    const created = creating.experimental.session({ store })
+    await ok(created.eval("globalThis.x = 1"))
+    await created.unload(["globalThis"])
+    expect(await ok(created.eval("y = 2; [x, y]"))).toEqual([1, 2])
+  })
+
+  test("a global object unloaded without a record of its keys is loaded for any name", async () => {
+    const blobs = memoryStore()
+    let gets = 0
+    const store: Runtime.SessionStore = { put: blobs.put, get: (key) => (gets++, blobs.get(key)) }
+    const session = runtime.experimental.session({ store })
+    await ok(session.eval("globalThis.x = 1"))
+    await session.unload(["globalThis"])
+    // As a snapshot from before the record was saved.
+    const json = JSON.stringify(session.save())
+    const older = json.replace(/,"globalKeys",\["r",\d+\]/, "")
+    expect(older).not.toBe(json)
+    const restored = runtime.experimental.restore(JSON.parse(older), { store })
+    expect(await ok(restored.eval("typeof missing"))).toBe("undefined")
+    expect(gets).toBe(1)
+  })
+
+  test("its cached cell stays the global object's across restore, unload and trim", async () => {
+    const store = memoryStore()
+    const plain = Runtime.make().experimental.session({ store })
+    await ok(plain.eval("let globalThis = { kept: 1 }; const replace = (v) => { globalThis = v }"))
+    await ok(plain.eval("let other = 1; const setOther = (v) => { other = v }"))
+    let session = runtime.experimental.restore(toBytes(plain.save()), { store })
+    const check = async (step: string) => {
+      expect([step, await failure(session.eval("replace([])"))]).toEqual([step, expect.stringContaining("Cannot assign to constant 'globalThis'.")])
+      expect([step, await ok(session.eval("setOther(other + 1); [kept, other]"))]).toEqual([step, [1, expect.any(Number)]])
+    }
+    await check("adopted")
+    await session.unload(["globalThis"])
+    await check("unloaded")
+    await session.trim({ all: true })
+    await check("trimmed")
+    await session.trim({ all: true })
+    session = runtime.experimental.restore(toBytes(session.save()), { store })
+    await check("restored unloaded")
+    session = runtime.experimental.restore(session.save(), { store })
+    await check("restored loaded")
+    expect(await ok(session.eval("other"))).toBe(6)
   })
 
   test("a restored session takes its plain-object binding of that name as the global object", async () => {
@@ -279,7 +371,7 @@ describe("in a session", () => {
   })
 
   test(
-    "cold VM warmup runs isolated from unloaded globalThis, caller globals, tagged templates, and pending promises",
+    "Runtime.warmup runs isolated from unloaded globalThis, caller globals, tagged templates, and pending promises",
     async () => {
       const blobs: Record<string, string> = {}
       let next = 0
@@ -302,7 +394,7 @@ describe("in a session", () => {
       expect(plain.bindings().find((b) => b.name === "globalThis")?.loaded).toBe(false)
       const saved = Buffer.from(toBytes(plain.save())).toString("base64")
 
-      // Run (1) and (2) in separate cold Bun processes so each exercises cold warmup (warmed === false).
+      // Run (1) and (2) in separate cold Bun processes, so each one's Runtime.warmup() is the process's first.
       const runChild = async (code: string) => {
         const child = Bun.spawn(["bun", "-e", code], {
           env: { ...process.env, SNAP: JSON.stringify({ saved, blobs }) },
@@ -328,6 +420,7 @@ describe("in a session", () => {
             String: { fromCharCode: Host.fn(() => { hostCalls++; return "x" }) },
           }),
         })
+        await Runtime.warmup()
         const res = await rt.execute("21")
         console.log(JSON.stringify({ hostCalls, res }))
       `)
@@ -344,6 +437,7 @@ describe("in a session", () => {
         const rt = Runtime.make({ globalObject: { name: "globalThis" } })
         const session = rt.experimental.restore(new Uint8Array(Buffer.from(payload.saved, "base64")), { store })
         const beforeLoaded = session.bindings().find((b) => b.name === "globalThis")?.loaded
+        await Runtime.warmup()
         const a = await session.eval("1 + 1")
         const afterArithLoaded = session.bindings().find((b) => b.name === "globalThis")?.loaded
         const getsAfterArith = storeGets

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Breaking (speed only):** the VM no longer warms up implicitly in the first run of a process. Call
+  `await Runtime.warmup()` (in `psychoscript/effect`, the `Runtime.warmup` effect) once at startup: it runs the
+  warm-up program on a scratch runtime of its own, off any run or session. A long-lived Bun host that skips it can run
+  some programs 2-4x slower after it has run many others; nothing else changes.
+
+- `globalObject` fixes: a one-shot run suspended without a global object (by a runtime without the option, or an
+  earlier version) and resumed with it gets a new one, where reading an undeclared name used to fail with `The global
+  object 'globalThis' isn't a plain object`. A name an unloaded session global object doesn't have resolves without
+  loading it: unloading records the object's own keys with the binding (saved in snapshots as `globalKeys`; older
+  snapshots without it load the object as before). Closure writes are as fast as before 0.17.1 again.
+
+- Fix (sessions): a load from `SessionStore` that leaves the binding unloaded fails the cell with a `SnapshotError`
+  (`Loading the session binding 'x' from the store left it unloaded, so the cell can't continue.`) instead of loading
+  it again forever, and a run of loads the store answers at once yields to the event loop, so `timeoutMs` and abort
+  signals still stop it.
+
 - Rust (std modules): a call of a named import that starts a statement after a line with no semicolon
   (`const x = a()` then `b()`) is a statement of its own, as automatic semicolon insertion makes it in the reference and
   Node. The lowering rewrote `b()` to `(0, ns.b)()`, which went on from the line before as `a()(0, ns.b)()` and failed

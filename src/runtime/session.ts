@@ -34,7 +34,7 @@ import {
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
-import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, SetObj, type Value } from "./objects.js"
+import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, ownKeys, SetObj, type Value } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
 import { type Completion, Interruption } from "./signals.js"
@@ -234,14 +234,16 @@ export class CellSession<R = never> {
     }
     const existing = this.bindingsMap.get(option.name)
     if (existing === undefined) {
-      const value = fromJson(this.ctx, option.properties)
-      this.bindingsMap.set(option.name, { kind: "const", cell: new Cell(value), cellId: "cell-0", lastCell: 0, lastUsedCell: 0 })
+      const cell = new Cell(fromJson(this.ctx, option.properties))
+      this.bindingsMap.set(option.name, { kind: "const", cell, cellId: "cell-0", lastCell: 0, lastUsedCell: 0 })
+      this.ctx.vm.globalCell = cell
       return
     }
     if (!(existing.cell.v instanceof UnloadedCell) && !isPlainObject(existing.cell.v)) {
       throw new SnapshotError(`The session's '${option.name}' binding can't be the global object: it isn't a plain object.`)
     }
     existing.kind = "const"
+    this.ctx.vm.globalCell = existing.cell
   }
 
   private static openSnapshot<R>(
@@ -732,7 +734,9 @@ export class CellSession<R = never> {
       }
     }
     for (const binding of this.bindingsMap.values()) {
-      if (!(binding.cell.v instanceof UnloadedCell) && binding.summary !== undefined) delete binding.summary
+      if (binding.cell.v instanceof UnloadedCell) continue
+      delete binding.summary
+      delete binding.globalKeys
     }
     this.ctx.vm.cancelCell(cell.tag)
     if (this.active.size === 0) {
@@ -939,6 +943,11 @@ export class CellSession<R = never> {
     for (const name of island) {
       const entry = this.bindingsMap.get(name)!
       entry.summary = summarize(entry.cell.v as Value)
+      // The global object's own keys, so a name it doesn't have resolves without loading it (`Vm.mayHaveGlobal`).
+      // Nothing can change it until it's loaded again, which drops them.
+      if (name === this.setup.globalObject?.name) {
+        entry.globalKeys = ownKeys(entry.cell.v as Obj).filter((key) => typeof key === "string")
+      }
       entry.cell.v = token
     }
     this.ctx.vm.unloadedCount += island.length
@@ -1076,6 +1085,7 @@ export class CellSession<R = never> {
         this.ctx.vm.unloadedCount--
         entry.cell.v = values[i]
         delete entry.summary
+        delete entry.globalKeys
         entry.lastCell = Math.max(entry.lastCell, currentCell)
       }
     }
