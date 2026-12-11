@@ -17,8 +17,6 @@ pub(super) const OVERHEAD: usize = 32 + 16;
 /// Why a message can't be sealed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SealError {
-    /// The public key isn't 32 bytes.
-    KeyLength,
     /// The public key is a point of small order: every shared secret with it is zero, so anyone could open the box.
     WeakKey,
     /// The system has no random bytes to give.
@@ -26,8 +24,7 @@ pub(super) enum SealError {
 }
 
 /// Seals a message to a public key: the box is the sender's public key, then the tag and the ciphertext.
-pub(super) fn seal(recipient: &[u8], message: &[u8]) -> Result<Vec<u8>, SealError> {
-    let recipient: &[u8; 32] = recipient.try_into().map_err(|_| SealError::KeyLength)?;
+pub(super) fn seal(recipient: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, SealError> {
     let ephemeral = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
         .map_err(|_| SealError::NoRandom)?;
     let sender: [u8; 32] = ephemeral
@@ -49,16 +46,17 @@ pub(super) fn seal(recipient: &[u8], message: &[u8]) -> Result<Vec<u8>, SealErro
 fn boxed(shared: &[u8], sender: &[u8; 32], recipient: &[u8; 32], message: &[u8]) -> Vec<u8> {
     let mut point = Zeroizing::new([0u8; 32]);
     point.copy_from_slice(shared);
-    let key = Zeroizing::new(hsalsa20(&point, &[0u8; 16]));
+    let key = hsalsa20(&point, &[0u8; 16]);
     let mut keys = [0u8; 64];
     keys[..32].copy_from_slice(sender);
     keys[32..].copy_from_slice(recipient);
     let digest = blake2b(24, &keys);
     let mut nonce = [0u8; 24];
     nonce.copy_from_slice(&digest);
+    // The box is written in place, once: the sender's key, then the secretbox.
     let mut out = Vec::with_capacity(OVERHEAD + message.len());
     out.extend_from_slice(sender);
-    out.extend_from_slice(&secretbox(&key, &nonce, message));
+    secretbox_into(&key, &nonce, message, &mut out);
     out
 }
 
@@ -67,20 +65,29 @@ fn boxed(shared: &[u8], sender: &[u8; 32], recipient: &[u8; 32], message: &[u8])
 /// "expand 32-byte k".
 const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
-fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
-    let mut out = [0u32; N];
-    for (word, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(*chunk);
-    }
-    out
-}
-
-/// The state Salsa20 and HSalsa20 start from: the constants, the key, and 16 bytes of nonce and counter.
+/// The state Salsa20 and HSalsa20 start from: the constants, the key, and 16 bytes of nonce and counter. The key's
+/// words are read straight into it, so no other copy of them is left on the stack.
 fn salsa_state(key: &[u8; 32], input: &[u8; 16]) -> [u32; 16] {
-    let (key, input): ([u32; 8], [u32; 4]) = (words(key), words(input));
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
     [
-        SIGMA[0], key[0], key[1], key[2], key[3], SIGMA[1], input[0], input[1], input[2], input[3],
-        SIGMA[2], key[4], key[5], key[6], key[7], SIGMA[3],
+        SIGMA[0],
+        word(key, 0),
+        word(key, 4),
+        word(key, 8),
+        word(key, 12),
+        SIGMA[1],
+        word(input, 0),
+        word(input, 4),
+        word(input, 8),
+        word(input, 12),
+        SIGMA[2],
+        word(key, 16),
+        word(key, 20),
+        word(key, 24),
+        word(key, 28),
+        SIGMA[3],
     ]
 }
 
@@ -105,10 +112,10 @@ fn salsa_rounds(x: &mut [u32; 16]) {
 }
 
 /// HSalsa20: the rounds without their sum, of which the words at the constants and the input are the output.
-fn hsalsa20(key: &[u8; 32], input: &[u8; 16]) -> [u8; 32] {
+fn hsalsa20(key: &[u8; 32], input: &[u8; 16]) -> Zeroizing<[u8; 32]> {
     let mut x = salsa_state(key, input);
     salsa_rounds(&mut x);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     for (chunk, index) in out
         .as_chunks_mut::<4>()
         .0
@@ -139,20 +146,29 @@ fn salsa20_block(key: &[u8; 32], nonce: &[u8; 8], counter: u64) -> Zeroizing<[u8
     out
 }
 
-/// crypto_secretbox (XSalsa20-Poly1305), as crypto_box_easy lays it out: the tag, then the ciphertext. XSalsa20's
-/// key is the HSalsa20 of the key and the nonce's first 16 bytes; the first 32 bytes of its stream are Poly1305's
-/// key, and the message is encrypted with the stream from byte 32 on.
+/// crypto_secretbox (XSalsa20-Poly1305), as crypto_box_easy lays it out: the tag, then the ciphertext.
+#[cfg(test)]
 fn secretbox(key: &[u8; 32], nonce: &[u8; 24], message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + message.len());
+    secretbox_into(key, nonce, message, &mut out);
+    out
+}
+
+/// crypto_secretbox (XSalsa20-Poly1305) written onto the end of `out`: the tag, then the ciphertext. XSalsa20's key is
+/// the HSalsa20 of the key and the nonce's first 16 bytes; the first 32 bytes of its stream are Poly1305's key, and
+/// the message is encrypted with the stream from byte 32 on.
+fn secretbox_into(key: &[u8; 32], nonce: &[u8; 24], message: &[u8], out: &mut Vec<u8>) {
     let mut first = [0u8; 16];
     first.copy_from_slice(&nonce[..16]);
-    let subkey = Zeroizing::new(hsalsa20(key, &first));
+    let subkey = hsalsa20(key, &first);
     let mut rest = [0u8; 8];
     rest.copy_from_slice(&nonce[16..]);
     let mut block = salsa20_block(&subkey, &rest, 0);
     let mut one_time = Zeroizing::new([0u8; 32]);
     one_time.copy_from_slice(&block[..32]);
-    let mut out = vec![0u8; 16];
-    out.reserve(message.len());
+    let start = out.len();
+    out.reserve(16 + message.len());
+    out.extend_from_slice(&[0u8; 16]);
     let (mut counter, mut at) = (0u64, 32);
     for byte in message {
         if at == 64 {
@@ -163,9 +179,8 @@ fn secretbox(key: &[u8; 32], nonce: &[u8; 24], message: &[u8]) -> Vec<u8> {
         out.push(byte ^ block[at]);
         at += 1;
     }
-    let tag = poly1305(&one_time, &out[16..]);
-    out[..16].copy_from_slice(&tag);
-    out
+    let tag = poly1305(&one_time, &out[start + 16..]);
+    out[start..start + 16].copy_from_slice(&tag);
 }
 
 // ---- Poly1305 --------------------------------------------------------------------------------------------------
@@ -390,7 +405,7 @@ mod tests {
         // The X25519 shared secret of RFC 7748's Alice and Bob, NaCl's tests/core1.c.
         let shared = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
         assert_eq!(
-            hex(&hsalsa20(&shared, &[0u8; 16])),
+            hex(&*hsalsa20(&shared, &[0u8; 16])),
             "1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"
         );
     }
@@ -528,9 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_of_the_wrong_length_or_of_small_order_seals_nothing() {
-        assert_eq!(seal(&[9u8; 31], b"x"), Err(SealError::KeyLength));
-        assert_eq!(seal(&[9u8; 33], b"x"), Err(SealError::KeyLength));
+    fn a_key_of_small_order_seals_nothing() {
         // Points of small order on Curve25519 and their non-canonical forms: every shared secret with them is zero,
         // so their box would open for anyone.
         let mut points = vec![[0u8; 32], {

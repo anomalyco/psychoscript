@@ -211,7 +211,8 @@ await fetch(`${api}/repos/${repo}/actions/secrets/DEPLOY_TOKEN`, { method: "PUT"
 ```
 
 Each box is made with a key pair of its own, which is dropped once the box is made. A key that isn't 32 bytes, or a
-point of small order (whose box anyone could open), is a `DataError`. The box is 48 bytes longer than the message, so
+point of small order (whose box anyone could open), is a `DataError`, checked before the message is read. A message
+longer than 1 MiB, as given or once its handles are their bytes, is a `QuotaExceededError`. The box is 48 bytes longer than the message, so
 its length says the message's. The box is the program's to send where it likes: sealed to a key whose private half
 the program holds, a secret is the program's to open.
 

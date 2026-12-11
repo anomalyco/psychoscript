@@ -1153,6 +1153,54 @@ fn a_secret_is_sealed_to_a_public_key_and_only_the_box_comes_back() {
         ])
     );
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_sealed_box_checks_its_key_first_and_holds_at_most_a_mebibyte() {
+    use ring::agreement::{EphemeralPrivateKey, X25519};
+    let rng = ring::rand::SystemRandom::new();
+    let recipient = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+    let public: Vec<u8> = recipient.compute_public_key().unwrap().as_ref().to_vec();
+    let big = "k".repeat(4096);
+    let bench = bench(&[("BIG", big.as_str())]);
+    let handle = bench.secrets.seal(zeroize::Zeroizing::new(b"x".to_vec()));
+    let forged = handle.replace("_0__", "_41__");
+    let got = bench
+        .run_with(
+            "const key = new Uint8Array(publicKey)
+            const big = env.get('BIG', { secret: true })
+            const out = []
+            const attempt = async (work) => {
+              try {
+                const made = await work()
+                out.push(made.length)
+              } catch (error) {
+                out.push([error.name, error.message])
+              }
+            }
+            // A key that can't seal is the error, before the message's handles are looked at.
+            await attempt(() => crypto.sealedBox(key.slice(1), forged))
+            await attempt(() => crypto.sealedBox(new Uint8Array(33), forged))
+            // Too long as the program gave it, and too long once its handles are their bytes.
+            await attempt(() => crypto.sealedBox(key, 'x'.repeat(1024 * 1024 + 1)))
+            await attempt(() => crypto.sealedBox(key, new Uint8Array(1024 * 1024 + 1)))
+            await attempt(() => crypto.sealedBox(key, big.repeat(257)))
+            await attempt(() => crypto.sealedBox(key, big.repeat(256)))
+            return out",
+            json!({ "publicKey": public, "forged": forged }),
+        )
+        .unwrap();
+    let key_error = json!([
+        "DataError",
+        "a sealed box's public key is the 32 bytes of an X25519 key"
+    ]);
+    let quota = json!(["QuotaExceededError", "a sealed box holds at most 1 MiB"]);
+    assert_eq!(
+        got,
+        json!([key_error, key_error, quota, quota, quota, 1024 * 1024 + 48])
+    );
+}
+
 // ---- fs and process ----------------------------------------------------------------------------------------------
 
 #[test]

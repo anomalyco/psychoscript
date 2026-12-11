@@ -176,6 +176,11 @@ pub enum Part {
     #[cfg(feature = "fetch")]
     Fetch,
     /// crypto.
+    ///
+    /// `crypto.sealedBox` seals a message, secrets in it too, to any public key the program gives it, and the box is
+    /// the program's to send where it likes: a secret sealed to a key whose private half the program holds is the
+    /// program's to open. An embedder whose programs must not see a secret leaves this part out, or gives them no
+    /// handle of it.
     #[cfg(feature = "crypto")]
     Crypto,
     /// env.
