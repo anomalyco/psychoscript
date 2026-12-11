@@ -1005,6 +1005,34 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_u64(vm.carried_active_us)
     b.push_str(",\"slice_us\":")
     b.push_u64(vm.carried_slice_us)
+    if vm.labels.live {
+        b.push_str(",\"labels\":")
+        snap_w_labels(mut b, vm.labels)
+    }
+    b.push_byte(0x7du8)
+}
+
+priv fn snap_w_labels(mut b: std.bytes.Bytes, st: LabelState) {
+    b.push_byte(0x7bu8)
+    b.push_str("\"sets\":[")
+    let n: u64 = st.table.sets.len()
+    for i in 0..n {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        b.push_byte(0x7bu8)
+        if st.table.sets[i].kind == LBL_SET_FLAT {
+            b.push_str("\"f\":")
+            snap_w_strs(mut b, st.table.sets[i].labels)
+        } else {
+            b.push_str("\"u\":[")
+            b.push_u64(st.table.sets[i].left.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(st.table.sets[i].right.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_byte(0x7du8)
+    }
+    b.push_str("],\"crossed\":")
+    b.push_u64(st.crossed.to_u64())
     b.push_byte(0x7du8)
 }
 
@@ -1512,6 +1540,43 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_u64(vm.heap.boxed_prims[at].raw)
         return
     }
+    if kind == KIND_LABELED {
+        if at >= vm.heap.labeled.len() {
+            return
+        }
+        b.push_str(",\"lbl\":{\"k\":")
+        b.push_u64(vm.heap.labeled[at].kind.to_u64())
+        b.push_str(",\"v\":")
+        b.push_u64(vm.heap.labeled[at].inner.raw)
+        b.push_str(",\"s\":")
+        b.push_u64(vm.heap.labeled[at].set.to_u64())
+        b.push_str(",\"p\":[")
+        let pn: u64 = vm.heap.labeled[at].parts.len()
+        for pi in 0..pn {
+            if pi > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.labeled[at].parts[pi].start.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.labeled[at].parts[pi].end.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.labeled[at].parts[pi].set.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("],\"op\":")
+        snap_w_escaped(mut b, vm.heap.labeled[at].op)
+        b.push_str(",\"in\":[")
+        let inn: u64 = vm.heap.labeled[at].inputs.len()
+        for ii in 0..inn {
+            if ii > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.labeled[at].inputs[ii].val.raw)
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.labeled[at].inputs[ii].set.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("]}")
+        return
+    }
     if kind == KIND_COMBINATOR {
         if at >= vm.heap.combinators.len() {
             return
@@ -1851,6 +1916,15 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if snap_r_key_opt(mut r, "slice_us") {
         slice_us = snap_clamp_elapsed(snap_r_uint(mut r))
     }
+    let has_labels_sec: bool = false
+    let lbl_err: Option<str> = .None
+    if snap_r_key_opt(mut r, "labels") {
+        has_labels_sec = true
+        lbl_err = snap_r_labels(mut r, mut vm)
+    }
+    if lbl_err is .Some(lmsg) {
+        return .Some(lmsg)
+    }
     if !snap_r_obj_close(mut r) {
         return .Some(snap_bad_payload())
     }
@@ -1885,7 +1959,126 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if bad is .Some(msg) {
         return .Some(msg)
     }
+    let bad_lbl: Option<str> = snap_validate_labels(vm, has_labels_sec)
+    if bad_lbl is .Some(lmsg) {
+        return .Some(lmsg)
+    }
     snap_rebuild_free_objs(mut vm)
+    .None
+}
+
+/// Validates all restored label invariants (matching Rust snapshot.rs fail-closed checks).
+priv fn snap_validate_labels(vm: Vm, has_labels_sec: bool) -> Option<str> {
+    let set_count: u64 = vm.labels.table.sets.len()
+    let has_any_lbl: bool = false
+    let n: u64 = vm.heap.objs.len()
+    for oid in vm.heap.builtin_watermark.to_u64()..n {
+        if !vm.heap.objs[oid].alive { continue }
+        let k: u8 = vm.heap.objs[oid].kind
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if k == KIND_LABELED {
+            has_any_lbl = true
+            if !has_labels_sec {
+                return .Some("Invalid snapshot: it holds labeled values but no labels.")
+            }
+            if p >= vm.heap.labeled.len() { return .Some(snap_bad_payload()) }
+            let lv_k: u8 = vm.heap.labeled[p].kind
+            let lv_inner: Slot = vm.heap.labeled[p].inner
+            let lv_set: u32 = vm.heap.labeled[p].set
+            if val_is_lbl(lv_inner) {
+                return .Some("Invalid snapshot: a labeled value holds a labeled value.")
+            }
+            if lv_set == 0u32 {
+                if lv_k == LBL_KIND_FROM {
+                    return .Some("Invalid snapshot: a derived value has no labels.")
+                }
+                if lv_k == LBL_KIND_TEXT {
+                    return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                }
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+            if lv_set.to_u64() >= set_count {
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+            if lv_k == LBL_KIND_TEXT {
+                if !val_is_str(lv_inner) {
+                    return .Some("Invalid snapshot: labeled text holds no text.")
+                }
+                let pn: u64 = vm.heap.labeled[p].parts.len()
+                if pn == 0u64 {
+                    return .Some("Invalid snapshot: labeled text has no labeled part.")
+                }
+                if pn > LBL_MAX_TEXT_PARTS {
+                    return .Some("Invalid snapshot: labeled text has more parts than a run makes.")
+                }
+                let len16: u64 = str_len_utf16(vm.strs, val_as_id(lv_inner))
+                let prev_end: u64 = 0u64
+                let covered_labels: Vec<str> = []
+                let whole_labels: Vec<str> = lbl_table_get(vm.labels.table, lv_set)
+                for pi in 0..pn {
+                    let pt: TextPart = vm.heap.labeled[p].parts[pi]
+                    let s64: u64 = pt.start.to_u64()
+                    let e64: u64 = pt.end.to_u64()
+                    if s64 < prev_end || e64 < s64 || e64 > len16 {
+                        return .Some("Invalid snapshot: a labeled part of text is out of place.")
+                    }
+                    prev_end = e64
+                    if pt.set == 0u32 || pt.set.to_u64() >= set_count {
+                        return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                    }
+                    if !lbl_table_covers(vm.labels.table, lv_set, pt.set) {
+                        return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                    }
+                    let pls: Vec<str> = lbl_table_get(vm.labels.table, pt.set)
+                    for j in 0..pls.len() { covered_labels.push(pls[j].clone()) }
+                }
+                let cov_sorted: Vec<str> = lbl_sort_dedup(covered_labels)
+                for j in 0..whole_labels.len() {
+                    if !lbl_contains(cov_sorted, whole_labels[j]) {
+                        return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                    }
+                }
+            } else if lv_k == LBL_KIND_FROM {
+                for ii in 0..vm.heap.labeled[p].inputs.len() {
+                    let inp: OriginInput = vm.heap.labeled[p].inputs[ii]
+                    if val_is_lbl(inp.val) {
+                        return .Some("Invalid snapshot: a labeled value holds a labeled value.")
+                    }
+                    if inp.set.to_u64() >= set_count {
+                        return .Some("Invalid snapshot: a label set is out of range.")
+                    }
+                }
+            }
+        } else if k == KIND_PROMISE && p < vm.heap.promises.len() {
+            for ri in 0..vm.heap.promises[p].reactions.len() {
+                if vm.heap.promises[p].reactions[ri].kind == REACT_RELABEL {
+                    has_any_lbl = true
+                    if !has_labels_sec { return .Some("Invalid snapshot: it holds labeled values but no labels.") }
+                    if vm.heap.promises[p].reactions[ri].aux_id.to_u64() >= set_count {
+                        return .Some("Invalid snapshot: a label set is out of range.")
+                    }
+                }
+            }
+        } else if k == KIND_ITER && p < vm.heap.iters.len() {
+            if vm.heap.iters[p].kind == ITER_LABEL {
+                has_any_lbl = true
+                if !has_labels_sec { return .Some("Invalid snapshot: it holds labeled values but no labels.") }
+                if vm.heap.iters[p].limit >= set_count {
+                    return .Some("Invalid snapshot: a label set is out of range.")
+                }
+            }
+        }
+    }
+    for ji in 0..vm.jobs.len() {
+        if vm.jobs[ji].reaction.kind == REACT_RELABEL {
+            has_any_lbl = true
+            if !has_labels_sec { return .Some("Invalid snapshot: it holds labeled values but no labels.") }
+            if vm.jobs[ji].reaction.aux_id.to_u64() >= set_count {
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+        }
+    }
+    let _ = has_any_lbl
     .None
 }
 
@@ -2967,6 +3160,58 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         }
         return
     }
+    if kind == KIND_LABELED {
+        if !snap_r_key(mut r, "lbl") || !snap_r_obj_open(mut r) {
+            r.ok = false
+            return
+        }
+        if !snap_r_key(mut r, "k") { r.ok = false; return }
+        let lk: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "v") { r.ok = false; return }
+        let lv: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "s") { r.ok = false; return }
+        let ls: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "p") || !snap_r_arr_open(mut r) { r.ok = false; return }
+        let parts: Vec<TextPart> = []
+        while snap_r_arr_more(mut r) {
+            if parts.len() > LBL_MAX_TEXT_PARTS {
+                r.ok = false
+                return
+            }
+            if !snap_r_arr_open(mut r) { r.ok = false; return }
+            let ps: u32 = snap_r_uint(mut r).to_u32()
+            snap_r_comma(mut r)
+            let pe: u32 = snap_r_uint(mut r).to_u32()
+            snap_r_comma(mut r)
+            let pset: u32 = snap_r_uint(mut r).to_u32()
+            if !snap_r_close_arr(mut r) { r.ok = false; return }
+            parts.push(TextPart { start: ps, end: pe, set: pset })
+        }
+        if !snap_r_key(mut r, "op") { r.ok = false; return }
+        let lop: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "in") || !snap_r_arr_open(mut r) { r.ok = false; return }
+        let inps: Vec<OriginInput> = []
+        while snap_r_arr_more(mut r) {
+            if inps.len() > 256u64 { r.ok = false; return }
+            if !snap_r_arr_open(mut r) { r.ok = false; return }
+            let iv: Slot = snap_r_slot(mut r)
+            snap_r_comma(mut r)
+            let iset: u32 = snap_r_uint(mut r).to_u32()
+            if !snap_r_close_arr(mut r) { r.ok = false; return }
+            inps.push(OriginInput { val: iv, set: iset })
+        }
+        if !snap_r_obj_close(mut r) { r.ok = false; return }
+        let placed: bool = snap_place_labeled(mut vm.heap, at, cap, LabeledVal {
+            kind: lk
+            inner: lv
+            set: ls
+            parts: move parts
+            op: move lop
+            inputs: move inps
+        })
+        if !placed { r.ok = false; return }
+        return
+    }
     if kind == KIND_COMBINATOR {
         if !snap_r_key(mut r, "comb") {
             return
@@ -3230,7 +3475,86 @@ priv fn snap_bad_slot() -> str {
 
 /// Whether `s` names something the restored heaps actually hold. Numbers, symbols, booleans,
 /// `undefined`, `null` and tokens name nothing, so they always pass.
+priv fn snap_place_labeled(mut heap: Heap, at: u64, cap: u64, move lv: LabeledVal) -> bool {
+    if at >= cap || at >= SNAP_MAX_ARENA_IDX { return false }
+    while heap.labeled.len() <= at {
+        heap.labeled.push(LabeledVal {
+            kind: LBL_KIND_PLAIN
+            inner: SLOT_UNDEF
+            set: 0u32
+            parts: []
+            op: ""
+            inputs: []
+        })
+    }
+    heap.labeled[at] = move lv
+    true
+}
+
+priv fn snap_r_labels(mut r: SnapReader, mut vm: Vm) -> Option<str> {
+    if !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+    if !snap_r_key(mut r, "sets") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let tbl: LabelTable = LabelTable {
+        sets: []
+        flat_index: Map.new<str, u32>()
+        unions: Map.new<u64, u32>()
+        bytes: 0u64
+        unbilled: 0u64
+    }
+    let idx: u64 = 0u64
+    while snap_r_arr_more(mut r) {
+        if idx >= LBL_MAX_SETS { return .Some("Invalid snapshot: a label set is out of range.") }
+        if !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if snap_r_key_opt(mut r, "f") {
+            let ls: Vec<str> = snap_r_strs(mut r)
+            if !r.ok { return .Some("Invalid snapshot: a label set is not a list.") }
+            if idx == 0u64 && ls.len() != 0u64 {
+                return .Some("Invalid snapshot: the label sets don't start with the empty one.")
+            }
+            let sorted: Vec<str> = lbl_sort_dedup(ls)
+            let key: str = lbl_flat_key(sorted)
+            let cost: u64 = 48u64 + 24u64 * sorted.len()
+            tbl.flat_index.insert(key, idx.to_u32())
+            tbl.sets.push(LabelSetEntry { kind: LBL_SET_FLAT, labels: move sorted, left: 0u32, right: 0u32, picked: false })
+            tbl.bytes += cost
+        } else if snap_r_key_opt(mut r, "u") {
+            if idx == 0u64 { return .Some("Invalid snapshot: the label sets don't start with the empty one.") }
+            if !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+            let a: u64 = snap_r_uint(mut r)
+            snap_r_comma(mut r)
+            let b: u64 = snap_r_uint(mut r)
+            if !snap_r_close_arr(mut r) || !r.ok { return .Some(snap_bad_payload()) }
+            if a >= idx || b >= idx {
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+            tbl.sets.push(LabelSetEntry { kind: LBL_SET_UNION, labels: [], left: a.to_u32(), right: b.to_u32(), picked: false })
+            tbl.bytes += 16u64
+        } else {
+            return .Some(snap_bad_payload())
+        }
+        if !snap_r_obj_close(mut r) { return .Some(snap_bad_payload()) }
+        idx += 1u64
+    }
+    if tbl.sets.len() == 0u64 {
+        return .Some("Invalid snapshot: the label sets don't start with the empty one.")
+    }
+    if !snap_r_key(mut r, "crossed") { return .Some(snap_bad_payload()) }
+    let crossed: u64 = snap_r_uint(mut r)
+    if crossed >= tbl.sets.len() {
+        return .Some("Invalid snapshot: a label set is out of range.")
+    }
+    if !snap_r_obj_close(mut r) || !r.ok { return .Some(snap_bad_payload()) }
+    vm.labels.table = move tbl
+    vm.labels.crossed = crossed.to_u32()
+    vm.labels.live = vm.labels.table.sets.len() > 1u64
+    .None
+}
+
 priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
+    if val_is_lbl(s) {
+        let oid: u64 = val_as_id(s).to_u64()
+        return oid < vm.heap.objs.len() && vm.heap.objs[oid].kind == KIND_LABELED
+    }
     if val_is_obj(s) {
         return val_as_id(s).to_u64() < vm.heap.objs.len()
     }
@@ -3487,6 +3811,14 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
             return false
         }
         return snap_slot_ok(vm, vm.heap.boxed_prims[p])
+    }
+    if kind == KIND_LABELED {
+        if p >= vm.heap.labeled.len() { return false }
+        if !snap_slot_ok(vm, vm.heap.labeled[p].inner) { return false }
+        for ii in 0..vm.heap.labeled[p].inputs.len() {
+            if !snap_slot_ok(vm, vm.heap.labeled[p].inputs[ii].val) { return false }
+        }
+        return true
     }
     if kind == KIND_TYPED_VIEW {
         if p >= vm.heap.typed_views.len() {

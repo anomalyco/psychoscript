@@ -812,6 +812,67 @@ fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { PsHostAbi, std.sys.Cloc
     let payload: u64 = prom_payload(vm, pid)
     if payload >= vm.heap.promises.len() { return }
     if vm.heap.promises[payload].state != PROM_PENDING { return }
+    if val_is_lbl(val) {
+        let vp: (Slot, u32) = lbl_unlabel(vm, val)
+        let inner: Slot = vp.0
+        let lset: u32 = vp.1
+        if !val_is_obj(inner) {
+            prom_fulfill_payload(mut vm, pid, payload, val)
+            return
+        }
+        if prom_is_promise(vm, inner) {
+            let q: u32 = prom_new(mut vm)
+            if q == PROM_BAD { return }
+            prom_resolve(mut vm, q, inner)
+            prom_attach_reaction(mut vm, q, Reaction {
+                kind: REACT_RELABEL,
+                on_fulfill: SLOT_UNDEF,
+                on_reject: SLOT_UNDEF,
+                child_promise: pid.to_i32(),
+                aux_id: lset,
+                aux_idx: 0u32,
+            })
+            return
+        }
+        if prom_is_thenable(vm, inner) {
+            let then_fn: Slot = prom_read_then(mut vm, inner)
+            if vm.has_exception {
+                let err: Slot = vm.exception
+                vm.has_exception = false
+                let rerr: Slot = lbl_relabel(mut vm, err, lset)
+                prom_reject(mut vm, pid, rerr)
+                return
+            }
+            let plain_then: Slot = lbl_see_through(vm, then_fn)
+            if ops_is_callable(vm, plain_then) {
+                let tset: u32 = lbl_set_of(vm, then_fn)
+                let cset: u32 = lbl_union(mut vm, lset, tset)
+                let _ = lbl_decide(mut vm, DEC_CALLEE, cset, "then")
+                if vm.has_exception {
+                    let err: Slot = vm.exception
+                    vm.has_exception = false
+                    prom_reject(mut vm, pid, err)
+                    return
+                }
+                if vm.has_fatal { return }
+                let q: u32 = prom_new(mut vm)
+                if q == PROM_BAD { return }
+                let job: Job = prom_thenable_job(q, val, plain_then)
+                prom_enqueue_job(mut vm, move job)
+                prom_attach_reaction(mut vm, q, Reaction {
+                    kind: REACT_RELABEL,
+                    on_fulfill: SLOT_UNDEF,
+                    on_reject: SLOT_UNDEF,
+                    child_promise: pid.to_i32(),
+                    aux_id: lset,
+                    aux_idx: 0u32,
+                })
+                return
+            }
+        }
+        prom_fulfill(mut vm, pid, val)
+        return
+    }
     // A value that is not an object can be neither a promise nor a thenable, which is the common
     // `resolve(i * 2)` / `resolve(null)` case: settle straight away instead of asking twice what
     // kind of object it is and looking up a `then` it cannot have.
@@ -1294,6 +1355,11 @@ fn prom_run_reaction(mut vm: Vm, kind: u8, on_f: Slot, on_r: Slot, child: i32, a
     }
     if kind == REACT_RESOLVE {
         prom_forward(mut vm, child, is_reject, value)
+        return
+    }
+    if kind == REACT_RELABEL {
+        let relabeled: Slot = lbl_relabel(mut vm, value, aux_id)
+        prom_forward(mut vm, child, is_reject, relabeled)
         return
     }
     if kind == REACT_FINALLY {

@@ -1551,3 +1551,165 @@ fn stage3_json_stringify_freeze_host_depth_and_array_from() {
         deep.result
     );
 }
+
+#[test]
+fn dax_labels_hooks_parts_origins_and_snapshots() {
+    use psychoscript_blood::{DerivedVerdict, LabelVerdict};
+    use std::sync::{Arc, Mutex};
+
+    let seen_parts = Arc::new(Mutex::new(false));
+    let seen_origin = Arc::new(Mutex::new(false));
+    let sp = seen_parts.clone();
+    let so = seen_origin.clone();
+
+    let bindings = json!({
+        "p": { "__ps_labeled": true, "value": "", "labels": ["pending:arn"] },
+        "n": { "__ps_labeled": true, "value": 50, "labels": ["pending:n"] },
+    });
+
+    // 1. Take(true) on falsy pending string + Give declassification + parts + 1-step origin
+    let rt = Runtime::new()
+        .label_hook(move |dec_json| {
+            if dec_json.contains("\"parts\":") {
+                *sp.lock().unwrap() = true;
+            }
+            if dec_json.contains("\"origin\":") {
+                *so.lock().unwrap() = true;
+            }
+            if dec_json.contains("\"Branch\"") {
+                LabelVerdict::Take(true)
+            } else {
+                LabelVerdict::Allow
+            }
+        })
+        .derive_hook(&["pending:"], |der_json| {
+            if der_json.contains("\"op\":\"typeof\"") {
+                DerivedVerdict::Give("\"declassified_num\"".to_owned())
+            } else {
+                DerivedVerdict::Allow
+            }
+        })
+        .bindings(bindings.clone());
+
+    let out = rt.execute(
+        "const t = typeof n; const cmp = n > 10; const u = `pre-${p}/x`; if (p) { if (cmp) { if (u) return t; } } return 'no';",
+    );
+    assert_eq!(value(&out), json!("declassified_num"));
+    assert!(
+        *seen_parts.lock().unwrap(),
+        "expected UTF-16 string parts in decision"
+    );
+    assert!(
+        *seen_origin.lock().unwrap(),
+        "expected 1-step origin in decision"
+    );
+
+    // 2. Abort skips catch and finally
+    let rt_abort = Runtime::new()
+        .label_hook(|dec_json| {
+            if dec_json.contains("\"Branch\"") {
+                LabelVerdict::Abort {
+                    kind: "PlanCut".to_owned(),
+                    message: "abort from rust".to_owned(),
+                }
+            } else {
+                LabelVerdict::Allow
+            }
+        })
+        .bindings(bindings.clone());
+    let aborted = rt_abort.execute(
+        "try { if (p) return 1; } catch (e) { return 'caught'; } finally { console.log('fin'); }",
+    );
+    let diag = aborted.result.expect_err("Abort must end run");
+    assert_eq!(diag.kind, "PlanCut");
+    assert!(diag.message.contains("abort from rust"));
+    assert!(aborted.logs.is_empty(), "finally must not run after Abort");
+
+    // 3. Labels survive session snapshot save/restore and plain runtime refuses labeled snapshot
+    let rt_s1 = Runtime::new()
+        .label_hook(|_| LabelVerdict::Allow)
+        .bindings(bindings);
+    let (sess1, start_out) = rt_s1.session("return { check() { if (p) return 1; return 2; } };");
+    assert!(
+        start_out.result.is_ok(),
+        "session start failed: {:?}",
+        start_out.result
+    );
+    let snap = sess1.to_bytes().unwrap();
+
+    let mut rt_plain = Runtime::new();
+    assert!(
+        rt_plain.from_bytes(&snap).is_err(),
+        "label-off runtime must refuse labeled snapshot"
+    );
+
+    let saw_branch_after_restore = Arc::new(Mutex::new(false));
+    let sb = saw_branch_after_restore.clone();
+    let mut rt_s2 = Runtime::new().label_hook(move |d| {
+        if d.contains("\"Branch\"") && d.contains("pending:arn") {
+            *sb.lock().unwrap() = true;
+        }
+        LabelVerdict::Take(true)
+    });
+    let sess2 = rt_s2.restore_session(&snap).unwrap();
+    let res = sess2.call("check", &json!([]));
+    assert_eq!(value(&res), json!(1));
+    assert!(*saw_branch_after_restore.lock().unwrap());
+}
+
+#[test]
+fn dax_psychoscript_std_and_cdylib_trap_isolation() {
+    use psychoscript_blood::StdOptions;
+
+    // 1. --cdylib trap isolation: real Blood trap MUST NOT kill the Rust host process!
+    assert!(psychoscript_blood::trap_self_test(0).is_ok());
+    let trap_err = psychoscript_blood::trap_self_test(1).expect_err("expected caught Blood trap");
+    assert!(
+        trap_err.contains("trap:") || trap_err.contains("bounds"),
+        "unexpected trap message: {trap_err}"
+    );
+
+    // 2. Host immediately runs psychoscript-std (sealedBox, HMAC seal:true, process.exec { seal }, fetch SSRF)!
+    let mut opts = StdOptions {
+        http_restricted: true,
+        http_deny_private_ips: true,
+        ..StdOptions::default()
+    };
+    opts.env.insert("TOK".to_owned(), "hunter2".to_owned());
+
+    let rt = Runtime::new().enable_std(&opts);
+    let out = rt.execute(
+        r#"
+        const tok = env.get('TOK', { secret: true });
+        const hex = '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a';
+        const pub = new Uint8Array(32);
+        for (let i = 0; i < 32; i++) pub[i] = parseInt(hex.slice(i*2, i*2+2), 16);
+        const box = await crypto.sealedBox(pub, tok);
+        const k = await crypto.subtle.importKey('raw', tok, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+        const sig = await crypto.subtle.sign({ name: 'HMAC', seal: true }, k, 'payload');
+        const verified = await crypto.subtle.verify('HMAC', k, sig, 'payload');
+        const ex = await process.exec(['/bin/sh', '-c', 'printf %s "$T"'], { env: { T: tok } });
+        let ssrf = '';
+        try { await fetch('http://127.0.0.1:9999/'); } catch (e) { ssrf = e.message; }
+        return {
+            handle: tok.startsWith('__secret_'),
+            boxLen: box.length,
+            sigHandle: typeof sig === 'string' && sig.startsWith('__secret_'),
+            verified,
+            execOut: ex.stdout,
+            ssrfBlocked: ssrf.includes('private or reserved'),
+        };
+        "#,
+    );
+    assert_same(
+        &value(&out),
+        &json!({
+            "handle": true,
+            "boxLen": 55,
+            "sigHandle": true,
+            "verified": true,
+            "execOut": "[secret]",
+            "ssrfBlocked": true,
+        }),
+    );
+}

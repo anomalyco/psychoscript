@@ -361,6 +361,20 @@ fn iter_step_pair_slow(mut vm: Vm, iter: Slot) -> Option<(Slot, Slot, bool)> nee
 /// program deliberately aliased (for example to `keys`) is the one case the fast path cannot tell
 /// apart; every built-in collection installs `values`/`entries` there, never `keys`.
 fn iter_get(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(iterable) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, iterable)
+        let _ = lbl_decide(mut vm, DEC_ITERATE, pair.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        let inner_it_opt: Option<Slot> = iter_get(mut vm, pair.0)
+        if inner_it_opt is .None { return .None }
+        let inner_it: Slot = if inner_it_opt is .Some(x) { x } else { return .None }
+        let wrap: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_LABEL, iterable)
+        let wp: u64 = iter_payload(vm, wrap)
+        vm.heap.iters[wp].inner_iter = inner_it
+        vm.heap.iters[wp].limit = pair.1.to_u64()
+        vm.heap.iters[wp].index = 0u64
+        return .Some(val_obj(wrap))
+    }
     if val_is_obj(iterable) {
         let id: u32 = val_as_id(iterable)
         if id.to_u64() < vm.heap.objs.len() && vm.heap.objs[id.to_u64()].alive {
@@ -417,6 +431,25 @@ fn iter_get(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { PsHostAbi, std.s
 /// The async iterator of `iterable`: `[Symbol.asyncIterator]()`, or a sync iterator wrapped in the
 /// async-from-sync adapter.
 fn iter_get_async(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(iterable) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, iterable)
+        let _ = lbl_decide(mut vm, DEC_ITERATE, pair.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        if val_is_obj(pair.0) {
+            let am: Option<Slot> = ops_get_prop(mut vm, pair.0, SYM_ASYNC_ITERATOR, true)
+            if am is .Some(fn_s) {
+                if !val_is_nullish(fn_s) {
+                    vm_throw_type(mut vm, "An async iterator doesn't take a labeled value.")
+                    return .None
+                }
+            }
+        }
+        let sync_opt: Option<Slot> = iter_get(mut vm, iterable)
+        if sync_opt is .None { return .None }
+        let sync_it: Slot = if sync_opt is .Some(x) { x } else { return .None }
+        let afs: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_ASYNC_FROM_SYNC, sync_it)
+        return .Some(val_obj(afs))
+    }
     let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ASYNC_ITERATOR, true)
     if method is .None { return .None }
     let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
@@ -449,8 +482,36 @@ fn iter_get_async(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { PsHostAbi,
 /// untouched generator, which is resumed straight into its body. Every other iterator goes
 /// through its own `next` method, reads `value` and `done`, and is left untouched.
 fn iter_next(mut vm: Vm, iter: Slot, send_val: Slot) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(iter) {
+        let ip: (Slot, u32) = lbl_unlabel(vm, iter)
+        let stepped: Option<(Slot, bool)> = iter_next(mut vm, ip.0, send_val)
+        if stepped is .None { return .None }
+        let pair: (Slot, bool) = if stepped is .Some(x) { x } else { return .None }
+        if pair.1 { return .Some((SLOT_UNDEF, true)) }
+        return .Some((lbl_relabel(mut vm, pair.0, ip.1), false))
+    }
     if val_is_obj(iter) {
         let id: u32 = val_as_id(iter)
+        if id.to_u64() < vm.heap.objs.len() && vm.heap.objs[id.to_u64()].kind == KIND_ITER {
+            let ip: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if ip < vm.heap.iters.len() && vm.heap.iters[ip].kind == ITER_LABEL {
+                let inner_it: Slot = vm.heap.iters[ip].inner_iter
+                let lset: u32 = vm.heap.iters[ip].limit.to_u32()
+                let orig_target: Slot = vm.heap.iters[ip].target
+                let cur_idx: u64 = vm.heap.iters[ip].index
+                let stepped: Option<(Slot, bool)> = iter_next(mut vm, inner_it, send_val)
+                if stepped is .None { return .None }
+                let pair: (Slot, bool) = if stepped is .Some(x) { x } else { return .None }
+                if pair.1 { return .Some((SLOT_UNDEF, true)) }
+                vm.heap.iters[ip].index = cur_idx + 1u64
+                if val_is_str(lbl_see_through(vm, orig_target)) {
+                    let out_v: Slot = lbl_derived(mut vm, "get", [orig_target, val_num(cur_idx.to_f64())], pair.0, lset)
+                    if vm.has_exception || vm.has_fatal { return .None }
+                    return .Some((out_v, false))
+                }
+                return .Some((lbl_relabel(mut vm, pair.0, lset), false))
+            }
+        }
         if iter_is_plain_cursor(vm, id) {
             return iter_plain_step(mut vm, id)
         }
@@ -493,6 +554,12 @@ fn iter_next(mut vm: Vm, iter: Slot, send_val: Slot) -> Option<(Slot, bool)> nee
     if value is .None { return .None }
     let done: Option<Slot> = ops_get_prop(mut vm, res, ATOM_DONE, false)
     if done is .None { return .None }
+    if done is .Some(ds) {
+        if val_is_lbl(ds) {
+            let _ = lbl_decide(mut vm, DEC_ITERATE, lbl_set_of(vm, ds), "iterator result done")
+            if vm.has_exception || vm.has_fatal { return .None }
+        }
+    }
     let v: Slot = if value is .Some(s) { s } else { SLOT_UNDEF }
     let d: Slot = if done is .Some(s) { s } else { SLOT_UNDEF }
     .Some((v, ops_truthy(vm, d)))
@@ -600,7 +667,18 @@ fn iter_close(mut vm: Vm, iter: Slot) needs { PsHostAbi, std.sys.Clock, std.sys.
 /// The enumerable string keys of `obj` across its whole prototype chain, as an `ITER_KEYS`
 /// iterator. A name is emitted once, at the first object that owns it, whether or not that own
 /// property is enumerable; `null` and `undefined` produce an empty iterator.
-fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot {
+fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { PsHostAbi } {
+    if val_is_lbl(obj) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, obj)
+        let _ = lbl_decide(mut vm, DEC_ITERATE, pair.1, "")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let inner_k: Slot = iter_for_in_keys(mut vm, pair.0)
+        let wrap: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_LABEL, obj)
+        let wp: u64 = iter_payload(vm, wrap)
+        vm.heap.iters[wp].inner_iter = inner_k
+        vm.heap.iters[wp].limit = pair.1.to_u64()
+        return val_obj(wrap)
+    }
     let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_KEYS, SLOT_UNDEF)
     let p: u64 = iter_payload(vm, it)
     if val_is_nullish(obj) { return val_obj(it) }

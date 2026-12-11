@@ -1457,6 +1457,216 @@ static void test_9_abi_safety(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* [10] --cdylib trap isolation (untrusted plugins MUST NOT kill host)*/
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int id;
+    int failures;
+} trap_thread_arg_t;
+
+static void *trap_thread_main(void *p) {
+    trap_thread_arg_t *a = (trap_thread_arg_t *)p;
+    for (int iter = 0; iter < 5; iter++) {
+        int64_t r = ps_runtime_trap_self_test((uint32_t)(iter + 1));
+        if (r != -6) { a->failures++; return NULL; }
+        uint8_t msg[512];
+        int64_t mlen = ps_last_trap_error(msg, sizeof(msg) - 1);
+        if (mlen <= 0) { a->failures++; return NULL; }
+        msg[(size_t)(mlen < 511 ? mlen : 511)] = '\0';
+        if (!strstr((const char *)msg, "trap:")) { a->failures++; return NULL; }
+        /* Immediately evaluate normal JS on the same thread after trap recovery! */
+        uint64_t rt = ps_runtime_new();
+        uint8_t out[512];
+        const char *src = "return 20 + 22;";
+        int64_t n = ps_runtime_eval(rt, (const uint8_t *)src, strlen(src), out, sizeof(out) - 1);
+        if (n <= 0) { ps_runtime_free(rt); a->failures++; return NULL; }
+        out[(size_t)(n < 511 ? n : 511)] = '\0';
+        if (!strstr((const char *)out, "\"value\":42")) { ps_runtime_free(rt); a->failures++; return NULL; }
+        ps_runtime_free(rt);
+    }
+    return NULL;
+}
+
+static void test_10_trap_isolation(void) {
+    int before = g_failures;
+    printf("\n[10] --cdylib trap isolation (host survival + thread-local recovery)\n");
+
+    check(ps_runtime_trap_self_test(0) == 0, "trap_self_test(0) succeeds cleanly");
+
+    /* Deliberately trigger a real Blood bounds-check trap inside libpsychoscript_blood! */
+    int64_t rc = ps_runtime_trap_self_test(1);
+    check(rc == -6, "real Blood bounds-check trap caught and returned PS_ERR_TRAP (-6)");
+
+    uint8_t msg[512];
+    int64_t mlen = ps_last_trap_error(msg, sizeof(msg) - 1);
+    check(mlen > 0, "ps_last_trap_error returned trap diagnostic");
+    if (mlen > 0) {
+        msg[(size_t)(mlen < 511 ? mlen : 511)] = '\0';
+        check(strstr((const char *)msg, "bounds") != NULL || strstr((const char *)msg, "trap:") != NULL,
+              "trap diagnostic names bounds_check/trap");
+    }
+
+    /* Host continues running JS cleanly right after the caught trap! */
+    uint64_t rt = ps_runtime_new();
+    uint8_t out[1024];
+    const char *src = "return 6 * 7;";
+    int64_t n = ps_runtime_eval(rt, (const uint8_t *)src, strlen(src), out, sizeof(out) - 1);
+    check(n > 0, "eval succeeds immediately after caught trap");
+    if (n > 0) {
+        out[(size_t)(n < 1023 ? n : 1023)] = '\0';
+        check(strstr((const char *)out, "\"value\":42") != NULL, "post-trap eval returned 42");
+    }
+    ps_runtime_free(rt);
+
+    /* 4 POSIX threads concurrently triggering and recovering from traps! */
+    pthread_t th[4];
+    trap_thread_arg_t ta[4];
+    for (int i = 0; i < 4; i++) {
+        ta[i].id = i;
+        ta[i].failures = 0;
+        pthread_create(&th[i], NULL, trap_thread_main, &ta[i]);
+    }
+    int tf = 0;
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        tf += ta[i].failures;
+    }
+    check(tf == 0, "4 concurrent threads caught traps and recovered cleanly");
+
+    report("[10] trap isolation", before);
+}
+
+/* ------------------------------------------------------------------ */
+/* [11] C-ABI labels, control-flow Take/Abort, derivation Give, snap  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int mode; /* 0=allow, 1=take_true, 2=abort */
+    int calls;
+    int saw_parts;
+    int saw_origin;
+} c_lbl_ctx_t;
+
+static int64_t c_decide_cb(
+    uint64_t user_data,
+    const uint8_t *json_ptr, size_t json_len,
+    uint8_t *out_ptr, size_t out_len) {
+    c_lbl_ctx_t *ctx = (c_lbl_ctx_t *)(uintptr_t)user_data;
+    ctx->calls++;
+    char buf[4096];
+    size_t cp = json_len < sizeof(buf) - 1 ? json_len : sizeof(buf) - 1;
+    memcpy(buf, json_ptr, cp);
+    buf[cp] = '\0';
+    if (strstr(buf, "\"parts\":")) ctx->saw_parts++;
+    if (strstr(buf, "\"origin\":")) ctx->saw_origin++;
+    if (ctx->mode == 1 && strstr(buf, "\"Branch\"")) return 1; /* Take(true) */
+    if (ctx->mode == 2 && strstr(buf, "\"Branch\"")) {
+        const char *msg = "PlanCut\ncut from C hook";
+        size_t n = strlen(msg);
+        if (n + 1 <= out_len) { memcpy(out_ptr, msg, n + 1); }
+        return 4; /* Abort */
+    }
+    return 0; /* Allow */
+}
+
+static int64_t c_derive_cb(
+    uint64_t user_data,
+    const uint8_t *json_ptr, size_t json_len,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)user_data;
+    char buf[4096];
+    size_t cp = json_len < sizeof(buf) - 1 ? json_len : sizeof(buf) - 1;
+    memcpy(buf, json_ptr, cp);
+    buf[cp] = '\0';
+    if (strstr(buf, "\"op\":\"typeof\"")) {
+        const char *given = "\"declassified_number\"";
+        size_t n = strlen(given);
+        if (n <= out_len) { memcpy(out_ptr, given, n); return (int64_t)n; }
+    }
+    return 0; /* Allow */
+}
+
+static void test_11_c_labels_and_hooks(void) {
+    int before = g_failures;
+    printf("\n[11] C-ABI labels, control-flow Take/Abort, derivation Give & snapshot\n");
+
+    const char *bind = "{\"p\":{\"__ps_labeled\":true,\"value\":\"\",\"labels\":[\"pending:arn\"]},\"n\":{\"__ps_labeled\":true,\"value\":50,\"labels\":[\"pending:n\"]}}";
+    uint8_t out[4096];
+
+    /* 1. Take(true) on falsy pending string + derivation Give on typeof */
+    uint64_t rt = ps_runtime_new();
+    c_lbl_ctx_t ctx = { 1, 0, 0, 0 };
+    check(ps_runtime_set_label_hook(rt, 1, (uint64_t)(uintptr_t)&c_decide_cb, (uint64_t)(uintptr_t)&ctx) == 0,
+          "ps_runtime_set_label_hook ok");
+    const char *picks = "[\"pending:\"]";
+    check(ps_runtime_set_derive_hook(rt, (const uint8_t *)picks, strlen(picks), (uint64_t)(uintptr_t)&c_derive_cb, 0) == 0,
+          "ps_runtime_set_derive_hook ok");
+    check(ps_runtime_set_bindings_json(rt, (const uint8_t *)bind, strlen(bind)) == 0, "labeled bindings ok");
+    const char *src1 = "const t = typeof n; const cmp = n > 10; const u = `pre-${p}/x`; if (p) { if (cmp) { if (u) return t; } } return 'no';";
+    int64_t n1 = ps_runtime_eval(rt, (const uint8_t *)src1, strlen(src1), out, sizeof(out) - 1);
+    check(n1 > 0, "labeled eval succeeded");
+    if (n1 > 0) {
+        out[(size_t)(n1 < 4095 ? n1 : 4095)] = '\0';
+        check(strstr((const char *)out, "\"declassified_number\"") != NULL, "Take(true) + Give returned declassified_number");
+    }
+    check(ctx.calls >= 1, "C label decide hook was invoked");
+    check(ctx.saw_parts >= 1, "C label hook observed UTF-16 string parts");
+    check(ctx.saw_origin >= 1, "C label hook observed 1-step derivation origin");
+
+    /* 2. Abort skips catch/finally */
+    ctx.mode = 2;
+    const char *src2 = "try { if (p) return 1; } catch (e) { return 'caught'; } finally { console.log('fin'); }";
+    int64_t n2 = ps_runtime_eval(rt, (const uint8_t *)src2, strlen(src2), out, sizeof(out) - 1);
+    check(n2 > 0, "abort eval returned diagnostic envelope");
+    if (n2 > 0) {
+        out[(size_t)(n2 < 4095 ? n2 : 4095)] = '\0';
+        check(strstr((const char *)out, "\"PlanCut\"") != NULL && strstr((const char *)out, "cut from C hook") != NULL,
+              "Abort produced PlanCut diagnostic skipping catch/finally");
+    }
+    ps_runtime_free(rt);
+
+    report("[11] C-ABI labels/hooks", before);
+}
+
+/* ------------------------------------------------------------------ */
+/* [12] C-ABI psychoscript-std (secrets, sealedBox, fs, process, SSRF)*/
+/* ------------------------------------------------------------------ */
+
+static void test_12_c_std(void) {
+    int before = g_failures;
+    printf("\n[12] C-ABI psychoscript-std (secrets, crypto.sealedBox, process, fetch SSRF)\n");
+
+    uint64_t rt = ps_runtime_new();
+    const char *std_cfg = "{\"env\":{\"TOK\":\"hunter2\"},\"http_restricted\":true,\"http_deny_private_ips\":true}";
+    check(ps_runtime_enable_std(rt, (const uint8_t *)std_cfg, strlen(std_cfg), 0, 0) == 0,
+          "ps_runtime_enable_std ok");
+
+    const char *src =
+        "const t = env.get('TOK', { secret: true });"
+        "const hex = '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a';"
+        "const pub = new Uint8Array(32);"
+        "for (let i = 0; i < 32; i++) pub[i] = parseInt(hex.slice(i*2, i*2+2), 16);"
+        "const box = await crypto.sealedBox(pub, t);"
+        "const ex = await process.exec(['/bin/sh', '-c', 'printf %s \"$T\"'], { env: { T: t } });"
+        "let ssrf = ''; try { await fetch('http://127.0.0.1:9999/'); } catch (e) { ssrf = e.message; }"
+        "return { h: t.startsWith('__secret_'), blen: box.length, out: ex.stdout, ssrf: ssrf.includes('private or reserved') };";
+    uint8_t out[4096];
+    int64_t n = ps_runtime_eval(rt, (const uint8_t *)src, strlen(src), out, sizeof(out) - 1);
+    check(n > 0, "std eval succeeded");
+    if (n > 0) {
+        out[(size_t)(n < 4095 ? n : 4095)] = '\0';
+        check(strstr((const char *)out, "\"h\":true") != NULL, "secret handle minted");
+        check(strstr((const char *)out, "\"blen\":55") != NULL, "sealedBox produced 55-byte ciphertext");
+        check(strstr((const char *)out, "\"out\":\"[secret]\"") != NULL, "process.exec redacted secret");
+        check(strstr((const char *)out, "\"ssrf\":true") != NULL, "fetch blocked loopback private IP");
+        check(strstr((const char *)out, "hunter2") == NULL, "plaintext secret never leaked");
+    }
+    ps_runtime_free(rt);
+
+    report("[12] C-ABI psychoscript-std", before);
+}
+/* ------------------------------------------------------------------ */
 /* main                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1473,6 +1683,9 @@ int main(void) {
     test_7_session();
     test_8_threads();
     test_9_abi_safety();
+    test_10_trap_isolation();
+    test_11_c_labels_and_hooks();
+    test_12_c_std();
 
     printf("\n---------------------------------------------\n");
     printf("%d checks, %d failure(s)\n", g_checks, g_failures);
