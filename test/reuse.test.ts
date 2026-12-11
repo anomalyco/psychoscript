@@ -270,10 +270,29 @@ describe("runtimes share the process's built-ins, and nothing else", () => {
   })
 })
 
-describe("a run that can't vouch for its built-ins keeps them", () => {
-  test("a failed run, with or without a change", async () => {
-    expect(await pair("throw new Error('x')")).toEqual({ ok: false, handedOn: false })
-    expect(await pair("Object.prototype.polluted = 1; throw new Error('x')")).toEqual({ ok: false, handedOn: false })
+describe("a failed run hands on its built-ins only when it changed none of them", () => {
+  test.each([
+    ["a throw", "throw new Error('x')"],
+    ["a TypeError from the VM", "null.x"],
+    ["a throw from a sort comparator, mid-sort", "[3, 1, 2].sort(() => { throw new Error('x') })"],
+    ["a throw from a callback of a built-in", "[1, 2].map(() => { throw new RangeError('x') })"],
+    ["a rejected await", "await Promise.reject(new Error('x'))"],
+    ["running out of stack", "const f = () => f(); f()"],
+    ["a throw after its own objects changed", "const o = { a: 1 }; o.a = 2; class A {}; A.prototype.x = 1; throw o"],
+  ])("unchanged: %s", async (_, attack) => {
+    // In round-trip mode a run that slices is restored into a new runtime, which is never handed on.
+    const result = await pair(attack)
+    expect(result.ok).toBe(false)
+    if (process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(result.handedOn).toBe(true)
+  })
+
+  test.each([
+    ["Object.prototype", "Object.prototype.polluted = 1; throw new Error('x')"],
+    ["a static", "Math.polluted = 1; null.x"],
+    ["a method, then a throw from inside it", "Array.prototype.map = function () { throw new Error('x') }; [1].map((x) => x)"],
+    ["a frozen built-in", "Object.freeze(JSON); throw new Error('x')"],
+  ])("changed: %s", async (_, attack) => {
+    expect(await pair(attack)).toEqual({ ok: false, handedOn: false })
   })
 
   test.each([
@@ -281,8 +300,30 @@ describe("a run that can't vouch for its built-ins keeps them", () => {
     ["a __proto__ chain write", "({}).__proto__.polluted = 1"],
     ["Reflect", "Reflect.set(Object.prototype, 'polluted', 1)"],
     ["globalThis", "globalThis.polluted = 1"],
-  ])("an unsupported operation (%s) fails the run", async (_, attack) => {
-    expect(await pair(attack)).toEqual({ ok: false, handedOn: false })
+  ])("an unsupported operation (%s) fails the run and changes nothing", async (_, attack) => {
+    expect(await pair(attack)).toEqual({ ok: false, handedOn: true })
+  })
+})
+
+describe("a run that can't vouch for its built-ins keeps them", () => {
+  test("a failed run with host work running, which ends later", async () => {
+    const rt = runtime()
+    await rt.run("return 1")
+    const before = rt.idle()[0]
+    const gate = Promise.withResolvers<void>()
+    const setup: Setup<never> = makeSetup({
+      globals: () => ({ ...globals(), wait: Host.fn(() => gate.promise.then(() => 1), { type: "async" }) }),
+      limits: { timeoutMs: 2000 },
+    })
+    const failed = await finishExecution(
+      startProgram(setup, "wait().then(() => { Object.prototype.late = 1 }); throw new Error('x')").run(),
+    )
+    expect(failed).toMatchObject({ ok: false })
+    expect(rt.idle()).toEqual([])
+    gate.resolve()
+    await Bun.sleep(5)
+    expect(before?.clean).toBe(true)
+    expect(await rt.run(probe)).toEqual(expected)
   })
 
   test("a run that returned with host work running, which ends later", async () => {

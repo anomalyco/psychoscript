@@ -505,7 +505,10 @@ export class Running<R> {
         if (outcome === CANCELLED) return CANCELLED
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
-        if (!outcome.ok) return failed(normalizeError(outcome.error))
+        if (!outcome.ok) {
+          this.settled = driver.idle
+          return failed(normalizeError(outcome.error))
+        }
         const settled = driver.idle
         const result = (outcome.value as Json | undefined) ?? null
         const vm = this.ctx.vm
@@ -577,8 +580,8 @@ export class Running<R> {
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.
     const outcome = first.outcome as Outcome
-    // A run that failed, was stopped, suspended, restored, is a session cell, or left host work running keeps its runtime.
-    if (outcome.ok === true && this.settled && !this.resuming && this.trips === 0) {
+    // A run that was stopped, suspended, restored, is a session cell, or left host work running keeps its runtime.
+    if (outcome.ok !== "suspended" && this.settled && !this.resuming && this.trips === 0) {
       release(this.setup, this.ctx)
     }
     return this.bound(outcome)
