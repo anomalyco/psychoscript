@@ -147,7 +147,7 @@ impl Unsealable {
 }
 
 /// Where the secrets of what a program reads are.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum Seal {
     /// The values at or under each path of a JSON document: "$.token", "$.items[*].secret".
     Paths(Vec<Vec<Step>>),

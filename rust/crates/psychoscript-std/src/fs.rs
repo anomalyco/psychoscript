@@ -2,9 +2,10 @@
 //!
 //! There is no web standard for files, so this stays as small as it can. A relative path is relative to the
 //! directory the embedder names. A read can bring a secret in as a handle: the whole file, or with a seal
-//! (crate::seal) the values at the paths of a JSON file, or what a pattern finds in a text one. A write is atomic: the data goes to a temporary file beside the target, which
-//! is then renamed over it. Which paths are in reach is the [`FsScope`] the embedder picked: every one, as the
-//! trusted driver that first had this library wants, or the roots it names.
+//! (crate::seal) the values at the paths of a JSON file, or what a pattern finds in a text one. A write is atomic:
+//! the data goes to a temporary file beside the target, which is then renamed over it. Which paths are in reach is
+//! the [`FsScope`] the embedder picked: every one, as the trusted driver that first had this library wants, or the
+//! roots it names.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
