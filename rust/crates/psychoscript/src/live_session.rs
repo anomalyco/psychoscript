@@ -1004,6 +1004,7 @@ impl LiveSession {
             None
         };
         *vm.limits = *limits;
+        vm.gc.apply_caps(limits);
 
         // Restores the limits, heap meter, clock/slice state, and step budget the session had (and resets the
         // per-entry `CpuMeter` without folding discarded exit totals) however the entry ends, and poisons the VM on
@@ -1020,6 +1021,7 @@ impl LiveSession {
         impl Drop for EnterGuard<'_> {
             fn drop(&mut self) {
                 *self.vm.limits = self.previous;
+                self.vm.gc.apply_caps(&self.previous);
                 if let Some(saved) = self.saved_heap.take() {
                     self.vm.restore_heap_limit(saved);
                 }

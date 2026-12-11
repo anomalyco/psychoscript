@@ -686,6 +686,16 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
+    // Each omitted when unset, so a snapshot of a run with the default caps stays byte-for-byte as it was.
+    for (key, set) in [
+        ("maxObjects", limits.max_objects),
+        ("maxStrings", limits.max_strings),
+        ("maxArrayLength", limits.max_array_length),
+    ] {
+        if let Some(n) = set {
+            header["limits"][key] = json!(n);
+        }
+    }
     // What the run spent besides its active time, in microseconds, so that a resume goes on from it (`cpu::Carried`):
     // a round trip makes one, which would lose a stretch rounded to milliseconds.
     let us = |d: std::time::Duration| json!(d.as_micros() as u64);
@@ -3453,6 +3463,18 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             timeout_ms: opt("timeoutMs")?,
             max_output_bytes: opt("maxOutputBytes")?.map(|n| n as usize),
             max_heap_bytes: limits.get("maxHeapBytes").and_then(J::as_u64),
+            max_objects: limits
+                .get("maxObjects")
+                .and_then(J::as_u64)
+                .map(|n| n as usize),
+            max_strings: limits
+                .get("maxStrings")
+                .and_then(J::as_u64)
+                .map(|n| n as usize),
+            max_array_length: limits
+                .get("maxArrayLength")
+                .and_then(J::as_u64)
+                .map(|n| n as usize),
             slice_ms: limits.get("sliceMs").and_then(J::as_u64),
             clock: match limits.get("clock").and_then(J::as_str) {
                 Some("threadCpu") => crate::Clock::ThreadCpu,

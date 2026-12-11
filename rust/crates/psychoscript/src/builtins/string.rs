@@ -310,7 +310,7 @@ fn raw_parts(vm: &mut Vm, args: &[Value]) -> Result<Vec<Value>, Value> {
     let lk = vm.names.length;
     let len = vm.get(&raw, lk)?;
     let count = to_integer(vm.number_of(&len)?).max(0.0);
-    if count > crate::ops::MAX_ARRAY_LEN as f64 {
+    if count > vm.gc.max_array_len as f64 {
         return Err(vm.range_error("Invalid array length"));
     }
     let count = count as usize;
@@ -1965,7 +1965,7 @@ impl crate::native::ForOf for SumPrecise {
         let Kind::Array(items) = &mut vm.heap[values as usize].kind else {
             return Ok(crate::native::Flow::Next);
         };
-        if items.len() >= crate::ops::MAX_ARRAY_LEN {
+        if items.len() >= vm.gc.max_array_len {
             return Err(vm.range_error("Invalid array length"));
         }
         items.push(crate::value::Slot::pack(x));
@@ -2144,7 +2144,7 @@ fn collator_options(
                 Value::Num(n) if n == f64::INFINITY => n,
                 _ => 0.0,
             };
-            if len > crate::ops::MAX_ARRAY_LEN as f64 {
+            if len > vm.gc.max_array_len as f64 {
                 return Err(vm.range_error("Invalid array length"));
             }
             for i in 0..len as usize {

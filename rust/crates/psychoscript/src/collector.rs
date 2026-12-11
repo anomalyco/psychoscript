@@ -53,7 +53,7 @@ use crate::object::{Kind, Obj};
 use crate::reach::Ref;
 use crate::strings::{Atom, NO_ATOM, NO_GROW, StrBuf, StrId, Strings};
 use crate::value::{Id, Slot, Value};
-use crate::vm::{MAX_OBJECTS, MAX_STRINGS, Vm};
+use crate::vm::Vm;
 
 const WHITE: u8 = 0;
 const GREY: u8 = 1;
@@ -1420,6 +1420,12 @@ pub struct Gc {
     /// An allocation at this length takes the cold path.
     pub(crate) obj_limit: usize,
     pub(crate) cell_limit: usize,
+    /// The run's caps ([`Limits::max_objects`](crate::Limits::max_objects), [`Limits::max_strings`](crate::Limits::max_strings),
+    /// [`Limits::max_array_length`](crate::Limits::max_array_length)), resolved from its limits: plain fields, so the
+    /// checks on allocation cost what comparing with a constant did.
+    pub(crate) max_objects: usize,
+    pub(crate) max_strings: usize,
+    pub(crate) max_array_len: usize,
     free: Vec<Id>,
     cell_free: Vec<u32>,
     cell_color: ColorVec,
@@ -1549,12 +1555,31 @@ impl Gc {
         bytes
     }
 
+    /// Takes the run's caps from `limits` (the defaults where it sets none).
+    pub(crate) fn apply_caps(&mut self, limits: &crate::Limits) {
+        // Validated limits are within LIMIT_CEILING; a restored snapshot's are held to it here.
+        let cap = |set: Option<usize>, default: usize| {
+            u32::try_from(set.unwrap_or(default)).unwrap_or(u32::MAX) as usize
+        };
+        self.max_objects = cap(limits.max_objects, crate::vm::DEFAULT_MAX_OBJECTS);
+        self.max_strings = cap(limits.max_strings, crate::vm::DEFAULT_MAX_STRINGS);
+        self.max_array_len = cap(
+            limits.max_array_length,
+            crate::ops::DEFAULT_MAX_ARRAY_LENGTH,
+        );
+        // An allocation at the cap takes the cold path, which checks it.
+        self.obj_limit = self.obj_limit.min(self.max_objects);
+    }
+
     pub fn new() -> Gc {
         Gc {
             phase: Phase::Idle,
             shrink_mode: GcShrinkMode::Compute,
             obj_limit: first_limit(),
             cell_limit: first_limit(),
+            max_objects: crate::vm::DEFAULT_MAX_OBJECTS,
+            max_strings: crate::vm::DEFAULT_MAX_STRINGS,
+            max_array_len: crate::ops::DEFAULT_MAX_ARRAY_LENGTH,
             free: Vec::new(),
             cell_free: Vec::new(),
             cell_color: ColorVec::new(),
@@ -1575,7 +1600,7 @@ impl Gc {
     }
 
     /// Free object slots, wherever they are.
-    fn free_len(&self) -> usize {
+    pub(crate) fn free_len(&self) -> usize {
         self.trim.as_ref().map_or(self.free.len(), |t| t.free)
     }
 
@@ -2408,8 +2433,8 @@ impl Vm {
                 }
             }
             None => {
-                if self.heap.len() >= MAX_OBJECTS {
-                    self.out_of_memory();
+                if self.heap.len() >= self.gc.max_objects {
+                    self.object_limit();
                 }
                 // Past the sweep's end, so the sweep never sees it.
                 match phase {
@@ -2541,7 +2566,8 @@ impl Vm {
         // Each arena may take a third of the room before the next look, so together they never overshoot it.
         let room = (self.gc.trigger - used) / 3;
         let limit = |len: usize, free: bool| if free { 0 } else { len + room };
-        self.gc.obj_limit = limit(self.heap.len(), !self.gc.free.is_empty()).min(MAX_OBJECTS);
+        self.gc.obj_limit =
+            limit(self.heap.len(), !self.gc.free.is_empty()).min(self.gc.max_objects);
         self.gc.cell_limit = limit(self.cells.len(), !self.gc.cell_free.is_empty());
         let strings_free = !self.atoms.gc.free.is_empty() || !self.atoms.gc.atom_free.is_empty();
         self.atoms.gc_limit = limit(self.atoms.bufs.len(), strings_free);
@@ -3776,9 +3802,9 @@ impl Vm {
         }
         let used = self.gc_used();
         let near_cap = |vm: &Vm| {
-            (vm.heap.len() >= MAX_OBJECTS * 3 / 4
-                && vm.heap.len() - vm.gc.free_len() >= MAX_OBJECTS * 3 / 4)
-                || vm.atoms.at_limit(MAX_STRINGS * 3 / 4)
+            (vm.heap.len() >= vm.gc.max_objects / 4 * 3
+                && vm.heap.len() - vm.gc.free_len() >= vm.gc.max_objects / 4 * 3)
+                || vm.atoms.at_limit(vm.gc.max_strings / 4 * 3)
         };
         if near_cap(self) && (self.gc.phase != Phase::Idle || used >= self.gc.live + LIVE_EXIT_ROOM)
         {
@@ -7347,7 +7373,7 @@ mod tests {
             vm.gc_live_exit(before);
             assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
             assert!(
-                vm.heap.len() < MAX_OBJECTS / 2,
+                vm.heap.len() < crate::vm::DEFAULT_MAX_OBJECTS / 2,
                 "heap grew past half cap: {}",
                 vm.heap.len()
             );
@@ -7362,7 +7388,7 @@ mod tests {
             vm.gc_live_exit(before);
             assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
             assert!(
-                vm.atoms.bufs_len() < MAX_STRINGS / 2,
+                vm.atoms.bufs_len() < crate::vm::DEFAULT_MAX_STRINGS / 2,
                 "string arena grew past half cap: {}",
                 vm.atoms.bufs_len()
             );

@@ -112,6 +112,7 @@ pub use labels::{
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
+pub use ops::DEFAULT_MAX_ARRAY_LENGTH;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use providers::{
     ClockProvider, DisabledClock, DisabledRandom, FixedClock, RandomProvider, SeededRandom,
@@ -127,6 +128,7 @@ pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 pub use value::TOKEN_MASK;
+pub use vm::{DEFAULT_MAX_OBJECTS, DEFAULT_MAX_STRINGS, LIMIT_CEILING};
 
 /// The names bound in every program before its host globals, the reference's `globalNames`.
 pub fn global_names() -> &'static [&'static str] {

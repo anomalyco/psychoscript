@@ -11,7 +11,8 @@ use crate::vm::{NATIVE_FUEL, REQ_NEXT, REQ_RETURN, Res, Vm};
 pub const MAX_STRING_LEN: usize = 1 << 24;
 const UNAWAITED: &str =
     "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.";
-pub const MAX_ARRAY_LEN: usize = 10_000_000;
+/// [`Limits::max_array_length`](crate::Limits::max_array_length)'s default.
+pub const DEFAULT_MAX_ARRAY_LENGTH: usize = 10_000_000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hint {
@@ -1094,7 +1095,7 @@ impl Vm {
                         items[i] = Slot::pack(val);
                         return Ok(());
                     }
-                    if flags & SPARSE != 0 || i >= MAX_ARRAY_LEN {
+                    if flags & SPARSE != 0 || i >= self.gc.max_array_len {
                         self.sparse_set(id, key, i, val);
                         return Ok(());
                     }
@@ -1114,7 +1115,7 @@ impl Vm {
                         Value::Num(n) => n,
                         _ => crate::builtins::builtin_number(self, &val)?,
                     };
-                    if n < 0.0 || n.fract() != 0.0 || n as usize > MAX_ARRAY_LEN {
+                    if n < 0.0 || n.fract() != 0.0 || n as usize > self.gc.max_array_len {
                         return Err(self.range_error("Invalid array length"));
                     }
                     if flags & SPARSE != 0 {
@@ -1366,7 +1367,7 @@ impl Vm {
             let i = i as usize;
             if i < items.len() {
                 items[i] = Slot::pack(val);
-            } else if i < MAX_ARRAY_LEN && o.flags & SPARSE == 0 {
+            } else if i < self.gc.max_array_len && o.flags & SPARSE == 0 {
                 if i == items.len() {
                     items.push(Slot::pack(val));
                 } else {
@@ -1688,7 +1689,7 @@ impl Vm {
         tail
     }
 
-    /// Makes a sparse array of length `n` (at most `MAX_ARRAY_LEN`) dense again, dropping elements at `n` and past.
+    /// Makes a sparse array of length `n` (at most `self.gc.max_array_len`) dense again, dropping elements at `n` and past.
     #[cold]
     #[inline(never)]
     pub(crate) fn unsparse(&mut self, id: Id, n: usize) {
@@ -1728,7 +1729,7 @@ impl Vm {
     #[inline(never)]
     fn densify_sparse(&mut self, id: Id) -> Result<(), Value> {
         let n = self.array_len(id);
-        if n > MAX_ARRAY_LEN {
+        if n > self.gc.max_array_len {
             return Err(self.range_error("Invalid array length."));
         }
         self.unsparse(id, n);
@@ -2430,7 +2431,7 @@ impl Vm {
                 if *n >= 0.0 && *n < 10.0 && n.fract() == 0.0 {
                     return Ok(self.char_strs[b'0' as usize + *n as usize]);
                 }
-                if self.atoms.bufs_len() >= crate::vm::MAX_STRINGS {
+                if self.atoms.bufs_len() >= self.gc.max_strings {
                     self.strings_full();
                 }
                 self.atoms.alloc_num(*n)
@@ -2643,17 +2644,17 @@ impl Vm {
         self.primitive_of(v, hint)
     }
 
-    /// Whether freed string slots leave no room under `MAX_STRINGS`; out of line, as strings past it are rare.
+    /// Whether freed string slots leave no room under `Limits::max_strings`; out of line, as strings past it are rare.
     #[cold]
     #[inline(never)]
     fn strings_at_limit(&self) -> bool {
-        self.atoms.at_limit(crate::vm::MAX_STRINGS)
+        self.atoms.at_limit(self.gc.max_strings)
     }
 
     /// `Strings::concat_num`, counted against the strings a run may make.
     #[inline]
     fn concat_num(&mut self, s: StrId, n: f64, num_first: bool) -> Option<Value> {
-        if self.atoms.bufs_len() >= crate::vm::MAX_STRINGS && self.strings_at_limit() {
+        if self.atoms.bufs_len() >= self.gc.max_strings && self.strings_at_limit() {
             return None;
         }
         self.atoms.concat_num(s, n, num_first).map(Value::Str)
@@ -2854,7 +2855,7 @@ impl Vm {
             match &self.heap[*id as usize].kind {
                 Kind::Array(_) if !self.array_walked(*id) => {}
                 Kind::Array(_) if self.heap[*id as usize].flags & SPARSE != 0 => {
-                    if self.array_len(*id) > MAX_ARRAY_LEN {
+                    if self.array_len(*id) > self.gc.max_array_len {
                         return Err(self.range_error("Invalid array length"));
                     }
                     self.densify(*id)?;
@@ -2885,7 +2886,7 @@ impl Vm {
         let next = self.record_next_of(v, &it)?;
         let mut out = Vec::new();
         while let Some(x) = self.iter_step_with(&it, next)? {
-            if out.len() >= MAX_ARRAY_LEN {
+            if out.len() >= self.gc.max_array_len {
                 return Err(self.range_error("Invalid array length"));
             }
             out.push(x);

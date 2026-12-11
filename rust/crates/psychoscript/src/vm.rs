@@ -25,8 +25,14 @@ pub type NativeFn = fn(&mut Vm, Value, &[Value], Id) -> Res;
 pub const MAX_DEPTH: usize = 10_000;
 /// Maximum retired [`Frame`] boxes retained in `Vm::spare_frames` for fast call reuse.
 pub(crate) const MAX_SPARE_FRAMES: usize = 256;
-pub(crate) const MAX_OBJECTS: usize = 2_000_000;
-pub(crate) const MAX_STRINGS: usize = 4_000_000;
+/// [`Limits::max_objects`](crate::Limits::max_objects)'s default.
+pub const DEFAULT_MAX_OBJECTS: usize = 2_000_000;
+/// [`Limits::max_strings`](crate::Limits::max_strings)'s default.
+pub const DEFAULT_MAX_STRINGS: usize = 4_000_000;
+/// The most [`Limits::max_objects`](crate::Limits::max_objects), [`Limits::max_strings`](crate::Limits::max_strings) and
+/// [`Limits::max_array_length`](crate::Limits::max_array_length) may be: objects and strings are named by `u32` ids,
+/// and an array index is below 2^32 - 1.
+pub const LIMIT_CEILING: usize = u32::MAX as usize;
 pub(crate) const MAX_NATIVE_DEPTH: usize = 400;
 pub(crate) const FUEL: i32 = 20_000;
 /// The reference's fuel: it starts the host calls a program queued whenever this runs out, so streaming responses
@@ -659,7 +665,11 @@ impl Vm {
             constructing: false,
             restricted_hit: false,
             new_target: None,
-            gc: crate::collector::Gc::new(),
+            gc: {
+                let mut gc = crate::collector::Gc::new();
+                gc.apply_caps(&limits);
+                gc
+            },
             bigints: Default::default(),
             heap_meter: None,
             lazy_builtins: Vec::new(),
@@ -974,8 +984,8 @@ impl Vm {
         else {
             return Err(self.range_error("Module exceeds VM bytecode table capacity."));
         };
-        if self.atoms.bufs_len() >= MAX_STRINGS {
-            self.out_of_memory();
+        if self.atoms.bufs_len() >= self.gc.max_strings {
+            self.string_limit();
             return Err(Value::Undef);
         }
 
@@ -1097,8 +1107,8 @@ impl Vm {
             if let Some(&mapped) = atom_cache.get(&a) {
                 return mapped;
             }
-            if live && vm.atoms.bufs_len() >= MAX_STRINGS {
-                vm.out_of_memory();
+            if live && vm.atoms.bufs_len() >= vm.gc.max_strings {
+                vm.string_limit();
             }
             let mapped = vm.atoms.intern(module_atoms.atom_text(a));
             if live {
@@ -1275,23 +1285,55 @@ impl Vm {
         self.gc.disown_suspend();
     }
 
-    /// A string past `MAX_STRINGS` slots: out of memory, unless freed slots leave room for it.
+    /// A string past [`Limits::max_strings`](crate::Limits::max_strings) slots: the limit's error, unless freed slots
+    /// leave room for it.
     #[cold]
     #[inline(never)]
     pub(crate) fn strings_full(&mut self) {
-        if self.atoms.at_limit(MAX_STRINGS) {
-            self.out_of_memory();
+        if self.atoms.at_limit(self.gc.max_strings) {
+            self.string_limit();
         }
     }
 
-    /// A run whose objects or strings, freed slots reused first, reach their cap is stopped here: it ends at its next
-    /// fuel check.
+    /// A run that can allocate no more is stopped here: it ends at its next fuel check.
     #[cold]
     pub fn out_of_memory(&mut self) {
         if self.fatal.is_none() {
             self.fatal = Some((
                 DiagnosticKind::ExecutionFailure,
                 "Execution exceeded its memory limit.".into(),
+            ));
+            self.stop_soon();
+        }
+    }
+
+    /// A run whose live objects, freed slots reused first, reach [`Limits::max_objects`](crate::Limits::max_objects)
+    /// is stopped here with [`DiagnosticKind::ObjectLimitExceeded`]: it ends at its next fuel check.
+    #[cold]
+    pub(crate) fn object_limit(&mut self) {
+        if self.fatal.is_none() {
+            let (limit, live) = (self.gc.max_objects, self.heap.len() - self.gc.free_len());
+            self.fatal = Some((
+                DiagnosticKind::ObjectLimitExceeded,
+                format!(
+                    "Execution reached its live object limit of {limit} ({live} live objects); raise Limits::max_objects."
+                ),
+            ));
+            self.stop_soon();
+        }
+    }
+
+    /// A run whose live strings, freed slots reused first, reach [`Limits::max_strings`](crate::Limits::max_strings)
+    /// is stopped here with [`DiagnosticKind::StringLimitExceeded`]: it ends at its next fuel check.
+    #[cold]
+    pub(crate) fn string_limit(&mut self) {
+        if self.fatal.is_none() {
+            let (limit, live) = (self.gc.max_strings, self.atoms.live_len());
+            self.fatal = Some((
+                DiagnosticKind::StringLimitExceeded,
+                format!(
+                    "Execution reached its live string limit of {limit} ({live} live strings); raise Limits::max_strings."
+                ),
             ));
             self.stop_soon();
         }
@@ -1399,7 +1441,7 @@ impl Vm {
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn concat_strs(&mut self, parts: &[StrId]) -> Value {
-        if self.atoms.bufs_len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= self.gc.max_strings {
             self.strings_full();
         }
         if self.heap_meter.is_some() {
@@ -1427,7 +1469,7 @@ impl Vm {
 
     #[inline]
     pub fn string_val(&mut self, s: String) -> Value {
-        if self.atoms.bufs_len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= self.gc.max_strings {
             self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -1438,7 +1480,7 @@ impl Vm {
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
     pub fn string_of_str(&mut self, s: &str) -> Value {
-        if self.atoms.bufs_len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= self.gc.max_strings {
             self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -1478,7 +1520,7 @@ impl Vm {
 
     #[inline(never)]
     fn array_append_slot(&mut self, id: Id, i: usize, vs: Slot) -> bool {
-        if i >= crate::ops::MAX_ARRAY_LEN || self.accessors_on_chain(id) {
+        if i >= self.gc.max_array_len || self.accessors_on_chain(id) {
             return false;
         }
         if let Kind::Array(items) = &mut self.heap[id as usize].kind {
@@ -3008,7 +3050,7 @@ impl Vm {
                 if val.obj().is_none()
                     && !val.is_lbl()
                     && let Kind::Array(items) = &mut self.heap[oid as usize].kind
-                    && items.len() < crate::ops::MAX_ARRAY_LEN
+                    && items.len() < self.gc.max_array_len
                 {
                     items.push(val);
                     self.stack[fpos] = Slot::index(items.len());
@@ -7427,7 +7469,7 @@ impl Vm {
                         let pushes = !matches!(op, Op::YieldDrop(_));
                         if let Resume::Collect(arr) = resume {
                             if let Kind::Array(items) = &mut self.heap[arr as usize].kind {
-                                if items.len() >= crate::ops::MAX_ARRAY_LEN {
+                                if items.len() >= self.gc.max_array_len {
                                     throw!(self.range_error("Invalid array length."));
                                 }
                                 items.push(Slot::pack(v));

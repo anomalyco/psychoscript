@@ -3,7 +3,7 @@
 use super::{arg, describe_value, fuel, incompatible};
 use crate::native::{FOR_OF_SLOTS, Flow, ForOf, Frame, Input, Step};
 use crate::object::*;
-use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
+use crate::ops::MAX_STRING_LEN;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
 
@@ -1233,7 +1233,7 @@ fn array_like_values(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     let lk = vm.names.length;
     let len = vm.get(v, lk)?;
     let n = super::builtin_integer(vm, &len)?.max(0.0);
-    if n > MAX_ARRAY_LEN as f64 {
+    if n > vm.gc.max_array_len as f64 {
         return Err(vm.range_error("Invalid array length"));
     }
     let mut values = Vec::with_capacity(n as usize);
@@ -1465,7 +1465,7 @@ pub(super) fn typed_length(vm: &mut Vm, source: &Value) -> Result<usize, Value> 
         let s = vm.text(s).to_owned();
         return Err(vm.range_error(&format!("Invalid typed array length: {s}")));
     }
-    if n > MAX_ARRAY_LEN as f64 {
+    if n > vm.gc.max_array_len as f64 {
         return Err(vm.range_error("Invalid array length"));
     }
     Ok(n as usize)
@@ -2353,7 +2353,7 @@ fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
             };
             let values = values_of(vm, fr.slot(vm, WALK_OUT)).to_vec();
             let size = source.elem.size();
-            if values.len() * size > MAX_ARRAY_LEN {
+            if values.len() * size > vm.gc.max_array_len {
                 return Err(vm.range_error("Invalid array length"));
             }
             let mut data = Vec::with_capacity(values.len() * size);
