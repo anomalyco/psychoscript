@@ -1056,6 +1056,13 @@ impl Heap {
         matches!(self.base, Base::Shared(_) | Base::Boot(_))
     }
 
+    /// Whether the base prefix is still the built-in image's objects, read in place (`Base::Shared`): no run wrote one,
+    /// and no custom `BootImage` made them.
+    #[inline(always)]
+    pub(crate) fn is_image_base(&self) -> bool {
+        matches!(self.base, Base::Shared(_))
+    }
+
     /// Shared `BootImage` base slice when this heap has not yet materialized `Base::Own`.
     pub(crate) fn boot_base(&self) -> Option<&Arc<[Obj]>> {
         match &self.base {

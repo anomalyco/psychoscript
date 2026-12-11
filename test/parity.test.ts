@@ -2062,6 +2062,7 @@ describe("matches JavaScript", () => {
       "const a = [1, 2]; let n = 0; for (let i = 0; i < 4; i++) if (i in a) n++; return n",
       // Prototypes a program changed elsewhere still answer a miss through the full lookup.
       "Array.prototype.extra = 1; Object.prototype.other = 2; const a = [1, , 3]; return [1 in a, 5 in a, 0 in a]",
+      "Math.touched = 1; return [5 in [1], 223457 in [1, , 3], 1 in [1, , 3], 0 in [1]]",
       "const keyed = { 5: 1, 6: 2 }; Object.prototype[6] = 'o'; const a = [1]; return [5 in a, 6 in a, 765432 in a, Object.keys(keyed)]",
     ]) {
       await same(code)

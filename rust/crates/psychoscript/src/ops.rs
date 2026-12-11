@@ -511,6 +511,38 @@ impl Vm {
         let Some(proto) = self.heap[id as usize].proto() else {
             return Ok(false);
         };
+        // Most chains are the built-in prototypes, which hold no element and no index key: nothing to look up. A
+        // prototype's properties can't hold one while they are still the built-in image's, read in place before the run
+        // wrote any built-in (`Base::Shared`, not a custom `BootImage`) or shared from it after, or when it has none.
+        let image = if self.heap.is_image_base() {
+            self.heap.base_len()
+        } else {
+            0
+        };
+        // The common chain, `Array.prototype` then `Object.prototype`, both read in place from the image.
+        if image > 0 && proto == self.realm.array_proto {
+            return Ok(false);
+        }
+        let mut cur = Some(proto);
+        while let Some(p) = cur {
+            let o = &self.heap[p as usize];
+            match &o.kind {
+                Kind::Array(items) | Kind::Arguments(items) => {
+                    if items.get(i).is_some_and(|s| !s.is_uninit()) {
+                        return Ok(true);
+                    }
+                }
+                kind if exotic::is_exotic(kind) => break,
+                _ => {}
+            }
+            if (p as usize) >= image && !matches!(o.props, Props::Empty | Props::Shared(_)) {
+                break;
+            }
+            cur = o.proto();
+        }
+        if cur.is_none() {
+            return Ok(false);
+        }
         let mut buf = [0u8; 24];
         if let Some(key) =
             crate::strings::format_simple_num(i as f64, &mut buf).and_then(|s| self.atoms.lookup(s))
@@ -521,7 +553,7 @@ impl Vm {
         while let Some(p) = cur {
             let o = &self.heap[p as usize];
             match &o.kind {
-                Kind::Array(items) => {
+                Kind::Array(items) | Kind::Arguments(items) => {
                     if items.get(i).is_some_and(|s| !s.is_uninit()) {
                         return Ok(true);
                     }
@@ -3732,6 +3764,30 @@ pub(crate) fn symbol_shown(s: Atom) -> &'static str {
 
 #[cfg(all(test, feature = "compiler"))]
 mod tests {
+    #[test]
+    fn no_object_of_the_built_in_image_holds_an_index_key() {
+        // `inherited_has_elem` relies on it: a miss of `i in array` on such a chain looks nothing up.
+        let mut vm = crate::vm::Vm::new(
+            crate::host::RunHost::bare(),
+            crate::Limits::default(),
+            crate::strings::Strings::fresh(),
+        );
+        vm.setup();
+        assert!(vm.heap.is_image_base());
+        // The prototypes every array's chain starts with are among them.
+        assert!((vm.realm.array_proto as usize) < vm.heap.base_len());
+        assert!((vm.realm.object_proto as usize) < vm.heap.base_len());
+        for id in 0..vm.heap.base_len() {
+            for p in vm.heap[id].props.iter(&vm.shapes) {
+                assert!(
+                    vm.atoms.index(p.key).is_none(),
+                    "built-in object {id} has the index key {}",
+                    vm.atoms.text(p.key)
+                );
+            }
+        }
+    }
+
     #[test]
     fn shaped_spread_own_keys_entries_and_json_preserve_flags_and_order() {
         let rt = crate::Runtime::make();
