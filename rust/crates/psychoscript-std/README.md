@@ -24,7 +24,7 @@ above HTTP and no credential format: what JavaScript can do, a driver does in Ja
   scope digest, which a snapshot carries as the run's host identity.
 - **Handle-aware secrets**: a secret is a handle in the VM and bytes only in the host. Whatever leaves the process
   has its handles revealed on the way out, in the encoding the text around them takes (`Syntax`), and what comes in
-  can be sealed as a handle instead.
+  can be sealed as a handle instead, whole or in part (see Secrets).
 
 Every module is also a bare alias of its global, so `import fs from "std:fs"` and `fs` are the same object, and
 the parts a build has are the modules it answers to.
@@ -71,6 +71,39 @@ let host = Host::new("/srv/plugin")
     .with_http_scope(HttpScope::scoped().allow_hosts(["api.example.com", "*.example.com"]));
 let std = Std::new(host)?;
 ```
+
+## Secrets
+
+A secret is a handle in the VM and bytes only in the host: a piece of text that stands for the secret, made by the
+embedder's `Secrets` (`MemorySecrets` by default). A program passes it around like any text. Whatever leaves the
+process (a request's URL, headers and body, a file, a command's arguments, environment and input) has its handles
+revealed on the way out, and what a program reads can have its secrets sealed on the way in:
+
+| What the program reads | What comes in as handles |
+| --- | --- |
+| `env.get(name, { secret: true })`, `fs.read(path, { secret: true })` | the whole value |
+| `fs.read(path, { seal })`, `fetch(url, { seal })` | what the `seal` names; the rest is plain text |
+
+A `seal` is a list of JSON paths or a RegExp:
+
+- `{ seal: ["$.accessToken", "$.items[*].secret"] }`: the text is a JSON document, and every value at or under each
+  path becomes a handle, a string as its text and a number or a boolean as its JSON. A path names keys (`.key`),
+  indexes (`[0]`) and every member (`.*`, `[*]`); one that names nothing seals nothing, so name a secret's path
+  exactly. What comes back is the document written again, for `JSON.parse`.
+- `{ seal: /^aws_secret_access_key\s*=\s*(.+)$/m }`: the text is UTF-8, and what each match's groups capture
+  becomes a handle, or the whole match when the pattern has no groups. Every match counts, whatever the flags. What
+  comes back is the text with a handle where each capture was.
+
+```js
+// A login cache: the token is a secret, when it expires isn't.
+const login = JSON.parse(await fs.read(cacheFile, { seal: ["$.accessToken"] }))
+if (Date.parse(login.expiresAt) < Date.now()) throw new Error("the login expired")
+await fetch(portal, { headers: { authorization: "Bearer " + login.accessToken } })
+```
+
+A seal fails closed. One the library can't read (a path that isn't in a list, a labeled value) is a `TypeError`,
+and text that isn't what it needs (JSON for paths, UTF-8 for a pattern, at most 64 MiB) is an error that says nothing
+of it. Neither ever brings the text in as it is.
 
 ## Leaving a part out
 

@@ -1112,7 +1112,8 @@ class Request {
     this.headers = new Headers(init.headers ?? (from !== null ? from.headers : undefined))
     this.redirect = init.redirect ?? (from !== null ? from.redirect : "follow")
     this.signal = init.signal ?? (from !== null ? from.signal : null)
-    // Not a web option. The JSON paths of the response that come back as secret handles.
+    // Not a web option. Where the secrets of the response are, which come back as secret handles: JSON paths, or a
+    // RegExp (as fs.read takes them).
     hide(this, "_seal", init.seal ?? (from !== null ? from._seal : undefined))
     let body
     if (init.body !== undefined && init.body !== null) body = bodyOf(init.body)
@@ -1385,7 +1386,10 @@ const env = {
 }
 
 const fs = {
-  // Bytes, text with "utf8" or { encoding: "utf8" }, or a secret handle with { secret: true }.
+  // Bytes, text with "utf8" or { encoding: "utf8" }, or a secret handle with { secret: true }. With { seal } the
+  // file's secrets come back as handles and the rest as text: { seal: ["$.token"] } seals the values at those paths
+  // of a JSON file (written again), and { seal: /key = (.+)/m } what each match's groups capture in a text file (its
+  // whole match without groups).
   read: (path, options) => wait(__std.fs.read, String(path), options),
   // Text or bytes, written through a temporary file. { mode } sets the file's mode.
   write: (path, data, options) => wait(__std.fs.write, String(path), typeof data === "string" ? data : chunkBytes(data), options),
