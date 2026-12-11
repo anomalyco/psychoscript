@@ -20,6 +20,9 @@ fetch = ["dep:ureq", "dep:rustls", "dep:url"]
 crypto = ["dep:ring"]
 # CompressionStream, DecompressionStream and zip archives.
 compression = ["dep:flate2"]
+# psychoscript's value labels (rust/LABELS.md), for the tests of what the library does with a labeled value: an option
+# that keeps a secret refuses one rather than reading as if it weren't there.
+labels = ["psychoscript/labels"]
 # ES module system: embedder-extensible loader, parallel graph compilation, live bindings, TLA, dynamic import.
 modules = [
     "dep:oxc_allocator",

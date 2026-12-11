@@ -1,9 +1,11 @@
 //! crypto: a subset of Web Crypto that works on secret handles.
 //!
 //! digest, HMAC, RSA and ECDSA signing, and random bytes. A key never leaves the host: importKey takes its material
-//! as bytes or as a handle, the key it returns is a number the program can only sign with, and a signature that
-//! is itself a key (as in a chain of HMACs) can stay in the host as a handle too. So a driver signs a request with
-//! a secret access key, or a token with a private key, and never holds either.
+//! as bytes or as a handle, and the key it returns is a number the program can only sign with. What is made from a
+//! secret is a secret too, so it stays in the host as a handle unless the program says it may see it: a digest of
+//! data that holds a handle, and a signature of such data or with an HMAC key made from one (the next key of a chain
+//! of HMACs). So a driver signs a request with a secret access key, or a token with a private key, and never holds
+//! either, nor the keys between.
 //!
 //! Private keys arrive as DER, or as the PEM text a key file holds. PEM is unwrapped here, by a decoder of its own,
 //! so that this part needs no TLS stack: the crypto feature alone builds without rustls.
@@ -15,8 +17,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, signature};
 use zeroize::Zeroizing;
 
-use crate::convert::{bytes, field, flag, number, object, text, thrown, type_error};
-use crate::secrets::Secrets;
+use crate::convert::{bytes, field, number, object, text, thrown, type_error};
+use crate::secrets::{Secrets, Syntax};
 
 /// The most random bytes one call hands out, as in Web Crypto's getRandomValues.
 const MAX_RANDOM_BYTES: usize = 65_536;
@@ -331,26 +333,68 @@ fn random_text(length: usize, alphabet: &[char]) -> Result<Zeroizing<Vec<u8>>, H
     Ok(out)
 }
 
-fn lock(keys: &Mutex<Vec<Key>>) -> std::sync::MutexGuard<'_, Vec<Key>> {
+fn lock(keys: &Mutex<Vec<(Key, bool)>>) -> std::sync::MutexGuard<'_, Vec<(Key, bool)>> {
     keys.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How the data of a digest takes its handles: as a body of the algorithm's `contentType` takes them when fetch sends
+/// it, or as they are.
+fn syntax_of(algorithm: Option<&HostValue>) -> Result<Syntax, HostValue> {
+    match field(algorithm, "contentType") {
+        None => Ok(Syntax::Raw),
+        Some(HostValue::String(content_type)) => {
+            Ok(Syntax::of_content_type(&content_type.to_string_lossy()))
+        }
+        Some(_) => Err(type_error("contentType is a string")),
+    }
+}
+
+/// The algorithm's `seal`: true, false or not given. Anything else is an error and not "not given", so a seal the
+/// program means never reads as none.
+fn seal_of(algorithm: Option<&HostValue>) -> Result<Option<bool>, HostValue> {
+    match field(algorithm, "seal") {
+        None => Ok(None),
+        Some(HostValue::Bool(seal)) => Ok(Some(*seal)),
+        Some(_) => Err(type_error("seal is true or false")),
+    }
+}
+
+/// A digest or a signature as the program gets it: a handle when it is sealed, its bytes when not. The algorithm's
+/// `seal` says which; without one, what was made from a secret is sealed.
+fn given_back(
+    made: Zeroizing<Vec<u8>>,
+    seal: Option<bool>,
+    from_secret: bool,
+    secrets: &dyn Secrets,
+) -> HostValue {
+    if seal.unwrap_or(from_secret) {
+        HostValue::from(secrets.seal(made))
+    } else {
+        HostValue::Bytes(made.to_vec())
+    }
+}
+
 pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
-    // The keys of one run. A program holds a key's index and nothing else of it.
-    let keys: Arc<Mutex<Vec<Key>>> = Arc::new(Mutex::new(Vec::new()));
-    // Material, a message or a signature as the program passed it: a handle in it becomes its bytes here.
+    // The keys of one run, each with whether it was made from a secret. A program holds a key's index and nothing
+    // else of it.
+    let keys: Arc<Mutex<Vec<(Key, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    // Material, a message or a signature as the program passed it: a handle in it becomes its bytes here, written as
+    // the syntax says. Whether one did says whether what is made from it is a secret too.
     let reveal = {
         let secrets = secrets.clone();
-        move |value: Option<&HostValue>, what: &str| -> Result<Zeroizing<Vec<u8>>, HostValue> {
+        move |value: Option<&HostValue>,
+              syntax: &Syntax,
+              what: &str|
+              -> Result<(Zeroizing<Vec<u8>>, bool), HostValue> {
             let given = bytes(value).ok_or_else(|| {
                 type_error(format!(
                     "{what} is a string, an ArrayBuffer or a view of one"
                 ))
             })?;
             secrets
-                .reveal(&given)
-                .map(|revealed| revealed.bytes)
+                .reveal_as(&given, syntax)
+                .map(|revealed| (revealed.bytes, !revealed.secrets.is_empty()))
                 .map_err(|error| type_error(error.to_string()))
         }
     };
@@ -380,23 +424,24 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         )))
     });
     let digest_of = {
-        let reveal = reveal.clone();
+        let (reveal, secrets) = (reveal.clone(), secrets.clone());
         HostFunction::new(move |args, _| -> HostResult {
-            let hash = hash_of(args.first())?;
-            let data = reveal(args.get(1), "the data to digest")?;
-            Ok(HostValue::Bytes(
-                digest::digest(hash.digest(), &data).as_ref().to_vec(),
-            ))
+            let algorithm = args.first();
+            let hash = hash_of(algorithm)?;
+            let seal = seal_of(algorithm)?;
+            let (data, secret) = reveal(args.get(1), &syntax_of(algorithm)?, "the data to digest")?;
+            let made = Zeroizing::new(digest::digest(hash.digest(), &data).as_ref().to_vec());
+            Ok(given_back(made, seal, secret, secrets.as_ref()))
         })
     };
     let import_key = {
         let (keys, reveal) = (keys.clone(), reveal.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let format = text(args.first()).unwrap_or_default();
-            let material = reveal(args.get(1), "key material")?;
+            let (material, secret) = reveal(args.get(1), &Syntax::Raw, "key material")?;
             let key = import(args.get(2), &format, &material)?;
             let mut keys = lock(&keys);
-            keys.push(key);
+            keys.push((key, secret));
             Ok(HostValue::from((keys.len() - 1) as f64))
         })
     };
@@ -404,32 +449,33 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         let (keys, reveal, secrets) = (keys.clone(), reveal.clone(), secrets.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let algorithm = args.first();
+            let seal = seal_of(algorithm)?;
             let index = number(args.get(1)).unwrap_or(-1.0);
-            let data = reveal(args.get(2), "the data to sign")?;
+            let (data, secret_data) = reveal(args.get(2), &Syntax::Raw, "the data to sign")?;
             let keys = lock(&keys);
-            let Some(key) = keys.get(index as usize).filter(|_| index >= 0.0) else {
+            let Some((key, secret_key)) = keys.get(index as usize).filter(|_| index >= 0.0) else {
                 return Err(thrown(
                     "InvalidAccessError",
                     "the key is not one importKey returned",
                 ));
             };
             let signed = Zeroizing::new(sign(key, algorithm, &data)?);
-            if flag(field(algorithm, "seal")) {
-                // The signature is a secret itself, the next key of a chain: it stays in the host.
-                return Ok(HostValue::from(secrets.seal(signed)));
-            }
-            Ok(HostValue::Bytes(signed.to_vec()))
+            // A signature of a secret is a secret, and so is an HMAC with a key made from one: it may be the next key
+            // of a chain. An RSA or ECDSA signature of data that is no secret is public, whatever its key: it is what
+            // the key is for, and the key's public half verifies it.
+            let from_secret = secret_data || (*secret_key && matches!(key, Key::Hmac(_)));
+            Ok(given_back(signed, seal, from_secret, secrets.as_ref()))
         })
     };
     let verify = {
         let (keys, reveal) = (keys.clone(), reveal.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let index = number(args.get(1)).unwrap_or(-1.0);
-            let given = reveal(args.get(2), "the signature")?;
-            let data = reveal(args.get(3), "the signed data")?;
+            let (given, _) = reveal(args.get(2), &Syntax::Raw, "the signature")?;
+            let (data, _) = reveal(args.get(3), &Syntax::Raw, "the signed data")?;
             let keys = lock(&keys);
             match keys.get(index as usize).filter(|_| index >= 0.0) {
-                Some(Key::Hmac(key)) => {
+                Some((Key::Hmac(key), _)) => {
                     Ok(HostValue::Bool(hmac::verify(key, &data, &given).is_ok()))
                 }
                 Some(_) => Err(not_supported("verify works with HMAC keys")),
