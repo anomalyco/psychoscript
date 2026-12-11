@@ -112,6 +112,48 @@ describe("the newer loops keep JS semantics", () => {
     expect(timed).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
   })
 
+  test("a spread of a built-in iterator appends in bounded steps", async () => {
+    // A step appends a few thousand values and costs fuel, so a run slices (and can time out or suspend) in the middle.
+    const vm = new Interpreter<never>({ builtins: createBuiltins() }).vm
+    const parsed = parseVmSource("const b = new Uint8Array(1_000_000); b[999_999] = 7; const a = [...b]; return [a.length, a[999_999]]")
+    if (!parsed.ok) throw new Error(parsed.error.message)
+    vm.start(parsed.source)
+    vm.tripEvery = 1000
+    let slices = 0
+    let stop = vm.run()
+    for (; stop.kind !== "done"; stop = vm.run()) slices++
+    expect(slices).toBeGreaterThan(100)
+    expect(stop).toMatchObject({ kind: "done", completion: { ok: true, value: [1_000_000, 7] } })
+    // An iterator slot past 255 is read through an EXTRA prefix, which a step that runs the op again must keep.
+    expect(
+      await value(
+        `const b = new Uint8Array(8193); b[8192] = 13; const a = [${"...[1], ".repeat(256)}...b]; return [a.length, a.at(-1)]`,
+      ),
+    ).toEqual([8449, 13])
+    // Every kind of source, in order, and the length cap at the value past it.
+    expect(
+      await value(
+        "const m = new Map([[1, 'a'], [2, 'b']]); const s = 'x'.repeat(5000) + '😀'; return [[...m], [...m.keys()], [...new Set([3, 3, 4])], [...s].length, [...s].at(-1), Math.max(...Array.from({ length: 10_000 }, (_, i) => i)), [...[1, , 3]]]",
+      ),
+    ).toEqual([[[1, "a"], [2, "b"]], [1, 2], [3, 4], 5001, "😀", 9999, [1, null, 3]])
+    expect((await error("const a = new Array(6_000_000).fill(0); return [...a, ...a].length")).message).toContain("Invalid array length")
+  }, 30_000)
+
+  // Round-trip mode saves the 10M-element array at every slice, which takes longer than the timeout measures.
+  test.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("a big spread stops at the timeout", async () => {
+    const started = performance.now()
+    const timed = await Runtime.make({ limits: { timeoutMs: 20 } }).execute("const b = new Uint8Array(10_000_000); return [...b].length")
+    expect(timed).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+    expect(performance.now() - started).toBeLessThan(1000)
+    // Many spreads each shorter than a step pay fuel too, and the run slices between them.
+    const short = performance.now()
+    const many = await Runtime.make({ limits: { timeoutMs: 10 } }).execute(
+      `const a = new Uint8Array(4095); return [${"...a, ".repeat(2400)}].length`,
+    )
+    expect(many).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+    expect(performance.now() - short).toBeLessThan(1000)
+  })
+
   test("Array.from of an array reads its length live and a hole as undefined", async () => {
     expect(await value("const a = [1, 2]; return Array.from(a, (x, i) => { if (i === 0) a.push(3); return x })")).toEqual([1, 2, 3])
     expect(await value("return Array.from([0, , 2], (x, i) => [x === undefined, i])")).toEqual([[false, 0], [true, 1], [false, 2]])
@@ -380,3 +422,26 @@ test("forged merges are refused: an empty half, shared arrays", async () => {
   }, 120_000)
 })
 
+
+describe.skipIf(process.env.PSYCHOSCRIPT_ROUNDTRIP === "1")("a spread suspended midway", () => {
+  test("saves the iterator's place and the array so far, and resumes to the same result", async () => {
+    const code = "const b = new Uint8Array(4_000_000); for (let i = 0; i < b.length; i += 4096) b[i] = (i >> 12) & 255; const a = [...b]; let s = 0; for (let i = 0; i < a.length; i += 4096) s += a[i]; return [a.length, s]"
+    const expected = await value(code)
+    let program = runtime.program(code)
+    let midway = 0
+    for (let attempt = 0; attempt < 200 && midway < 3; attempt++) {
+      const running = program.run()
+      await wait(1)
+      const out = await program.suspend()
+      if (out.ok !== "suspended") break
+      expect(await running).toBe(out)
+      const bytes = toBytes(out.state)
+      // A saved cursor part way through the bytes: the run stopped inside the spread.
+      const saved = JSON.parse(new TextDecoder().decode(bytes)) as { records: Array<{ t: string; f: Array<unknown> }> }
+      if (saved.records.some((r) => r.t === "Position" && (r.f[0] as number) > 0 && (r.f[0] as number) < 4_000_000)) midway++
+      program = runtime.resume(bytes)
+    }
+    expect(midway).toBeGreaterThan(0)
+    expect(await program.run()).toMatchObject({ ok: true, value: expected })
+  }, 60_000)
+})
