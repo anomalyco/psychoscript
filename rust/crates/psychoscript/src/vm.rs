@@ -330,6 +330,9 @@ pub struct Vm {
     /// suspend requests, both kept in `host.meter`.
     budget: i32,
     pub fatal: Option<(DiagnosticKind, String)>,
+    /// Where an object or string limit stop in `fatal` happened: the innermost program frame's site when it was raised.
+    /// (The reference has neither limit; its memory limit stop, which Rust matches, has no location.)
+    pub(crate) fatal_site: Option<crate::bytecode::CallSite>,
     pub outcome: Option<Result<Value, Value>>,
     /// The program's result once it has crossed to the host.
     pub result_data: Option<crate::Data>,
@@ -627,6 +630,7 @@ impl Vm {
             start: Instant::now(),
             budget: HANDOVER_FUEL,
             fatal: None,
+            fatal_site: None,
             outcome: None,
             result_data: None,
             park: false,
@@ -1315,12 +1319,18 @@ impl Vm {
     pub(crate) fn object_limit(&mut self) {
         if self.fatal.is_none() {
             let (limit, live) = (self.gc.max_objects, self.heap.len() - self.gc.free_len());
+            let setting = self
+                .limits
+                .names
+                .max_objects
+                .unwrap_or("Limits::max_objects");
             self.fatal = Some((
                 DiagnosticKind::ObjectLimitExceeded,
                 format!(
-                    "Execution reached its live object limit of {limit} ({live} live objects); raise Limits::max_objects."
+                    "Execution reached its live object limit of {limit} ({live} live objects); raise {setting}."
                 ),
             ));
+            self.fatal_site = self.call_location();
             self.stop_soon();
         }
     }
@@ -1331,12 +1341,18 @@ impl Vm {
     pub(crate) fn string_limit(&mut self) {
         if self.fatal.is_none() {
             let (limit, live) = (self.gc.max_strings, self.atoms.live_len());
+            let setting = self
+                .limits
+                .names
+                .max_strings
+                .unwrap_or("Limits::max_strings");
             self.fatal = Some((
                 DiagnosticKind::StringLimitExceeded,
                 format!(
-                    "Execution reached its live string limit of {limit} ({live} live strings); raise Limits::max_strings."
+                    "Execution reached its live string limit of {limit} ({live} live strings); raise {setting}."
                 ),
             ));
+            self.fatal_site = self.call_location();
             self.stop_soon();
         }
     }

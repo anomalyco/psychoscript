@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rust: an `ObjectLimitExceeded` or `StringLimitExceeded` stop has the location of the program line it happened on, as
+  a thrown error has (`MemoryLimitExceeded` stays unlocated, as the reference's is). `Limits::names` (`LimitNames`) lets the embedder name the setting
+  behind each limit, so the message says `raise max_objects.` where the setting is the embedder's; unset, the messages
+  are as before. The names are host configuration: never saved, a resumed run takes the resuming runtime's.
+  `OBJECT_BYTES` (64) and `STRING_BYTES` (16), what one object and one string count toward `max_heap_bytes`, are
+  public, so an embedder can derive `max_objects` and `max_strings` from a byte budget.
+
 - Snapshots write and read the bytes of an `ArrayBuffer` (and the typed arrays and `DataView`s over it) with the
   engine's `Uint8Array.prototype.toBase64` and `Uint8Array.fromBase64` where it has them: saving a session that holds
   8 MiB of bytes took about 1.5 ms instead of 75 ms on Bun 1.4.4. The text is the same, so snapshots and the format
