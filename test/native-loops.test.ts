@@ -123,7 +123,13 @@ describe("the newer loops keep JS semantics", () => {
     let stop = vm.run()
     for (; stop.kind !== "done"; stop = vm.run()) slices++
     expect(slices).toBeGreaterThan(100)
-    expect(stop).toMatchObject({ completion: { ok: true } })
+    expect(stop).toMatchObject({ kind: "done", completion: { ok: true, value: [1_000_000, 7] } })
+    // An iterator slot past 255 is read through an EXTRA prefix, which a step that runs the op again must keep.
+    expect(
+      await value(
+        `const b = new Uint8Array(8193); b[8192] = 13; const a = [${"...[1], ".repeat(256)}...b]; return [a.length, a.at(-1)]`,
+      ),
+    ).toEqual([8449, 13])
     // Every kind of source, in order, and the length cap at the value past it.
     expect(
       await value(
@@ -139,6 +145,13 @@ describe("the newer loops keep JS semantics", () => {
     const timed = await Runtime.make({ limits: { timeoutMs: 20 } }).execute("const b = new Uint8Array(10_000_000); return [...b].length")
     expect(timed).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
     expect(performance.now() - started).toBeLessThan(1000)
+    // Many spreads each shorter than a step pay fuel too, and the run slices between them.
+    const short = performance.now()
+    const many = await Runtime.make({ limits: { timeoutMs: 10 } }).execute(
+      `const a = new Uint8Array(4095); return [${"...a, ".repeat(2400)}].length`,
+    )
+    expect(many).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+    expect(performance.now() - short).toBeLessThan(1000)
   })
 
   test("Array.from of an array reads its length live and a hole as undefined", async () => {

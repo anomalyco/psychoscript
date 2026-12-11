@@ -2662,13 +2662,17 @@ export class Vm {
       const value = rec.next()
       if (rec.done) {
         this.fuel -= count >> 3
-        return pc + 1
+        frame.pc = pc + 1
+        return this.fuel <= 0 ? -3 : pc + 1
       }
       checkArrayLength(items.length + 1)
       items.push(value)
     }
     this.fuel -= APPEND_CHUNK >> 3
-    return this.fuel <= 0 ? -3 : pc
+    // Again from the instruction's first word, so a wide iterator slot is read with its `EXTRA` prefix.
+    const start = instructionStart(frame.code.code, pc)
+    frame.pc = start
+    return this.fuel <= 0 ? -3 : start
   }
 
   // A named property read for an op: the value, or a program getter for the op to enter with `receiver`.
