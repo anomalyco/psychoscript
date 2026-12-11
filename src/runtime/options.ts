@@ -138,12 +138,17 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
   return setup
 }
 
+/** What makes `name` unusable as `globalObject.name`, as "globalObject.name …", or undefined when it's fine. */
+export const globalObjectNameProblem = (name: unknown): string | undefined => {
+  if (typeof name !== "string" || !/^[A-Za-z_$][\w$]*$/.test(name)) return "globalObject.name must be an identifier."
+  if (globalNames.has(name)) return `globalObject.name '${name}' is a built-in global.`
+  return undefined
+}
+
 const validateGlobalObject = (option: GlobalObject | undefined): Setup<unknown>["globalObject"] => {
   if (option === undefined) return undefined
-  if (typeof option.name !== "string" || !/^[A-Za-z_$][\w$]*$/.test(option.name)) {
-    throw new RangeError("globalObject.name must be an identifier.")
-  }
-  if (globalNames.has(option.name)) throw new RangeError(`globalObject.name '${option.name}' is a built-in global.`)
+  const problem = globalObjectNameProblem(option.name)
+  if (problem !== undefined) throw new RangeError(problem)
   const assignment = option.undeclaredAssignment ?? "throw"
   if (assignment !== "throw" && assignment !== "create") {
     throw new RangeError('globalObject.undeclaredAssignment must be "throw" or "create".')

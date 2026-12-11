@@ -83,4 +83,69 @@ describe("fault progress", () => {
     `)
     expect(result).toEqual({ kind: "TimeoutExceeded" })
   })
+
+  test("a cell redeclaring unloaded bindings loads them all at once, and prepares once more after", async () => {
+    const result = await inChild(`
+      import { Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      let gets = 0
+      const issued = []
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: async (key) => { gets++; await null; issued.push(gets); return blobs.get(key) },
+      }
+      const session = Runtime.make().experimental.session({ store })
+      for (let i = 0; i < 50; i++) await session.eval("const b" + i + " = { v: " + i + " }")
+      await session.unload()
+      const r = await session.eval(Array.from({ length: 50 }, (_, i) => "const b" + i + " = " + i).join("\\n") + "\\nb49")
+      console.log(JSON.stringify({ value: r.ok ? r.value : r.error.message, gets, firstSettledAfter: issued[0] }))
+    `)
+    // One at a time, the first load would settle before the second started, and the cell would be prepared 51 times.
+    expect(result).toEqual({ value: 49, gets: 50, firstSettledAfter: 50 })
+  })
+
+  for (const stop of ["timeoutMs", "abort"] as const) {
+    test(`${stop} stops a cell waiting on a store read that never settles to redeclare a binding`, async () => {
+      const result = await inChild(`
+        import { Runtime } from ${src("index.ts")}
+        const blobs = new Map()
+        const store = {
+          put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+          get: () => new Promise(() => {}),
+        }
+        const session = Runtime.make(${stop === "timeoutMs" ? "{ limits: { timeoutMs: 30 } }" : "{}"}).experimental.session({ store })
+        await session.eval("const a = { v: 1 }")
+        await session.unload()
+        const controller = new AbortController()
+        setTimeout(() => controller.abort(), 10)
+        const r = await session.eval("const a = 2; a", ${stop === "abort" ? "{ signal: controller.signal }" : "{}"}).then(
+          (r) => (r.ok ? r.value : r.error.kind),
+          (e) => e.name,
+        )
+        const next = await session.eval("1 + 1")
+        console.log(JSON.stringify({ r, next: next.ok ? next.value : next.error.message }))
+      `)
+      expect(result).toEqual({ r: stop === "timeoutMs" ? "TimeoutExceeded" : "AbortError", next: 2 })
+    })
+  }
+
+  test("a cell after one that timed out on a store read that never settles reads the store again", async () => {
+    const result = await inChild(`
+      import { Runtime } from ${src("index.ts")}
+      const blobs = new Map()
+      let gets = 0
+      const store = {
+        put: (bytes) => { const key = "k" + blobs.size; blobs.set(key, new Uint8Array(bytes)); return key },
+        get: (key) => (++gets === 1 ? new Promise(() => {}) : Promise.resolve(blobs.get(key))),
+      }
+      const session = Runtime.make({ globalObject: { name: "globalThis" }, limits: { timeoutMs: 50 } }).experimental.session({ store })
+      await session.eval("globalThis.x = 1")
+      await session.unload(["globalThis"])
+      const first = await session.eval("x")
+      const second = await session.eval("x")
+      console.log(JSON.stringify({ first: first.ok ? first.value : first.error.kind, second: second.ok ? second.value : second.error.kind, gets }))
+    `)
+    expect(result).toEqual({ first: "TimeoutExceeded", second: 1, gets: 2 })
+  })
+
 })

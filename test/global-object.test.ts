@@ -166,7 +166,7 @@ describe("in a run", () => {
           ),
         }),
       })
-      const program = runtime.program("await wait(); typeof missing", bindings === undefined ? undefined : { bindings })
+      const program = runtime.program("await wait(); [typeof missing, kept]", bindings === undefined ? undefined : { bindings })
       void program.run()
       await started.promise
       const suspended = await program.suspend()
@@ -185,7 +185,8 @@ describe("in a run", () => {
       "The run's 'globalThis' binding can't be the global object: it isn't a plain object.",
     )
     // A plain-object binding is taken, as a session's is.
-    expect(await resumeWith(await suspendWith({}, { globalThis: { kept: 1 } }))).toMatchObject({ ok: true, value: "undefined" })
+    // Its saved properties stay, through bare names too.
+    expect(await resumeWith(await suspendWith({}, { globalThis: { kept: 1 } }))).toMatchObject({ ok: true, value: ["undefined", 1] })
     // A host global of that name.
     const hosted = await suspendWith({ globalThis: 1 })
     await expect(resumeWith(hosted, { globalThis: 1 })).rejects.toThrow(SnapshotError)
@@ -607,4 +608,84 @@ describe("saved with the state", () => {
       "This state was saved with globalObject { name: 'globalThis', undeclaredAssignment: 'create' }, but this runtime's is { name: 'g', undeclaredAssignment: 'throw' }.",
     )
   })
+
+  // A state edited by hand, or saved by a version that keeps fields it doesn't know but drops the header's `globalObject`.
+  const withHeader = <S extends { readonly header: object }>(state: S, globalObject: object | undefined): S => {
+    const { globalObject: _, ...rest } = state.header as { globalObject?: unknown }
+    return { ...state, header: globalObject === undefined ? rest : { ...rest, globalObject } }
+  }
+
+  const parkedRun = async () => {
+    const started = Promise.withResolvers<void>()
+    const parked = Runtime.make({
+      globalObject: creating,
+      globals: () => ({
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+    const program = parked.program("kept = 1; await wait(); kept")
+    void program.run()
+    await started.promise
+    const suspended = await program.suspend()
+    if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
+    return suspended.state
+  }
+  const resumer = Runtime.make({
+    globals: () => ({ wait: Host.fn(() => Promise.resolve(null), { type: "async", idempotent: true }) }),
+  })
+
+  test("a header naming a built-in is refused, by a session restore and a run's resume", async () => {
+    const math = { name: "Math", undeclaredAssignment: "create" }
+    const message = "This state's globalObject.name 'Math' is a built-in global."
+    const session = withHeader(await saved(), math)
+    expect(() => Runtime.make().experimental.restore(session)).toThrow(SnapshotError)
+    expect(() => Runtime.make().experimental.restore(session)).toThrow(message)
+    await expect(resumer.resume(withHeader(await parkedRun(), math)).run()).rejects.toThrow(SnapshotError)
+    await expect(resumer.resume(withHeader(await parkedRun(), math)).run()).rejects.toThrow(message)
+  })
+
+  test("a header naming a global object the state has no binding for is refused, instead of making a second one", async () => {
+    const renamed = { name: "g", undeclaredAssignment: "create" }
+    const message = "This state was saved with the global object 'g', but has no binding of that name."
+    const session = withHeader(await saved(), renamed)
+    expect(() => Runtime.make().experimental.restore(session)).toThrow(SnapshotError)
+    expect(() => Runtime.make().experimental.restore(session)).toThrow(message)
+    await expect(resumer.resume(withHeader(await parkedRun(), renamed)).run()).rejects.toThrow(SnapshotError)
+    await expect(resumer.resume(withHeader(await parkedRun(), renamed)).run()).rejects.toThrow(message)
+    // Without the field (an older state), a missing one is still made.
+    const legacy = Runtime.make({ globalObject: creating }).experimental.restore(Runtime.make().experimental.session().save())
+    expect(await ok(legacy.eval("x = 1; globalThis.x"))).toBe(1)
+  })
+
+  test("recorded keys in a state without the header's globalObject are dropped, so they can't be stale", async () => {
+    // An older version restored this PR's state, loaded the object, added `y`, unloaded and saved it again: it kept the
+    // binding's `globalKeys` (["x"]) as they were and dropped the header's `globalObject`. Modeled with the keys of a
+    // state that had only `x` and the stored object of one that has both.
+    const runtime = Runtime.make({ globalObject })
+    const blobs = memoryStore()
+    const before = runtime.experimental.session({ store: blobs })
+    await ok(before.eval("globalThis.x = 1"))
+    await before.unload(["globalThis"])
+    const state = before.save()
+    const key = state.header.session!.storeKeys![0]!
+    const after = runtime.experimental.session({ store: blobs })
+    await ok(after.eval("globalThis.x = 1; globalThis.y = 2"))
+    await after.unload(["globalThis"])
+    const changed = after.save().header.session!.storeKeys![0]!
+    let gets = 0
+    const store: Runtime.SessionStore = { put: blobs.put, get: (asked) => (gets++, blobs.get(asked === key ? changed : asked)) }
+    const older = withHeader(state, undefined)
+    expect(JSON.stringify(older)).toContain("globalKeys")
+    const restored = runtime.experimental.restore(older, { store })
+    expect(JSON.stringify(restored.save())).not.toContain("globalKeys")
+    expect(await ok(restored.eval("[typeof y, globalThis.y, typeof y]"))).toEqual(["number", 2, "number"])
+    expect(gets).toBe(1)
+  })
+
 })

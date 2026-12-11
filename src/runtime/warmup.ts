@@ -35,6 +35,8 @@ const run = async () => {
     await driver.run()
   } catch {
   } finally {
-    if (timer !== undefined) clearTimeout(timer)
+    try {
+      if (timer !== undefined) clearTimeout(timer)
+    } catch {}
   }
 }

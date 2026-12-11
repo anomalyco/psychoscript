@@ -30,7 +30,7 @@ export const CANCELLED: unique symbol = Symbol("psychoscript.cancelled")
  * `MessageChannel` message (browsers, where `setTimeout(0)` waits at least 4 ms once nested), else `setTimeout`, else a
  * microtask on timerless hosts.
  */
-const yieldToHost = (): Promise<void> =>
+export const yieldToHost = (): Promise<void> =>
   new Promise((resolve) => {
     if (typeof setImmediate === "function") return void setImmediate(resolve)
     if (typeof MessageChannel === "function") {
@@ -57,7 +57,7 @@ const FAULT_SLICE_MS = 1
 
 // A group that is still unloaded right after loading it: the session's bindings and the closures holding the group
 // disagree, and loading it again would change nothing.
-const stillUnloaded = (unloaded: UnloadedCell) =>
+export const stillUnloaded = (unloaded: UnloadedCell) =>
   new SnapshotError(
     `Loading the session binding${unloaded.names.length === 1 ? "" : "s"} ${unloaded.names.map((name) => `'${name}'`).join(", ")} from the store left ${unloaded.names.length === 1 ? "it" : "them"} unloaded, so the cell can't continue.`,
   )
