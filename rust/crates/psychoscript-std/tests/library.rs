@@ -1162,6 +1162,141 @@ fn a_secret_given_to_a_command_reaches_it_and_does_not_come_back() {
 }
 
 #[test]
+fn exec_seals_the_paths_of_what_a_command_prints_and_what_a_pattern_finds() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "s3cr3t-given")]);
+    // A credential_process: its keys as JSON on stdout, a note on stderr. The session token is one the command was
+    // given, as a process that refreshes a token prints it back.
+    std::fs::write(
+        bench.dir.join("credentials.sh"),
+        "printf '{\"Version\":1,\"AccessKeyId\":\"AKIDPROCESS\",\"SecretAccessKey\":\"wJalr/process+key\",\"SessionToken\":\"%s\",\"Expiration\":\"2026-12-11T16:00:00Z\",\"Echo\":\"%s\"}' \"$TOKEN\" \"$TOKEN\"\necho 'refreshed' >&2\n",
+    )
+    .unwrap();
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH'), TOKEN: env.get('GIVEN', { secret: true }) }
+            const json = await process.exec(['sh', 'credentials.sh'], { env: vars, seal: ['$.SecretAccessKey', '$.SessionToken'] })
+            const keys = JSON.parse(json.stdout)
+            const text = await process.exec(['sh', '-c', 'echo export AWS_ACCESS_KEY_ID=AKIDENV; echo export AWS_SECRET_ACCESS_KEY=env/secret+key'], {
+              env: vars,
+              seal: /^export AWS_SECRET_ACCESS_KEY=(.+)$/m,
+            })
+            return { json: { ...json, stdout: undefined }, keys, text }",
+        )
+        .unwrap();
+    let shown = got.to_string();
+    for secret in ["wJalr/process+key", "s3cr3t-given", "env/secret+key"] {
+        assert!(
+            !shown.contains(secret),
+            "{secret} reached the program: {shown}"
+        );
+    }
+    assert_eq!(got["json"]["code"], 0);
+    assert_eq!(got["json"]["stderr"], "refreshed\n");
+    assert_eq!(got["keys"]["AccessKeyId"], "AKIDPROCESS");
+    assert_eq!(got["keys"]["Expiration"], "2026-12-11T16:00:00Z");
+    assert_eq!(
+        bench.reveal(got["keys"]["SecretAccessKey"].as_str().unwrap()),
+        "wJalr/process+key"
+    );
+    // Sealed as the command printed it: the token it was given, not "[secret]".
+    assert_eq!(
+        bench.reveal(got["keys"]["SessionToken"].as_str().unwrap()),
+        "s3cr3t-given"
+    );
+    // Where the seal names nothing, what went in is taken out as before.
+    assert_eq!(got["keys"]["Echo"], "[secret]");
+    let text = got["text"]["stdout"].as_str().unwrap();
+    let handle = text
+        .strip_prefix("export AWS_ACCESS_KEY_ID=AKIDENV\nexport AWS_SECRET_ACCESS_KEY=")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap();
+    assert_eq!(bench.reveal(handle), "env/secret+key");
+}
+
+#[test]
+fn output_exec_cannot_seal_is_an_error_and_never_comes_back() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH') }
+            const attempt = async (command, options) => {
+              try {
+                return { ran: await process.exec(command, { env: vars, ...options }) }
+              } catch (error) {
+                return [error.name, error.message]
+              }
+            }
+            return {
+              notJson: await attempt(['sh', '-c', 'echo SecretAccessKey=sk_live_text; exit 2'], { seal: ['$.SecretAccessKey'] }),
+              notText: await attempt(['sh', '-c', 'printf \"key=\\\\377sk_live_binary\"'], { seal: /key=(.*)/ }),
+              cut: await attempt(['sh', '-c', 'printf \"{\\\\\"k\\\\\":\\\\\"sk_live_cut\"; head -c 5000000 /dev/zero | tr \"\\\\0\" a'], { seal: ['$.k'] }),
+              onePath: await attempt(['sh', '-c', 'echo ran > ran.txt'], { seal: '$.k' }),
+              // A command that fails without printing shows why.
+              failed: await attempt(['sh', '-c', 'echo denied >&2; exit 3'], { seal: ['$.k'] }),
+            }",
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("sk_live"),
+        "a secret reached the program: {got}"
+    );
+    assert_eq!(
+        got["notJson"],
+        json!([
+            "Error",
+            "what sh printed is not JSON, so its paths can't be sealed (it ended with exit code 2)"
+        ])
+    );
+    assert_eq!(
+        got["notText"],
+        json!([
+            "Error",
+            "what sh printed is not UTF-8 text, so a pattern can't seal it (it ended with exit code 0)"
+        ])
+    );
+    assert_eq!(
+        got["cut"],
+        json!([
+            "Error",
+            "sh printed more than 4 MiB, so what it printed can't be sealed (it ended with exit code 0)"
+        ])
+    );
+    // A seal it can't read stops the command before it runs.
+    assert_eq!(got["onePath"][0], "TypeError");
+    assert!(!bench.dir.join("ran.txt").exists());
+    assert_eq!(
+        got["failed"]["ran"],
+        json!({ "code": 3, "signal": null, "stdout": "", "stderr": "denied\n", "truncated": false })
+    );
+}
+
+#[cfg(feature = "labels")]
+#[test]
+fn a_labeled_option_of_exec_is_refused_and_the_command_does_not_run() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    let outcome = labeled_runtime(&bench).execute(
+        "const vars = { PATH: env.get('PATH') }
+        const command = ['sh', '-c', 'echo ran >> ran.txt; echo {}']
+        const out = []
+        for (const options of [label({ env: vars, seal: ['$.k'] }), { env: vars, seal: label(['$.k']) }]) {
+          try {
+            out.push(await process.exec(command, options))
+          } catch (error) {
+            out.push(error.message)
+          }
+        }
+        return out",
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            "the options of process.exec are a labeled value, which it can't read",
+            "seal is a list of JSON paths, such as [\"$.token\"], or a RegExp",
+        ])
+    );
+    assert!(!bench.dir.join("ran.txt").exists());
+}
+#[test]
 fn fs_read_seals_the_paths_of_a_json_file_and_what_a_pattern_finds_in_text() {
     let bench = bench(&[]);
     // A login cache: the token and the client's secret are secrets, where it signs in and when it expires aren't. The

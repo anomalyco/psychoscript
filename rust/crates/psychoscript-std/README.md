@@ -83,6 +83,7 @@ revealed on the way out, and what a program reads can have its secrets sealed on
 | --- | --- |
 | `env.get(name, { secret: true })`, `fs.read(path, { secret: true })` | the whole value |
 | `fs.read(path, { seal })`, `fetch(url, { seal })` | what the `seal` names; the rest is plain text |
+| `process.exec(command, { seal })` | what the `seal` names in what the command prints (`stdout`) |
 
 A `seal` is a list of JSON paths or a RegExp:
 
@@ -104,12 +105,24 @@ if (Date.parse(login.expiresAt) < Date.now()) throw new Error("the login expired
 await fetch(portal, { headers: { authorization: "Bearer " + login.accessToken } })
 ```
 
+```js
+// A credential_process prints its keys as JSON: the secret key and the session token are secrets.
+const ran = await process.exec(["sh", "-c", command], { env, seal: ["$.SecretAccessKey", "$.SessionToken"] })
+if (ran.code !== 0) throw new Error(ran.stderr)
+const { AccessKeyId, SecretAccessKey, SessionToken, Expiration } = JSON.parse(ran.stdout)
+```
+
+A command's output is sealed as the command printed it, before what went in is taken out of it: a secret the command
+was given and prints where the seal names is sealed as the secret, not as `[secret]`. Output that is empty or only
+whitespace holds nothing to seal and comes back as it is, so a command that fails without printing still shows its
+`code` and `stderr`.
+
 A seal fails closed. One the library can't read (a path that isn't in a list, a list of none, a path it can't
 parse, a labeled value) is a `TypeError`, and so are options it can't see whole: `fs.read`'s options are an
 encoding's name or an object whose `encoding`, `secret` and `seal` are its own, not inherited or a getter. Text
-that isn't what a seal needs (JSON for paths, UTF-8 for a pattern, at most 64 MiB, at most 65536 values to seal) is
-an error that says nothing of it, and a file is read no further than that. None of these ever brings the text in as
-it is.
+that isn't what a seal needs (JSON for paths, UTF-8 for a pattern, at most 64 MiB, at most 65536 values to seal, a
+command's output that wasn't cut at 4 MiB) is an error that says nothing of it, and a file is read no further than
+that. None of these ever brings the text in as it is.
 
 ## Leaving a part out
 

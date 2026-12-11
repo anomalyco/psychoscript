@@ -2,7 +2,9 @@
 //!
 //! The child gets exactly the environment the call names, and nothing of this process's. A handle in an argument,
 //! in the environment or in the input goes out as its bytes, and whatever went in is taken out of the output that
-//! comes back, so a command that echoes a secret doesn't bring it into the VM.
+//! comes back, so a command that echoes a secret doesn't bring it into the VM. A command that prints a secret of its
+//! own has it sealed with the "seal" option (crate::seal): the values at JSON paths of its output, or what a pattern
+//! finds in it, come back as handles.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -14,9 +16,10 @@ use psychoscript::{HostFunction, HostResult, HostValue, Returned};
 use zeroize::Zeroizing;
 
 use crate::convert::{
-    bytes, entries, field, io_error, items, number, object, text, thrown, type_error,
+    bytes, entries, field, io_error, items, labeled, number, object, text, thrown, type_error,
 };
 use crate::scope::FsScope;
+use crate::seal::{Seal, Unsealable};
 use crate::secrets::Secrets;
 use crate::task::blocking;
 
@@ -36,6 +39,8 @@ struct Spec {
     stdin: Option<Zeroizing<Vec<u8>>>,
     timeout: Duration,
     secrets: Vec<Zeroizing<Vec<u8>>>,
+    /// Where the secrets of the output are, sealed before it comes back.
+    seal: Option<Seal>,
 }
 
 struct Ran {
@@ -45,6 +50,15 @@ struct Ran {
     stderr: Vec<u8>,
     truncated: bool,
     timed_out: bool,
+    /// Why the output that was to be sealed can't come back.
+    withheld: Option<Withheld>,
+}
+
+/// Why a command's output that was to be sealed is withheld.
+enum Withheld {
+    /// It was cut at MAX_OUTPUT_BYTES, and a cut can split a secret.
+    Cut,
+    Unsealable(Unsealable),
 }
 
 fn os(bytes: &[u8]) -> std::ffi::OsString {
@@ -111,7 +125,7 @@ fn redact(mut output: Vec<u8>, secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
     output
 }
 
-fn run(spec: Spec) -> std::io::Result<Ran> {
+fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
     let Some((program, arguments)) = spec.argv.split_first() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -146,6 +160,7 @@ fn run(spec: Spec) -> std::io::Result<Ran> {
         stderr: Vec::new(),
         truncated: false,
         timed_out: true,
+        withheld: None,
     };
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -169,6 +184,22 @@ fn run(spec: Spec) -> std::io::Result<Ran> {
     else {
         return Ok(timed_out());
     };
+    // The output is sealed as the command printed it, before what went in is taken out of it: a secret the command
+    // was given and prints where the seal names is sealed as it is, not as "[secret]".
+    let (stdout, withheld) = match &spec.seal {
+        None => (stdout, None),
+        Some(seal) => {
+            let printed = Zeroizing::new(stdout);
+            if cut_out {
+                (Vec::new(), Some(Withheld::Cut))
+            } else {
+                match seal.apply(&printed, secrets) {
+                    Ok(sealed) => (sealed.into_bytes(), None),
+                    Err(why) => (Vec::new(), Some(Withheld::Unsealable(why))),
+                }
+            }
+        }
+    };
     Ok(Ran {
         code: status.code(),
         signal: signal_of(status),
@@ -176,6 +207,7 @@ fn run(spec: Spec) -> std::io::Result<Ran> {
         stderr: redact(stderr, &spec.secrets),
         truncated: cut_out || cut_err,
         timed_out: false,
+        withheld,
     })
 }
 
@@ -183,6 +215,16 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
     let (cwd, secrets, fs_scope) = (cwd.to_path_buf(), secrets.clone(), fs_scope.clone());
     let exec = HostFunction::new(move |args, _| -> Returned {
         let options = args.get(1);
+        // An option that keeps a secret and can't be read is an error, never a command run without it.
+        if options.is_some_and(labeled) {
+            return Returned::Now(Err(type_error(
+                "the options of process.exec are a labeled value, which it can't read",
+            )));
+        }
+        let seal = match Seal::of(field(options, "seal")) {
+            Ok(seal) => seal,
+            Err(error) => return Returned::Now(Err(error)),
+        };
         let mut spec = Spec {
             argv: Vec::new(),
             env: Vec::new(),
@@ -195,6 +237,7 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
                 Duration::from_millis(millis.max(0.0) as u64)
             }),
             secrets: Vec::new(),
+            seal,
         };
         let reveal = |data: &[u8], kept: &mut Vec<Zeroizing<Vec<u8>>>| {
             secrets.reveal(data).map(|revealed| {
@@ -263,7 +306,8 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
                 String::from_utf8_lossy(&safe).into_owned()
             })
             .unwrap_or_default();
-        let done = blocking(move || run(spec));
+        let sealer = secrets.clone();
+        let done = blocking(move || run(spec, sealer.as_ref()));
         Returned::Pending(Box::pin(async move {
             let ran = done
                 .await
@@ -273,6 +317,21 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
                     "TimeoutError",
                     format!("{program} ran past its timeout and was stopped"),
                 ));
+            }
+            if let Some(withheld) = ran.withheld {
+                let why = match withheld {
+                    Withheld::Cut => format!(
+                        "{program} printed more than {} MiB, so what it printed can't be sealed",
+                        MAX_OUTPUT_BYTES / 1024 / 1024
+                    ),
+                    Withheld::Unsealable(why) => why.message(&format!("what {program} printed")),
+                };
+                let ended = match (ran.code, ran.signal) {
+                    (Some(code), _) => format!("exit code {code}"),
+                    (None, Some(signal)) => format!("signal {signal}"),
+                    (None, None) => "no exit code".to_owned(),
+                };
+                return HostResult::Err(thrown("Error", format!("{why} (it ended with {ended})")));
             }
             let optional = |value: Option<i32>| match value {
                 Some(value) => HostValue::from(f64::from(value)),

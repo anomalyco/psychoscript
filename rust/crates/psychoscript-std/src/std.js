@@ -1422,7 +1422,9 @@ const fs = {
 
 const process = {
   // Runs [program, ...arguments] and resolves with { code, signal, stdout, stderr, truncated }. The child gets
-  // exactly the environment of { env }. { cwd, stdin, timeoutMs } are optional.
+  // exactly the environment of { env }. { cwd, stdin, timeoutMs } are optional. With { seal }, as fs.read takes it,
+  // the secrets of what the command prints come back in stdout as handles: { seal: ["$.SecretAccessKey"] } for JSON,
+  // a RegExp for text.
   exec: (command, options = {}) => {
     const given = options.stdin === undefined || typeof options.stdin === "string" ? options : { ...options, stdin: chunkBytes(options.stdin) }
     return wait(__std.process.exec, [...command].map(String), given)
