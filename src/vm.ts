@@ -408,7 +408,16 @@ export class Vm {
 
   /** Enqueues a concurrent session cell's root frame under `tag` without disturbing any currently running stack. */
   startCell(tag: number, source: Source, compiled: ReadonlyArray<Code>, cells: ReadonlyArray<Cell>): void {
-    if (!warmed) warmupVm(this)
+    if (
+      !warmed &&
+      this.frames.length === 0 &&
+      this.scheduler.parked.size === 0 &&
+      this.scheduler.queue.length === 0 &&
+      this.hosts.running.size === 0 &&
+      this.hosts.queued.length === 0
+    ) {
+      warmupVm(this)
+    }
     this.ctx.sources.set(source.id, source)
     this.sourceCodes.set(source.id, compiled)
     const progCode = compiled[0]!
@@ -942,7 +951,8 @@ export class Vm {
             }
             // An assignment (mode 2) goes to `execWide`.
             if ((w & 0xff00) === 0x200) break
-            regs[sp++] = this.execGetGlobal(frame, (w >>> 8) & 0xff, name, pc, sp)
+            regs[sp] = this.execGetGlobal(frame, (w >>> 8) & 0xff, name, pc, sp)
+            sp++
             pc++
             continue
           }
@@ -4316,7 +4326,23 @@ const warmupVm = (vm: Vm): void => {
   warmed = true
   const source = warmupSource(currentEngine() !== "v8")
   const savedTripEvery = vm.tripEvery
+  const savedGlobalObject = vm.globalObject
+  const savedSessionCells = vm.sessionCells
+  const savedUnloadedCount = vm.unloadedCount
+  const savedCellTdzOwner = vm.cellTdzOwner
+  const savedCurrentCell = vm.currentCell
+  const savedActiveTag = vm.activeTag
+  const savedOnTagChange = vm.onTagChange
+  const savedFault = vm.fault
   vm.tripEvery = 0
+  vm.globalObject = undefined
+  vm.sessionCells = undefined
+  vm.unloadedCount = 0
+  vm.cellTdzOwner = undefined
+  vm.currentCell = 0
+  vm.activeTag = undefined
+  vm.onTagChange = undefined
+  vm.fault = undefined
   try {
     const ast = parse(source, {
       ecmaVersion: "latest",
@@ -4327,7 +4353,7 @@ const warmupVm = (vm: Vm): void => {
     vm.start(warmup)
     for (;;) {
       const stop = vm.run()
-      if (stop.kind === "done" || stop.kind === "stuck") break
+      if (stop.kind === "done" || stop.kind === "stuck" || stop.kind === "fault") break
       if (stop.kind === "host") {
         for (const call of stop.calls) vm.complete(call.id, normal(1))
       }
@@ -4355,5 +4381,13 @@ const warmupVm = (vm: Vm): void => {
     vm.sliced = false
     vm.outcome = undefined
     vm.tripEvery = savedTripEvery
+    vm.globalObject = savedGlobalObject
+    vm.sessionCells = savedSessionCells
+    vm.unloadedCount = savedUnloadedCount
+    vm.cellTdzOwner = savedCellTdzOwner
+    vm.currentCell = savedCurrentCell
+    vm.activeTag = savedActiveTag
+    vm.onTagChange = savedOnTagChange
+    vm.fault = savedFault
   }
 }

@@ -217,4 +217,63 @@ describe("in a session", () => {
       "The session's 'globalThis' binding can't be the global object: it isn't a plain object.",
     )
   })
+
+  test("faulting an unloaded global object preserves live stack operands", async () => {
+    const store = memoryStore()
+    const session = runtime.experimental.session({ store })
+    await ok(session.eval("globalThis.x = 7"))
+    await session.unload(["globalThis"])
+    expect(await ok(session.eval("10 + (20 + x)"))).toBe(37)
+    await session.unload(["globalThis"])
+    expect(await ok(session.eval("const pair = (a, b) => [a, b]; pair(1, typeof x)"))).toEqual([1, "number"])
+  })
+
+  test("cold VM warmup does not fault on a restored session with an unloaded global object", async () => {
+    const blobs: Record<string, string> = {}
+    let next = 0
+    const store: Runtime.SessionStore = {
+      put: (bytes) => {
+        const key = `blob_${++next}`
+        blobs[key] = Buffer.from(bytes).toString("base64")
+        return key
+      },
+      get: (key) => new Uint8Array(Buffer.from(blobs[key]!, "base64")),
+    }
+    const plain = Runtime.make().experimental.session({ store })
+    await ok(plain.eval("const globalThis = {}; globalThis.kept = 42"))
+    await ok(plain.eval("const other = 1"))
+    await plain.trim({ all: true })
+    const saved = Buffer.from(toBytes(plain.save())).toString("base64")
+
+    const script = `
+      import { Runtime } from "${new URL("../src/index.ts", import.meta.url).href}"
+      const payload = JSON.parse(process.env.SNAP!)
+      const store = {
+        get: (k) => new Uint8Array(Buffer.from(payload.blobs[k], "base64")),
+        put: () => "unused",
+      }
+      const rt = Runtime.make({ globalObject: { name: "globalThis" } })
+      const session = rt.experimental.restore(new Uint8Array(Buffer.from(payload.saved, "base64")), { store })
+      const a = await session.eval("1 + 1")
+      const b = await session.eval("10 + kept")
+      console.log(JSON.stringify({ a, b }))
+    `
+    const child = Bun.spawn(["bun", "-e", script], {
+      env: { ...process.env, SNAP: JSON.stringify({ saved, blobs }) },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const timer = setTimeout(() => child.kill(), 5000)
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    clearTimeout(timer)
+    expect({ code, stderr }).toMatchObject({ code: 0 })
+    expect(JSON.parse(stdout)).toMatchObject({
+      a: { ok: true, value: 2 },
+      b: { ok: true, value: 52 },
+    })
+  })
 })
