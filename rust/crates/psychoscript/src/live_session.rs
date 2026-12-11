@@ -761,7 +761,7 @@ impl ObjIds {
         }
     }
 
-    #[cfg(all(test, feature = "compiler"))]
+    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.map.capacity()
     }
