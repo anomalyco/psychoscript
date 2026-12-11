@@ -426,7 +426,7 @@ export class Running<R> {
   private finished = false
   private suspended: Suspended | undefined
   private trips = 0
-  // Set once the body returned with no host call in flight: only then may the run hand its runtime on.
+  // Set once the body returned or failed with no host call in flight: only then may the run hand its runtime on.
   private settled = false
   // Checkpoints to let pass before the next round trip, so a large state is not saved at every one.
   private skip = 0
@@ -505,18 +505,15 @@ export class Running<R> {
         if (outcome === CANCELLED) return CANCELLED
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
-        if (!outcome.ok) {
-          this.settled = driver.idle
-          return failed(normalizeError(outcome.error))
-        }
-        const settled = driver.idle
+        // Read before the run's host work is interrupted below.
+        this.settled = driver.idle
+        if (!outcome.ok) return failed(normalizeError(outcome.error))
         const result = (outcome.value as Json | undefined) ?? null
         const vm = this.ctx.vm
         returned = { value: result, warnings: () => vm.diagnostics() }
         // Host work the program left running is interrupted, not awaited.
         await driver.interrupt()
         const warnings = vm.diagnostics()
-        this.settled = settled
         return {
           ok: true,
           value: result,

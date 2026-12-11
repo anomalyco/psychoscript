@@ -310,20 +310,48 @@ describe("a run that can't vouch for its built-ins keeps them", () => {
     const rt = runtime()
     await rt.run("return 1")
     const before = rt.idle()[0]
+    const started = Promise.withResolvers<void>()
     const gate = Promise.withResolvers<void>()
+    const ended = Promise.withResolvers<void>()
     const setup: Setup<never> = makeSetup({
-      globals: () => ({ ...globals(), wait: Host.fn(() => gate.promise.then(() => 1), { type: "async" }) }),
+      globals: () => ({
+        ...globals(),
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return gate.promise.then(() => 1).finally(() => ended.resolve())
+          },
+          { type: "async" },
+        ),
+      }),
       limits: { timeoutMs: 2000 },
     })
     const failed = await finishExecution(
       startProgram(setup, "wait().then(() => { Object.prototype.late = 1 }); throw new Error('x')").run(),
     )
     expect(failed).toMatchObject({ ok: false })
+    await started.promise
     expect(rt.idle()).toEqual([])
     gate.resolve()
-    await Bun.sleep(5)
+    await ended.promise
+    // Let whatever the call's settling queued run before looking.
+    await new Promise<void>((resolve) => setImmediate(resolve))
     expect(before?.clean).toBe(true)
     expect(await rt.run(probe)).toEqual(expected)
+  })
+
+  test("a clean throw with a promise reaction still queued, with globalObject on", async () => {
+    const rt = runtime({ globalObject: { name: "globalThis", undeclaredAssignment: "create" } })
+    await rt.run("return 1")
+    const before = rt.idle()[0]!
+    const attack =
+      "globalThis.leak = 1; created = 2; Promise.resolve().then(() => { Object.prototype.late = 1; globalThis.late = 1 }); throw new Error('x')"
+    expect(await rt.run(attack)).toMatchObject({ ok: false })
+    if (process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(rt.idle()[0]).toBe(before)
+    expect(digestDifference(fresh, realmDigest(before))).toBeUndefined()
+    expect(
+      await rt.run("return [typeof leak, typeof created, typeof late, Object.keys(globalThis), ({}).late, typeof Promise.resolve]"),
+    ).toMatchObject({ ok: true, value: ["undefined", "undefined", "undefined", [], null, "function"] })
   })
 
   test("a run that returned with host work running, which ends later", async () => {
@@ -460,7 +488,8 @@ test("the intrinsics hold their state only in what `changed` marks", () => {
 })
 
 test("a finished program holds only its outcome, not the runtime a later run is using", async () => {
-  // Each run's host globals hold a closure of their own; a later run that fails keeps its runtime, with them in it.
+  // Each run's host globals hold a closure of their own; a later run that fails after changing a built-in keeps its
+  // runtime, with them in it.
   const closures: Array<WeakRef<object>> = []
   const rt = Runtime.make({
     globals: () => {
@@ -471,7 +500,7 @@ test("a finished program holds only its outcome, not the runtime a later run is 
   })
   const first = rt.program("return mine()")
   expect(await first.run()).toMatchObject({ ok: true, value: "mine" })
-  expect(await rt.execute("mine(); throw new Error('b')")).toMatchObject({ ok: false })
+  expect(await rt.execute("mine(); Math.touched = 1; throw new Error('b')")).toMatchObject({ ok: false })
   // A later run, so nothing holds the failed run as the most recent one.
   expect(await rt.execute("return 1")).toMatchObject({ ok: true })
   // A JIT compile still running on another thread can hold the failed run's VM for a moment: collect until it ends.
