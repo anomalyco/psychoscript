@@ -7,6 +7,7 @@
   and can be suspended in the middle of a large one. Before, the whole spread was one step: spreading a 10M-byte
   `Uint8Array` blocked the host for about 70 ms and ran on past a 10 ms timeout. Results are unchanged; a run suspended
   part way through saves the iterator's place and the array so far, and snapshots keep their format.
+
 - Snapshots write and read the bytes of an `ArrayBuffer` (and the typed arrays and `DataView`s over it) with the
   engine's `Uint8Array.prototype.toBase64` and `Uint8Array.fromBase64` where it has them: saving a session that holds
   8 MiB of bytes took about 1.5 ms instead of 75 ms on Bun 1.4.4. The text is the same, so snapshots and the format
