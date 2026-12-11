@@ -1097,21 +1097,21 @@ fn a_secret_is_sealed_to_a_public_key_and_only_the_box_comes_back() {
         .run_with(
             "const token = env.get('TOKEN', { secret: true })
             const key = new Uint8Array(publicKey)
-            const box = crypto.sealedBox(token, key)
-            const again = crypto.sealedBox(token, key)
+            const box = await crypto.sealedBox(key, token)
+            const again = await crypto.sealedBox(key.buffer, token)
             const errors = []
-            const attempt = (work) => {
+            const attempt = async (work) => {
               try {
-                errors.push(work())
+                errors.push(await work())
               } catch (error) {
                 errors.push([error.name, error.message])
               }
             }
-            attempt(() => crypto.sealedBox(token, btoa(String.fromCharCode(...key))))
-            attempt(() => crypto.sealedBox(token, key.slice(1)))
-            attempt(() => crypto.sealedBox(token, new Uint8Array(32)))
-            attempt(() => crypto.sealedBox(42, key))
-            attempt(() => crypto.sealedBox(forged, key))
+            await attempt(() => crypto.sealedBox(btoa(String.fromCharCode(...key)), token))
+            await attempt(() => crypto.sealedBox(key.slice(1), token))
+            await attempt(() => crypto.sealedBox(new Uint8Array(32), token))
+            await attempt(() => crypto.sealedBox(key, 42))
+            await attempt(() => crypto.sealedBox(key, forged))
             return { box: [...box], again: [...again], token, errors }",
             json!({ "publicKey": public, "forged": forged }),
         )

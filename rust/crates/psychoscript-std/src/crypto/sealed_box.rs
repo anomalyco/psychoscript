@@ -382,7 +382,7 @@ mod tests {
             .collect()
     }
 
-    // The vectors below are libsodium 1.0.20's output (crypto_core_hsalsa20, crypto_onetimeauth,
+    // The vectors below are libsodium 1.0.22's output (crypto_core_hsalsa20, crypto_onetimeauth,
     // crypto_secretbox_easy, crypto_generichash, crypto_scalarmult, crypto_box_easy), and RFC 7693's and RFC 8439's.
 
     #[test]

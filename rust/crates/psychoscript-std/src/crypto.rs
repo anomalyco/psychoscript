@@ -557,10 +557,10 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
     let sealed = {
         let secrets = secrets.clone();
         HostFunction::new(move |args, _| -> HostResult {
-            let given = bytes(args.first()).ok_or_else(|| {
+            let given = bytes(args.get(1)).ok_or_else(|| {
                 type_error("the message is a string, an ArrayBuffer or a view of one")
             })?;
-            let public = match args.get(1) {
+            let public = match args.first() {
                 Some(HostValue::Bytes(public) | HostValue::Buffer(public)) => public.clone(),
                 Some(HostValue::TypedArray(public)) => public.to_vec(),
                 _ => {

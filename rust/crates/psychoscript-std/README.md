@@ -196,15 +196,16 @@ psychoscript-std = { version = "0.1", default-features = false, features = ["fet
 
 ## Sealed boxes
 
-`crypto.sealedBox(message, publicKey)` seals a message to a 32-byte X25519 public key as libsodium's
-`crypto_box_seal` does, and gives back the box as a `Uint8Array`: only the holder of the private key opens it, with
+`crypto.sealedBox(publicKey, message)` seals a message to a 32-byte X25519 public key as libsodium's
+`crypto_box_seal` does, and resolves with the box as a `Uint8Array`: only the holder of the private key opens it, with
 `crypto_box_seal_open` or any library that opens libsodium's sealed boxes. A handle in the message is its bytes only
 on the way into the box, so a secret is sealed to a service's key without entering the VM. GitHub takes the value of an
 Actions secret this way:
 
 ```js
 const { key_id, key } = await (await fetch(`${api}/repos/${repo}/actions/secrets/public-key`, { headers })).json()
-const box = crypto.sealedBox(env.get("DEPLOY_TOKEN", { secret: true }), Uint8Array.from(atob(key), (c) => c.charCodeAt(0)))
+const publicKey = Uint8Array.from(atob(key), (c) => c.charCodeAt(0))
+const box = await crypto.sealedBox(publicKey, env.get("DEPLOY_TOKEN", { secret: true }))
 const encrypted_value = btoa(String.fromCharCode(...box))
 await fetch(`${api}/repos/${repo}/actions/secrets/DEPLOY_TOKEN`, { method: "PUT", headers, body: JSON.stringify({ encrypted_value, key_id }) })
 ```
