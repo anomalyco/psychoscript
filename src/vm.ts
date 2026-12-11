@@ -2649,19 +2649,26 @@ export class Vm {
     return pc + 1
   }
 
+  // Spreads a built-in iterator into the array on top, APPEND_CHUNK values a step, each costing fuel like the loop it
+  // stands for. A step that ends with values left runs the op again; when fuel runs out, the slice can end between
+  // steps (a suspend or a snapshot then sees the iterator's place and the array so far, as data).
   private execIterAppendAll(frame: Frame, slot: number, bx: number, pc: number, sp: number): number {
     const rec = frame.regs[slot]
     if (!(rec instanceof Position)) return bx
-    const arr = frame.regs[sp - 1] as Arr
+    const items = (frame.regs[sp - 1] as Arr).items
     frame.pc = pc
     frame.sp = sp
-    while (true) {
+    for (let count = 0; count < APPEND_CHUNK; count++) {
       const value = rec.next()
-      if (rec.done) break
-      checkArrayLength(arr.items.length + 1)
-      arr.items.push(value)
+      if (rec.done) {
+        this.fuel -= count >> 3
+        return pc + 1
+      }
+      checkArrayLength(items.length + 1)
+      items.push(value)
     }
-    return pc + 1
+    this.fuel -= APPEND_CHUNK >> 3
+    return this.fuel <= 0 ? -3 : pc
   }
 
   // A named property read for an op: the value, or a program getter for the op to enter with `receiver`.
@@ -4137,6 +4144,8 @@ const READING = 3
 // The most holes a loop skips, and values flatMap copies from one array its callback returned, in one step.
 const EACH_HOLES = 1024
 const EACH_CHUNK = 4096
+// The most values a spread appends in one step.
+const APPEND_CHUNK = 4096
 
 // Appends to a loop's result array within the length cap, keeping the first item's element kind as the VM's arrays
 // have it (see `normalizeItems`).
