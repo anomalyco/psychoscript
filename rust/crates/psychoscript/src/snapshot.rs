@@ -3590,6 +3590,16 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     }
     let limits = field(header, "limits")?;
     let opt = |name: &str| field(limits, name).map(J::as_u64);
+    let cap = |name: &str, what: &str| -> R<Option<usize>> {
+        match limits.get(name) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|&n| (1..=crate::LIMIT_CEILING as u64).contains(&n))
+                .map(|n| Some(n as usize))
+                .ok_or_else(|| invalid(format!("{what} is out of range."))),
+        }
+    };
     let budget = field(header, "budget")?;
     // Saved only where they apply, and not before this build: none is nothing spent.
     let us = |name: &str| {
@@ -3609,18 +3619,9 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             timeout_ms: opt("timeoutMs")?,
             max_output_bytes: opt("maxOutputBytes")?.map(|n| n as usize),
             max_heap_bytes: limits.get("maxHeapBytes").and_then(J::as_u64),
-            max_objects: limits
-                .get("maxObjects")
-                .and_then(J::as_u64)
-                .map(|n| n as usize),
-            max_strings: limits
-                .get("maxStrings")
-                .and_then(J::as_u64)
-                .map(|n| n as usize),
-            max_array_length: limits
-                .get("maxArrayLength")
-                .and_then(J::as_u64)
-                .map(|n| n as usize),
+            max_objects: cap("maxObjects", "the live object limit")?,
+            max_strings: cap("maxStrings", "the live string limit")?,
+            max_array_length: cap("maxArrayLength", "the array length limit")?,
             slice_ms: limits.get("sliceMs").and_then(J::as_u64),
             clock: match limits.get("clock").and_then(J::as_str) {
                 Some("threadCpu") => crate::Clock::ThreadCpu,

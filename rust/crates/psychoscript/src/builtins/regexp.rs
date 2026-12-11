@@ -1051,7 +1051,7 @@ pub fn string_match(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     while let Some(m) = exec_raw(vm, id, &subject)? {
         super::budget_point(vm, iter, 255)?;
         iter += 1;
-        if out.len() >= vm.gc.max_array_len {
+        if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         let v = subject.slice(m.start(), m.end());
@@ -1090,7 +1090,7 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     while let Some(m) = exec_raw(vm, cid, &subject)? {
         super::budget_point(vm, iter, 255)?;
         iter += 1;
-        if out.len() >= vm.gc.max_array_len {
+        if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         out.push(match_array(vm, &subject, s, &m, indices));
@@ -1416,7 +1416,7 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
                 return Ok(vm.new_array(out));
             }
         }
-        if out.len() >= vm.gc.max_array_len {
+        if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         p = e;

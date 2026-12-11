@@ -87,7 +87,7 @@ impl Limits {
             ("max_strings", self.max_strings),
             ("max_array_length", self.max_array_length),
         ] {
-            if set.is_some_and(|n| n == 0 || u32::try_from(n).is_err()) {
+            if set.is_some_and(|n| n == 0 || n > crate::LIMIT_CEILING) {
                 return Err(format!(
                     "{name} must be from 1 to {}.",
                     crate::LIMIT_CEILING

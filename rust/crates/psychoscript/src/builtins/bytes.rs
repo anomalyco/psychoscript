@@ -2353,10 +2353,13 @@ fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
             };
             let values = values_of(vm, fr.slot(vm, WALK_OUT)).to_vec();
             let size = source.elem.size();
-            if values.len() * size > vm.gc.max_array_len {
+            let Some(byte_len) = values.len().checked_mul(size) else {
+                return Err(vm.range_error("Invalid typed array length"));
+            };
+            if byte_len > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
-            let mut data = Vec::with_capacity(values.len() * size);
+            let mut data = Vec::with_capacity(byte_len);
             for &s in &values {
                 data.extend_from_slice(&element_bytes(vm, source.elem, &s.get())?[..size]);
             }

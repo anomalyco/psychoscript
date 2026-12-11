@@ -32,8 +32,9 @@ pub const DEFAULT_MAX_OBJECTS: usize = 2_000_000;
 pub const DEFAULT_MAX_STRINGS: usize = 4_000_000;
 /// The most [`Limits::max_objects`](crate::Limits::max_objects), [`Limits::max_strings`](crate::Limits::max_strings) and
 /// [`Limits::max_array_length`](crate::Limits::max_array_length) may be: objects and strings are named by `u32` ids,
-/// and an array index is below 2^32 - 1.
-pub const LIMIT_CEILING: usize = u32::MAX as usize;
+/// with `u32::MAX` reserved for sentinel values (`NO_PROTO`, `NO_ATOM`, `NO_GROW`, `NO_WTF`) and headroom for
+/// intra-fuel-batch allocations before a fatal stop takes effect.
+pub const LIMIT_CEILING: usize = u32::MAX as usize - 65_536;
 pub(crate) const MAX_NATIVE_DEPTH: usize = 400;
 pub(crate) const FUEL: i32 = 20_000;
 /// The reference's fuel: it starts the host calls a program queued whenever this runs out, so streaming responses
@@ -985,7 +986,7 @@ impl Vm {
         else {
             return Err(self.range_error("Module exceeds VM bytecode table capacity."));
         };
-        if self.atoms.bufs_len() >= self.gc.max_strings {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.string_limit();
             return Err(Value::Undef);
         }
@@ -1108,7 +1109,7 @@ impl Vm {
             if let Some(&mapped) = atom_cache.get(&a) {
                 return mapped;
             }
-            if live && vm.atoms.bufs_len() >= vm.gc.max_strings {
+            if live && vm.atoms.bufs_len() >= vm.gc.max_strings as usize {
                 vm.string_limit();
             }
             let mapped = vm.atoms.intern(module_atoms.atom_text(a));
@@ -1291,7 +1292,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn strings_full(&mut self) {
-        if self.atoms.at_limit(self.gc.max_strings) {
+        if self.atoms.at_limit(self.gc.max_strings as usize) {
             self.string_limit();
         }
     }
@@ -1442,7 +1443,7 @@ impl Vm {
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn concat_strs(&mut self, parts: &[StrId]) -> Value {
-        if self.atoms.bufs_len() >= self.gc.max_strings {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.strings_full();
         }
         if self.heap_meter.is_some() {
@@ -1470,7 +1471,7 @@ impl Vm {
 
     #[inline]
     pub fn string_val(&mut self, s: String) -> Value {
-        if self.atoms.bufs_len() >= self.gc.max_strings {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -1481,7 +1482,7 @@ impl Vm {
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
     pub fn string_of_str(&mut self, s: &str) -> Value {
-        if self.atoms.bufs_len() >= self.gc.max_strings {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -1521,7 +1522,7 @@ impl Vm {
 
     #[inline(never)]
     fn array_append_slot(&mut self, id: Id, i: usize, vs: Slot) -> bool {
-        if i >= self.gc.max_array_len || self.accessors_on_chain(id) {
+        if i >= self.gc.max_array_len as usize || self.accessors_on_chain(id) {
             return false;
         }
         if let Kind::Array(items) = &mut self.heap[id as usize].kind {
@@ -3051,7 +3052,7 @@ impl Vm {
                 if val.obj().is_none()
                     && !val.is_lbl()
                     && let Kind::Array(items) = &mut self.heap[oid as usize].kind
-                    && items.len() < self.gc.max_array_len
+                    && items.len() < self.gc.max_array_len as usize
                 {
                     items.push(val);
                     self.stack[fpos] = Slot::index(items.len());
@@ -6466,6 +6467,9 @@ impl Vm {
                         if let Some(id) = self.stack.last().and_then(|s| s.obj())
                             && let Kind::Array(items) = &mut self.heap[id as usize].kind
                         {
+                            if items.len() >= self.gc.max_array_len as usize {
+                                throw!(self.range_error("Invalid array length"));
+                            }
                             items.push(v);
                             self.heap.mark_contained_slot(v);
                         }
@@ -6504,8 +6508,14 @@ impl Vm {
                             continue 'outer;
                         }
                         let items = tri!(self.iterate_to_vec(&src));
-                        self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
                         if let Value::Obj(id) = self.top() {
+                            if let Kind::Array(arr) = &self.heap[id as usize].kind
+                                && arr.len().saturating_add(items.len())
+                                    > self.gc.max_array_len as usize
+                            {
+                                throw!(self.range_error("Invalid array length"));
+                            }
+                            self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
                             self.heap.mark_contained_slice(&items);
                             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
                                 arr.extend(items.into_iter().map(Slot::pack));
@@ -7470,7 +7480,7 @@ impl Vm {
                         let pushes = !matches!(op, Op::YieldDrop(_));
                         if let Resume::Collect(arr) = resume {
                             if let Kind::Array(items) = &mut self.heap[arr as usize].kind {
-                                if items.len() >= self.gc.max_array_len {
+                                if items.len() >= self.gc.max_array_len as usize {
                                     throw!(self.range_error("Invalid array length."));
                                 }
                                 items.push(Slot::pack(v));

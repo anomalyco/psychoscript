@@ -126,7 +126,7 @@ fn number_text(n: f64) -> String {
 fn buffer_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     requires_new(vm, &this, "ArrayBuffer")?;
     match to_index(vm, &arg(args, 0))? {
-        Some(n) if n <= vm.gc.max_array_len.saturating_mul(8) as f64 => {
+        Some(n) if n <= (vm.gc.max_array_len as usize).saturating_mul(8) as f64 => {
             let data = crate::heap::storage_zeroed(vm, n as usize)?;
             Ok(super::bytes::new_typed(vm, data, Elem::ArrayBuffer))
         }
@@ -443,7 +443,10 @@ fn typed_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return collect(vm, &source, &what, None, false, Sink::New(elem), callee);
     }
     let n = super::bytes::typed_length(vm, &source)?;
-    let data = crate::heap::storage_zeroed(vm, n * elem.size())?;
+    let Some(bytes) = n.checked_mul(elem.size()) else {
+        return Err(vm.range_error("Invalid typed array length"));
+    };
+    let data = crate::heap::storage_zeroed(vm, bytes)?;
     Ok(super::bytes::new_typed(vm, data, elem))
 }
 
@@ -467,7 +470,10 @@ fn typed_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
 
 fn typed_of(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let elem = elem_of(vm, callee);
-    let mut data = Vec::with_capacity(args.len() * elem.size());
+    let Some(bytes) = args.len().checked_mul(elem.size()) else {
+        return Err(vm.range_error("Invalid typed array length"));
+    };
+    let mut data = Vec::with_capacity(bytes);
     for a in args {
         let raw = super::bytes::element_bytes(vm, elem, a)?;
         data.extend_from_slice(&raw[..elem.size()]);

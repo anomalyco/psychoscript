@@ -268,7 +268,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
     if let Value::Str(s) = value {
         let enc = encoding(vm, second)?.unwrap_or(Enc::Utf8);
         let r = vm.atoms.sref(*s);
-        if byte_length(r, enc) > vm.gc.max_array_len {
+        if byte_length(r, enc) > vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         return Ok(encode(r, enc));
@@ -280,7 +280,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
     if let Value::Obj(id) = value {
         let id = *id;
         if matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
-            if vm.array_len(id) > vm.gc.max_array_len {
+            if vm.array_len(id) > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
             vm.densify(id)?;
@@ -303,7 +303,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
             && vm.text(t) == "Buffer"
             && matches!(vm.heap[did as usize].kind, Kind::Array(_))
         {
-            if vm.array_len(did) > vm.gc.max_array_len {
+            if vm.array_len(did) > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
             vm.densify(did)?;
@@ -391,7 +391,7 @@ fn buffer_copy_bytes_from(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> R
     }
     let size = b.elem.size();
     let byte_len = end.saturating_sub(start).saturating_mul(size);
-    if byte_len > vm.gc.max_array_len {
+    if byte_len > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length"));
     }
     let data = b.data(vm)[start * size..end * size].to_vec();
@@ -528,7 +528,7 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if let Value::Obj(id) = list
         && matches!(vm.heap[id as usize].kind, Kind::Array(_))
     {
-        if vm.array_len(id) > vm.gc.max_array_len {
+        if vm.array_len(id) > vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         vm.densify(id)?;
@@ -567,7 +567,7 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             .fold(0usize, |sum, part| sum.saturating_add(part.byte_len())),
         v => size(vm, &v)?,
     };
-    if total > vm.gc.max_array_len {
+    if total > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length"));
     }
     let mut out: Vec<u8> = Vec::with_capacity(total);
