@@ -312,6 +312,14 @@ export const captureVm = (
       limits: options.limits ?? { timeoutMs: null, maxOutputBytes: null },
       budget: { activeMs: options.activeMs ?? 0 },
       metadata: options.metadata ?? null,
+      ...(vm.globalObject === undefined
+        ? {}
+        : {
+            globalObject: {
+              name: vm.globalObject.name,
+              undeclaredAssignment: vm.globalObject.create ? ("create" as const) : ("throw" as const),
+            },
+          }),
       ...(session === undefined
         ? {}
         : {

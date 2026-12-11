@@ -377,8 +377,10 @@ new one and saves it with its state. A session makes it once, as a `const` bindi
 unloaded and restored like any binding; restoring a session that already has a binding of that name takes it as the
 global object when it holds a plain object (as `const globalThis = {}` does) and fails otherwise. While it is unloaded,
 the session keeps the names of its own properties, so looking up a name it doesn't have (`typeof missing`) never loads
-it. A run suspended without one (by a runtime without the option) gets a new one when it resumes. The name can't be a
-built-in or host global. Only the TypeScript engine has it so far.
+it. A snapshot's `header.globalObject` records the name and `undeclaredAssignment`: a runtime without the option that
+restores or resumes it uses that global object, and one whose option has another name or `undeclaredAssignment` is
+refused with a `SnapshotError`. A run suspended without one (by a runtime without the option) gets a new one when it
+resumes. The name can't be a built-in or host global. Only the TypeScript engine has it so far.
 
 ## Security model
 

@@ -516,3 +516,95 @@ describe("in a session", () => {
     15_000,
   )
 })
+
+describe("saved with the state", () => {
+  const creating = { name: "globalThis", undeclaredAssignment: "create" } as const
+  const runtime = Runtime.make({ globalObject: creating })
+  const saved = async () => {
+    const session = runtime.experimental.session()
+    await ok(session.eval("kept = 42"))
+    return session.save()
+  }
+
+  test("the header records its name and undeclaredAssignment, and only when there is one", async () => {
+    expect((await saved()).header.globalObject).toEqual(creating)
+    expect(Runtime.make().experimental.session().save().header).not.toHaveProperty("globalObject")
+    expect(Runtime.make({ globalObject }).experimental.session().save().header.globalObject).toEqual({
+      name: "globalThis",
+      undeclaredAssignment: "throw",
+    })
+  })
+
+  test("a session restored by a runtime without the option keeps it", async () => {
+    const restored = Runtime.make().experimental.restore(toBytes(await saved()))
+    expect(await ok(restored.eval("added = 1; [typeof kept, kept, added, globalThis.added]"))).toEqual(["number", 42, 1, 1])
+    expect(restored.bindings().filter((binding) => binding.cellId === "cell-0").map((binding) => binding.name)).toEqual([
+      "globalThis",
+    ])
+    expect(restored.save().header.globalObject).toEqual(creating)
+  })
+
+  test("a conflicting option is refused", async () => {
+    const state = toBytes(await saved())
+    for (const option of [{ name: "g" }, { name: "globalThis", undeclaredAssignment: "throw" as const }]) {
+      const other = Runtime.make({ globalObject: option })
+      expect(() => other.experimental.restore(state)).toThrow(SnapshotError)
+      expect(() => other.experimental.restore(state)).toThrow(
+        "This state was saved with globalObject { name: 'globalThis', undeclaredAssignment: 'create' }, but this runtime's is",
+      )
+    }
+    expect(await ok(Runtime.make({ globalObject: { ...creating, properties: { other: 1 } } }).experimental.restore(state).eval("kept"))).toBe(42)
+  })
+
+  test("a suspended session cell resumed by a runtime without the option keeps it", async () => {
+    const parked = Runtime.make({
+      globalObject: creating,
+      globals: () => ({ wait: Host.fn(() => new Promise(() => {}), { type: "async", idempotent: true }) }),
+    })
+    const session = parked.experimental.session()
+    await ok(session.eval("kept = 1"))
+    void session.program("await wait(); kept + 1").run()
+    await Promise.resolve()
+    const suspended = await session.suspend()
+    const resumer = (globalObject?: Runtime.GlobalObject) =>
+      Runtime.make({
+        ...(globalObject === undefined ? {} : { globalObject }),
+        globals: () => ({ wait: Host.fn(() => Promise.resolve(null), { type: "async", idempotent: true }) }),
+      })
+    const resumed = resumer().experimental.resume(toBytes(suspended.state))
+    expect(await resumed.program.run()).toMatchObject({ ok: true, value: 2 })
+    expect(await ok(resumed.session.eval("more = 3; more + kept"))).toBe(4)
+    expect(() => resumer({ name: "g" }).experimental.resume(toBytes(suspended.state))).toThrow(SnapshotError)
+  })
+
+  test("a run resumed by a runtime without the option keeps it, and one with another is refused", async () => {
+    const started = Promise.withResolvers<void>()
+    const parked = Runtime.make({
+      globalObject: creating,
+      globals: () => ({
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+    const program = parked.program("kept = 1; await wait(); added = 2; [typeof kept, kept + added, globalThis.added]")
+    void program.run()
+    await started.promise
+    const suspended = await program.suspend()
+    if (suspended.ok !== "suspended") throw new Error("expected a suspended run")
+    expect(suspended.state.header.globalObject).toEqual(creating)
+    const resumer = (globalObject?: Runtime.GlobalObject) =>
+      Runtime.make({
+        ...(globalObject === undefined ? {} : { globalObject }),
+        globals: () => ({ wait: Host.fn(() => Promise.resolve(null), { type: "async", idempotent: true }) }),
+      })
+    expect(await resumer().resume(toBytes(suspended.state)).run()).toMatchObject({ ok: true, value: ["number", 3, 2] })
+    await expect(resumer({ name: "g" }).resume(toBytes(suspended.state)).run()).rejects.toThrow(
+      "This state was saved with globalObject { name: 'globalThis', undeclaredAssignment: 'create' }, but this runtime's is { name: 'g', undeclaredAssignment: 'throw' }.",
+    )
+  })
+})

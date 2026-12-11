@@ -28,6 +28,7 @@ import {
   parseProgram,
   type Result,
   type RunOptions,
+  savedGlobalObject,
   type Setup,
   type Suspended,
   SuspendError,
@@ -267,6 +268,7 @@ export class CellSession<R = never> {
         maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
         maxValueDepth: saw.limits.maxValueDepth,
       },
+      globalObject: savedGlobalObject(setup, saw),
     }
     const run = { id: saw.runId, metadata: saw.metadata }
     const hostNames = new Set<string>()

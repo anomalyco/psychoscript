@@ -2,7 +2,7 @@ import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
 import type { CaptureOptions } from "../snapshot.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
-import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
+import { fromBytes, type Header, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
@@ -287,17 +287,37 @@ export const resumeProgram = <R>(
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
           maxValueDepth: saw.limits.maxValueDepth,
         },
+        globalObject: savedGlobalObject(setup, saw),
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
       const hostNames = new Set<string>()
       const fresh = instantiate(resumed, run, undefined, false, hostNames)
       const snapshot = restoreInto(state, fresh.vm)
       checkDurableCalls(fresh)
-      if (setup.globalObject !== undefined) resumeGlobalObject(fresh, setup.globalObject, hostNames)
+      if (resumed.globalObject !== undefined) resumeGlobalObject(fresh, resumed.globalObject, hostNames)
       return new Running(resumed, snapshot.header.budget.activeMs, () => [fresh, run] as const, true)
   } catch (error) {
     throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
   }
+}
+
+/**
+ * The global object a restored state runs with: the one it was saved with, which the restoring runtime's own option
+ * must match in name and `undeclaredAssignment`, or the runtime's own when it was saved without one.
+ */
+export const savedGlobalObject = <R>(setup: Setup<R>, saw: Header): Setup<R>["globalObject"] => {
+  const saved = saw.globalObject
+  const option = setup.globalObject
+  if (saved === undefined) return option
+  if (option === undefined) return { name: saved.name, properties: {}, create: saved.undeclaredAssignment === "create" }
+  const assignment = option.create ? "create" : "throw"
+  if (option.name !== saved.name || assignment !== saved.undeclaredAssignment) {
+    throw new SnapshotError(
+      `This state was saved with globalObject { name: '${saved.name}', undeclaredAssignment: '${saved.undeclaredAssignment}' }, ` +
+        `but this runtime's is { name: '${option.name}', undeclaredAssignment: '${assignment}' }.`,
+    )
+  }
+  return option
 }
 
 /** Verifies every in-flight `started` durable call still resolves to a durable function on `ctx`. */

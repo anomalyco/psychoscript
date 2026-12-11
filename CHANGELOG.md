@@ -7,6 +7,13 @@
   warm-up program on a scratch runtime of its own, off any run or session. A long-lived Bun host that skips it can run
   some programs 2-4x slower after it has run many others; nothing else changes.
 
+- `globalObject` fix: a snapshot records the global object's name and `undeclaredAssignment` in
+  `header.globalObject`. Restoring or resuming it on a runtime without the option uses that global object, where bare
+  names used to stop resolving to it; a runtime whose option has another name or `undeclaredAssignment` fails with a
+  `SnapshotError` (`This state was saved with globalObject { name: 'globalThis', undeclaredAssignment: 'create' }, but
+  this runtime's is ...`), where a session used to get a second global object beside the saved one. Snapshots of
+  runtimes without the option are unchanged.
+
 - `globalObject` fixes: a one-shot run suspended without a global object (by a runtime without the option, or an
   earlier version) and resumed with it gets a new one, where reading an undeclared name used to fail with `The global
   object 'globalThis' isn't a plain object`; one whose binding of that name isn't a plain object, or that a host global
