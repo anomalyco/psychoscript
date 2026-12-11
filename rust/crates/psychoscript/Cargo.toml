@@ -62,7 +62,7 @@ hashbrown = { version = "0.17", default-features = false, features = ["inline-mo
 # Substring search for `includes`, `indexOf`, `split` and `replace`; already a dependency of regress and oxc.
 memchr = "2"
 # Validates the locale tags the locale-sensitive methods take, with or without `locale`; already a dependency of oxc.
-icu_locale_core = { version = "2.4", default-features = false }
+icu_locale_core = { version = "2.4", default-features = false, features = ["alloc"] }
 # Time zone inputs (`ZonedDateTime`, `ZoneNameTimestamp`) for `icu_datetime`.
 icu_time = { version = "2.4", default-features = false, optional = true }
 writeable = { version = "0.6", optional = true }
