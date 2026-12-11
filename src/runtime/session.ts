@@ -1059,6 +1059,15 @@ export class CellSession<R = never> {
         parse: parseSavedSource,
         interruption: () => new Interruption(),
       })
+      const globalName = this.setup.globalObject?.name
+      if (globalName !== undefined) {
+        const idx = unloaded.names.indexOf(globalName)
+        if (idx !== -1 && !isPlainObject(values[idx])) {
+          throw new SnapshotError(
+            `The session's '${globalName}' binding can't be the global object: it isn't a plain object.`,
+          )
+        }
+      }
       this.reloads++
       for (let i = 0; i < unloaded.names.length; i++) {
         const entry = this.bindingsMap.get(unloaded.names[i]!)!

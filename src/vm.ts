@@ -3,7 +3,7 @@ import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import { type Builtins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
+import { type Builtins, createBuiltins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
 import {
   checkArrayLength,
   checkStringLength,
@@ -375,7 +375,7 @@ export class Vm {
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
   start(source: Source, compiled?: ReadonlyArray<Code> | RangeError, cells = EMPTY_CELLS): void {
-    if (!warmed) warmupVm(this)
+    if (!warmed) warmupVm(this.ctx)
     this.ctx.sources.set(source.id, source)
     const codes = compiled ?? compileCodes(source)
     // A program nested deeper than the compiler's host stack fails the run, as running it would.
@@ -408,16 +408,7 @@ export class Vm {
 
   /** Enqueues a concurrent session cell's root frame under `tag` without disturbing any currently running stack. */
   startCell(tag: number, source: Source, compiled: ReadonlyArray<Code>, cells: ReadonlyArray<Cell>): void {
-    if (
-      !warmed &&
-      this.frames.length === 0 &&
-      this.scheduler.parked.size === 0 &&
-      this.scheduler.queue.length === 0 &&
-      this.hosts.running.size === 0 &&
-      this.hosts.queued.length === 0
-    ) {
-      warmupVm(this)
-    }
+    if (!warmed) warmupVm(this.ctx)
     this.ctx.sources.set(source.id, source)
     this.sourceCodes.set(source.id, compiled)
     const progCode = compiled[0]!
@@ -927,7 +918,12 @@ export class Vm {
             const kind = (w >>> 8) & 0xff
             const v = ld(regs, --sp)
             const cell = cells[idx]!
-            if (kind !== 1 && (cell.v === hole || kind === 2)) {
+            if (
+              kind !== 1 &&
+              (cell.v === hole ||
+                kind === 2 ||
+                (this.globalObject !== undefined && cell === this.sessionCells?.get(this.globalObject.name)?.cell))
+            ) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
             }
             if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
@@ -3654,7 +3650,14 @@ export class Vm {
         const v = regs[--sp]
         frame.sp = sp
         const cell = op === Op.PUT_CELL ? (regs[bx] as Cell) : cells[bx]!
-        if (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) {
+        if (
+          a !== PutKind.INIT &&
+          (cell.v === HOLE ||
+            a === PutKind.CONST ||
+            (op === Op.PUT_UPVAL &&
+              this.globalObject !== undefined &&
+              cell === this.sessionCells?.get(this.globalObject.name)?.cell))
+        ) {
           this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
         }
         if (op === Op.PUT_UPVAL && this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
@@ -4322,72 +4325,25 @@ const WIDE_ROUND = [
   '    try { const s = "s"; s.x = r } catch {}',
 ]
 
-const warmupVm = (vm: Vm): void => {
+const warmupVm = (ctx: Interpreter<unknown>): void => {
   warmed = true
   const source = warmupSource(currentEngine() !== "v8")
-  const savedTripEvery = vm.tripEvery
-  const savedGlobalObject = vm.globalObject
-  const savedSessionCells = vm.sessionCells
-  const savedUnloadedCount = vm.unloadedCount
-  const savedCellTdzOwner = vm.cellTdzOwner
-  const savedCurrentCell = vm.currentCell
-  const savedActiveTag = vm.activeTag
-  const savedOnTagChange = vm.onTagChange
-  const savedFault = vm.fault
-  vm.tripEvery = 0
-  vm.globalObject = undefined
-  vm.sessionCells = undefined
-  vm.unloadedCount = 0
-  vm.cellTdzOwner = undefined
-  vm.currentCell = 0
-  vm.activeTag = undefined
-  vm.onTagChange = undefined
-  vm.fault = undefined
   try {
+    // Warm up the shared Vm.exec code on a disposable interpreter with fresh built-ins and no
+    // host globals, session cells, or globalObject so caller/restored state is never touched.
+    const Scratch = ctx.constructor as new (options: { readonly builtins: Builtins }) => Interpreter<unknown>
+    const scratch = new Scratch({ builtins: createBuiltins() })
     const ast = parse(source, {
       ecmaVersion: "latest",
       sourceType: "script",
       allowReturnOutsideFunction: true,
     })
     const warmup = new Source("<warmup>", source, ast)
-    vm.start(warmup)
+    scratch.vm.start(warmup)
     for (;;) {
-      const stop = vm.run()
-      if (stop.kind === "done" || stop.kind === "stuck" || stop.kind === "fault") break
-      if (stop.kind === "host") {
-        for (const call of stop.calls) vm.complete(call.id, normal(1))
-      }
+      const stop = scratch.vm.run()
+      if (stop.kind !== "slice") break
     }
-    vm.sourceCodes.delete(warmup.id)
-    vm.ctx.sources.delete(warmup.id)
   } catch {
-  } finally {
-    vm.frames.length = 0
-    vm.templates.clear()
-    vm.scheduler.parked.clear()
-    vm.scheduler.queue.length = 0
-    vm.scheduler.head = 0
-    vm.scheduler.pending = 0
-    vm.scheduler.nextID = 0
-    vm.scheduler.unhandled.clear()
-    vm.hosts.queued.length = 0
-    vm.hosts.running.clear()
-    vm.hosts.inbox.length = 0
-    vm.hosts.nextID = 0
-    vm.hosts.blocked = undefined
-    vm.hosts.input = undefined
-    vm.depth = 0
-    vm.fuel = INITIAL_FUEL
-    vm.sliced = false
-    vm.outcome = undefined
-    vm.tripEvery = savedTripEvery
-    vm.globalObject = savedGlobalObject
-    vm.sessionCells = savedSessionCells
-    vm.unloadedCount = savedUnloadedCount
-    vm.cellTdzOwner = savedCellTdzOwner
-    vm.currentCell = savedCurrentCell
-    vm.activeTag = savedActiveTag
-    vm.onTagChange = savedOnTagChange
-    vm.fault = savedFault
   }
 }
