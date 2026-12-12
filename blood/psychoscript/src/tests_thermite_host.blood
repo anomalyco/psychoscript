@@ -1070,7 +1070,9 @@ test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS w
         let sum_b: u64 = 0u64
         scope {
             let t1 = fork {
-                let out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
+                // Pure script uses ps.run_pure (worker-shareable on Blood 0.0.2; full OS-pipe ps.run
+                // across fork is enabled by anomalyco/blood-private#354).
+                let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
                     name: "worker1.js",
                     code: "let s = 0; for (let i = 1; i <= 100; i++) s += i; return s;",
                 })
@@ -2105,4 +2107,373 @@ return st.mode;
             assert rout.value_json == "493" // 0o755
         }
     }
+}
+
+test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, EPIPE, NUL, VM timeout cap)" {
+    provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
+        let tok: str = ps.Secrets.seal(std.bytes.of_str("pipe_secret_val_987"))
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "proc_pipe.js",
+            code: """
+// 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
+const wc = await process.exec(["/usr/bin/wc", "-c"], { stdin: __tok });
+const echoSec = await process.exec(["/bin/cat"], { stdin: "got:" + __tok });
+const tmpEntries = await fs.list("/tmp");
+const leakedTmp = tmpEntries.some((e) => e.name.startsWith("ps-stdin-"));
+
+// 2. Large >256 KiB bidirectional stdin -> stdout through /bin/cat (no pipe-buffer deadlock!)
+const big = "0123456789abcdef".repeat(19200); // 307,200 bytes
+const catBig = await process.exec(["/bin/cat"], { stdin: big });
+
+// 3. Early-exiting child (EPIPE): 256 KiB into /usr/bin/true and /usr/bin/head -c 5
+const big2 = "ABCDEFGHIJKLMNOP".repeat(16384); // 262,144 bytes
+const earlyTrue = await process.exec(["/usr/bin/true"], { stdin: big2 });
+const earlyHead = await process.exec(["/usr/bin/head", "-c", "5"], { stdin: big2 });
+
+// 4. Direct exec without /bin/sh: shell metacharacters preserved verbatim, missing binary -> ENOENT (not sh 127)
+const meta = await process.exec(["/bin/echo", "$$HOME", "$$(id)", "a b", "'q'"], { stdin: "x" });
+let missingCode = "";
+try {
+  await process.exec(["/nonexistent-ps-pipe-bin-xyz"], { stdin: "hi" });
+} catch (e) {
+  missingCode = e.code || e.name;
+}
+
+// 5. Explicit empty stdin, binary NUL bytes, cwd, custom env, command timeoutMs
+const emptyIn = await process.exec(["/bin/cat"], { stdin: "" });
+const nulIn = await process.exec(["/usr/bin/wc", "-c"], { stdin: new Uint8Array([0, 1, 2, 0, 255]) });
+const cwdRes = await process.exec(["/bin/pwd"], { cwd: "/tmp", stdin: "" });
+const envRes = await process.exec(["/usr/bin/printenv", "PS_PIPE_ENV"], { env: { PS_PIPE_ENV: "ok_val" }, stdin: "" });
+let cmdTimedOut = "";
+try {
+  await process.exec(["/bin/sleep", "5"], { stdin: "ignored", timeoutMs: 80 });
+} catch (e) {
+  cmdTimedOut = e.name;
+}
+
+// 6. 50 consecutive piped process.exec calls (FD leak smoke)
+let loopOk = true;
+for (let i = 0; i < 50; i++) {
+  const r = await process.exec(["/bin/cat"], { stdin: "iter-" + i });
+  if (r.code !== 0 || r.stdout !== "iter-" + i) { loopOk = false; break; }
+}
+
+return {
+  wcBytes: Number(wc.stdout.trim()),
+  echoRedacted: echoSec.stdout,
+  leakedTmp,
+  bigOk: catBig.code === 0 && catBig.stdout.length === big.length && catBig.stdout.startsWith("0123456789abcdef") && catBig.stdout.endsWith("0123456789abcdef"),
+  earlyTrueCode: earlyTrue.code,
+  earlyHeadOk: earlyHead.code === 0 && earlyHead.stdout === "ABCDE",
+  metaOut: meta.stdout.trim(),
+  missingCode,
+  emptyOk: emptyIn.code === 0 && emptyIn.stdout === "",
+  nulBytes: Number(nulIn.stdout.trim()),
+  cwdOk: cwdRes.code === 0 && cwdRes.stdout.trim().endsWith("/tmp"),
+  envOk: envRes.code === 0 && envRes.stdout.trim() === "ok_val",
+  cmdTimedOut,
+  loopOk,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 19.0f64, _ => assert false }
+                assert (ps.Value.text(values[1u64]) ?? "") == "got:[secret]"
+                match values[2u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[6u64]) ?? "") == "$$HOME $$(id) a b 'q'"
+                assert (ps.Value.text(values[7u64]) ?? "") == "ENOENT"
+                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[9u64] { ps.Value.Number { value: n } => assert n == 5.0f64, _ => assert false }
+                match values[10u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[11u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[12u64]) ?? "") == "TimeoutError"
+                match values[13u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // 7. VM timeoutMs caps process.exec even when command timeoutMs is omitted or much larger!
+        let t0: u64 = std.sys.Clock.now()
+        let vm_to_spec: ps.RunSpec = ps.run_spec_default()
+        vm_to_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        vm_to_spec.limits.timeout_ms = .Some(150u64)
+        let vm_to_out: ps.Outcome = ps.run(vm_to_spec, ps.Script {
+            name: "proc_vm_timeout.js",
+            code: "await process.exec(['/bin/sleep', '10'], { timeoutMs: 30000 }); return 1;",
+        })
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        match vm_to_out.result {
+            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            _ => assert false,
+        }
+        assert elapsed_ms < 2000u64
+    }
+}
+
+test "thermite PR386: FormData, Blob, File globals and fetch multipart body with sealed secrets" {
+    provide { TthMockCtrlMem, TthMockHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let sec: str = ps.Secrets.seal(std.bytes.of_str("cf_secret\"token\\42"))
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__sec", value: ps.str(sec.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "formdata_upload.js",
+            code: """
+const b1 = new Blob([JSON.stringify({ main_module: "worker.js", bindings: [{ name: "API_KEY", text: __sec }] })], { type: "application/json" });
+const f1 = new File(["export default { fetch() { return new Response('ok'); } }"], "worker.js", { type: "application/javascript+module" });
+const sl = f1.slice(0, 14, "text/plain");
+
+const form = new FormData();
+form.append("metadata", b1);
+form.append("worker.js", f1);
+form.append("note", "line1\\nline2");
+form.append("extra", "a");
+form.append("extra", "b");
+form.set("extra", "replaced");
+form.append("drop", "bye");
+form.delete("drop");
+
+const metaEntry = form.get("metadata");
+const keys = [...form.keys()];
+
+await fetch("https://api.example.test/workers/upload", {
+  method: "PUT",
+  body: form,
+});
+
+return {
+  instBlob: b1 instanceof Blob,
+  instFile: f1 instanceof File && f1 instanceof Blob,
+  instForm: form instanceof FormData,
+  metaWrappedFile: metaEntry instanceof File && metaEntry.name === "blob" && metaEntry.type === "application/json",
+  sliceText: await sl.text(),
+  sliceType: sl.type,
+  hasExtra: form.has("extra"),
+  hasDrop: form.has("drop"),
+  extraAll: form.getAll("extra"),
+  keys,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[4u64]) ?? "") == "export default"
+                assert (ps.Value.text(values[5u64]) ?? "") == "text/plain"
+                match values[6u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[7u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[8u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 1u64 && (ps.Value.text(items[0u64]) ?? "") == "replaced"
+                    }
+                    _ => assert false,
+                }
+                match values[9u64] {
+                    ps.Value.Array { items } => assert items.len() == 4u64,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // Inspect outgoing ps.FetchRequest: exact Content-Type boundary + JSON-escaped revealed secret!
+        let reqs: Vec<ps.FetchRequest> = TthMockCtrl.fetches_snapshot()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == "PUT"
+        let ct: str = ""
+        for i in 0..reqs[0u64].headers.len() {
+            if std_ascii_lower(reqs[0u64].headers[i].name) == "content-type" {
+                ct = reqs[0u64].headers[i].value.clone()
+            }
+        }
+        assert ct.starts_with("multipart/form-data; boundary=----psychoscriptFormBoundary")
+        let body_txt: str = std.text.from_utf8_lossy(reqs[0u64].body.view_of())
+        assert body_txt.contains("Content-Disposition: form-data; name=\"metadata\"; filename=\"blob\"\r\nContent-Type: application/json\r\n\r\n")
+        assert body_txt.contains("Content-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\nContent-Type: application/javascript+module\r\n\r\n")
+        // Secret inside application/json part MUST be revealed with JSON string escaping!
+        assert body_txt.contains("\"text\":\"cf_secret\\\"token\\\\42\"")
+        assert !body_txt.contains("__secret_")
+        // Text field line breaks normalized to CRLF
+        assert body_txt.contains("Content-Disposition: form-data; name=\"note\"\r\n\r\nline1\r\nline2\r\n")
+    }
+}
+
+test "thermite PR386: fs.read multiline regex seal on CRLF INI file strips CR identically to LF" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let pid: u32 = std.sys.Process.pid()
+        let dir: str = "/tmp/ps-crlf-seal-${pid}"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "crlf_seal.js",
+            code: """
+const SECRET_LINES = /^[ \\t]*aws_(?:secret_access_key|session_token|security_token)[ \\t]*=[ \\t]*(.*?)[ \\t]*$/gim;
+const lfPath = __dir + "/creds_lf.ini";
+const crlfPath = __dir + "/creds_crlf.ini";
+const outLf = __dir + "/rev_lf.txt";
+const outCrlf = __dir + "/rev_crlf.txt";
+
+const iniLf = "[default]\\naws_access_key_id = AKIA123\\naws_secret_access_key = super_secret_key_xyz\\naws_session_token = tok_abc_123\\n";
+const iniCrlf = "[default]\\r\\naws_access_key_id = AKIA123\\r\\naws_secret_access_key = super_secret_key_xyz\\r\\naws_session_token = tok_abc_123\\r\\n";
+
+await fs.write(lfPath, iniLf);
+await fs.write(crlfPath, iniCrlf);
+
+const sealedLf = await fs.read(lfPath, { seal: SECRET_LINES });
+const sealedCrlf = await fs.read(crlfPath, { seal: SECRET_LINES });
+
+// Extract the handle values by INI line parsing (just like Thermite's parseIni)
+const getVal = (txt, key) => {
+  for (const line of txt.split(/\\r?\\n/)) {
+    const at = line.indexOf("=");
+    if (at > 0 && line.slice(0, at).trim() === key) return line.slice(at + 1).trim();
+  }
+  return "";
+};
+const hLf = getVal(sealedLf, "aws_secret_access_key");
+const hCrlf = getVal(sealedCrlf, "aws_secret_access_key");
+const tCrlf = getVal(sealedCrlf, "aws_session_token");
+
+// Reveal handles via fs.write and read back raw bytes to verify ZERO trailing \\r!
+await fs.write(outLf, hLf);
+await fs.write(outCrlf, hCrlf);
+const revLf = await fs.read(outLf, "utf8");
+const revCrlf = await fs.read(outCrlf, "utf8");
+
+// Also write session token and verify exact length without \\r
+const outTok = __dir + "/rev_tok.txt";
+await fs.write(outTok, tCrlf);
+const revTok = await fs.read(outTok, "utf8");
+
+await fs.remove(__dir, { recursive: true });
+return {
+  sealedHasNoPlaintext: !sealedCrlf.includes("super_secret_key_xyz") && !sealedCrlf.includes("tok_abc_123"),
+  crlfKeptLineBreaks: sealedCrlf.includes("\\r\\n"),
+  revLf,
+  revCrlf,
+  sameExact: revLf === revCrlf && revCrlf === "super_secret_key_xyz" && revCrlf.length === 20,
+  revTok,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[2u64]) ?? "") == "super_secret_key_xyz"
+                assert (ps.Value.text(values[3u64]) ?? "") == "super_secret_key_xyz"
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[5u64]) ?? "") == "tok_abc_123"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: deterministic zip.create and zip.read verified with Python zipfile" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let pid: u32 = std.sys.Process.pid()
+        let zip_path: str = "/tmp/ps-zip-verify-${pid}.zip"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__zipPath", value: ps.str(zip_path.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "zip_test.js",
+            code: """
+const bigJs = "export const handler = async () => ({ statusCode: 200, body: 'hello-lambda' });\\n".repeat(40);
+const entries = [
+  { name: "index.js", data: bigJs, mode: 0o644 },
+  { name: "bin/", data: new Uint8Array(0), mode: 0o755 },
+  { name: "bin/run", data: "#!/bin/sh\\n", mode: 0o755 },
+  { name: "empty.txt", data: "" },
+  { name: "raw.bin", data: new Uint8Array([0, 1, 2, 254, 255]), mode: 0o600 },
+];
+const z1 = await zip.create(entries);
+const z2 = await zip.create(entries);
+let sameBytes = z1.length === z2.length;
+for (let i = 0; i < z1.length && sameBytes; i++) {
+  if (z1[i] !== z2[i]) sameBytes = false;
+}
+
+// Large compressible entry MUST deflate smaller than raw
+const compressedSmaller = z1.length < bigJs.length;
+
+// Round-trip through zip.read
+const back = await zip.read(z1);
+const dec = new TextDecoder();
+const roundTripOk =
+  back.length === 5 &&
+  back[0].name === "index.js" && dec.decode(back[0].data) === bigJs && back[0].mode === 0o100644 &&
+  back[1].name === "bin/" && back[1].data.length === 0 && back[1].mode === 0o040755 &&
+  back[2].name === "bin/run" && dec.decode(back[2].data) === "#!/bin/sh\\n" && back[2].mode === 0o100755 &&
+  back[3].name === "empty.txt" && back[3].data.length === 0 && back[3].mode === 0o100644 &&
+  back[4].name === "raw.bin" && back[4].data.length === 5 && back[4].data[4] === 255 && back[4].mode === 0o100600;
+
+// Write to disk and verify with Python's zipfile module as an independent outside judge!
+await fs.write(__zipPath, z1);
+const py = await process.exec([
+  "/usr/bin/python3", "-c",
+  "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; infos = z.infolist(); assert [(i.filename, i.external_attr >> 16) for i in infos] == [('index.js', 0o100644), ('bin/', 0o040755), ('bin/run', 0o100755), ('empty.txt', 0o100644), ('raw.bin', 0o100600)]; assert z.read('raw.bin') == bytes([0,1,2,254,255]); assert z.read('bin/run') == b'#!/bin/sh' + bytes([10]); print('PY_ZIP_OK')",
+  __zipPath,
+]);
+await fs.remove(__zipPath);
+
+return {
+  isUint8: z1 instanceof Uint8Array,
+  sameBytes,
+  compressedSmaller,
+  roundTripOk,
+  pyInfo: "code=" + py.code + "|out=" + py.stdout.trim() + "|err=" + py.stderr.trim(),
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[4u64]) ?? "") == "code=0|out=PY_ZIP_OK|err="
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte on UTF-8, emoji, LF, CRLF, CR" {
+    let sample: str = "abc\n\r\ncafé 日本語 🚀!\rstill-same-line\nlast\n"
+    let starts: Vec<u32> = diag_build_line_starts(sample)
+    assert starts.len() == 5u64
+    let i: u64 = 0u64
+    while i <= sample.len {
+        let off: u32 = i.to_u32()
+        let a: (u32, u32) = diag_line_col(sample, off)
+        let b: (u32, u32) = diag_line_col_indexed(sample, starts, off)
+        assert a.0 == b.0 && a.1 == b.1
+        i += 1u64
+    }
+    // Also verify empty source & past-end offset
+    let empty_starts: Vec<u32> = diag_build_line_starts("")
+    let ea: (u32, u32) = diag_line_col("", 10u32)
+    let eb: (u32, u32) = diag_line_col_indexed("", empty_starts, 10u32)
+    assert ea.0 == eb.0 && ea.1 == eb.1
+    let oa: (u32, u32) = diag_line_col(sample, 9999u32)
+    let ob: (u32, u32) = diag_line_col_indexed(sample, starts, 9999u32)
+    assert oa.0 == ob.0 && oa.1 == ob.1
 }

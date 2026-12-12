@@ -181,8 +181,12 @@ fn compiled_build(
         }
     }
     let h: u64 = compiled_key_hash(is_module, labels, eff_name, code)
+    let prog: ProgramData = move comp.program
+    if prog.source.len > 0u64 {
+        prog.line_starts = diag_build_line_starts(prog.source)
+    }
     .Ok(ps.Compiled {
-        program: move comp.program,
+        program: move prog,
         strings: move tail_strings,
         is_module: is_module,
         labels: labels,
@@ -390,6 +394,7 @@ fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_name: st
     let mod_id: u32 = (vm.extra_mod_names.len() + 1u64).to_u32()
     vm.extra_mod_names.push(mod_name.clone())
     vm.extra_mod_sources.push(source.clone())
+    vm.extra_mod_line_starts.push(compiled.program.line_starts.clone())
 
     for i in 0..compiled.program.consts.len() {
         let s: Slot = compiled.program.consts[i]

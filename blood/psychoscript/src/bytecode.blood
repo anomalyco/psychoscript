@@ -74,6 +74,8 @@ struct ProgramData {
     /// Parallel regex literal pools: `regex_pats[i]` with flag bits `regex_flags[i]`.
     regex_pats: Vec<u32> = []
     regex_flags: Vec<u8> = []
+    /// Cached byte offsets of each line start in `source` (built lazily or once on compile).
+    line_starts: Vec<u32> = []
 }
 
 /// `FuncProto.rest_slot` when there is no rest parameter.

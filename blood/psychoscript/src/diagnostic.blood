@@ -274,6 +274,61 @@ fn diag_line_col(source: str, offset: u32) -> (u32, u32) {
     (line.to_u32(), col.to_u32())
 }
 
+/// Builds the 0-based byte offset of the start of every line in `source` (starting with `0`,
+/// then `nl + 1` for every `'\n'` byte). Computed once per unique source and cached on
+/// `ProgramData` / `ps.Compiled` so stack capture and label sites never rescan from byte 0.
+fn diag_build_line_starts(source: str) -> Vec<u32> {
+    let starts: Vec<u32> = [0u32]
+    let bs: [u8] = source
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let nl: u64 = std.bytes.find_byte(bs, pos, bs.len, 10u8)
+        if nl >= bs.len { break }
+        starts.push((nl + 1u64).to_u32())
+        pos = nl + 1u64
+    }
+    starts
+}
+
+/// Binary-searches precomputed `line_starts` for `offset` and scans ONLY that single line for
+/// UTF-16 code-unit columns. Bit-for-bit identical to `diag_line_col(source, offset)`.
+fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
+    let n: u64 = line_starts.len()
+    if n == 0u64 { return diag_line_col(source, offset) }
+    let end: u64 = if offset.to_u64() < source.len { offset.to_u64() } else { source.len }
+    let end32: u32 = end.to_u32()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if line_starts[mid] <= end32 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line: u32 = (lo + 1u64).to_u32()
+    let i: u64 = line_starts[lo].to_u64()
+    let col: u64 = 1u64
+    while i < end {
+        let b: u8 = source.byte(i)
+        if b < 0x80u8 {
+            col += 1u64
+            i += 1u64
+        } else if b < 0xe0u8 {
+            col += 1u64
+            i += 2u64
+        } else if b < 0xf0u8 {
+            col += 1u64
+            i += 3u64
+        } else {
+            col += 2u64
+            i += 4u64
+        }
+    }
+    (line, col.to_u32())
+}
+
 /// Bound `out` to `max_bytes` UTF-8 bytes the way the reference does: the value's JSON text is
 /// cut and replaced by a JSON string carrying the truncation notice, a warning keeps its own equal
 /// budget and ends with a `Truncated` warning, and logs share what the value left over and end

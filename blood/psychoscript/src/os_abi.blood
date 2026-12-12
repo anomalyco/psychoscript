@@ -309,6 +309,54 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
     1i64
 }
 
+/// Runs `cmd` directly over OS pipes via `std.sys.spawn_stdin` + `std.sys.PipeChild` (for BOTH
+/// commands with stdin and commands without stdin):
+/// - Zero temp files on disk, zero `/bin/sh` wrapper.
+/// - Runs directly over `std.sys.ProcSys` / `SystemPoll` without touching `std.sys.Process.run_status`,
+///   so independent worker threads execute concurrently without serializing on a coordinator.
+/// - Ignores `SIGPIPE` lock-free via `ProcSys.signal(13, 1)` on POSIX, treats `BrokenPipe` (`EPIPE`)
+///   when a child closes stdin early as normal EOF (matching Rust `psychoscript-std`), and kills the
+///   entire child process group (`kill_tree`) on timeout/abort.
+priv fn os_exec_via_pipe(cmd: std.sys.Command, stdin_buf: [u8], has_stdin: bool) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    if std.os.target_os() == 3u8 {
+        return .Err(std.sys.io_of(std.os.ENOSYS, cmd.program))
+    }
+    if has_stdin && stdin_buf.len > 0u64 && std.os.target_os() != 2u8 {
+        std.sys.Process.ignore_sigpipe()
+    }
+    let spawned: Result<std.sys.PipeChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.PipeChild = match spawned {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    if has_stdin && stdin_buf.len > 0u64 {
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.PipeChild.write_all(mut child, stdin_buf)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match write_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.BrokenPipe) {
+                    std.sys.PipeChild.abort(move child)
+                    return .Err(e)
+                }
+            }
+        }
+    }
+    try {
+        .Ok(std.sys.PipeChild.close(move child)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
 priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
     let out: Vec<str> = []
     let pos: u64 = 0u64
@@ -471,30 +519,9 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
             0u64
         }
 
-        let tmp_stdin: str = ""
         let prog: str = argv[0u64].clone()
         let cmd_args: Vec<str> = []
-        if has_stdin != 0i32 && stdin_buf.len > 0u64 {
-            let rbytes: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch { _ => [] }
-            let tag: str = std_bytes_to_hex_lower(rbytes.view_of())
-            let pid: u32 = std.sys.Process.pid()
-            tmp_stdin = "/tmp/ps-stdin-${pid}-${tag}.tmp"
-            let svec: Vec<u8> = []
-            for i in 0..stdin_buf.len { svec.push(stdin_buf[i]) }
-            try { std.sys.Fs.write(tmp_stdin, svec)? } catch { e => {
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
-                return 24i64
-            } }
-            prog = "/bin/sh"
-            cmd_args.push("-c")
-            cmd_args.push("p=\"$$1\"; shift; exec \"$$@\" < \"$$p\"")
-            cmd_args.push("_")
-            cmd_args.push(tmp_stdin.clone())
-            for i in 0..argv.len() { cmd_args.push(argv[i].clone()) }
-        } else {
-            for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
-        }
+        for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
 
         let cmd: std.sys.Command = std.sys.Command {
             program: move prog,
@@ -505,10 +532,7 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
             stderr: std.sys.Stream.Capture,
             timeout_ns: timeout_ns,
         }
-        let ran_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
-        if tmp_stdin.len > 0u64 {
-            try { std.sys.Fs.remove(tmp_stdin)? } catch { _ => () }
-        }
+        let ran_res: Result<std.sys.Output, std.sys.IoError> = os_exec_via_pipe(cmd, stdin_buf, has_stdin != 0i32)
         match ran_res {
             .Err(e) => {
                 if e.kind is std.sys.IoKind.TimedOut {

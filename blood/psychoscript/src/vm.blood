@@ -321,6 +321,7 @@ struct Vm {
     /// Extra modules loaded on demand via `__ps_module(name)` (indexed by `module_id - 1`).
     extra_mod_names: Vec<str>
     extra_mod_sources: Vec<str>
+    extra_mod_line_starts: Vec<Vec<u32>>
     /// Per-run `__ps_module(name)` completion-value cache (traced as GC roots).
     module_cache: Map<str, Slot>
     /// Per-run `ps.Host.resolve(ns, path)` cache keyed by `ns + "\0" + path`.
@@ -574,6 +575,7 @@ fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.Clock
         module_user_data: 0u64
         extra_mod_names: []
         extra_mod_sources: []
+        extra_mod_line_starts: []
         module_cache: Map.new<str, Slot>()
         blood_ns_cache: Map.new<str, Resolved>()
         global_obj: 0xffff_ffffu32
@@ -1218,6 +1220,34 @@ fn vm_proto_module_info(vm: Vm, pid: u32) -> (str, str, u32) {
     (move name, vm.program.source.clone(), 0u32)
 }
 
+/// Computes `(line, col, mod_name, mod_id, has_source)` for `pid` at byte `offset` using cached
+/// `line_starts` (built once per source, zero source-string cloning on stack/site capture).
+fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, u32, bool) {
+    let idx: u64 = pid.to_u64()
+    if idx < vm.program.protos.len() {
+        let mid: u32 = vm.program.protos[idx].module_id
+        if mid > 0u32 {
+            let ei: u64 = (mid - 1u32).to_u64()
+            if ei < vm.extra_mod_names.len() && ei < vm.extra_mod_sources.len() {
+                while vm.extra_mod_line_starts.len() <= ei {
+                    vm.extra_mod_line_starts.push([])
+                }
+                if vm.extra_mod_line_starts[ei].len() == 0u64 && vm.extra_mod_sources[ei].len > 0u64 {
+                    vm.extra_mod_line_starts[ei] = diag_build_line_starts(vm.extra_mod_sources[ei])
+                }
+                let lc: (u32, u32) = diag_line_col_indexed(vm.extra_mod_sources[ei], vm.extra_mod_line_starts[ei], offset)
+                return (lc.0, lc.1, vm.extra_mod_names[ei].clone(), mid, vm.extra_mod_sources[ei].len > 0u64)
+            }
+        }
+    }
+    if vm.program.line_starts.len() == 0u64 && vm.program.source.len > 0u64 {
+        vm.program.line_starts = diag_build_line_starts(vm.program.source)
+    }
+    let lc: (u32, u32) = diag_line_col_indexed(vm.program.source, vm.program.line_starts, offset)
+    let name: str = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
+    (lc.0, lc.1, move name, 0u32, vm.program.source.len > 0u64)
+}
+
 /// Returns the source text for `module_id` (`0` = main script, `1+` = loaded module).
 fn vm_module_source(vm: Vm, module_id: u32) -> str {
     if module_id > 0u32 {
@@ -1269,6 +1299,7 @@ fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: str, so
     let mod_id: u32 = (vm.extra_mod_names.len() + 1u64).to_u32()
     vm.extra_mod_names.push(mod_name.clone())
     vm.extra_mod_sources.push(source.clone())
+    vm.extra_mod_line_starts.push([])
 
     for i in 0..prog.consts.len() { vm.program.consts.push(prog.consts[i]) }
     for i in 0..prog.const_strs.len() { vm.program.const_strs.push(prog.const_strs[i]) }
@@ -1447,8 +1478,7 @@ fn vm_capture_stack(mut vm: Vm, err_id: u32) {
         let pc: u64 = vm.frames[fi].pc.to_u64()
         let at: u64 = if pc > 0u64 { pc - 1u64 } else { 0u64 }
         let pos: u32 = if at < count { vm.program.protos[pid.to_u64()].pos[at] } else { 0u32 }
-        let (mod_name, mod_src, _mid): (str, str, u32) = vm_proto_module_info(vm, pid)
-        let (line, col) = diag_line_col(mod_src, pos)
+        let (line, col, mod_name, _mid, _has_src): (u32, u32, str, u32, bool) = vm_proto_line_col(mut vm, pid, pos)
         if vm.program.protos[pid.to_u64()].is_program {
             text.push("\n    at ${mod_name}:${line}:${col}")
         } else {
@@ -3461,6 +3491,9 @@ fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     for v in vm.globals.values() {
         roots.push(v)
     }
+    if vm.std_state.blob_proto != 0u32 { roots.push(val_obj(vm.std_state.blob_proto)) }
+    if vm.std_state.file_proto != 0u32 { roots.push(val_obj(vm.std_state.file_proto)) }
+    if vm.std_state.form_data_proto != 0u32 { roots.push(val_obj(vm.std_state.form_data_proto)) }
     i = 0u64
     n = vm.templates_cache.len()
     while i < n {

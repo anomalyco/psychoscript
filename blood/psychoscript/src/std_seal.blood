@@ -1402,15 +1402,21 @@ fn seal_apply_near(
         return SealedResult { unseal_err: UNSEAL_NOT_TEXT, text: "", handles: [] }
     }
     let text: str = std.text.from_utf8_lossy(data)
+    let fbits: u8 = 0u8
+    if spec.flags.contains("i") { fbits = fbits | BI_RE_FLAG_I }
+    if spec.flags.contains("m") { fbits = fbits | BI_RE_FLAG_M }
+    if spec.flags.contains("s") { fbits = fbits | BI_RE_FLAG_S }
+    if spec.flags.contains("u") { fbits = fbits | BI_RE_FLAG_U }
+    let translated_pat: str = bi_re_translate_pattern(spec.pattern, fbits)
     let opts: regex.PcreOptions = regex.PcreOptions {
-        case_insensitive: spec.flags.contains("i")
-        multi_line: spec.flags.contains("m")
-        dot_all: spec.flags.contains("s")
-        crlf: false
+        case_insensitive: (fbits & BI_RE_FLAG_I) != 0u8
+        multi_line: (fbits & BI_RE_FLAG_M) != 0u8
+        dot_all: (fbits & BI_RE_FLAG_S) != 0u8
+        crlf: true
         need_captures: true
     }
     let matcher_opt: Option<regex.PcreMatcher> = try {
-        .Some(regex.compile_pcre_with(spec.pattern, opts)?)
+        .Some(regex.compile_pcre_with(translated_pat, opts)?)
     } catch {
         regex.Refused { .. } => .None
     }
@@ -1540,15 +1546,16 @@ fn seal_parse_js_option(vm: Vm, opt: Slot) -> Result<Option<SealSpec>, str> {
         if (fbits & 8u8) != 0u8 { fb.push_byte(115u8) } // s
         if (fbits & 16u8) != 0u8 { fb.push_byte(117u8) } // u
         let fl: str = std.text.from_utf8_lossy(fb.view_of())
+        let translated_pat: str = bi_re_translate_pattern(pat, fbits)
         let opts: regex.PcreOptions = regex.PcreOptions {
-            case_insensitive: (fbits & 2u8) != 0u8
-            multi_line: (fbits & 4u8) != 0u8
-            dot_all: (fbits & 8u8) != 0u8
-            crlf: false
+            case_insensitive: (fbits & BI_RE_FLAG_I) != 0u8
+            multi_line: (fbits & BI_RE_FLAG_M) != 0u8
+            dot_all: (fbits & BI_RE_FLAG_S) != 0u8
+            crlf: true
             need_captures: true
         }
         let check_ok: bool = try {
-            let _ = regex.compile_pcre_with(pat, opts)?
+            let _ = regex.compile_pcre_with(translated_pat, opts)?
             true
         } catch {
             regex.Refused { .. } => false

@@ -922,24 +922,37 @@ fn lbl_read_site(mut vm: Vm) -> ReadSite {
     } else {
         ""
     }
-    let (mod_name, mod_src, mod_id): (str, str, u32) = vm_proto_module_info(vm, fr.proto_id)
+    let mid_idx: u64 = fr.proto_id.to_u64()
+    let mod_id: u32 = if mid_idx < vm.program.protos.len() { vm.program.protos[mid_idx].module_id } else { 0u32 }
     let cache_k: u64 = (mod_id.to_u64() << 32u64) | off.to_u64()
     let line: u32 = 1u32
     let col: u32 = 1u32
+    let mod_name: str = ""
+    let has_loc: bool = false
     if vm.labels.sites.lookup(cache_k) is .Some(packed) {
         line = (packed >> 32u64).to_u32()
         col = (packed & 0xFFFF_FFFFu64).to_u32()
+        if mod_id > 0u32 && (mod_id - 1u32).to_u64() < vm.extra_mod_names.len() {
+            let ei: u64 = (mod_id - 1u32).to_u64()
+            mod_name = vm.extra_mod_names[ei].clone()
+            has_loc = ei < vm.extra_mod_sources.len() && vm.extra_mod_sources[ei].len > 0u64
+        } else {
+            mod_name = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
+            has_loc = vm.program.source.len > 0u64
+        }
     } else {
-        let lc: (u32, u32) = diag_line_col(mod_src, off)
-        line = lc.0
-        col = lc.1
+        let (l, c, mn, _m, hl): (u32, u32, str, u32, bool) = vm_proto_line_col(mut vm, fr.proto_id, off)
+        line = l
+        col = c
+        mod_name = move mn
+        has_loc = hl
         if vm.labels.sites.len() >= LBL_MAX_SITES {
             vm.labels.sites = Map.new<u64, u64>()
         }
         vm.labels.sites.insert(cache_k, (line.to_u64() << 32u64) | col.to_u64())
     }
     ReadSite {
-        has_loc: mod_src.len > 0u64
+        has_loc: has_loc
         line: line
         col: col
         offset: off
