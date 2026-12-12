@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Built-ins whose result can only be over a cap now refuse it, with the `RangeError` the cap already throws, at the
+  cost of at most one length comparison on ordinary sizes: `slice`, `fill`, `splice`, `sort`, `toSorted`,
+  `toReversed`, `toSpliced` and `with` on a sparse array (holes past 10,000,000) when the copy or the filled range would
+  hold more than 10,000,000 elements, which before took up to 0.8 s (`fill`) and returned values over the cap;
+  `JSON.stringify` of a `Uint8Array` of more than 1,490,693 bytes, whose `{"0":…}` text is always over 2^24 characters,
+  refused before its keys are made (1.3 s before) when no `toJSON`, replacer, property list or getter is involved; and a
+  `Uint8Array`'s `toString` past 2^24 characters, which returned the text. `toSpliced` of a long sparse array copies
+  only what it keeps. Rust refuses bytes as JSON and typed-array `toString` the same way, and its `sort` of a too-long
+  sparse array throws `Invalid array length` instead of `Out of memory`, as TS now does.
+
 - **Breaking (speed only):** the VM no longer warms up implicitly in the first run of a process. Call
   `await Runtime.warmup()` (in `psychoscript/effect`, the `Runtime.warmup` effect) once at startup: it runs the
   warm-up program on a scratch runtime of its own, off any run or session. A long-lived Bun host that skips it can run
@@ -38,7 +48,6 @@
   unhandled rejection), and a read that settles later loads nothing. Reads a failed cell gave up on are never joined by
   a later fault, even while other cells keep the session busy: the next fault reads the store again. A cell after one that timed out on a store read that never settles reads the store again, where it
   used to wait on the same read.
-
 - Rust (std modules): a call of a named import that starts a statement after a line with no semicolon
   (`const x = a()` then `b()`) is a statement of its own, as automatic semicolon insertion makes it in the reference and
   Node. The lowering rewrote `b()` to `(0, ns.b)()`, which went on from the line before as `a()(0, ns.b)()` and failed

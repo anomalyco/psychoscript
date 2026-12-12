@@ -21,7 +21,7 @@
     "pop [\"end\",4294967294]",
     "at \"end\"",
     "find \"end\"",
-    "sort RangeError: Out of memory",
+    "sort RangeError: Invalid array length",
     "fill [0,0]",
     "isArray true",
     "structured 4294967295",

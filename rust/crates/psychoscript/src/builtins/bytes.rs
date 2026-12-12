@@ -870,6 +870,27 @@ pub fn inspect(vm: &Vm, id: Id) -> String {
     format!("Uint8Array({}) [{}]", data.len(), list.join(","))
 }
 
+/// Whether `id`'s JSON form, if it is a Uint8Array, can only be longer than a string may be: `{"0":0,"1":0,...}`,
+/// its braces, commas, and each key's digits, quotes and colon with a one-digit value, is the shortest it can be.
+#[inline]
+pub fn json_too_long(vm: &Vm, id: Id) -> bool {
+    let b = bytes_ref(vm, id);
+    // Each byte takes at most 12 characters (7 key digits, quotes, colon, 3 digits, comma): fewer can't be too long.
+    b.len > MAX_STRING_LEN / 12 && b.elem == Elem::U8 && shortest_json_too_long(b.len)
+}
+
+#[cold]
+#[inline(never)]
+fn shortest_json_too_long(len: usize) -> bool {
+    let len = len as u64;
+    let (mut digits, mut size, mut from, mut to) = (0, 1, 0, 10u64);
+    while from < len {
+        digits += (to.min(len) - from) * size;
+        (size, from, to) = (size + 1, to, to * 10);
+    }
+    1 + 5 * len + digits > MAX_STRING_LEN as u64
+}
+
 /// JSON form: index keys in `JSON.stringify`, and refused at the host boundary.
 pub fn json_value(vm: &mut Vm, id: Id, boundary: bool) -> Res {
     if boundary {
@@ -1883,6 +1904,20 @@ fn u_includes(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     Ok(Value::Bool((from..len).any(|i| data[i] as f64 == x)))
 }
 
+/// Refuses a join of `n` elements by `sep` whose text can only be too long: each element takes a character at least.
+/// Callers check `n` against a bound first, so a short array never gets here.
+#[cold]
+#[inline(never)]
+pub fn check_join_len(vm: &mut Vm, n: usize, sep: &str) -> Result<(), Value> {
+    let seps = n
+        .saturating_sub(1)
+        .saturating_mul(sep.encode_utf16().count());
+    if n.saturating_add(seps) > MAX_STRING_LEN {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(())
+}
+
 pub fn join_bytes(data: &[u8], sep: &str) -> String {
     let parts: Vec<String> = data.iter().map(u8::to_string).collect();
     parts.join(sep)
@@ -1906,7 +1941,16 @@ fn u_join(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 
 fn u_to_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = this_bytes(vm, &this, "toString")?;
-    let out = join_bytes(&bytes_ref(vm, id).to_vec(vm), ",");
+    let data = bytes_ref(vm, id).to_vec(vm);
+    // A byte takes four characters at most ("255,"), so only past a quarter of the cap can the text be too long.
+    let long = data.len() > MAX_STRING_LEN / 4;
+    if long {
+        check_join_len(vm, data.len(), ",")?;
+    }
+    let out = join_bytes(&data, ",");
+    if long && out.len() > MAX_STRING_LEN {
+        return Err(vm.range_error("Invalid string length"));
+    }
     Ok(vm.string_val(out))
 }
 

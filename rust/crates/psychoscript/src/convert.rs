@@ -710,7 +710,7 @@ fn write_head_obj_slow(
     if mode.may_have_exotic_forms {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
-        v = crate::builtins::exotic::json_value(vm, &v, false)?;
+        v = crate::builtins::exotic::json_value_native(vm, &v)?;
         // Headers are JSON of their own in the reference, a record of their entries: neither the replacer nor the
         // walk reaches inside, though a property list still picks among them.
         if headers {

@@ -701,7 +701,14 @@ fn t_join(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn t_to_string(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "toString")?;
-    let out = join_nums(vm, &bytes_ref(vm, id), ",");
+    let data = bytes_ref(vm, id);
+    if data.len > MAX_STRING_LEN / 2 {
+        b::check_join_len(vm, data.len, ",")?;
+    }
+    let out = join_nums(vm, &data, ",");
+    if out.len() > MAX_STRING_LEN {
+        return Err(vm.range_error("Invalid string length"));
+    }
     Ok(vm.string_val(out))
 }
 

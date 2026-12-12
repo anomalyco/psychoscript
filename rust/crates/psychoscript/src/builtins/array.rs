@@ -2717,11 +2717,11 @@ fn merge_sort<T: Clone>(
     Ok(v)
 }
 
-/// Makes `this` dense for a sort, which fails as the reference's host does when it cannot copy the elements.
+/// Makes `this` dense for a sort, refusing one too long to copy.
 fn sort_id(vm: &mut Vm, this: &Value, callee: Id) -> Result<Id, Value> {
     let id = arr_id(vm, this, callee)?;
     if len(vm, id) > vm.gc.max_array_len as usize {
-        return Err(vm.range_error("Out of memory"));
+        return Err(vm.range_error("Invalid array length"));
     }
     vm.densify(id)?;
     Ok(id)
