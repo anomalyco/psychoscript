@@ -43,9 +43,13 @@ struct FuncProto {
     is_async: bool = false
     is_generator: bool = false
     is_arrow: bool = false
+    home: bool = false
     is_program: bool = false
+    implicit: bool = false
     /// `CLASS_NONE`, `CLASS_BASE` or `CLASS_DERIVED` for a class constructor body.
     class_kind: u8 = CLASS_NONE
+    /// Callee name hints for call-site errors: `(pc, name_sid)`.
+    callees: Vec<(u32, u32)> = []
     captures: Vec<Capture> = []
     /// `fn.length`: parameters before the first default or rest parameter.
     length: u32 = 0u32
@@ -356,6 +360,14 @@ const OP_YIELD_LOCAL: u8 = 172u8
 /// local[arr][local[idx]]`, the element read and the in-place add of a statement-position
 /// `x += arr[i]` in one dispatch.
 const OP_ADD_ELEM_LOCAL: u8 = 173u8
+/// `a = iter_slot`: call `next()` with no arguments on `local[a]` and push raw result (for `for await`).
+const OP_ITER_ASYNC_NEXT: u8 = 174u8
+/// `a = iter_slot`, `b = done_pc`: pop awaited iterator result, check object, jump to `b` if done else push value.
+const OP_ITER_RESULT: u8 = 175u8
+/// `a = iter_slot`, `b = skip_pc`: look up `return` on `local[a]`; if absent jump to `b`, else call and push result.
+const OP_ITER_ASYNC_CLOSE: u8 = 176u8
+/// Pop awaited close result and throw TypeError if not an object.
+const OP_CHECK_OBJ_RESULT: u8 = 177u8
 
 // Sub-operation kinds, packed into the `a` operand (or the `kind` bits of it) of the fused
 // arithmetic, comparison and local-store opcodes.

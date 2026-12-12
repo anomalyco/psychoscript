@@ -945,8 +945,8 @@ fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Opt
 // The receiver RegExp id, or None after a TypeError.
 fn bi_re_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> {
     if bi_re_is_obj(vm, this_val) { return .Some(val_as_id(this_val)) }
-    let msg: str = bi_web_concat3("RegExp.prototype.", name, " called on an incompatible receiver")
-    vm_throw_type(mut vm, msg)
+    let desc: str = ops_describe(vm, this_val)
+    vm_throw_type(mut vm, "RegExp.prototype.${name} called on incompatible receiver ${desc}.")
     .None
 }
 
@@ -1057,23 +1057,18 @@ fn bi_re_getter(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
 
 // RegExp lastIndex getter.
 fn bi_re_last_get(mut vm: Vm, this_val: Slot) -> Slot {
-    let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
-    if ops_strict_eq(vm, this_val, proto_slot) { return SLOT_ZERO }
     let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "lastIndex")
     if rid is .None { return SLOT_UNDEF }
     let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
-    if obj_get_own(vm.heap, oid, ATOM_LAST_INDEX, false) is .Some(p) { return p.val }
     vm.heap.regexps[bi_re_payload(vm, oid)].last_index
 }
 
 // RegExp lastIndex setter.
 fn bi_re_last_set(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
-    let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
-    if ops_strict_eq(vm, this_val, proto_slot) { return SLOT_UNDEF }
     let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "lastIndex")
     if rid is .None { return SLOT_UNDEF }
     let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
-    obj_define_prop(mut vm.heap, oid, ATOM_LAST_INDEX, false, value, PROP_WRIT)
+    vm.heap.regexps[bi_re_payload(vm, oid)].last_index = value
     SLOT_UNDEF
 }
 
@@ -1081,7 +1076,8 @@ fn bi_re_last_set(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
 fn bi_re_flag_get(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
     let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
     if ops_strict_eq(vm, this_val, proto_slot) { return SLOT_UNDEF }
-    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "flag")
+    let fname: str = if which == BI_RE_ID_HAS_INDICES { "hasIndices" } else if which == BI_RE_ID_GLOBAL { "global" } else if which == BI_RE_ID_IGNORE_CASE { "ignoreCase" } else if which == BI_RE_ID_MULTILINE { "multiline" } else if which == BI_RE_ID_STICKY { "sticky" } else if which == BI_RE_ID_UNICODE { "unicode" } else if which == BI_RE_ID_UNICODE_SETS { "unicodeSets" } else { "dotAll" }
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, fname)
     if rid is .None { return SLOT_UNDEF }
     let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
     let flags: u8 = vm.heap.regexps[bi_re_payload(vm, oid)].flags
@@ -1236,16 +1232,17 @@ fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
             i = bi_re_copy_scalar(text, i, mut out)
             continue
         }
+        let uri_nm0: str = if preserve { "decodeURI" } else { "decodeURIComponent" }
         let first_opt: Option<(u8, u64)> = bi_web_pct_byte(text, i)
         if first_opt is .None {
-            vm_throw_uri(mut vm, "URI malformed")
+            vm_throw_uri(mut vm, "${uri_nm0} received malformed URI data: URI error")
             return .None
         }
         let first: (u8, u64) = if first_opt is .Some(v) { v } else { return .None }
         let lead: u8 = first.0
         let want: u64 = bi_web_utf8_width(lead)
         if lead >= 0x80u8 && (lead < 0xc2u8 || lead > 0xf4u8) {
-            vm_throw_uri(mut vm, "URI malformed")
+            vm_throw_uri(mut vm, "${uri_nm0} received malformed URI data: URI error")
             return .None
         }
         let bytes: Vec<u8> = Vec.with_capacity<u8>(want)
@@ -1268,8 +1265,9 @@ fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
             cursor = nb.1
             k = k + 1u64
         }
+        let uri_nm: str = if preserve { "decodeURI" } else { "decodeURIComponent" }
         if bad {
-            vm_throw_uri(mut vm, "URI malformed")
+            vm_throw_uri(mut vm, "${uri_nm} received malformed URI data: URI error")
             return .None
         }
         let piece_opt: Option<str> = try {
@@ -1278,7 +1276,7 @@ fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
             std.Malformed { .. } => .None
         }
         if piece_opt is .None {
-            vm_throw_uri(mut vm, "URI malformed")
+            vm_throw_uri(mut vm, "${uri_nm} received malformed URI data: URI error")
             return .None
         }
         let piece: str = if piece_opt is .Some(v) { v } else { "" }
@@ -1295,14 +1293,21 @@ fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
 // The encodeURI and decodeURI entries.
 fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let name: str = if kind == 0u64 { "encodeURI" } else if kind == 1u64 { "encodeURIComponent" } else if kind == 2u64 { "decodeURI" } else { "decodeURIComponent" }
-    let s: Option<u32> = ops_to_string(mut vm, bi_web_arg(args, 0u64))
-    if s is .None { return SLOT_UNDEF }
-    let id: u32 = if s is .Some(v) { v } else { ATOM_EMPTY }
+    let raw_arg: Slot = bi_web_arg(args, 0u64)
+    let id: u32 = if val_is_str(raw_arg) {
+        val_as_id(raw_arg)
+    } else if val_is_obj(raw_arg) {
+        let km: str = ops_key_message_inner(mut vm, raw_arg, 0u32)
+        str_alloc(mut vm.strs, km)
+    } else {
+        let s: Option<u32> = ops_to_string(mut vm, raw_arg)
+        if s is .None { return SLOT_UNDEF }
+        if s is .Some(v) { v } else { ATOM_EMPTY }
+    }
     let text: str = str_get_utf8(vm.strs, id)
     if kind == 0u64 || kind == 1u64 {
         if !str_is_well_formed(vm.strs, id) {
-            let msg: str = bi_web_concat2(name, " received a string with a lone surrogate")
-            vm_throw_uri(mut vm, msg)
+            vm_throw_uri(mut vm, "${name} received malformed URI data: String contained an illegal UTF-16 sequence.")
             return SLOT_UNDEF
         }
         let encoded: str = bi_web_uri_encode(text, kind == 1u64)
@@ -1779,25 +1784,27 @@ fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts
 // new URL(input, base).
 fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if !is_ctor {
-        vm_throw_type(mut vm, "URL is not callable without new")
+        vm_throw_type(mut vm, "Constructor URL requires 'new'.")
         return SLOT_UNDEF
     }
     if args.len() == 0u64 {
-        vm_throw_type(mut vm, "Invalid URL")
+        vm_throw_type(mut vm, "new URL(...) requires a URL string and an optional base URL.")
         return SLOT_UNDEF
     }
+    let has_base: bool = !val_is_undef(bi_web_arg(args, 1u64))
+    let bad_msg: str = if has_base { "new URL(...) received an invalid URL or base URL." } else { "new URL(...) received an invalid URL." }
     let input_opt: Option<str> = bi_web_url_arg_text(mut vm, args[0u64])
     if input_opt is .None { return SLOT_UNDEF }
     let input: str = if input_opt is .Some(v) { v } else { "" }
     let base_opt: Option<Option<BiWebUrlParts>> = bi_web_base_parts(mut vm, args)
     if base_opt is .None {
-        vm_throw_type(mut vm, "Invalid URL")
+        vm_throw_type(mut vm, bad_msg)
         return SLOT_UNDEF
     }
     let base: Option<BiWebUrlParts> = if base_opt is .Some(v) { v } else { .None }
     let parsed: Option<BiWebUrlParts> = bi_web_parse_url(input, base)
     if parsed is .None {
-        vm_throw_type(mut vm, "Invalid URL")
+        vm_throw_type(mut vm, bad_msg)
         return SLOT_UNDEF
     }
     let parts: BiWebUrlParts = if parsed is .Some(v) { v } else { return SLOT_UNDEF }
@@ -1857,7 +1864,9 @@ fn bi_web_origin_text(protocol: str, hostname: str, port: str) -> str {
 fn bi_web_url_get(mut vm: Vm, comp: u64, this_val: Slot) -> Slot {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
-        vm_throw_type(mut vm, "URL getter called on an incompatible receiver")
+        let cname: str = if comp == BI_WEB_U_HREF { "href" } else if comp == BI_WEB_U_PROTOCOL { "protocol" } else if comp == BI_WEB_U_USERNAME { "username" } else if comp == BI_WEB_U_PASSWORD { "password" } else if comp == BI_WEB_U_HOST { "host" } else if comp == BI_WEB_U_HOSTNAME { "hostname" } else if comp == BI_WEB_U_PORT { "port" } else if comp == BI_WEB_U_PATHNAME { "pathname" } else if comp == BI_WEB_U_SEARCH { "search" } else { "hash" }
+        let desc: str = ops_describe(vm, this_val)
+        vm_throw_type(mut vm, "URL.prototype.${cname} called on incompatible receiver ${desc}.")
         return SLOT_UNDEF
     }
     let oid: u32 = if oid_opt is .Some(v) { v } else { 0u32 }
@@ -2034,7 +2043,8 @@ fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Slot ne
 fn bi_web_url_search_params(mut vm: Vm, this_val: Slot) -> Slot {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
-        vm_throw_type(mut vm, "URL.searchParams called on an incompatible receiver")
+        let desc: str = ops_describe(vm, this_val)
+        vm_throw_type(mut vm, "URL.prototype.searchParams called on incompatible receiver ${desc}.")
         return SLOT_UNDEF
     }
     let oid: u32 = if oid_opt is .Some(v) { v } else { 0u32 }
@@ -2255,14 +2265,23 @@ fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs 
                 if read is .None { return SLOT_UNDEF }
                 entries = if read is .Some(v) { v } else { Vec.new<KeyValPair>() }
             } else {
+                let ik: u8 = ops_obj_kind(vm, val_as_id(init))
+                if ik != KIND_ORDINARY && ik != KIND_ARRAY && ik != KIND_ERROR {
+                    vm_throw_type(mut vm, "new URLSearchParams(...) expects a query string, data object, or synchronous iterable pairs.")
+                    return SLOT_UNDEF
+                }
                 let read: Option<Vec<KeyValPair>> = bi_web_read_record(mut vm, init)
                 if read is .None { return SLOT_UNDEF }
                 entries = if read is .Some(v) { v } else { Vec.new<KeyValPair>() }
             }
+        } else if val_is_sym(init) {
+            vm_throw_type(mut vm, "new URLSearchParams(...) expects a query string, data object, iterable pairs, or URLSearchParams.")
+            return SLOT_UNDEF
         } else {
-            let t: Option<str> = bi_web_to_text(mut vm, init)
-            if t is .None { return SLOT_UNDEF }
-            entries = bi_web_parse_query(if t is .Some(v) { v } else { "" })
+            let s_opt: Option<u32> = ops_to_string(mut vm, init)
+            if s_opt is .None { return SLOT_UNDEF }
+            let sid: u32 = if s_opt is .Some(v) { v } else { ATOM_EMPTY }
+            entries = bi_web_parse_query(str_get_utf8(vm.strs, sid))
         }
     }
     let proto: i32 = vm.protos.search_params_proto.to_i32()
@@ -2276,8 +2295,8 @@ fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs 
 fn bi_web_params_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<KeyValPair>> {
     let pid_opt: Option<u32> = bi_web_params_of(vm, this_val)
     if pid_opt is .None {
-        let msg: str = bi_web_concat3("URLSearchParams.prototype.", name, " called on an incompatible receiver")
-        vm_throw_type(mut vm, msg)
+        let desc: str = ops_describe(vm, this_val)
+        vm_throw_type(mut vm, "URLSearchParams.prototype.${name} called on incompatible receiver ${desc}.")
         return .None
     }
     let pid: u32 = if pid_opt is .Some(v) { v } else { 0u32 }
@@ -2384,6 +2403,19 @@ fn bi_web_stable_sort(mut entries: Vec<KeyValPair>) {
 // URLSearchParams.append, delete, get, getAll, has, set and sort.
 fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let name: str = if native_id == BI_WEB_PARAMS_APPEND { "append" } else if native_id == BI_WEB_PARAMS_DELETE { "delete" } else if native_id == BI_WEB_PARAMS_GET { "get" } else if native_id == BI_WEB_PARAMS_GET_ALL { "getAll" } else if native_id == BI_WEB_PARAMS_HAS { "has" } else if native_id == BI_WEB_PARAMS_SET { "set" } else { "sort" }
+    if native_id == BI_WEB_PARAMS_APPEND || native_id == BI_WEB_PARAMS_SET {
+        if args.len() < 2u64 {
+            let msg: str = bi_web_concat3("URLSearchParams.", name, " requires 2 arguments.")
+            vm_throw_type(mut vm, msg)
+            return SLOT_UNDEF
+        }
+    } else if native_id != BI_WEB_PARAMS_SORT {
+        if args.len() < 1u64 {
+            let msg: str = bi_web_concat3("URLSearchParams.", name, " requires 1 argument.")
+            vm_throw_type(mut vm, msg)
+            return SLOT_UNDEF
+        }
+    }
     let list_opt: Option<Vec<KeyValPair>> = bi_web_params_entries(mut vm, this_val, name)
     if list_opt is .None { return SLOT_UNDEF }
     let entries: Vec<KeyValPair> = if list_opt is .Some(v) { v } else { return SLOT_UNDEF }
@@ -2392,13 +2424,6 @@ fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Sl
         bi_web_stable_sort(mut entries)
         bi_web_params_set_entries(mut vm, pid, move entries)
         return SLOT_UNDEF
-    }
-    if native_id == BI_WEB_PARAMS_APPEND || native_id == BI_WEB_PARAMS_SET {
-        if args.len() < 2u64 {
-            let msg: str = bi_web_concat3("URLSearchParams.", name, " requires 2 arguments")
-            vm_throw_type(mut vm, msg)
-            return SLOT_UNDEF
-        }
     }
     let kt: Option<str> = bi_web_to_text(mut vm, bi_web_arg(args, 0u64))
     if kt is .None { return SLOT_UNDEF }
@@ -2496,10 +2521,7 @@ fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Sl
 // URLSearchParams.forEach.
 fn bi_web_params_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cb: Slot = bi_web_arg(args, 0u64)
-    if !ops_is_callable(vm, cb) {
-        vm_throw_type(mut vm, "URLSearchParams.forEach requires a callback function")
-        return SLOT_UNDEF
-    }
+    if !vm_require_callback(mut vm, cb, "URLSearchParams.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_web_arg(args, 1u64)
     let list_opt: Option<Vec<KeyValPair>> = bi_web_params_entries(mut vm, this_val, "forEach")
     if list_opt is .None { return SLOT_UNDEF }
@@ -2557,27 +2579,99 @@ fn bi_web_header_trim(s: str) -> str {
     s[start..end].clone()
 }
 
-// Whether a header value has no NUL, CR or LF.
+// Whether a header value has no NUL, CR, LF or non-Latin1 bytes (> 0xFF).
 fn bi_web_header_value_ok(s: str) -> bool {
     let i: u64 = 0u64
     while i < s.len {
         let b: u8 = s.byte(i)
         if b == 0u8 || b == 10u8 || b == 13u8 { return false }
+        if b >= 0x80u8 {
+            if (b == 0xc2u8 || b == 0xc3u8) && i + 1u64 < s.len && (s.byte(i + 1u64) & 0xc0u8) == 0x80u8 {
+                i = i + 2u64
+                continue
+            }
+            return false
+        }
         i = i + 1u64
     }
     true
+}
+
+// Formats a StrId with lone surrogates escaped as \uXXXX for header error messages.
+fn bi_web_header_show_id(vm: Vm, sid: u32) -> str {
+    let units: Vec<u16> = str_to_utf16(vm.strs, sid)
+    let out: str = ""
+    let hex: str = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u: u16 = units[i]
+        if u >= 0xd800u16 && u <= 0xdfffu16 {
+            if u <= 0xdbffu16 && i + 1u64 < units.len() && units[i + 1u64] >= 0xdc00u16 && units[i + 1u64] <= 0xdfffu16 {
+                let cp: u32 = 0x10000u32 + ((u - 0xd800u16).to_u32() << 10u32) + (units[i + 1u64] - 0xdc00u16).to_u32()
+                let b: Vec<u8> = [
+                    (0xf0u32 | (cp >> 18u32)).to_u8(),
+                    (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8(),
+                    (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8(),
+                    (0x80u32 | (cp & 0x3fu32)).to_u8(),
+                ]
+                out.push(std.text.from_utf8_lossy(b.view_of()))
+                i += 2u64
+                continue
+            }
+            out.push("\\u")
+            let d3: u64 = ((u >> 12u16) & 15u16).to_u64()
+            let d2: u64 = ((u >> 8u16) & 15u16).to_u64()
+            let d1: u64 = ((u >> 4u16) & 15u16).to_u64()
+            let d0: u64 = (u & 15u16).to_u64()
+            out.push(hex[d3..(d3 + 1u64)])
+            out.push(hex[d2..(d2 + 1u64)])
+            out.push(hex[d1..(d1 + 1u64)])
+            out.push(hex[d0..(d0 + 1u64)])
+            i += 1u64
+            continue
+        }
+        let cp2: u32 = u.to_u32()
+        if cp2 < 0x80u32 {
+            let b1: Vec<u8> = [cp2.to_u8()]
+            out.push(std.text.from_utf8_lossy(b1.view_of()))
+        } else if cp2 < 0x800u32 {
+            let b2: Vec<u8> = [(0xc0u32 | (cp2 >> 6u32)).to_u8(), (0x80u32 | (cp2 & 0x3fu32)).to_u8()]
+            out.push(std.text.from_utf8_lossy(b2.view_of()))
+        } else {
+            let b3: Vec<u8> = [(0xe0u32 | (cp2 >> 12u32)).to_u8(), (0x80u32 | ((cp2 >> 6u32) & 0x3fu32)).to_u8(), (0x80u32 | (cp2 & 0x3fu32)).to_u8()]
+            out.push(std.text.from_utf8_lossy(b3.view_of()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+// Throws TypeError with message preserving raw UTF-16 units (e.g. lone surrogates) from `ksid`.
+fn bi_web_throw_bad_header_name_id(mut vm: Vm, ksid: u32) {
+    let pre: Vec<u16> = str_utf8_to_utf16("Invalid header name: '")
+    let mid: Vec<u16> = str_to_utf16(vm.strs, ksid)
+    let i: u64 = 0u64
+    while i < mid.len() { pre.push(mid[i]); i += 1u64 }
+    pre.push(39u16)
+    let msg_id: u32 = str_alloc_utf16(mut vm.strs, pre)
+    let kind_id: u32 = str_intern(mut vm.strs, "TypeError")
+    let proto: i32 = vm.protos.type_error_proto.to_i32()
+    let eid: u32 = heap_alloc_error(mut vm.heap, proto, kind_id, msg_id)
+    obj_define_prop(mut vm.heap, eid, ATOM_MESSAGE, false, val_str(msg_id), PROP_WRIT | PROP_FIXED)
+    vm_capture_stack(mut vm, eid)
+    vm_throw(mut vm, val_obj(eid))
 }
 
 // Validate and normalize one header pair; None after a TypeError.
 fn bi_web_header_pair(mut vm: Vm, key: str, val: str) -> Option<KeyValPair> {
     let name: str = bi_web_lower_ascii(key)
     if !bi_web_header_name_ok(name) {
-        vm_throw_type(mut vm, "Invalid header name")
+        vm_throw_type(mut vm, "Invalid header name: '${key}'")
         return .None
     }
     let value: str = bi_web_header_trim(val)
     if !bi_web_header_value_ok(value) {
-        vm_throw_type(mut vm, "Invalid header value")
+        vm_throw_type(mut vm, "Header '${key}' has invalid value")
         return .None
     }
     .Some(KeyValPair { key: name, val: value })
@@ -2620,27 +2714,76 @@ fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs
                 i = i + 1u64
             }
         } else if bi_web_has_iter(mut vm, init) {
-            let raw: Option<Vec<KeyValPair>> = bi_web_read_pairs(mut vm, init)
-            if raw is .None { return SLOT_UNDEF }
-            let pairs: Vec<KeyValPair> = if raw is .Some(v) { v } else { Vec.new<KeyValPair>() }
-            let i: u64 = 0u64
-            while i < pairs.len() {
-                let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, pairs[i].key, pairs[i].val)
-                if ok is .None { return SLOT_UNDEF }
+            let it_opt: Option<Slot> = iter_get(mut vm, init)
+            if it_opt is .None { return SLOT_UNDEF }
+            let it_h: Slot = if it_opt is .Some(v) { v } else { return SLOT_UNDEF }
+            loop {
+                let step: Option<(Slot, bool)> = iter_next(mut vm, it_h, SLOT_UNDEF)
+                if step is .None { return SLOT_UNDEF }
+                let (item, done): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+                if done { break }
+                if !val_is_obj(item) {
+                    iter_close(mut vm, it_h)
+                    vm_throw_type(mut vm, "Headers init entry must be a [name, value] pair")
+                    return SLOT_UNDEF
+                }
+                let p_it_opt: Option<Slot> = iter_get(mut vm, item)
+                if p_it_opt is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
+                let p_it: Slot = if p_it_opt is .Some(v) { v } else { return SLOT_UNDEF }
+                let parts: Vec<Slot> = []
+                loop {
+                    let ps: Option<(Slot, bool)> = iter_next(mut vm, p_it, SLOT_UNDEF)
+                    if ps is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
+                    let (pv, pd): (Slot, bool) = if ps is .Some(x) { x } else { (SLOT_UNDEF, true) }
+                    if pd { break }
+                    parts.push(pv)
+                    if parts.len() > 2u64 { break }
+                }
+                if parts.len() != 2u64 {
+                    iter_close(mut vm, it_h)
+                    vm_throw_type(mut vm, "Headers init entry must be a [name, value] pair")
+                    return SLOT_UNDEF
+                }
+                let ksid_o: Option<u32> = ops_to_string(mut vm, parts[0u64])
+                if ksid_o is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
+                let ksid: u32 = if ksid_o is .Some(v) { v } else { ATOM_EMPTY }
+                let vsid_o: Option<u32> = ops_to_string(mut vm, parts[1u64])
+                if vsid_o is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
+                let vsid: u32 = if vsid_o is .Some(v) { v } else { ATOM_EMPTY }
+                let raw_kn: str = bi_web_lower_ascii(str_get_utf8(vm.strs, ksid))
+                if !bi_web_header_name_ok(raw_kn) {
+                    iter_close(mut vm, it_h)
+                    bi_web_throw_bad_header_name_id(mut vm, ksid)
+                    return SLOT_UNDEF
+                }
+                let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, raw_kn, str_get_utf8(vm.strs, vsid))
+                if ok is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
                 let pair: KeyValPair = if ok is .Some(v) { v } else { return SLOT_UNDEF }
                 bi_web_headers_append(mut entries, pair)
-                i = i + 1u64
             }
         } else {
-            let raw: Option<Vec<KeyValPair>> = bi_web_read_record(mut vm, init)
-            if raw is .None { return SLOT_UNDEF }
-            let pairs: Vec<KeyValPair> = if raw is .Some(v) { v } else { Vec.new<KeyValPair>() }
+            let oid_h: u32 = val_as_id(init)
+            let rks: Vec<PropKey> = obj_own_keys(vm.heap, oid_h, false, false)
             let i: u64 = 0u64
-            while i < pairs.len() {
-                let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, pairs[i].key, pairs[i].val)
-                if ok is .None { return SLOT_UNDEF }
-                let pair: KeyValPair = if ok is .Some(v) { v } else { return SLOT_UNDEF }
-                bi_web_headers_append(mut entries, pair)
+            while i < rks.len() {
+                let rk: PropKey = rks[i]
+                if !rk.is_sym {
+                    let got: Option<Slot> = ops_get_prop(mut vm, init, rk.key, false)
+                    if got is .None { return SLOT_UNDEF }
+                    let raw_v: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+                    let vsid_o: Option<u32> = ops_to_string(mut vm, raw_v)
+                    if vsid_o is .None { return SLOT_UNDEF }
+                    let vsid: u32 = if vsid_o is .Some(v) { v } else { ATOM_EMPTY }
+                    let raw_kn2: str = bi_web_lower_ascii(str_get_utf8(vm.strs, rk.key))
+                    if !bi_web_header_name_ok(raw_kn2) {
+                        bi_web_throw_bad_header_name_id(mut vm, rk.key)
+                        return SLOT_UNDEF
+                    }
+                    let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, raw_kn2, str_get_utf8(vm.strs, vsid))
+                    if ok is .None { return SLOT_UNDEF }
+                    let pair: KeyValPair = if ok is .Some(v) { v } else { return SLOT_UNDEF }
+                    bi_web_headers_append(mut entries, pair)
+                }
                 i = i + 1u64
             }
         }
@@ -2734,16 +2877,28 @@ fn bi_web_headers_order(entries: Vec<KeyValPair>) -> Vec<u32> {
 // Headers.append, delete, get, has and set.
 fn bi_web_headers_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let name: str = if native_id == BI_WEB_HEADERS_APPEND { "append" } else if native_id == BI_WEB_HEADERS_DELETE { "delete" } else if native_id == BI_WEB_HEADERS_GET { "get" } else if native_id == BI_WEB_HEADERS_HAS { "has" } else { "set" }
+    if native_id == BI_WEB_HEADERS_APPEND || native_id == BI_WEB_HEADERS_SET {
+        if args.len() < 2u64 {
+            let msg: str = bi_web_concat3("Headers.", name, " requires 2 arguments.")
+            vm_throw_type(mut vm, msg)
+            return SLOT_UNDEF
+        }
+    } else if args.len() < 1u64 {
+        let msg: str = bi_web_concat3("Headers.", name, " requires 1 argument.")
+        vm_throw_type(mut vm, msg)
+        return SLOT_UNDEF
+    }
     let list_opt: Option<Vec<KeyValPair>> = bi_web_headers_entries(mut vm, this_val, name)
     if list_opt is .None { return SLOT_UNDEF }
     let entries: Vec<KeyValPair> = if list_opt is .Some(v) { v } else { return SLOT_UNDEF }
     let hid: u32 = val_as_id(this_val)
-    let kt: Option<str> = bi_web_to_text(mut vm, bi_web_arg(args, 0u64))
-    if kt is .None { return SLOT_UNDEF }
-    let raw_key: str = if kt is .Some(v) { v } else { "" }
+    let ksid_opt: Option<u32> = ops_to_string(mut vm, bi_web_arg(args, 0u64))
+    if ksid_opt is .None { return SLOT_UNDEF }
+    let ksid: u32 = if ksid_opt is .Some(v) { v } else { ATOM_EMPTY }
+    let raw_key: str = str_get_utf8(vm.strs, ksid)
     let key: str = bi_web_lower_ascii(raw_key)
     if !bi_web_header_name_ok(key) {
-        vm_throw_type(mut vm, "Invalid header name")
+        bi_web_throw_bad_header_name_id(mut vm, ksid)
         return SLOT_UNDEF
     }
     if native_id == BI_WEB_HEADERS_GET {
@@ -2844,10 +2999,7 @@ fn bi_web_headers_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
 // Headers.forEach.
 fn bi_web_headers_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cb: Slot = bi_web_arg(args, 0u64)
-    if !ops_is_callable(vm, cb) {
-        vm_throw_type(mut vm, "Headers.forEach requires a callback function")
-        return SLOT_UNDEF
-    }
+    if !vm_require_callback(mut vm, cb, "Headers.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_web_arg(args, 1u64)
     let list_opt: Option<Vec<KeyValPair>> = bi_web_headers_entries(mut vm, this_val, "forEach")
     if list_opt is .None { return SLOT_UNDEF }
@@ -3165,6 +3317,7 @@ fn bi_web_new_native(mut vm: Vm, name: str, native_id: u32, data: i64, length: u
     let oid: u32 = heap_alloc_native(mut vm.heap, fp, native_id, name_id, length, is_ctor, false, 0u32)
     let at: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
     vm.heap.natives[at].data = data
+    vm_native_props(mut vm, oid, name_id, length)
     val_obj(oid)
 }
 

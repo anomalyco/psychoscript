@@ -93,11 +93,15 @@ const REACT_COMB_SETTLED: u8 = 4u8
 const REACT_COMB_ANY: u8 = 5u8
 const REACT_FINALLY: u8 = 6u8
 const REACT_RESOLVE: u8 = 7u8
+const REACT_AWAIT_GEN: u8 = 8u8
+const REACT_GEN_RETURN: u8 = 9u8
 
 const GEN_SUSPENDED_START: u8 = 0u8
 const GEN_SUSPENDED_YIELD: u8 = 1u8
 const GEN_EXECUTING: u8 = 2u8
 const GEN_COMPLETED: u8 = 3u8
+const GEN_SUSPENDED_AWAIT: u8 = 4u8
+const GEN_AWAITING_RETURN: u8 = 5u8
 
 const ITER_ARRAY: u8 = 0u8
 const ITER_STRING: u8 = 1u8
@@ -107,6 +111,7 @@ const ITER_TYPED: u8 = 4u8
 const ITER_HELPER: u8 = 5u8
 const ITER_ASYNC_FROM_SYNC: u8 = 6u8
 const ITER_KEYS: u8 = 7u8
+const ITER_CUSTOM: u8 = 8u8
 
 // -- structs ------------------------------------------------------------------------------
 
@@ -142,6 +147,7 @@ struct ClosureObj {
     proto_id: u32,
     upvals: Vec<u32>,
     bound_this: Slot,
+    bound_this_cell: i32 = -1i32,
     home_obj: i32,
     fields_proto: i32,
     class_parent: i32,
@@ -519,6 +525,7 @@ fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
         proto_id: proto_id,
         upvals: [],
         bound_this: SLOT_UNINIT,
+        bound_this_cell: -1i32,
         home_obj: -1i32,
         fields_proto: -1i32,
         class_parent: -1i32,

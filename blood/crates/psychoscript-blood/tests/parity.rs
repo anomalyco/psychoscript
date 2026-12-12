@@ -677,8 +677,8 @@ fn hostile_buffer_array_integrity_and_redos_do_not_trap() {
     let f = rt.execute("const o = Object.freeze({ a: 1 }); try { Object.defineProperty(o, 'b', { value: 2 }); return 'no'; } catch (e) { return e.name; }");
     assert_same(&f.result.unwrap(), &json!("TypeError"));
 
-    // Array.prototype.fill shrinking via valueOf does not trap OOB
-    let af = rt.execute("const a = [1, 2, 3, 4, 5]; a.fill(9, { valueOf() { a.length = 1; return 0; } }, 5); return a.length;");
+    // Array.prototype.copyWithin shrinking via valueOf does not trap OOB
+    let af = rt.execute("const a = [1, 2, 3, 4, 5]; a.copyWithin(0, { valueOf() { a.length = 1; return 0; } }, 5); return a.length;");
     assert_same(&af.result.unwrap(), &json!(1));
 
     // ReDoS catastrophic backtracking hits cumulative budget and throws catchable RangeError!
@@ -1182,11 +1182,11 @@ fn stage3_dense_holes_and_sparse_arrays() {
         const holeSum = (() => { let s = 0; const i = 1; s += a[i]; return Number.isNaN(s); })();
 
         // Prototype element lookup through a hole.
-        const proto = [10, 20, 30];
+        Array.prototype[1] = 20;
         const child = [1, , 3];
-        Object.setPrototypeOf(child, proto);
         const ci = 1;
         const inherited = [child[1], child[ci]];
+        delete Array.prototype[1];
 
         // HIGH #3 & MED #15: sparse array behavior across push, map, for..of, JSON.stringify.
         const sp = [];

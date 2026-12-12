@@ -716,6 +716,7 @@ priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { PsHostAbi
         let id: u32 = val_as_id(thrown)
         if id.to_u64() < vm.heap.objs.len() {
             if vm.heap.objs[id.to_u64()].alive && vm.heap.objs[id.to_u64()].kind == KIND_ERROR {
+                vm_fix_stack(mut vm, id)
                 let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
                 let kind_name: str = str_get_utf8(vm.strs, vm.heap.errors[payload].kind_name)
                 let message: str = str_get_utf8(vm.strs, vm.heap.errors[payload].message)
@@ -734,10 +735,17 @@ priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { PsHostAbi
                     }
                 }
                 let (line, col) = if has_loc { diag_line_col(vm.program.source, offset) } else { (1u32, 1u32) }
-                let kind: u8 = if host_kind.len > 0u64 { DIAG_HOST } else { DIAG_EXECUTION_FAILURE }
+                let kind: u8 = if host_kind == "InvalidDataValue" {
+                    DIAG_INVALID_DATA_VALUE
+                } else if host_kind.len > 0u64 {
+                    DIAG_HOST
+                } else {
+                    DIAG_EXECUTION_FAILURE
+                }
+                let out_host_kind: str = if kind == DIAG_HOST { host_kind } else { "" }
                 return Diagnostic {
                     kind: kind
-                    host_kind: host_kind
+                    host_kind: out_host_kind
                     message: text
                     has_loc: has_loc
                     line: line

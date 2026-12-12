@@ -332,6 +332,8 @@ copy struct TryCtx {
     handlers: u32
     has_finally: bool
     fin_block: u32
+    iter_slot: u32
+    iter_async: bool
 }
 
 /// One function on the compile stack.
@@ -348,6 +350,7 @@ struct FnState {
     is_program: bool
     this_slot: u32
     ctor_fields: bool
+    uses_home: bool
     finally_pcs: Vec<u32>
 }
 
@@ -708,8 +711,8 @@ priv fn comp_upval_for(mut c: Comp, own: u32, slot: u32) -> u32 {
         c.prog.protos[pi].captures.push(Capture { is_local: true, idx: slot })
         return n
     }
-    // Ask the frame between them for the same binding, then capture that upvalue.
-    c.cur_fn = own + 1u32
+    // Ask the immediate enclosing frame for the same binding, then capture that upvalue.
+    c.cur_fn = f - 1u32
     let parent_i: u32 = comp_upval_for(mut c, own, slot)
     c.cur_fn = f
     let i: u32 = 0u32
@@ -1026,6 +1029,7 @@ priv fn comp_scan_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u
     }
     if k == STMT_FOR_IN || k == STMT_FOR_OF {
         if a.stmts[sid].a != AST_NONE { comp_scan_expr(mut c, a, mut strs, a.stmts[sid].a, mut ns) }
+        if a.stmts[sid].b != AST_NONE { comp_scan_pat(mut c, a, mut strs, a.stmts[sid].b, mut ns) }
         if a.stmts[sid].c != AST_NONE { comp_scan_expr(mut c, a, mut strs, a.stmts[sid].c, mut ns) }
         if a.stmts[sid].d != AST_NONE { comp_scan_stmt(mut c, a, mut strs, a.stmts[sid].d, mut ns) }
         comp_scan_stmt(mut c, a, mut strs, a.stmts[sid].e, mut ns)
@@ -1221,6 +1225,7 @@ priv fn comp_fn_begin(mut c: Comp, key: u64, name: u32, is_async: bool, is_gen: 
         is_program: is_program
         this_slot: COMP_NONE
         ctor_fields: false
+        uses_home: false
         finally_pcs: []
     })
     c.cur_fn = c.fns.len().to_u32() - 1u32
@@ -1232,6 +1237,13 @@ priv fn comp_fn_begin(mut c: Comp, key: u64, name: u32, is_async: bool, is_gen: 
 priv fn comp_fn_end(mut c: Comp) {
     let f: u32 = c.cur_fn
     let pi: u32 = c.fns[f].proto
+    let uses_h: bool = c.fns[f].uses_home
+    if uses_h && c.prog.protos[pi].is_arrow {
+        c.prog.protos[pi].home = true
+        if f > 0u32 {
+            c.fns[f - 1u32].uses_home = true
+        }
+    }
     c.prog.protos[pi].nlocals = c.fns[f].next_slot
     c.cur_fn = c.fns[f].saved_fn
     c.cur_proto = c.fns[f].saved_proto
@@ -1267,11 +1279,36 @@ priv fn comp_throw_const(mut c: Comp, mut strs: StrTable, pos: u32) {
     comp_throw_msg(mut c, mut strs, OP_THROW_CONST, "Assignment to constant variable.", pos)
 }
 
-/// Throws that `name` is not defined (the value on TOS is dropped).
+priv fn comp_is_builtin_global(name: str) -> bool {
+    name == "require" || name == "undefined" || name == "NaN" || name == "Infinity"
+        || name == "Object" || name == "Function" || name == "Array" || name == "Math"
+        || name == "JSON" || name == "console" || name == "Promise" || name == "Symbol"
+        || name == "Iterator" || name == "Number" || name == "BigInt" || name == "String"
+        || name == "Boolean" || name == "parseInt" || name == "parseFloat" || name == "isFinite"
+        || name == "isNaN" || name == "Date" || name == "RegExp" || name == "Map" || name == "Set"
+        || name == "WeakMap" || name == "WeakSet" || name == "URL" || name == "URLSearchParams"
+        || name == "Headers" || name == "ArrayBuffer" || name == "DataView" || name == "Uint8Array"
+        || name == "Buffer" || name == "Int8Array" || name == "Uint8ClampedArray" || name == "Int16Array"
+        || name == "Uint16Array" || name == "Int32Array" || name == "Uint32Array" || name == "Float16Array"
+        || name == "Float32Array" || name == "Float64Array" || name == "BigInt64Array" || name == "BigUint64Array"
+        || name == "TextEncoder" || name == "TextDecoder" || name == "encodeURI" || name == "encodeURIComponent"
+        || name == "decodeURI" || name == "decodeURIComponent" || name == "atob" || name == "btoa"
+        || name == "crypto" || name == "structuredClone" || name == "Error" || name == "TypeError"
+        || name == "RangeError" || name == "SyntaxError" || name == "ReferenceError" || name == "EvalError"
+        || name == "URIError" || name == "AggregateError"
+}
+
+/// Assignment to an unresolved name: built-in globals fail with TypeError "Cannot assign to constant",
+/// while any other name reads the global first (throwing ReferenceError "Unknown identifier" if unbound).
 priv fn comp_throw_undeclared(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
-    let msg: str = "$name is not defined."
     comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
-    comp_throw_msg(mut c, mut strs, OP_THROW_CONST, msg, pos)
+    if !comp_is_builtin_global(name) {
+        let gname: u32 = str_intern(mut strs, name)
+        let gidx: u32 = comp_global_index(mut c, gname)
+        comp_emit(mut c, OP_GET_GLOBAL, gidx, 0u32, pos)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    }
+    comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Cannot assign to constant '${name}'.", pos)
 }
 
 /// The reference's message for a rejected AST node kind, or the generic one.
@@ -1307,6 +1344,21 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
     let k: u8 = a.pats[pid].kind
     if k == PAT_IDENT {
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
+        if lexical {
+            let scope_from: u32 = comp_scope_start(c)
+            let di: u32 = scope_from
+            let dn: u32 = c.fns[f].locals.len().to_u32()
+            while di < dn {
+                if c.fns[f].locals[di].name == nm {
+                    let lk: u8 = c.fns[f].locals[di].kind
+                    if lk == COMP_LK_LET || lk == COMP_LK_CONST || lk == COMP_LK_CLASS || lk == COMP_LK_FUNC {
+                        comp_set_err(mut c, "Identifier '${a.pats[pid].str_val}' has already been declared", a.pats[pid].pos)
+                        break
+                    }
+                }
+                di = di + 1u32
+            }
+        }
         let cell: bool = comp_is_captured(c, key, nm)
         let slot: u32 = comp_declare(mut c, nm, kind, lexical, is_const, cell)
         if lexical && tdz {
@@ -1427,6 +1479,9 @@ priv fn comp_bind_array(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, 
     let it: u32 = comp_new_tmp(mut c)
     comp_emit(mut c, OP_GET_ITER, COMP_ITER_CTX_DESTRUCTURE, 0u32, pos)
     comp_emit(mut c, OP_SET_LOCAL, it, 0u32, pos)
+    let f: u32 = c.cur_fn
+    let fin_inst: u32 = comp_jump(mut c, OP_PUSH_FINALLY, pos)
+    c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: false })
     let start: u32 = a.pats[pid].a
     let len: u32 = a.pats[pid].b
     let i: u32 = 0u32
@@ -1435,8 +1490,6 @@ priv fn comp_bind_array(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, 
         let el: u32 = a.id_pool[start + i]
         let ek: u8 = a.pats[el].kind
         if ek == PAT_REST {
-            // A rest target takes every remaining element, so it reads the iterator itself
-            // and must not consume one with a step first.
             comp_emit(mut c, OP_ITER_REST, it, 0u32, pos)
             comp_bind_pat(mut c, a, mut strs, a.pats[el].a, mode, fresh)
             stopped = true
@@ -1456,7 +1509,15 @@ priv fn comp_bind_array(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, 
         }
         i = i + 1u32
     }
+    comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
+    let tn: u32 = c.fns[f].tries.len().to_u32()
+    c.fns[f].tries.truncate((tn - 1u32).to_u64())
     comp_emit(mut c, OP_ITER_CLOSE, it, 0u32, pos)
+    let skip_fin: u32 = comp_jump(mut c, OP_JUMP, pos)
+    comp_patch_here(mut c, fin_inst)
+    comp_emit(mut c, OP_ITER_CLOSE, it, 1u32, pos)
+    comp_emit(mut c, OP_THROW, 0u32, 0u32, pos)
+    comp_patch_here(mut c, skip_fin)
 }
 
 /// `{a, b: c, ...rest} = value`: reads each key, then builds the rest object.
@@ -1512,6 +1573,12 @@ priv fn comp_bind_object(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
 /// Binds TOS to a member expression (a destructuring target such as `a.b`).
 priv fn comp_bind_member(mut c: Comp, a: AstArena, mut strs: StrTable, mid: u32) {
     let pos: u32 = a.exprs[mid].pos
+    let obj_m: u32 = a.exprs[mid].a
+    if obj_m != AST_NONE && a.exprs[obj_m].kind == EXPR_SUPER {
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        comp_throw_msg(mut c, mut strs, OP_THROW_UNSUPPORTED, "Destructuring into super.x is not supported.", pos)
+        return
+    }
     let v: u32 = comp_new_tmp(mut c)
     comp_emit(mut c, OP_SET_LOCAL, v, 0u32, pos)
     comp_expr(mut c, a, mut strs, a.exprs[mid].a)
@@ -1548,7 +1615,8 @@ priv fn comp_store_field_key(mut c: Comp, mut strs: StrTable, tag: u32, idx: u32
 /// Compiles the hidden initializer function for a class's instance or static fields.
 priv fn comp_class_fields_fn(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, start: u32, len: u32, is_static: bool, pos: u32, end_pos: u32) -> u32 {
     let tag: u32 = if is_static { COMP_TAG_STATIC_32 } else { COMP_TAG_FIELD_32 }
-    let proto: u32 = comp_fn_begin(mut c, key, ATOM_EMPTY, false, false, false, CLASS_NONE, false, pos, end_pos)
+    let init_name: u32 = str_intern(mut strs, if is_static { "<static_initializer>" } else { "<instance_members_initializer>" })
+    let proto: u32 = comp_fn_begin(mut c, key, init_name, false, false, false, CLASS_NONE, false, pos, end_pos)
     comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
     let i: u32 = 0u32
     while i < len {
@@ -1593,6 +1661,13 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
     }
     let derived: bool = heritage != AST_NONE
     if derived { comp_expr(mut c, a, mut strs, heritage) }
+    let has_inner_name: bool = name_sid != ATOM_EMPTY
+    let inner_slot: u32 = COMP_NONE
+    if has_inner_name {
+        comp_scope_push(mut c, 0u8)
+        inner_slot = comp_declare(mut c, name_sid, COMP_LK_CONST, true, true, true)
+        comp_init_uninit(mut c, inner_slot, true)
+    }
     let ctor_at: u32 = COMP_NONE
     let has_fields: bool = false
     let has_static: bool = false
@@ -1606,9 +1681,13 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
         i = i + 1u32
     }
     let ck: u8 = if derived { CLASS_DERIVED } else { CLASS_BASE }
-    let ctor_proto: u32 = comp_class_ctor(mut c, a, mut strs, key, ctor_at, ck, has_fields, pos, end_pos)
+    let ctor_proto: u32 = comp_class_ctor(mut c, a, mut strs, key, name_sid, ctor_at, ck, has_fields, pos, end_pos)
     comp_emit(mut c, OP_CLOSURE, ctor_proto, 0u32, pos)
     comp_emit(mut c, OP_CLASS, name_sid, if derived { 1u32 } else { 0u32 }, pos)
+    if has_inner_name {
+        comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_SET_CELL, inner_slot, 0u32, pos)
+    }
     // Member keys and methods, in declaration order (a computed field key is
     // evaluated once here and kept in a cell for the initializer).
     let k: u32 = 0u32
@@ -1623,7 +1702,19 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
             let fid: u32 = a.props[idx].val_expr
             if fid != AST_NONE {
                 let key_sid: u32 = if a.props[idx].computed { ATOM_EMPTY } else { str_intern(mut strs, a.props[idx].key_str) }
-                let mp: u32 = comp_fn_begin(mut c, comp_key_prop(idx, COMP_TAG_METHOD), key_sid, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, CLASS_NONE, false, a.props[idx].pos, end_pos)
+                let mstart: u32 = a.props[idx].pos
+                if a.props[idx].is_static && mstart.to_u64() + 6u64 <= c.prog.source.len {
+                    if c.prog.source[mstart.to_u64()..(mstart.to_u64() + 6u64)] == "static" {
+                        let s2: u64 = mstart.to_u64() + 6u64
+                        while s2 < c.prog.source.len {
+                            let ch: u8 = c.prog.source.byte(s2)
+                            if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 { s2 += 1u64 } else { break }
+                        }
+                        mstart = s2.to_u32()
+                    }
+                }
+                let mend: u32 = a.exprs[fid].end_pos
+                let mp: u32 = comp_fn_begin(mut c, comp_key_prop(idx, COMP_TAG_METHOD), key_sid, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, CLASS_NONE, false, mstart, mend)
                 comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, false, CLASS_NONE, false, ATOM_EMPTY, a.props[idx].pos)
                 comp_fn_end(mut c)
                 if a.props[idx].computed {
@@ -1636,7 +1727,7 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
                 if a.props[idx].kind == PROP_KIND_GET { flags = flags | METHOD_GET.to_u32() }
                 if a.props[idx].kind == PROP_KIND_SET { flags = flags | METHOD_SET.to_u32() }
                 if a.props[idx].computed {
-                    comp_emit(mut c, OP_DEFINE_METHOD_ELEM, flags, 0u32, a.props[idx].pos)
+                    comp_emit(mut c, OP_DEFINE_METHOD_ELEM, 0u32, flags, a.props[idx].pos)
                 } else {
                     comp_emit(mut c, OP_DEFINE_METHOD, key_sid, flags, a.props[idx].pos)
                 }
@@ -1657,18 +1748,22 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
         comp_emit(mut c, OP_INIT_STATIC, 0u32, 0u32, pos)
         comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
     }
+    if has_inner_name {
+        comp_scope_pop(mut c)
+    }
 }
 
 /// Compiles a class constructor prototype (the written one, or a synthesised one).
-priv fn comp_class_ctor(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, ctor_at: u32, ck: u8, has_fields: bool, pos: u32, end_pos: u32) -> u32 {
+priv fn comp_class_ctor(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, class_name: u32, ctor_at: u32, ck: u8, has_fields: bool, pos: u32, end_pos: u32) -> u32 {
     if ctor_at != COMP_NONE {
         let fid: u32 = a.props[ctor_at].val_expr
-        let proto: u32 = comp_fn_begin(mut c, comp_key_prop(ctor_at, COMP_TAG_METHOD), ATOM_CONSTRUCTOR, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, ck, false, pos, end_pos)
+        let proto: u32 = comp_fn_begin(mut c, comp_key_prop(ctor_at, COMP_TAG_METHOD), class_name, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, ck, false, pos, end_pos)
         comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, has_fields, ck, false, ATOM_EMPTY, pos)
         comp_fn_end(mut c)
         return proto
     }
-    let proto: u32 = comp_fn_begin(mut c, key, ATOM_CONSTRUCTOR, false, false, false, ck, false, pos, end_pos)
+    let proto: u32 = comp_fn_begin(mut c, key, class_name, false, false, false, ck, false, pos, end_pos)
+    c.prog.protos[proto].implicit = true
     if ck == CLASS_DERIVED {
         c.prog.protos[proto].rest_slot = 0i32
         c.fns[c.cur_fn].next_slot = 1u32
@@ -1753,6 +1848,7 @@ priv fn comp_member_tail(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32,
     let pos: u32 = a.exprs[eid].pos
     let obj: u32 = a.exprs[eid].a
     if obj != AST_NONE && a.exprs[obj].kind == EXPR_SUPER {
+        comp_mark_super_home(mut c)
         comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
         let flags: u32 = 0u32
         if a.exprs[eid].flag_a {
@@ -1847,6 +1943,41 @@ priv fn comp_chain_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, 
 }
 
 /// `f?.(a)`, `o.m?.(a)`, `a?.b?.(c)` inside a chain.
+/// Human-readable callee label matching Rust's `callee_name`, or empty when unnamed.
+priv fn comp_callee_label(a: AstArena, eid: u32, depth: u32) -> str {
+    if eid == AST_NONE || depth > 8u32 { return "" }
+    let k: u8 = a.exprs[eid].kind
+    if k == EXPR_IDENT { return a.exprs[eid].str_val.clone() }
+    if k == EXPR_MEMBER || k == EXPR_OPT_MEMBER {
+        let obj: u32 = a.exprs[eid].a
+        if obj == AST_NONE || a.exprs[obj].kind == EXPR_SUPER { return "" }
+        let lhs: str = comp_callee_label(a, obj, depth + 1u32)
+        if lhs.len == 0u64 { return "" }
+        if a.exprs[eid].flag_a {
+            let prop: u32 = a.exprs[eid].b
+            if prop != AST_NONE && a.exprs[prop].kind == EXPR_STR {
+                return "${lhs}.${a.exprs[prop].str_val}"
+            }
+            return ""
+        }
+        return "${lhs}.${a.exprs[eid].str_val}"
+    }
+    if k == EXPR_CALL || k == EXPR_OPT_CALL {
+        let lhs: str = comp_callee_label(a, a.exprs[eid].a, depth + 1u32)
+        if lhs.len == 0u64 { return "" }
+        return "${lhs}(...)"
+    }
+    ""
+}
+
+priv fn comp_record_callee(mut c: Comp, a: AstArena, mut strs: StrTable, callee: u32, call_pc: u32) {
+    let label: str = comp_callee_label(a, callee, 0u32)
+    if label.len > 0u64 {
+        let sid: u32 = str_intern(mut strs, label)
+        c.prog.protos[c.cur_proto].callees.push((call_pc, sid))
+    }
+}
+
 priv fn comp_chain_opt_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     let callee: u32 = a.exprs[eid].a
@@ -1871,11 +2002,12 @@ priv fn comp_chain_opt_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
         comp_emit(mut c, OP_SWAP, 0u32, 0u32, pos)
     }
     let spread: bool = comp_args(mut c, a, mut strs, a.exprs[eid].c, a.exprs[eid].d, pos)
-    if spread {
-        comp_emit(mut c, OP_CALL_SPREAD, 0u32, 0u32, pos)
+    let cpc: u32 = if spread {
+        comp_emit_at(mut c, OP_CALL_SPREAD, 0u32, 0u32, pos)
     } else {
-        comp_emit(mut c, OP_CALL, a.exprs[eid].d, 0u32, pos)
+        comp_emit_at(mut c, OP_CALL, a.exprs[eid].d, 0u32, pos)
     }
+    comp_record_callee(mut c, a, mut strs, callee, cpc)
 }
 
 /// A call node, one compile level deep.
@@ -1911,11 +2043,12 @@ priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
         comp_emit(mut c, OP_SWAP, 0u32, 0u32, pos)
     }
     let spread: bool = comp_args(mut c, a, mut strs, a.exprs[eid].c, a.exprs[eid].d, pos)
-    if spread {
-        comp_emit(mut c, OP_CALL_SPREAD, 0u32, 0u32, pos)
+    let cpc: u32 = if spread {
+        comp_emit_at(mut c, OP_CALL_SPREAD, 0u32, 0u32, pos)
     } else {
-        comp_emit(mut c, OP_CALL, a.exprs[eid].d, 0u32, pos)
+        comp_emit_at(mut c, OP_CALL, a.exprs[eid].d, 0u32, pos)
     }
+    comp_record_callee(mut c, a, mut strs, callee, cpc)
 }
 
 /// `f(x)` where `f` is a plain local or an upvalue and `x` is an orderly argument: one
@@ -1941,7 +2074,8 @@ priv fn comp_direct_call_1(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u3
         // keeps the general path, which reads through `OP_GET_CELL`).
         if lv.is_cell || lv.initialized == false || lv.switch_bound { return false }
         comp_expr(mut c, a, mut strs, arg)
-        comp_emit(mut c, OP_CALL_LOCAL_1, lv.slot, 0u32, pos)
+        let cpc: u32 = comp_emit_at(mut c, OP_CALL_LOCAL_1, lv.slot, 0u32, pos)
+        comp_record_callee(mut c, a, mut strs, callee, cpc)
         return true
     }
     // An upvalue: only immutable `const` bindings use OP_CALL_UPVAL_1; hoisted mutable
@@ -1959,6 +2093,15 @@ priv fn comp_direct_call_1(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u3
 priv fn comp_super_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     let f: u32 = c.cur_fn
+    if c.prog.protos[c.cur_proto].class_kind != CLASS_DERIVED {
+        if c.prog.protos[c.cur_proto].is_arrow {
+            comp_throw_msg(mut c, mut strs, OP_THROW_UNSUPPORTED, "super() inside an arrow function is not supported. Call super() directly in the constructor.", pos)
+        } else {
+            comp_throw_msg(mut c, mut strs, OP_THROW_UNSUPPORTED, "Syntax 'Super' is not supported", pos)
+        }
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+        return
+    }
     let this_slot: u32 = c.fns[f].this_slot
     let spread: bool = comp_args(mut c, a, mut strs, a.exprs[eid].c, a.exprs[eid].d, pos)
     if spread {
@@ -2620,19 +2763,66 @@ priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32
 }
 
 /// `o.x = value`, `o[k] += value`, `o.x ||= value`, ...
+/// Marks the current function and every enclosing arrow up to its method as needing `home_obj`.
+priv fn comp_mark_super_home(mut c: Comp) {
+    let idx: i64 = c.cur_fn.to_i64()
+    while idx >= 0i64 {
+        let ui: u32 = idx.to_u32()
+        let pi: u32 = c.fns[ui].proto
+        c.fns[ui].uses_home = true
+        c.prog.protos[pi].home = true
+        if !c.prog.protos[pi].is_arrow { break }
+        idx -= 1i64
+    }
+}
+
 priv fn comp_assign_member(mut c: Comp, a: AstArena, mut strs: StrTable, mid: u32, op: u8, val: u32, pos: u32) {
     let obj: u32 = a.exprs[mid].a
     let computed: bool = a.exprs[mid].flag_a
-    if obj != AST_NONE && a.exprs[obj].kind == EXPR_SUPER && op == TOK_EQ {
+    if obj != AST_NONE && a.exprs[obj].kind == EXPR_SUPER {
+        comp_mark_super_home(mut c)
+        let flags: u32 = if computed { 1u32 } else { 0u32 }
+        let key: u32 = if computed { ATOM_EMPTY } else { str_intern(mut strs, a.exprs[mid].str_val) }
+        if op == TOK_EQ {
+            comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
+            if computed {
+                comp_expr(mut c, a, mut strs, a.exprs[mid].b)
+                comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, pos)
+            }
+            comp_expr(mut c, a, mut strs, val)
+            comp_emit(mut c, OP_SET_SUPER, key, flags, pos)
+            return
+        }
+        let trecv: u32 = comp_new_tmp(mut c)
+        let tsk: u32 = comp_new_tmp(mut c)
+        let tsv: u32 = comp_new_tmp(mut c)
         comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
-        let flags: u32 = 0u32
+        comp_emit(mut c, OP_SET_LOCAL, trecv, 0u32, pos)
         if computed {
             comp_expr(mut c, a, mut strs, a.exprs[mid].b)
-            flags = flags | 1u32
+            comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, pos)
+            comp_emit(mut c, OP_SET_LOCAL, tsk, 0u32, pos)
+        }
+        comp_emit(mut c, OP_GET_LOCAL, trecv, 0u32, pos)
+        if computed { comp_emit(mut c, OP_GET_LOCAL, tsk, 0u32, pos) }
+        comp_emit(mut c, OP_GET_SUPER, key, flags, pos)
+        if comp_is_logical_assign(op) {
+            let jmp: u32 = comp_jump(mut c, comp_logical_jump(op), pos)
+            comp_expr(mut c, a, mut strs, val)
+            comp_emit(mut c, OP_SET_LOCAL, tsv, 0u32, pos)
+            comp_emit(mut c, OP_GET_LOCAL, trecv, 0u32, pos)
+            if computed { comp_emit(mut c, OP_GET_LOCAL, tsk, 0u32, pos) }
+            comp_emit(mut c, OP_GET_LOCAL, tsv, 0u32, pos)
+            comp_emit(mut c, OP_SET_SUPER, key, flags, pos)
+            comp_patch_here(mut c, jmp)
+            return
         }
         comp_expr(mut c, a, mut strs, val)
-        let key: u32 = ATOM_EMPTY
-        if computed == false { key = str_intern(mut strs, a.exprs[mid].str_val) }
+        comp_emit(mut c, comp_assign_binop(op), 0u32, 0u32, pos)
+        comp_emit(mut c, OP_SET_LOCAL, tsv, 0u32, pos)
+        comp_emit(mut c, OP_GET_LOCAL, trecv, 0u32, pos)
+        if computed { comp_emit(mut c, OP_GET_LOCAL, tsk, 0u32, pos) }
+        comp_emit(mut c, OP_GET_LOCAL, tsv, 0u32, pos)
         comp_emit(mut c, OP_SET_SUPER, key, flags, pos)
         return
     }
@@ -2643,6 +2833,7 @@ priv fn comp_assign_member(mut c: Comp, a: AstArena, mut strs: StrTable, mid: u3
     comp_emit(mut c, OP_SET_LOCAL, tobj, 0u32, pos)
     if computed {
         comp_expr(mut c, a, mut strs, a.exprs[mid].b)
+        if op != TOK_EQ { comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, pos) }
         comp_emit(mut c, OP_SET_LOCAL, tkey, 0u32, pos)
     }
     if op == TOK_EQ {
@@ -2716,7 +2907,8 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
             comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)
             comp_store_hit(mut c, hit, pos)
         } else {
-            comp_emit(mut c, OP_TO_NUMERIC, 0u32, 0u32, pos)
+            let uctx: u32 = if op == OP_INC { 1u32 } else { 2u32 }
+            comp_emit(mut c, OP_TO_NUMERIC, uctx, 0u32, pos)
             comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)
             comp_emit(mut c, op, 0u32, 0u32, pos)
             comp_store_hit(mut c, hit, pos)
@@ -2730,6 +2922,40 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     }
     let obj: u32 = a.exprs[target].a
     let computed: bool = a.exprs[target].flag_a
+    if obj != AST_NONE && a.exprs[obj].kind == EXPR_SUPER {
+        comp_mark_super_home(mut c)
+        let sflags: u32 = if computed { 1u32 } else { 0u32 }
+        let skey: u32 = if computed { ATOM_EMPTY } else { str_intern(mut strs, a.exprs[target].str_val) }
+        let trecv: u32 = comp_new_tmp(mut c)
+        let tsk: u32 = comp_new_tmp(mut c)
+        let told_s: u32 = comp_new_tmp(mut c)
+        let tnew_s: u32 = comp_new_tmp(mut c)
+        comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_SET_LOCAL, trecv, 0u32, pos)
+        if computed {
+            comp_expr(mut c, a, mut strs, a.exprs[target].b)
+            comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, pos)
+            comp_emit(mut c, OP_SET_LOCAL, tsk, 0u32, pos)
+        }
+        comp_emit(mut c, OP_GET_LOCAL, trecv, 0u32, pos)
+        if computed { comp_emit(mut c, OP_GET_LOCAL, tsk, 0u32, pos) }
+        comp_emit(mut c, OP_GET_SUPER, skey, sflags, pos)
+        let uctx_s: u32 = if op == OP_INC { 1u32 } else { 2u32 }
+        comp_emit(mut c, OP_TO_NUMERIC, uctx_s, 0u32, pos)
+        comp_emit(mut c, OP_SET_LOCAL, told_s, 0u32, pos)
+        comp_emit(mut c, OP_GET_LOCAL, told_s, 0u32, pos)
+        comp_emit(mut c, op, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_SET_LOCAL, tnew_s, 0u32, pos)
+        comp_emit(mut c, OP_GET_LOCAL, trecv, 0u32, pos)
+        if computed { comp_emit(mut c, OP_GET_LOCAL, tsk, 0u32, pos) }
+        comp_emit(mut c, OP_GET_LOCAL, tnew_s, 0u32, pos)
+        comp_emit(mut c, OP_SET_SUPER, skey, sflags, pos)
+        if prefix == false {
+            comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+            comp_emit(mut c, OP_GET_LOCAL, told_s, 0u32, pos)
+        }
+        return
+    }
     let tobj: u32 = comp_new_tmp(mut c)
     let tkey: u32 = comp_new_tmp(mut c)
     let told: u32 = comp_new_tmp(mut c)
@@ -2738,6 +2964,7 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     comp_emit(mut c, OP_SET_LOCAL, tobj, 0u32, pos)
     if computed {
         comp_expr(mut c, a, mut strs, a.exprs[target].b)
+        comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, pos)
         comp_emit(mut c, OP_SET_LOCAL, tkey, 0u32, pos)
     }
     comp_emit(mut c, OP_GET_LOCAL, tobj, 0u32, pos)
@@ -2747,7 +2974,8 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     } else {
         comp_emit(mut c, OP_GET_PROP, str_intern(mut strs, a.exprs[target].str_val), 0u32, pos)
     }
-    comp_emit(mut c, OP_TO_NUMERIC, 0u32, 0u32, pos)
+    let uctx2: u32 = if op == OP_INC { 1u32 } else { 2u32 }
+    comp_emit(mut c, OP_TO_NUMERIC, uctx2, 0u32, pos)
     comp_emit(mut c, OP_SET_LOCAL, told, 0u32, pos)
     comp_emit(mut c, OP_GET_LOCAL, told, 0u32, pos)
     comp_emit(mut c, op, 0u32, 0u32, pos)
@@ -2796,7 +3024,8 @@ priv fn comp_update_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32,
         return true
     }
     comp_emit(mut c, OP_GET_LOCAL, lv.slot, 0u32, pos)
-    comp_emit(mut c, OP_TO_NUMERIC, 0u32, 0u32, pos)
+    let uctx3: u32 = if inc { 1u32 } else { 2u32 }
+    comp_emit(mut c, OP_TO_NUMERIC, uctx3, 0u32, pos)
     if inc {
         comp_emit(mut c, OP_INC, 0u32, 0u32, pos)
     } else {
@@ -3092,7 +3321,7 @@ priv fn comp_delete(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         return
     }
     if k == EXPR_IDENT {
-        comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Delete of an unqualified identifier in strict mode.", pos)
+        comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Only data fields may be deleted.", pos)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         return
     }
@@ -3104,12 +3333,43 @@ priv fn comp_delete(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// `delete o.x` proper: object then key then `OP_DEL_*`.
 priv fn comp_delete_prop(mut c: Comp, a: AstArena, mut strs: StrTable, target: u32) {
     let pos: u32 = a.exprs[target].pos
-    comp_expr(mut c, a, mut strs, a.exprs[target].a)
+    let obj_e: u32 = a.exprs[target].a
+    if obj_e != AST_NONE && a.exprs[obj_e].kind == EXPR_SUPER {
+        if a.exprs[target].flag_a {
+            comp_expr(mut c, a, mut strs, a.exprs[target].b)
+            comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        }
+        comp_throw_msg(mut c, mut strs, OP_THROW_REF, "Unsupported reference to 'super'.", pos)
+        return
+    }
+    let saved_len: u64 = c.chain_pcs.len()
+    comp_chain(mut c, a, mut strs, obj_e, false)
+    let is_opt: bool = a.exprs[target].kind == EXPR_OPT_MEMBER
+    if is_opt {
+        let body: u32 = comp_jump(mut c, OP_JUMP_IF_NOT_NULLISH_KEEP, pos)
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+        let out_j: u32 = comp_jump(mut c, OP_JUMP, pos)
+        c.chain_pcs.push(out_j)
+        comp_patch_here(mut c, body)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    }
     if a.exprs[target].flag_a {
         comp_expr(mut c, a, mut strs, a.exprs[target].b)
         comp_emit(mut c, OP_DEL_ELEM, 0u32, 0u32, pos)
     } else {
         comp_emit(mut c, OP_DEL_PROP, str_intern(mut strs, a.exprs[target].str_val), 0u32, pos)
+    }
+    if c.chain_pcs.len() > saved_len {
+        let end_j: u32 = comp_jump(mut c, OP_JUMP, pos)
+        let ci: u64 = saved_len
+        while ci < c.chain_pcs.len() {
+            comp_patch_here(mut c, c.chain_pcs[ci])
+            ci += 1u64
+        }
+        c.chain_pcs.truncate(saved_len)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_TRUE, 0u32, 0u32, pos)
+        comp_patch_here(mut c, end_j)
     }
 }
 
@@ -3351,8 +3611,11 @@ priv fn comp_object(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         } else {
             if a.props[at].computed {
                 comp_expr(mut c, a, mut strs, a.props[at].key_expr)
+                comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, a.props[at].pos)
+                comp_expr(mut c, a, mut strs, a.props[at].val_expr)
+            } else {
+                comp_expr_named(mut c, a, mut strs, a.props[at].val_expr, a.props[at].key_str)
             }
-            comp_expr(mut c, a, mut strs, a.props[at].val_expr)
             if a.props[at].computed {
                 comp_emit(mut c, OP_DEFINE_ELEM, 0u32, 0u32, a.props[at].pos)
             } else {
@@ -3449,15 +3712,45 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
     else { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos) }
 }
 
+/// NamedEvaluation: compiles an anonymous function, arrow or class with inferred name `hint`.
+priv fn comp_expr_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, hint: str) {
+    if eid == AST_NONE || hint.len == 0u64 {
+        comp_expr(mut c, a, mut strs, eid)
+        return
+    }
+    let k: u8 = a.exprs[eid].kind
+    if k == EXPR_ARROW {
+        let hsid: u32 = str_intern(mut strs, hint)
+        comp_arrow_named(mut c, a, mut strs, eid, hsid)
+        return
+    }
+    if k == EXPR_FUNC && a.exprs[eid].str_val.len == 0u64 {
+        let hsid: u32 = str_intern(mut strs, hint)
+        comp_func_expr_named(mut c, a, mut strs, eid, hsid)
+        return
+    }
+    if k == EXPR_CLASS && a.exprs[eid].str_val.len == 0u64 {
+        let pos: u32 = a.exprs[eid].pos
+        let end_pos: u32 = a.exprs[eid].end_pos
+        let hsid: u32 = str_intern(mut strs, hint)
+        comp_class(mut c, a, mut strs, comp_key_expr(eid), hsid, a.exprs[eid].b, a.exprs[eid].c, a.exprs[eid].d, pos, end_pos)
+        return
+    }
+    comp_expr(mut c, a, mut strs, eid)
+}
+
 /// A function expression.
 priv fn comp_func_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
-    let pos: u32 = a.exprs[eid].pos
-    let end_pos: u32 = a.exprs[eid].end_pos
     let name: str = a.exprs[eid].str_val.clone()
     let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
-    // A function expression's own name is visible inside it (so it can recurse); an
-    // object-literal method carries `op = 1` and binds no name of its own.
-    let self_sid: u32 = if a.exprs[eid].op == 0u8 { name_sid } else { ATOM_EMPTY }
+    comp_func_expr_named(mut c, a, mut strs, eid, name_sid)
+}
+
+priv fn comp_func_expr_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, name_sid: u32) {
+    let pos: u32 = a.exprs[eid].pos
+    let end_pos: u32 = a.exprs[eid].end_pos
+    let own_name: str = a.exprs[eid].str_val.clone()
+    let self_sid: u32 = if a.exprs[eid].op == 0u8 && own_name.len > 0u64 { str_intern(mut strs, own_name) } else { ATOM_EMPTY }
     let proto: u32 = comp_fn_begin(mut c, comp_key_expr(eid), name_sid, a.exprs[eid].flag_a, a.exprs[eid].flag_b, false, CLASS_NONE, false, pos, end_pos)
     comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), a.exprs[eid].c, comp_func_blen(a, eid), AST_NONE, a.exprs[eid].flag_b, false, CLASS_NONE, false, self_sid, pos)
     comp_fn_end(mut c)
@@ -3466,9 +3759,13 @@ priv fn comp_func_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 
 /// An arrow function (a block body or an expression body).
 priv fn comp_arrow(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
+    comp_arrow_named(mut c, a, mut strs, eid, ATOM_EMPTY)
+}
+
+priv fn comp_arrow_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, name_sid: u32) {
     let pos: u32 = a.exprs[eid].pos
     let end_pos: u32 = a.exprs[eid].end_pos
-    let proto: u32 = comp_fn_begin(mut c, comp_key_expr(eid), ATOM_EMPTY, a.exprs[eid].flag_a, false, true, CLASS_NONE, false, pos, end_pos)
+    let proto: u32 = comp_fn_begin(mut c, comp_key_expr(eid), name_sid, a.exprs[eid].flag_a, false, true, CLASS_NONE, false, pos, end_pos)
     if a.exprs[eid].flag_b {
         comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), 0u32, 0u32, a.exprs[eid].a, false, false, CLASS_NONE, true, ATOM_EMPTY, 0u32)
     } else {
@@ -3492,11 +3789,12 @@ priv fn comp_new(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     comp_expr(mut c, a, mut strs, a.exprs[eid].a)
     let spread: bool = comp_args(mut c, a, mut strs, a.exprs[eid].c, a.exprs[eid].d, pos)
-    if spread {
-        comp_emit(mut c, OP_NEW_SPREAD, 0u32, 0u32, pos)
+    let cpc: u32 = if spread {
+        comp_emit_at(mut c, OP_NEW_SPREAD, 0u32, 0u32, pos)
     } else {
-        comp_emit(mut c, OP_NEW, a.exprs[eid].d, 0u32, pos)
+        comp_emit_at(mut c, OP_NEW, a.exprs[eid].d, 0u32, pos)
     }
+    comp_record_callee(mut c, a, mut strs, a.exprs[eid].a, cpc)
 }
 
 /// `a + b`, `a in b`, ...
@@ -3631,15 +3929,16 @@ priv fn comp_seq(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// `yield x` and `yield* x`.
 priv fn comp_yield(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
+    let is_async_gen: bool = c.prog.protos[c.cur_proto].is_async && c.prog.protos[c.cur_proto].is_generator
+    let y_idx: u32 = COMP_NONE
     if a.exprs[eid].a != AST_NONE {
-        // `yield local`: the slot read rides in the yield, where the long form needs an
-        // `OP_GET_LOCAL` first. A plain local of this frame cannot be a cell, so nothing can
-        // observe the read moving. `yield*` keeps the long form, since it consumes an
-        // iterable rather than a value.
-        if a.exprs[eid].flag_a == false {
+        if a.exprs[eid].flag_a == false && !is_async_gen {
             let slot: u32 = comp_plain_local(c, a, mut strs, a.exprs[eid].a)
             if slot != COMP_NONE {
-                comp_emit(mut c, OP_YIELD_LOCAL, slot, 0u32, pos)
+                y_idx = comp_emit_at(mut c, OP_YIELD_LOCAL, slot, 0u32, pos)
+                comp_unwind(mut c, a, mut strs, 0u32, pos)
+                comp_emit(mut c, OP_RETURN, 0u32, 0u32, pos)
+                comp_patch_b_here(mut c, y_idx)
                 return
             }
         }
@@ -3648,10 +3947,19 @@ priv fn comp_yield(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     }
     if a.exprs[eid].flag_a {
-        comp_emit(mut c, OP_YIELD_STAR, 0u32, 0u32, pos)
+        y_idx = comp_emit_at(mut c, OP_YIELD_STAR, 0u32, 0u32, pos)
     } else {
-        comp_emit(mut c, OP_YIELD, 0u32, 0u32, pos)
+        if is_async_gen {
+            comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+        }
+        y_idx = comp_emit_at(mut c, OP_YIELD, 0u32, 0u32, pos)
     }
+    if is_async_gen {
+        comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+    }
+    comp_unwind(mut c, a, mut strs, 0u32, pos)
+    comp_emit(mut c, OP_RETURN, 0u32, 0u32, pos)
+    comp_patch_b_here(mut c, y_idx)
 }
 
 /// `import(spec)`.
@@ -3753,7 +4061,9 @@ priv fn comp_find_loop(c: Comp, want_break: bool, label: u32) -> u32 {
         let j: u32 = cur - 1u32
         let kind: u8 = c.fns[f].loops[j].kind
         if label != 0u32 {
-            if comp_loop_has(c, j, label) { return j }
+            if comp_loop_has(c, j, label) {
+                if want_break || kind == COMP_LOOP_LOOP { return j }
+            }
         } else if want_break {
             if kind == COMP_LOOP_LOOP || kind == COMP_LOOP_SWITCH { return j }
         } else {
@@ -3809,6 +4119,16 @@ priv fn comp_unwind(mut c: Comp, a: AstArena, mut strs: StrTable, keep_tries: u3
             }
             saved.push(t)
             c.fns[f].tries.truncate((n - 1u32).to_u64())
+            if t.iter_slot != COMP_NONE {
+                if t.iter_async {
+                    let sk: u32 = comp_emit_at(mut c, OP_ITER_ASYNC_CLOSE, t.iter_slot, COMP_NONE, pos)
+                    comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+                    comp_emit(mut c, OP_CHECK_OBJ_RESULT, 0u32, 0u32, pos)
+                    comp_patch_b_here(mut c, sk)
+                } else {
+                    comp_emit(mut c, OP_ITER_CLOSE, t.iter_slot, 0u32, pos)
+                }
+            }
             if t.has_finally {
                 comp_finally_body(mut c, a, mut strs, t.fin_block)
             }
@@ -3857,6 +4177,8 @@ priv fn comp_stmt_list(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32,
 priv fn comp_return_leaf(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, pos: u32) -> bool {
     if v == AST_NONE { return false }
     if c.fns[c.cur_fn].tries.len() != 0u64 { return false }
+    if c.prog.protos[c.cur_proto].class_kind != CLASS_NONE { return false }
+    if c.prog.protos[c.cur_proto].is_async && c.prog.protos[c.cur_proto].is_generator { return false }
     if a.exprs[v].kind == EXPR_COND {
         let epos: u32 = a.exprs[v].pos
         let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.exprs[v].a, epos)
@@ -3887,8 +4209,15 @@ priv fn comp_return_expr(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, p
     } else {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     }
+    if c.prog.protos[c.cur_proto].is_async && c.prog.protos[c.cur_proto].is_generator {
+        comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+    }
     comp_unwind(mut c, a, mut strs, 0u32, pos)
-    comp_emit(mut c, OP_RETURN, 0u32, 0u32, pos)
+    if c.prog.protos[c.cur_proto].class_kind != CLASS_NONE {
+        comp_emit(mut c, OP_CTOR_RETURN, 0u32, 0u32, pos)
+    } else {
+        comp_emit(mut c, OP_RETURN, 0u32, 0u32, pos)
+    }
 }
 
 /// `return [v]`.
@@ -4804,6 +5133,7 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
     let is_of: bool = a.stmts[sid].kind == STMT_FOR_OF
     let is_await: bool = a.stmts[sid].flag_a
     let left_expr: u32 = a.stmts[sid].a
+    let left_pat: u32 = a.stmts[sid].b
     let right: u32 = a.stmts[sid].c
     let decl: u32 = a.stmts[sid].d
     let body: u32 = a.stmts[sid].e
@@ -4827,25 +5157,87 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
     }
     comp_emit(mut c, OP_SET_LOCAL, it, 0u32, pos)
     let labels: Vec<u32> = comp_take_labels(mut c)
-    let top: u32 = comp_here(c)
-    let step: u32 = if is_of {
-        comp_emit_at(mut c, OP_ITER_STEP, it, COMP_NONE, pos)
-    } else {
-        comp_emit_at(mut c, OP_FOR_IN, it, COMP_NONE, pos)
+    let f: u32 = c.cur_fn
+    let fin_inst: u32 = COMP_NONE
+    if is_of && !is_await {
+        fin_inst = comp_jump(mut c, OP_PUSH_FINALLY, pos)
+        c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: false })
     }
-    if is_await {
+    let top: u32 = comp_here(c)
+    let step: u32 = COMP_NONE
+    if is_of && is_await {
+        comp_emit(mut c, OP_ITER_ASYNC_NEXT, it, 0u32, pos)
         comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+        step = comp_emit_at(mut c, OP_ITER_RESULT, it, COMP_NONE, pos)
+        fin_inst = comp_jump(mut c, OP_PUSH_FINALLY, pos)
+        c.fns[f].tries.push(TryCtx { handlers: 1u32, has_finally: false, fin_block: AST_NONE, iter_slot: it, iter_async: true })
+    } else if is_of {
+        step = comp_emit_at(mut c, OP_ITER_STEP, it, COMP_NONE, pos)
+    } else {
+        step = comp_emit_at(mut c, OP_FOR_IN, it, COMP_NONE, pos)
     }
     comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, it, COMP_ITER_SYNC)
-    comp_bind_loop(mut c, a, mut strs, decl, left_expr, pos)
+    comp_bind_loop(mut c, a, mut strs, decl, left_expr, left_pat, pos)
     comp_stmt_noval(mut c, a, mut strs, body)
     comp_loop_set_cont_here(mut c)
+    if is_of && is_await {
+        comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
+    }
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)
-    let done: u32 = comp_here(c)
-    comp_patch_b(mut c, step, done)
-    comp_loop_patch_breaks(mut c, done)
-    comp_loop_drop(mut c)
-    comp_emit(mut c, OP_ITER_CLOSE, it, 0u32, pos)
+    if is_of && is_await {
+        let brk_at: u32 = comp_here(c)
+        comp_loop_patch_breaks(mut c, brk_at)
+        comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
+        let sk_b: u32 = comp_emit_at(mut c, OP_ITER_ASYNC_CLOSE, it, COMP_NONE, pos)
+        comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_CHECK_OBJ_RESULT, 0u32, 0u32, pos)
+        comp_patch_b_here(mut c, sk_b)
+        let norm_done: u32 = comp_here(c)
+        comp_patch_b(mut c, step, norm_done)
+        let tn: u32 = c.fns[f].tries.len().to_u32()
+        c.fns[f].tries.truncate((tn - 1u32).to_u64())
+        let skip_fin: u32 = comp_jump(mut c, OP_JUMP, pos)
+        comp_patch_here(mut c, fin_inst)
+        let exc_tmp: u32 = comp_new_tmp(mut c)
+        comp_emit(mut c, OP_SET_LOCAL, exc_tmp, 0u32, pos)
+        let cat_sw: u32 = comp_jump(mut c, OP_PUSH_CATCH, pos)
+        let sk_f: u32 = comp_emit_at(mut c, OP_ITER_ASYNC_CLOSE, it, COMP_NONE, pos)
+        comp_emit(mut c, OP_AWAIT, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        comp_patch_b_here(mut c, sk_f)
+        comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
+        let rethrow_j: u32 = comp_jump(mut c, OP_JUMP, pos)
+        comp_patch_here(mut c, cat_sw)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        comp_patch_here(mut c, rethrow_j)
+        comp_emit(mut c, OP_GET_LOCAL, exc_tmp, 0u32, pos)
+        comp_emit(mut c, OP_THROW, 0u32, 0u32, pos)
+        comp_patch_here(mut c, skip_fin)
+        comp_loop_drop(mut c)
+    } else if is_of {
+        let brk_at: u32 = comp_here(c)
+        comp_loop_patch_breaks(mut c, brk_at)
+        comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_ITER_CLOSE, it, 0u32, pos)
+        let after_done: u32 = comp_jump(mut c, OP_JUMP, pos)
+        let norm_done: u32 = comp_here(c)
+        comp_patch_b(mut c, step, norm_done)
+        comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
+        comp_patch_here(mut c, after_done)
+        let tn: u32 = c.fns[f].tries.len().to_u32()
+        c.fns[f].tries.truncate((tn - 1u32).to_u64())
+        let skip_fin: u32 = comp_jump(mut c, OP_JUMP, pos)
+        comp_patch_here(mut c, fin_inst)
+        comp_emit(mut c, OP_ITER_CLOSE, it, 1u32, pos)
+        comp_emit(mut c, OP_THROW, 0u32, 0u32, pos)
+        comp_patch_here(mut c, skip_fin)
+        comp_loop_drop(mut c)
+    } else {
+        let done: u32 = comp_here(c)
+        comp_patch_b(mut c, step, done)
+        comp_loop_patch_breaks(mut c, done)
+        comp_loop_drop(mut c)
+    }
     comp_scope_pop(mut c)
     if keep {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
@@ -4853,7 +5245,11 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
 }
 
 /// Binds the value on TOS to a `for..of`/`for..in` head.
-priv fn comp_bind_loop(mut c: Comp, a: AstArena, mut strs: StrTable, decl: u32, left_expr: u32, pos: u32) {
+priv fn comp_bind_loop(mut c: Comp, a: AstArena, mut strs: StrTable, decl: u32, left_expr: u32, left_pat: u32, pos: u32) {
+    if left_pat != AST_NONE {
+        comp_bind_pat(mut c, a, mut strs, left_pat, COMP_BIND_ASSIGN, false)
+        return
+    }
     if decl != AST_NONE {
         if a.stmts[decl].kind != STMT_VAR {
             comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
@@ -4988,7 +5384,7 @@ priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
         cat_inst = comp_jump(mut c, OP_PUSH_CATCH, pos)
         handlers = handlers + 1u32
     }
-    c.fns[f].tries.push(TryCtx { handlers: handlers, has_finally: has_finally, fin_block: fb })
+    c.fns[f].tries.push(TryCtx { handlers: handlers, has_finally: has_finally, fin_block: fb, iter_slot: COMP_NONE, iter_async: false })
     if has_finally {
         c.fns[f].finally_pcs.push(fin_inst)
     }
@@ -5024,6 +5420,9 @@ priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
         let n: u32 = c.fns[f].tries.len().to_u32()
         c.fns[f].tries.truncate((n - 1u32).to_u64())
     }
+    if skip != COMP_NONE {
+        comp_patch_here(mut c, skip)
+    }
     if has_finally {
         comp_finally_body(mut c, a, mut strs, fb)
         let end_jump: u32 = comp_jump(mut c, OP_JUMP, pos)
@@ -5031,9 +5430,6 @@ priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
         comp_finally_body(mut c, a, mut strs, fb)
         comp_emit(mut c, OP_THROW, 0u32, 0u32, pos)
         comp_patch_here(mut c, end_jump)
-    }
-    if skip != COMP_NONE {
-        comp_patch_here(mut c, skip)
     }
 }
 
@@ -5059,9 +5455,9 @@ priv fn comp_break_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, 
     let idx: u32 = comp_find_loop(c, want_break, lid)
     if idx == COMP_NONE {
         if want_break {
-            comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Illegal break statement.", pos)
+            comp_set_err(mut c, "Illegal break statement", pos)
         } else {
-            comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Illegal continue statement.", pos)
+            comp_set_err(mut c, "Illegal continue statement: no surrounding iteration statement", pos)
         }
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         return
@@ -5145,7 +5541,11 @@ priv fn comp_var_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
             if di == AST_NONE {
                 comp_emit(mut c, OP_UNDEF, 0u32, 0u32, a.var_decls[start + i].pos)
             } else {
-                comp_expr(mut c, a, mut strs, di)
+                if k == PAT_IDENT {
+                    comp_expr_named(mut c, a, mut strs, di, a.pats[dp].str_val)
+                } else {
+                    comp_expr(mut c, a, mut strs, di)
+                }
             }
             comp_bind_pat(mut c, a, mut strs, dp, mode, false)
             comp_mark_decl(mut c, a, mut strs, dp, di, sub)
