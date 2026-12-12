@@ -1029,7 +1029,7 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         let drv_spec: ps.RunSpec = ps.run_spec_default()
         drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
         drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
-        let drv_out: ps.Outcome = ps.run(drv_spec, ps.Script {
+        let drv_out: ps.Outcome = provide { std.sys.ProcSys } { ps.run_direct(drv_spec, ps.Script {
             name: "driver_sys.js",
             code: """
 await fs.write("/tmp/ps-stdsysos-test.txt", "hello-stdsys:" + __tok);
@@ -1038,7 +1038,7 @@ await fs.remove("/tmp/ps-stdsysos-test.txt");
 const ex1 = await process.exec(["/bin/sh", "-c", "cat"], { stdin: "piped:" + __tok });
 return { rawBack, code: ex1.code, stdout: ex1.stdout };
 """,
-        })
+        }) }
         match drv_out.result {
             ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
                 assert (ps.Value.text(values[0u64]) ?? "") == "hello-stdsys:my\"secret\\val"
@@ -2110,13 +2110,13 @@ return st.mode;
 }
 
 test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, EPIPE, NUL, VM timeout cap)" {
-    provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
+    provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host, std.sys.ProcSys } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("pipe_secret_val_987"))
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
         spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
 
-        let out: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out: ps.Outcome = ps.run_direct(spec.clone(), ps.Script {
             name: "proc_pipe.js",
             code: """
 // 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
@@ -2197,6 +2197,7 @@ return {
                 assert (ps.Value.text(values[12u64]) ?? "") == "TimeoutError"
                 match values[13u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
             }
+            ps.RunResult.Failed { error } => assert error.message == "EXPECT_OK",
             _ => assert false,
         }
 
@@ -2205,7 +2206,7 @@ return {
         let vm_to_spec: ps.RunSpec = ps.run_spec_default()
         vm_to_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
         vm_to_spec.limits.timeout_ms = .Some(150u64)
-        let vm_to_out: ps.Outcome = ps.run(vm_to_spec, ps.Script {
+        let vm_to_out: ps.Outcome = ps.run_direct(vm_to_spec, ps.Script {
             name: "proc_vm_timeout.js",
             code: "await process.exec(['/bin/sleep', '10'], { timeoutMs: 30000 }); return 1;",
         })
@@ -2476,4 +2477,102 @@ test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte 
     let oa: (u32, u32) = diag_line_col(sample, 9999u32)
     let ob: (u32, u32) = diag_line_col_indexed(sample, starts, 9999u32)
     assert oa.0 == ob.0 && oa.1 == ob.1
+}
+
+/// Mock worker-shareable `std.sys.Env` layer (mirrors Thermite's `WorkerEnv` in `apply_worker_host.blood`).
+priv layer TthWorkerEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+/// Mock worker-shareable `std.sys.Process` layer (mirrors Thermite's `WorkerProcess` in `apply_worker_host.blood`)
+/// proving `ps.run` (no stdin) ALSO compiles with zero `worker_violation` on stock Blood 0.0.2!
+priv layer TthWorkerProcess: std.sys.Process {
+    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    fn pid() -> u32 { std.os.current_pid() }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers on stock Blood 0.0.2" {
+    provide {
+        std.tasks.BlockingTasks,
+        ps.NoHost,
+        TthSecretsCtrlMem,
+        TthMockSecrets,
+        std.sys.SystemFs,
+        TthWorkerEnv,
+        std.sys.SystemRandom,
+        TthWorkerProcess,
+        std.sys.SystemNet,
+        std.sys.SystemDns,
+        std.sys.SystemClock,
+        std.sys.SystemTime,
+        std.sys.ProcSys,
+    } {
+        let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
+        let t0: u64 = std.sys.Clock.now()
+        let ok_sleep1: bool = false
+        let ok_sleep2: bool = false
+        let ok_pipe: bool = false
+        let ok_run: bool = false
+        scope {
+            let w1 = fork {
+                let spec: ps.RunSpec = ps.run_spec_default()
+                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                    name: "w1.js",
+                    code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            let w2 = fork {
+                let spec: ps.RunSpec = ps.run_spec_default()
+                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                    name: "w2.js",
+                    code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            let w3 = fork {
+                let spec: ps.RunSpec = ps.run_spec_default()
+                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                    name: "w3.js",
+                    code: """
+const wc = await process.exec(['/usr/bin/wc', '-c'], { stdin: __tok });
+const cat = await process.exec(['/bin/cat'], { stdin: 'p:' + __tok });
+return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
+""",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            // Also verify `ps.run` itself compiles with zero worker_violation inside `fork` on stock 0.0.2!
+            let w4 = fork {
+                let out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
+                    name: "w4.js",
+                    code: "return 21 * 2 === 42;",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            ok_sleep1 = w1.join_ok() ?? false
+            ok_sleep2 = w2.join_ok() ?? false
+            ok_pipe = w3.join_ok() ?? false
+            ok_run = w4.join_ok() ?? false
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert ok_sleep1 && ok_sleep2 && ok_pipe && ok_run
+        // Two 200ms sleeps running in parallel across OS workers finish well under 380ms (serialized >= 400ms)!
+        assert elapsed_ms < 380u64
+    }
 }

@@ -921,6 +921,31 @@ fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Ou
     provide { ps.NoOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
 
+/// Runs `script` with 100% worker-shareable OS-pipe `process.exec` (`ps.DirectOs`, using
+/// `std.sys.ProcSys` directly instead of `std.sys.Process`). Compiles cleanly inside `fork` workers
+/// on stock Blood 0.0.2 with zero `WinEnvRawSys`, zero `WorkerProcess` serialization, zero `/tmp`,
+/// and zero `/bin/sh`.
+fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
+}
+
+/// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
+fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    provide { ps.DirectOs } { api_run_inner(spec, script, .None, true) }
+}
+
+/// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
+fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
+fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.DirectOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+}
+
 priv fn api_source_too_large_outcome(src: str, name: str, max_bytes: u64, logs: Vec<str>) -> ps.Outcome {
     let msg: str = "Program is larger than ${max_bytes} bytes."
     let raw_d: Diagnostic = diag_parse(msg, src, 0u32)
