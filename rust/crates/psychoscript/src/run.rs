@@ -815,8 +815,17 @@ pub fn start_for_resume(
         #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
-        let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
-            .map_err(crate::snapshot::SnapshotError::new)?;
+        let (mut vm, entry_proto, _) = init_boot_vm(
+            host,
+            crate::Limits {
+                names: setup.limits.names,
+                ..restored.limits
+            },
+            &boot,
+            &program,
+            &atoms,
+        )
+        .map_err(crate::snapshot::SnapshotError::new)?;
         // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
         vm.host.meter.steps = restored.steps;
         vm.rebudget();
@@ -837,7 +846,14 @@ pub fn start_for_resume(
     #[cfg(feature = "labels")]
     host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);
-    let mut vm = Vm::new(host, restored.limits, atoms);
+    let mut vm = Vm::new(
+        host,
+        crate::Limits {
+            names: setup.limits.names,
+            ..restored.limits
+        },
+        atoms,
+    );
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
     vm.host.meter.steps = restored.steps;
     vm.rebudget();
@@ -913,11 +929,17 @@ pub fn finish(r: Running) -> Outcome {
 
 /// The outcome of the run's program, or of a session's call, copied out of the VM: its result, warnings and logs.
 pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
+    outcome_for(vm, code, true)
+}
+
+/// Like [`outcome`], optionally skipping `Limits::max_result_bytes` (used for synthetic `Session::start` /
+/// `LiveSession::start` initialization whose outcome is always `Value::Undef` / `"null"`).
+pub(crate) fn outcome_for(vm: &mut Vm, code: &str, enforce_result_limit: bool) -> Outcome {
     if vm.outcome.is_some() {
         vm.heap_final();
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
-        (Some((kind, message)), _) => Err(diagnostic(kind, message)),
+        (Some((kind, message)), _) => Err(fatal_diagnostic(vm, code, kind, message)),
         (None, Some(Ok(v))) => match vm.result_data.take() {
             Some(d) => Ok(d),
             None => match convert::to_data(vm, &v) {
@@ -932,7 +954,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         )),
     };
     let result = match (vm.fatal.clone(), result) {
-        (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
+        (Some((kind, message)), Ok(_)) => Err(fatal_diagnostic(vm, code, kind, message)),
         (_, r) => r,
     };
     // A result that held labeled values crosses as data without them once the hook allows it (`label_vm.rs`).
@@ -946,6 +968,27 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             vm.take_crossed();
             r
         }
+    };
+    let result = match (result, vm.limits.max_result_bytes) {
+        (Ok(d), Some(limit)) if enforce_result_limit => {
+            let bytes = d.to_json_string().len();
+            if bytes > limit {
+                let setting = vm
+                    .limits
+                    .names
+                    .max_result_bytes()
+                    .unwrap_or("Limits::max_result_bytes");
+                Err(diagnostic(
+                    DiagnosticKind::ResultLimitExceeded,
+                    format!(
+                        "The result is {bytes} bytes of JSON, over its limit of {limit} bytes; raise {setting}."
+                    ),
+                ))
+            } else {
+                Ok(d)
+            }
+        }
+        (r, _) => r,
     };
     let warnings = if result.is_ok() {
         warnings(vm, code)
@@ -973,7 +1016,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             metadata,
         },
         vm.limits.max_output_bytes,
-        vm.limits.max_result_bytes,
+        vm.limits.max_result_bytes.is_some(),
         dropped,
     )
 }
@@ -1034,6 +1077,26 @@ fn diagnostic_json(d: &Diagnostic) -> String {
         ));
     }
     Data::Object(fields).to_json_string()
+}
+
+/// The diagnostic for the run's fatal stop: a limit stop is located at the site it was raised at.
+pub(crate) fn fatal_diagnostic(
+    vm: &Vm,
+    code: &str,
+    kind: DiagnosticKind,
+    message: String,
+) -> Diagnostic {
+    let mut d = diagnostic(kind, message);
+    d.location = vm.fatal_site.map(|site| {
+        let (src_code, line_offset) = if site.source() == 0 {
+            (code, vm.line_offset)
+        } else {
+            let (_, src_code, line_offset) = vm.source_info(site.source());
+            (src_code, line_offset)
+        };
+        line_col_with_offset(src_code, site.offset(), line_offset)
+    });
+    d
 }
 
 /// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.
@@ -1346,27 +1409,12 @@ pub(crate) fn line_col_with_offset(code: &str, offset: u32, line_offset: u32) ->
 fn bound_output(
     mut outcome: Outcome,
     max: Option<usize>,
-    max_result: Option<usize>,
+    separate_result: bool,
     dropped: usize,
 ) -> Outcome {
-    if let Some(limit) = max_result
-        && let Ok(v) = &outcome.result
-    {
-        let bytes = v.to_json_string().len();
-        if bytes > limit {
-            outcome.result = Err(diagnostic(
-                DiagnosticKind::ResultLimitExceeded,
-                format!(
-                    "The result is {bytes} bytes of JSON, over its limit of {limit} bytes; raise Limits::max_result_bytes."
-                ),
-            ));
-        }
-    }
     let Some(max) = max else { return outcome };
     let mut value_bytes = 0;
-    if max_result.is_none()
-        && let Ok(v) = &outcome.result
-    {
+    if !separate_result && let Ok(v) = &outcome.result {
         let text = v.to_json_string();
         value_bytes = text.len();
         if value_bytes > max {

@@ -3435,6 +3435,82 @@ fn precompile_enforces_default_source_limit_at_the_raw_source_boundary() {
 }
 
 #[test]
+fn lowering_expansion_overhead_is_capped_in_precompile_and_prepare_entry() {
+    // ~6 KB raw source whose aliased import rewriting expands to ~4 MiB when lowered.
+    let long_name = "a".repeat(4096);
+    let expanding = format!(
+        "import {{ {long_name} as x }} from \"./dep.js\";\n{}",
+        "x;".repeat(1000)
+    );
+    assert!(
+        expanding.len() < 16_384,
+        "raw source ({} bytes) must fit well under 16 KiB",
+        expanding.len()
+    );
+
+    // 1) Modules::precompile refuses pathological lowering expansion under default limits.
+    let err = Modules::precompile(&expanding, "expand.js", false)
+        .expect_err("quadratic aliased-import lowering expansion must be refused in precompile");
+    match err {
+        ModuleError::Parse { diagnostic, .. } => {
+            assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+            assert!(
+                diagnostic
+                    .message_lossy()
+                    .contains("Lowered program is larger than"),
+                "{}",
+                diagnostic.message_lossy()
+            );
+            assert_eq!(diagnostic.location, None);
+        }
+        other => panic!("expected ModuleError::Parse for lowering cap, got {other:?}"),
+    }
+
+    // 2) Modules::prepare_entry refuses expansion under max_source_bytes: Some(16_384) for both
+    // an imported module and the entry itself.
+    let loader = MemoryLoader::new()
+        .with_source("dep.js", format!("export const {long_name} = 1;"))
+        .with_source("expand.js", expanding.clone());
+    let modules = Modules::new(loader).with_limits(small_limits(16_384));
+
+    let err = modules
+        .prepare_entry("import './expand.js'; return 1;", "entry.js", false)
+        .expect_err("expanding imported module must be refused under 16 KiB limit");
+    match err {
+        ModuleError::Parse { name, diagnostic } => {
+            assert_eq!(name, "expand.js");
+            assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+            assert!(
+                diagnostic
+                    .message_lossy()
+                    .contains("Lowered program is larger than"),
+                "{}",
+                diagnostic.message_lossy()
+            );
+        }
+        other => panic!("expected ModuleError::Parse for imported module, got {other:?}"),
+    }
+
+    let err = modules
+        .prepare_entry(&expanding, "entry.js", false)
+        .expect_err("expanding entry must be refused under 16 KiB limit");
+    match err {
+        ModuleError::Parse { name, diagnostic } => {
+            assert_eq!(name, "entry.js");
+            assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+            assert!(
+                diagnostic
+                    .message_lossy()
+                    .contains("Lowered program is larger than"),
+                "{}",
+                diagnostic.message_lossy()
+            );
+        }
+        other => panic!("expected ModuleError::Parse for entry, got {other:?}"),
+    }
+}
+
+#[test]
 fn the_embedders_runtime_bounds_modules_without_limits_on_the_module_system() {
     let dir = TempDir::new("limits-runtime");
     let limit = 512;
@@ -3635,6 +3711,59 @@ fn deeply_nested_modules_do_not_overflow_stack_during_lowering() {
         .with_compile_stack_bytes(budget);
     let rt = Runtime::make().extension(modules.clone());
     assert_eq!(run_on_a_small_stack(modules, rt), json!(true));
+}
+
+#[test]
+fn deeply_nested_typescript_qualified_names_and_namespaces_are_rejected() {
+    let deep_qualified = format!("export type T = A{};", ".B".repeat(8_000));
+    let err = Modules::precompile(&deep_qualified, "qualified.ts", true)
+        .expect_err("8,000-deep TSQualifiedName must be refused by AST depth guard");
+    let diag = err.diagnostic().expect("parse diagnostic");
+    assert_eq!(diag.kind, DiagnosticKind::ParseError);
+    assert!(
+        diag.message_lossy()
+            .contains("nested more than 2000 levels deep"),
+        "{}",
+        diag.message_lossy()
+    );
+
+    let deep_namespace = format!("declare namespace A{} {{}}", ".B".repeat(3_000));
+    let err = Modules::precompile(&deep_namespace, "namespace.ts", true)
+        .expect_err("3,000-deep dotted TSNamespaceDeclaration must be refused by AST depth guard");
+    let diag = err.diagnostic().expect("parse diagnostic");
+    assert_eq!(diag.kind, DiagnosticKind::ParseError);
+    assert!(
+        diag.message_lossy()
+            .contains("nested more than 2000 levels deep"),
+        "{}",
+        diag.message_lossy()
+    );
+
+    let modules = Modules::new(
+        MemoryLoader::new()
+            .with_ts("qualified.ts", deep_qualified)
+            .with_ts("namespace.ts", deep_namespace),
+    );
+    for (specifier, label) in [
+        ("./qualified.ts", "TSQualifiedName"),
+        ("./namespace.ts", "TSNamespaceDeclaration"),
+    ] {
+        let err = modules
+            .prepare_entry(
+                &format!("import \"{specifier}\"; return 1;"),
+                "entry.ts",
+                true,
+            )
+            .expect_err(&format!("deep {label} import must be refused"));
+        let diag = err.diagnostic().expect("parse diagnostic");
+        assert_eq!(diag.kind, DiagnosticKind::ParseError);
+        assert!(
+            diag.message_lossy()
+                .contains("nested more than 2000 levels deep"),
+            "{}",
+            diag.message_lossy()
+        );
+    }
 }
 
 #[test]
@@ -4962,4 +5091,34 @@ fn a_session_round_trips_a_json_import() {
         .restore_session(&decoded)
         .expect("the session restores");
     assert_eq!(call(&mut restored), json!([41, 2]));
+}
+
+#[test]
+fn a_call_of_an_import_that_starts_a_statement_keeps_automatic_semicolon_insertion() {
+    let dir = TempDir::new("asi-call");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "m.js",
+            "export function a() { return 1 }\nexport function b() { return 2 }\nexport function t(s) { return s.raw[0] }",
+        )),
+        dir.path(),
+    );
+    // No semicolon after `a()`: a line can't go on with an identifier, so ASI ends the statement there and `b()`
+    // is a statement of its own, as in Node and the reference.
+    assert_eq!(
+        bench.ok("import {a,b} from './m.js'\nconst x=a()\nb()\nreturn x\n"),
+        json!(1)
+    );
+    // The same for a tagged template, a call that goes on (`b().toFixed`), and statement positions without braces.
+    assert_eq!(
+        bench.ok(
+            "import {a,b,t} from './m.js'\nlet n = 0\nconst x=a()\nt`k`\nb().toFixed()\nif (x) b()\nelse n = 9\nfor (const i of [1]) b()\nreturn [x, n]\n"
+        ),
+        json!([1, 0])
+    );
+    // A call of an import that starts a statement after an assignment leaves the assignment alone.
+    assert_eq!(
+        bench.ok("import {a} from './m.js'\nlet v\nv = 0\na()\nreturn v\n"),
+        json!(0)
+    );
 }

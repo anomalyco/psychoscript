@@ -3,17 +3,52 @@
 
 use std::fmt;
 
+/// What the embedder calls the settings behind [`Limits`]: a limit stop's message names the setting that raises it.
+/// `None` (the default, or an empty/whitespace-only string) names the `Limits` field (`Limits::max_objects`,
+/// `Limits::max_result_bytes`), and `MemoryLimitExceeded` then names none. Host configuration, like
+/// [`Runtime::locale`](crate::Runtime::locale): never saved with a run, so a resumed run or restored session takes the
+/// names of the runtime that resumes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LimitNames {
+    /// The setting [`Limits::max_objects`] comes from, as in `"raise max_objects"`.
+    pub max_objects: Option<&'static str>,
+    /// The setting [`Limits::max_strings`] comes from.
+    pub max_strings: Option<&'static str>,
+    /// The setting [`Limits::max_heap_bytes`] comes from.
+    pub max_heap_bytes: Option<&'static str>,
+    /// The setting [`Limits::max_result_bytes`] comes from.
+    pub max_result_bytes: Option<&'static str>,
+}
+
+impl LimitNames {
+    pub(crate) fn max_objects(self) -> Option<&'static str> {
+        self.max_objects.filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn max_strings(self) -> Option<&'static str> {
+        self.max_strings.filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn max_heap_bytes(self) -> Option<&'static str> {
+        self.max_heap_bytes.filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn max_result_bytes(self) -> Option<&'static str> {
+        self.max_result_bytes.filter(|s| !s.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<usize>,
-    /// The most bytes the run's heap may hold: everything it can still reach, in the size model the reference
-    /// shares (see `heap.rs`), not the process's memory. A run over it stops with `MemoryLimitExceeded`.
     /// The most bytes of JSON the run's result may be, on its own: a result over it fails the run with
     /// [`DiagnosticKind::ResultLimitExceeded`], and `max_output_bytes` then bounds the logs alone. `None` (the default)
     /// is the reference's behaviour: the result shares `max_output_bytes` with the logs and a result over it is cut into
     /// a string. Rust-only, as `max_source_bytes` is.
     pub max_result_bytes: Option<usize>,
+    /// The most bytes the run's heap may hold: everything it can still reach, in the size model the reference
+    /// shares (see `heap.rs`), not the process's memory. A run over it stops with `MemoryLimitExceeded`.
     pub max_heap_bytes: Option<u64>,
     /// The deepest nesting a value may have where it crosses between the program and the host: the result, a host
     /// call's arguments and what it returns. `JSON.stringify` copies to the same depth. `None` is 32; at most
@@ -55,6 +90,8 @@ pub struct Limits {
     /// [`DEFAULT_MAX_ARRAY_LENGTH`](crate::DEFAULT_MAX_ARRAY_LENGTH) (10,000,000); at most
     /// [`LIMIT_CEILING`](crate::LIMIT_CEILING).
     pub max_array_length: Option<usize>,
+    /// What the embedder calls these settings, for the remedy a limit stop's message names; see [`LimitNames`].
+    pub names: LimitNames,
 }
 
 impl Limits {
