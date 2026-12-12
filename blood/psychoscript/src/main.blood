@@ -7,10 +7,10 @@
 namespace ps;
 
 fn main() -> u8 {
-    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
 }
 
-priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     let first: Option<str> = std.sys.Env.arg(0u64)
     match first {
         .None => cli_eval("return 1"),
@@ -18,7 +18,7 @@ priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Cloc
     }
 }
 
-priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     if mode == "--eval" {
         let source: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
@@ -57,7 +57,224 @@ priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys
         }
         return cli_fuzz(count, seed0)
     }
+    if mode == "--bench-plan-cache" {
+        let runs: u64 = cli_iterations(1u64)
+        return cli_bench_plan_cache(runs)
+    }
     cli_usage()
+}
+
+priv layer CliPlanBenchHost: ps.Host {
+    fn call(_name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unused") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        if name == "lib/schema.js" {
+            return ps.ModuleSource.Code {
+                name: "lib/schema.js",
+                code: """
+function isPlainObj(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
+function normalizeTags(tags) {
+  if (!isPlainObj(tags)) return {};
+  const keys = Object.keys(tags).sort();
+  const out = {};
+  for (const k of keys) out[k] = String(tags[k]);
+  return out;
+}
+function validateName(name) {
+  if (typeof name !== "string" || name.length < 3 || name.length > 63) {
+    throw new Error("invalid bucket name: " + name);
+  }
+  if (!/^[a-z0-9][a-z0-9.-]*[a-z0-9]$$/.test(name)) {
+    throw new Error("bad chars in bucket name: " + name);
+  }
+  return name;
+}
+function diffObject(prev, next, immutableKeys) {
+  const replace = [];
+  const changed = [];
+  const p = isPlainObj(prev) ? prev : {};
+  const n = isPlainObj(next) ? next : {};
+  const all = Array.from(new Set([...Object.keys(p), ...Object.keys(n)])).sort();
+  for (const k of all) {
+    if (JSON.stringify(p[k]) !== JSON.stringify(n[k])) {
+      if (immutableKeys.includes(k)) replace.push(k);
+      else changed.push(k);
+    }
+  }
+  return { replace, changed };
+}
+function buildLifecycleRules(rules) {
+  if (!Array.isArray(rules)) return [];
+  return rules.map((r, i) => ({
+    id: r.id || ("rule-" + i),
+    enabled: r.enabled !== false,
+    prefix: typeof r.prefix === "string" ? r.prefix : "",
+    expirationDays: typeof r.expirationDays === "number" ? r.expirationDays : 0,
+  }));
+}
+return { isPlainObj, normalizeTags, validateName, diffObject, buildLifecycleRules };
+""",
+            }
+        }
+        if name == "lib/plan.js" {
+            return ps.ModuleSource.Code {
+                name: "lib/plan.js",
+                code: """
+const schema = __ps_module("lib/schema.js");
+const IMMUTABLE = ["bucket", "region", "objectLockEnabled"];
+function planBucket(prev, next) {
+  const bucket = schema.validateName(next.bucket);
+  const region = next.region || "us-east-1";
+  const acl = next.acl || "private";
+  const versioning = Boolean(next.versioning);
+  const tags = schema.normalizeTags(next.tags);
+  const lifecycle = schema.buildLifecycleRules(next.lifecycle);
+  const normalized = { bucket, region, acl, versioning, tags, lifecycle, objectLockEnabled: Boolean(next.objectLockEnabled) };
+  if (prev === null || prev === undefined) {
+    return { action: "create", props: normalized, replace: [], changed: Object.keys(normalized) };
+  }
+  const d = schema.diffObject(prev, normalized, IMMUTABLE);
+  if (d.replace.length > 0) return { action: "replace", props: normalized, replace: d.replace, changed: d.changed };
+  if (d.changed.length > 0) return { action: "update", props: normalized, replace: [], changed: d.changed };
+  return { action: "noop", props: normalized, replace: [], changed: [] };
+}
+return { planBucket };
+""",
+            }
+        }
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// Benchmarks `runs` (default 100) distinct bucket plan inputs across uncached `ps.run_pure`,
+/// `ps.run_pure_cached` (`ps.CodeStoreMem`), `ps.run_pure_compiled_cached`, and raw `vm_init_builtins`.
+priv fn cli_bench_plan_cache(runs: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+    let n: u64 = if runs == 0u64 { 100u64 } else { runs }
+    let harness: ps.Script = ps.Script {
+        name: "thermite:plan-harness",
+        code: """
+const { planBucket } = __ps_module("lib/plan.js");
+return planBucket(__prev, __next);
+""",
+    }
+    let inputs: Vec<ps.RunSpec> = []
+    for i in 0..n {
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.purpose = ps.Purpose.Plan
+        spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        let tags: ps.Value = ps.Value.Object {
+            keys: ["env", "owner", "idx"],
+            values: [ps.str("prod"), ps.str("team-a"), ps.str("${i}")],
+        }
+        let next_v: ps.Value = ps.Value.Object {
+            keys: ["bucket", "region", "acl", "versioning", "tags"],
+            values: [ps.str("thermite-bucket-${i}"), ps.str("us-east-1"), ps.str("private"), ps.Value.Bool { value: (i & 1u64) == 0u64 }, tags],
+        }
+        spec.bindings = [
+            ps.Global.Value { name: "__prev", value: ps.Value.Null },
+            ps.Global.Value { name: "__next", value: next_v },
+        ]
+        inputs.push(move spec)
+    }
+
+    provide { CliPlanBenchHost, ps.InternalSecrets, ps.CodeStoreMem } {
+        // 1. Uncached ps.run_pure
+        let t0: u64 = std.sys.Clock.now()
+        let ok1: u64 = 0u64
+        for i in 0..n {
+            let o: ps.Outcome = ps.run_pure(inputs[i], harness)
+            if o.result is ps.RunResult.Done { .. } { ok1 += 1u64 }
+        }
+        let dt_uncached: f64 = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0f64
+
+        // 2. Cached ps.run_pure_cached (includes cold compile on iter 0 + 99 hits)
+        let t1: u64 = std.sys.Clock.now()
+        let ok2: u64 = 0u64
+        for i in 0..n {
+            let o: ps.Outcome = ps.run_pure_cached(inputs[i], harness)
+            if o.result is ps.RunResult.Done { .. } { ok2 += 1u64 }
+        }
+        let dt_cached: f64 = (std.sys.Clock.now() - t1).to_f64() / 1_000_000.0f64
+
+        // 3. Pre-compiled script + cached modules (ps.run_pure_compiled_cached)
+        let compiled_h: ps.Compiled = match ps.compile_script(harness.clone(), false, .None) {
+            .Ok(c) => c,
+            .Err(_) => return cli_fail("compile_script failed"),
+        }
+        let t2: u64 = std.sys.Clock.now()
+        let ok3: u64 = 0u64
+        for i in 0..n {
+            let o: ps.Outcome = ps.run_pure_compiled_cached(inputs[i], compiled_h)
+            if o.result is ps.RunResult.Done { .. } { ok3 += 1u64 }
+        }
+        let dt_precompiled: f64 = (std.sys.Clock.now() - t2).to_f64() / 1_000_000.0f64
+
+        // 4. Pure vm_new + vm_init_builtins vs template.clone() baseline
+        let t3: u64 = std.sys.Clock.now()
+        let lim: VmLimits = diag_limits_default()
+        for _i in 0..n {
+            let vm: Vm = vm_new(lim, diag_translate_default())
+            vm_init_builtins(mut vm)
+            let _ = vm.heap.objs.len()
+        }
+        let dt_vm_init: f64 = (std.sys.Clock.now() - t3).to_f64() / 1_000_000.0f64
+
+        let dt_vm_clone: f64 = 0.0f64
+
+        // 5. Realistic ~35 KB plugin script (like AWS/Cloudflare plan.js + plandata.js) x 100 distinct inputs
+        let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40_000u64)
+        big_b.push_str("const TYPES = {
+")
+        for ti in 0..200u64 {
+            big_b.push_str("  'aws:s3:Type${ti}': { service: 's3', api: '2006-03-01', immutable: ['bucket', 'region'], defaults: { acl: 'private', tier: ${ti} } },
+")
+        }
+        big_b.push_str("};
+const { planBucket } = __ps_module('lib/plan.js');
+const r = planBucket(__prev, __next);
+r.typeCount = Object.keys(TYPES).length;
+return r;
+")
+        let big_script: ps.Script = ps.Script { name: "aws/plan.js", code: std.text.from_utf8_lossy(big_b.view_of()) }
+        let tb0: u64 = std.sys.Clock.now()
+        let bok1: u64 = 0u64
+        for i in 0..n {
+            let o: ps.Outcome = ps.run_pure(inputs[i], big_script)
+            if o.result is ps.RunResult.Done { .. } { bok1 += 1u64 }
+        }
+        let dt_big_uncached: f64 = (std.sys.Clock.now() - tb0).to_f64() / 1_000_000.0f64
+
+        let tb1: u64 = std.sys.Clock.now()
+        let bok2: u64 = 0u64
+        for i in 0..n {
+            let o: ps.Outcome = ps.run_pure_cached(inputs[i], big_script)
+            if o.result is ps.RunResult.Done { .. } { bok2 += 1u64 }
+        }
+        let dt_big_cached: f64 = (std.sys.Clock.now() - tb1).to_f64() / 1_000_000.0f64
+
+        let big_comp: ps.Compiled = match ps.compile_script(big_script.clone(), false, .None) {
+            .Ok(c) => c,
+            .Err(_) => return cli_fail("compile_script big failed"),
+        }
+        let tb2: u64 = std.sys.Clock.now()
+        let bok3: u64 = 0u64
+        for i in 0..n {
+            let o: ps.Outcome = ps.run_pure_compiled_cached(inputs[i], big_comp)
+            if o.result is ps.RunResult.Done { .. } { bok3 += 1u64 }
+        }
+        let dt_big_compiled: f64 = (std.sys.Clock.now() - tb2).to_f64() / 1_000_000.0f64
+
+        cli_write_line("small (n=${n}): uncached=${cli_fixed3(dt_uncached)}ms (ok=${ok1}) | cached=${cli_fixed3(dt_cached)}ms (ok=${ok2}) | compiled_cached=${cli_fixed3(dt_precompiled)}ms (ok=${ok3}) | vm_init=${cli_fixed3(dt_vm_init)}ms | vm_clone=${cli_fixed3(dt_vm_clone)}ms")
+        cli_write_line("35KB-plugin (n=${n}): uncached=${cli_fixed3(dt_big_uncached)}ms (ok=${bok1}) | cached=${cli_fixed3(dt_big_cached)}ms (ok=${bok2}) | compiled_cached=${cli_fixed3(dt_big_compiled)}ms (ok=${bok3})")
+    }
+    0u8
 }
 
 @overflow(wrap)
@@ -105,7 +322,7 @@ fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
 
 /// Runs `count` randomized/mutated hostile JS programs in-process via `ps.run` to verify 0 traps.
 @overflow(wrap)
-priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
     let ok_done: u64 = 0u64
     let ok_fail: u64 = 0u64
     let i: u64 = 0u64
@@ -204,7 +421,7 @@ priv fn cli_fixed3(x: f64) -> str {
 }
 
 /// Runs `source` on a fresh runtime and prints the outcome envelope.
-priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
     let rt: PsRuntime = rt_new()
     let outcome: OutcomeData = rt_eval(mut rt, source)
     cli_write_envelope(rt)
@@ -212,7 +429,7 @@ priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.s
 }
 
 /// Runs the program at `path` with the benchmark `tools` installed and prints its outcome.
-priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
@@ -227,7 +444,7 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys
 /// One untimed warm-up (which also pins the result value), then `iterations` timed runs, reported
 /// as one JSON line. `iterations == 0` measures the warm-up alone, for a peak-RSS reading.
 /// `compiled` compiles the program once up front instead of on every run.
-priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),

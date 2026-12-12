@@ -1665,7 +1665,7 @@ fn lbl_eval_builtin_verdict(cfg: LabelConfig, kind_name: str, labels: Vec<str>) 
     LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
 }
 
-fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm.labels.cfg.enabled || set == 0u32 { return .None }
     let kind_name: str = lbl_decision_kind_name(kind)
     let labels: Vec<str> = lbl_labels_of(vm, set)
@@ -1784,11 +1784,11 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
     .None
 }
 
-fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     lbl_decide_on(mut vm, kind, set, detail, false, SLOT_UNDEF)
 }
 
-fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !val_is_lbl(s) { return ops_truthy(vm, s) }
     let pair: (Slot, u32) = lbl_unlabel(vm, s)
     let ans: Option<bool> = lbl_decide_on(mut vm, kind, pair.1, detail, true, s)
@@ -1799,7 +1799,7 @@ fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Hos
     }
 }
 
-fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !val_is_lbl(s) {
         return if undef_only { val_is_undef(s) } else { val_is_nullish(s) }
     }
@@ -1882,7 +1882,7 @@ fn lbl_eval_builtin_derived(cfg: LabelConfig, op: str, labels: Vec<str>) -> Labe
     LabelDerived { tag: DERIVED_ALLOW, give_json: "", failure: lbl_failure_empty() }
 }
 
-fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     let labels: Vec<str> = lbl_labels_of(vm, set)
     let site: ReadSite = lbl_read_site(mut vm)
     let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
@@ -2012,7 +2012,7 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
     lbl_make_from(mut vm, plain_res, set, op, inputs)
 }
 
-fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if set == 0u32 || !vm.labels.cfg.enabled { return res }
     if !lbl_derives(vm, set) {
         return lbl_relabel(mut vm, res, set)
@@ -2020,7 +2020,7 @@ fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> S
     lbl_ask_derivation(mut vm, op, inputs, res, set, [])
 }
 
-fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if set == 0u32 || !vm.labels.cfg.enabled { return res }
     if !lbl_derives(vm, set) {
         return lbl_make_text(mut vm, res, set, move parts)
@@ -2041,7 +2041,7 @@ fn rt_show_err_msg(vm: Vm, err: Slot) -> str {
     "labeled value not allowed"
 }
 
-fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     let set: u32 = vm.labels.crossed
     vm.labels.crossed = 0u32
     if set == 0u32 || !vm.labels.cfg.enabled { return true }
@@ -2207,7 +2207,7 @@ fn lbl_dispatch_native(
     this_val: Slot,
     args: Vec<Slot>,
     is_ctor: bool,
-) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let info: (u8, str) = lbl_native_info(vm, callee_oid, native_id, is_ctor)
     let cls: u8 = info.0
     let op_name: str = info.1

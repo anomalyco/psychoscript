@@ -133,7 +133,7 @@ fn std_state_new() -> StdState {
     }
 }
 
-fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if vm.std_state.initialized { return }
     let keep_host_sec: bool = vm.std_state.secrets.use_host_secrets
     let rand_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(24u64)
@@ -186,7 +186,7 @@ fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
     val_obj(pid)
 }
 
-fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
     prom_resolve(mut vm, pid, val)
@@ -606,7 +606,7 @@ fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
 // Global installer (`env`, `fs`, `process`, `crypto`, `fetch`, `time`)
 // ---------------------------------------------------------------------------
 
-fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm.std_state.cfg.enabled { return }
     std_ensure_init(mut vm)
     let op: i32 = vm.protos.object_proto.to_i32()
@@ -661,7 +661,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi } {
 // Native dispatch (800..839)
 // ---------------------------------------------------------------------------
 
-fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let _ = data
     let _ = is_ctor
     std_ensure_init(mut vm)
@@ -720,7 +720,7 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
 /// Sleeps for `ms` milliseconds (capped at 1 hour, respecting VM timeout limits) and resolves to
 /// `undefined`. Matches `rust/crates/psychoscript-std/src/time.rs`: negative, NaN, infinite, or
 /// non-number arguments sleep for 0 ms.
-priv fn std_op_time_sleep(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_time_sleep(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if !vm_check_clock(mut vm) { return SLOT_UNDEF }
     let wait_ms: u64 = 0u64
     if args.len() > 0u64 {
@@ -753,7 +753,7 @@ priv fn std_op_time_sleep(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
 // ---------------------------------------------------------------------------
 
 /// Reads an environment variable from `cfg.env_vars` or (when `inherit_env`) the OS environment.
-priv fn std_read_env_raw(cfg: StdConfig, name: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi } {
+priv fn std_read_env_raw(cfg: StdConfig, name: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     let found: Option<str> = cfg.env_vars.lookup_str(name)
     if found is .Some(v) { return .Some(v) }
     if cfg.inherit_env {
@@ -825,7 +825,7 @@ fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
 }
 
 /// Picks the configured HTTP proxy URL from `HTTP_PROXY` / `http_proxy` (if not bypassed).
-fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, ps.OsAbi } {
+fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     let np: str = std_read_env_raw(cfg, "NO_PROXY") ?? (std_read_env_raw(cfg, "no_proxy") ?? "")
     if std_proxy_bypassed(target_host, np) { return .None }
     let raw: str = std_read_env_raw(cfg, "HTTP_PROXY") ?? (std_read_env_raw(cfg, "http_proxy") ?? "")
@@ -836,7 +836,7 @@ fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUr
     .None
 }
 
-priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) { return SLOT_UNDEF }
     let name: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
     let found: Option<str> = vm.std_state.cfg.env_vars.lookup_str(name)
@@ -871,7 +871,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
 // fs.read / fs.write / fs.list / fs.stat / fs.remove
 // ---------------------------------------------------------------------------
 
-priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
         return std_reject_promise(mut vm, e)
@@ -1017,7 +1017,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     std_reject_promise(mut vm, e)
 }
 
-priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() < 2u64 || !val_is_str(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
         return std_reject_promise(mut vm, e)
@@ -1059,7 +1059,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     std_resolve_promise(mut vm, SLOT_UNDEF)
 }
 
-priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
         return std_reject_promise(mut vm, e)
@@ -1108,7 +1108,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     std_resolve_promise(mut vm, val_obj(oid))
 }
 
-priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
     }
@@ -1175,7 +1175,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     std_resolve_promise(mut vm, val_obj(arr_id))
 }
 
-priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
     }
@@ -1207,7 +1207,7 @@ fn std_bytes_has_nul(b: [u8]) -> bool {
     false
 }
 
-priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || val_is_lbl(args[0u64]) || !val_is_obj(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
     }
@@ -1485,7 +1485,7 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
     std_make_array_buffer(mut vm, move made)
 }
 
-priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() < 2u64 {
         return std_reject_coded(mut vm, "TypeError", "digest requires an algorithm and data", "")
     }
@@ -1528,7 +1528,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
     std_resolve_promise(mut vm, out)
 }
 
-priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() < 3u64 {
         return std_reject_coded(mut vm, "TypeError", "importKey requires format, keyData, and algorithm", "")
     }
@@ -1583,7 +1583,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
     std_resolve_promise(mut vm, val_obj(oid))
 }
 
-priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() < 3u64 {
         return std_reject_coded(mut vm, "TypeError", "sign requires algorithm, key, and data", "")
     }
@@ -1625,7 +1625,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
     std_resolve_promise(mut vm, out)
 }
 
-priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() < 4u64 {
         return std_reject_coded(mut vm, "TypeError", "verify requires algorithm, key, signature, and data", "")
     }
@@ -1664,7 +1664,7 @@ priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
     std_resolve_promise(mut vm, val_bool(sc_ct_eq(expected.view_of(), sig_rev.bytes.view_of())))
 }
 
-priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     if args.len() == 0u64 || !val_is_obj(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeMismatchError", "getRandomValues fills an integer typed array.", "")
@@ -1707,7 +1707,7 @@ priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
     args[0u64]
 }
 
-priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(16u64)
     let bsl: [u8] = buf.slice_mut(0u64, 16u64)
@@ -1721,7 +1721,7 @@ priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secret
     val_str(str_alloc(mut vm.strs, u))
 }
 
-priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
+priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     if args.len() == 0u64 || !val_is_num(args[0u64]) {
         vm_throw_type(mut vm, "randomSecret makes 1 to 4096 characters")
@@ -1766,7 +1766,7 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
     val_str(str_alloc(mut vm.strs, handle))
 }
 
-priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if !vm_check_random(mut vm) {
         let e: Slot = vm.exception
         vm.has_exception = false
@@ -1941,7 +1941,7 @@ priv fn std_make_blob_obj(mut vm: Vm, move data: Vec<u8>, mime_type: str, has_fi
     val_obj(oid)
 }
 
-priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let txt: str = std.text.from_utf8_lossy(data.view_of())
@@ -1949,14 +1949,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     std_resolve_promise(mut vm, val_str(sid))
 }
 
-priv fn std_op_blob_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_blob_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let u: Slot = std_make_uint8_array(mut vm, move data)
     std_resolve_promise(mut vm, u)
 }
 
-priv fn std_op_blob_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_blob_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let ab: Slot = std_make_array_buffer(mut vm, move data)
@@ -1994,7 +1994,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
     val_obj(oid)
 }
 
-priv fn std_fd_entries_arr(mut vm: Vm, this_val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_fd_entries_arr(mut vm: Vm, this_val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let es: Slot = std_opt_field(mut vm, this_val, "_entries")
     if !val_is_obj(es) { return .None }
     let oid: u64 = val_as_id(es).to_u64()
@@ -2013,7 +2013,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
     .Some((kstr, vm.heap.arrays[pp][1u64]))
 }
 
-priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let want: str = if args.len() > 0u64 {
         let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
         match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
@@ -2028,7 +2028,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     SLOT_NULL
 }
 
-priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let want: str = if args.len() > 0u64 {
         let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
         match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
@@ -2046,7 +2046,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
     val_obj(out_id)
 }
 
-priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let want: str = if args.len() > 0u64 {
         let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
         match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
@@ -2061,7 +2061,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     SLOT_FALSE
 }
 
-priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_set: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_set: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() < 2u64 {
         vm_throw_type(mut vm, "FormData requires name and value arguments")
         return SLOT_UNDEF
@@ -2107,7 +2107,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
     SLOT_UNDEF
 }
 
-priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let want: str = if args.len() > 0u64 {
         let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
         match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
@@ -2125,7 +2125,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
     SLOT_UNDEF
 }
 
-priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !ops_is_callable(vm, args[0u64]) {
         vm_throw_type(mut vm, "FormData.forEach expects a callback function")
         return SLOT_UNDEF
@@ -2148,7 +2148,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     SLOT_UNDEF
 }
 
-priv fn std_op_fd_iter(mut vm: Vm, this_val: Slot, kind: i64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fd_iter(mut vm: Vm, this_val: Slot, kind: i64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
     let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
     if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
@@ -2294,7 +2294,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
     .None
 }
 
-priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if !val_is_obj(this_val) { return "" }
     let hs: Slot = std_opt_field(mut vm, this_val, "headers")
     if !val_is_obj(hs) { return "" }
@@ -2312,7 +2312,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str 
     out
 }
 
-priv fn std_resp_consume_bytes(mut vm: Vm, this_val: Slot) -> Result<Vec<u8>, Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_resp_consume_bytes(mut vm: Vm, this_val: Slot) -> Result<Vec<u8>, Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if !val_is_obj(this_val) {
         return .Err(std_reject_coded(mut vm, "TypeError", "Invalid Response receiver", ""))
     }
@@ -2386,7 +2386,7 @@ priv fn std_make_response_obj(
     val_obj(oid)
 }
 
-priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if val_is_obj(this_val) {
         let soid: u32 = val_as_id(this_val)
         std_set_own_prop(mut vm, soid, "_disturbed", SLOT_TRUE, PROP_HIDDEN)
@@ -2398,7 +2398,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
     std_resolve_promise(mut vm, SLOT_UNDEF)
 }
 
-priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if !val_is_obj(this_val) {
         vm_throw_type(mut vm, "Invalid ReadableStream receiver")
         return SLOT_UNDEF
@@ -2421,7 +2421,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs { 
     val_obj(roid)
 }
 
-priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let done_s: Slot = std_opt_field(mut vm, this_val, "_done")
     let already_done: bool = val_is_bool(done_s) && val_as_bool(done_s)
     let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
@@ -2457,7 +2457,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
     std_resolve_promise(mut vm, val_obj(res_oid))
 }
 
-priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if val_is_obj(this_val) {
         std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
     }
@@ -2472,7 +2472,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
     std_resolve_promise(mut vm, SLOT_UNDEF)
 }
 
-priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
     if val_is_obj(stream_s) {
         std_set_own_prop(mut vm, val_as_id(stream_s), "locked", SLOT_FALSE, PROP_DEFAULT)
@@ -2480,7 +2480,7 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
     SLOT_UNDEF
 }
 
-priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
         .Ok(d) => d,
         .Err(rej) => return rej,
@@ -2490,7 +2490,7 @@ priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     std_resolve_promise(mut vm, val_str(sid))
 }
 
-priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
         .Ok(d) => d,
         .Err(rej) => return rej,
@@ -2509,7 +2509,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     }
 }
 
-priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
         .Ok(d) => d,
         .Err(rej) => return rej,
@@ -2518,7 +2518,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
     std_resolve_promise(mut vm, u)
 }
 
-priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
         .Ok(d) => d,
         .Err(rej) => return rej,
@@ -2527,7 +2527,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
     std_resolve_promise(mut vm, b)
 }
 
-priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
     let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
         .Ok(d) => d,
@@ -2537,7 +2537,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     std_resolve_promise(mut vm, blob)
 }
 
-priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
     let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
         .Ok(d) => d,
@@ -2683,7 +2683,7 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
     std_resolve_promise(mut vm, fd)
 }
 
-priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "fetch needs a URL", "")
     }

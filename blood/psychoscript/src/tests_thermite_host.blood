@@ -809,7 +809,7 @@ return { sameCache, loads, sum, fromPrelude, preludeStack, missingMod, sameId, w
 // ---------------------------------------------------------------------------
 
 test "thermite: plan mode matches thermite planmode.rs UTC dates and located clock/random refusals" {
-    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, std.sys.Host } {
         let no_clock: str = "there is no clock here: this code runs many times per plan, and it has to give the same answer every time"
         let no_random: str = "there are no random numbers here: this code runs many times per plan, and it has to give the same answer every time"
         let spec: ps.RunSpec = ps.run_spec_default()
@@ -898,7 +898,7 @@ return caught
 // ---------------------------------------------------------------------------
 
 test "thermite: Limits.max_array_length (default 10M, raised to 2^30) and exact TimeoutExceeded" {
-    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, std.sys.Host } {
         // Default rejects 20_000_000
         let def_out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
             name: "<program>",
@@ -1016,7 +1016,7 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         let cfg: StdConfig = std_config_default()
         cfg.env_vars.insert("HTTP_PROXY", "http://127.0.0.1:8888")
         cfg.env_vars.insert("NO_PROXY", "bypass.local")
-        provide { ps.StdSysOs } {
+        provide { ps.StdSysOs, ps.NoCodeStore } {
             assert std_select_http_proxy(cfg, "127.0.0.1") is .None
             assert std_select_http_proxy(cfg, "bypass.local") is .None
             match std_select_http_proxy(cfg, "example.com") {
@@ -1065,7 +1065,7 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
 // ---------------------------------------------------------------------------
 
 test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS worker threads" {
-    provide { std.tasks.BlockingTasks, ps.NoHost, ps.InternalSecrets, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { std.tasks.BlockingTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let sum_a: u64 = 0u64
         let sum_b: u64 = 0u64
         scope {
@@ -1189,7 +1189,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
 
 /// Real `blood fuzz` seeded property test proving `ps.run` never traps on hostile/mutated JS!
 test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
-    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, std.sys.Host } {
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = (seed & 1u64) == 1u64
         if (seed & 2u64) != 0u64 {

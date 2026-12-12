@@ -840,7 +840,7 @@ priv fn api_vm_limits_from_ps(lim: ps.Limits) -> VmLimits {
     out
 }
 
-priv fn api_run_error_from_diag(d: Diagnostic) -> ps.RunError {
+fn api_run_error_from_diag(d: Diagnostic) -> ps.RunError {
     let sugs: Vec<str> = []
     for i in 0..d.suggestions.len() { sugs.push(d.suggestions[i].clone()) }
     ps.RunError {
@@ -876,16 +876,62 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
 /// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
 /// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
 fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
-    provide { ps.StdSysOs } { api_run_inner(spec, script) }
+    provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Runs `script` under `spec` in-process without OS filesystem/process/network services
 /// (for `Program`, `Plan`, `Fake`, or `Check` runs with `spec.std: .None`).
 fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
-    provide { ps.NoOs } { api_run_inner(spec, script) }
+    provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
-priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+/// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
+fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    provide { ps.StdSysOs } { api_run_inner(spec, script, .None, true) }
+}
+
+/// Like `ps.run_pure`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
+fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    provide { ps.NoOs } { api_run_inner(spec, script, .None, true) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
+fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (pure, no OS std services).
+fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
+/// imports in `ps.CodeStore`.
+fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.StdSysOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh pure VM while caching `__ps_module`
+/// imports in `ps.CodeStore`.
+fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.NoOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+}
+
+priv fn api_source_too_large_outcome(src: str, name: str, max_bytes: u64, logs: Vec<str>) -> ps.Outcome {
+    let msg: str = "Program is larger than ${max_bytes} bytes."
+    let raw_d: Diagnostic = diag_parse(msg, src, 0u32)
+    let formatted: Diagnostic = diag_format_parse_error(raw_d, src, name)
+    ps.Outcome {
+        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+        logs: logs.clone(),
+    }
+}
+
+priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<ps.Compiled>, use_code_store: bool) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let lim: VmLimits = api_vm_limits_from_ps(spec.limits)
     if diag_limits_validate(lim) is .Some(msg) {
         return ps.Outcome {
@@ -904,12 +950,63 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
     }
     let script_name: str = if script.name.len > 0u64 { script.name.clone() } else { "<program>" }
 
+    // Reject a compiled module passed as a top-level script.
+    if precompiled is .Some(pc) {
+        if pc.is_module {
+            return ps.Outcome {
+                result: ps.RunResult.Failed {
+                    error: ps.RunError {
+                        kind: "InvalidCompiled",
+                        message: "Cannot run a compiled module as a top-level script; pass a script compiled with ps.compile_script.",
+                        line: 0u32,
+                        column: 0u32,
+                        located: false,
+                        suggestions: [],
+                    },
+                },
+                logs: [],
+            }
+        }
+        if pc.source_bytes > lim.max_source_bytes {
+            let eff_n: str = if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" }
+            return api_source_too_large_outcome(pc.program.source, eff_n, lim.max_source_bytes, [])
+        }
+    } else if script.code.len > lim.max_source_bytes {
+        return api_source_too_large_outcome(script.code, script_name, lim.max_source_bytes, [])
+    }
+
     // Purpose.Check: syntax/compile check of a synchronous module.
     if spec.purpose is ps.Purpose.Check {
+        let check_src: str = match precompiled {
+            .Some(pc) => pc.program.source.clone(),
+            .None => script.code.clone(),
+        }
+        let check_name: str = match precompiled {
+            .Some(pc) => if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" },
+            .None => script_name.clone(),
+        }
+        if use_code_store {
+            if ps.CodeStore.get(true, false, check_name, check_src) is .Some(_) {
+                return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
+            }
+            match compiled_build(check_name, check_src, true, false, lim.max_source_bytes) {
+                .Ok(built) => {
+                    ps.CodeStore.put(built)
+                    return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
+                }
+                .Err(err_d) => {
+                    let formatted: Diagnostic = diag_format_parse_error(err_d, check_src, check_name)
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        logs: [],
+                    }
+                }
+            }
+        }
         let strs: StrTable = str_table_new()
-        let comp: CompileResult = comp_compile_module_with(script.code, script_name, lim.max_source_bytes, false, mut strs)
+        let comp: CompileResult = comp_compile_module_with(check_src, check_name, lim.max_source_bytes, false, mut strs)
         if !comp.ok {
-            let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
+            let formatted: Diagnostic = diag_format_parse_error(comp.error, check_src, check_name)
             return ps.Outcome {
                 result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
                 logs: [],
@@ -923,6 +1020,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
 
     let vm: Vm = vm_new(lim, diag_translate_default())
     vm.use_blood_host = true
+    vm.use_code_store = use_code_store
     match spec.mode {
         ps.Mode.Plan { no_clock, no_random } => {
             vm.plan_mode = true
@@ -973,20 +1071,65 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
         }
     }
 
-    let comp: CompileResult = comp_compile_with(script.code, script_name, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
-    if !comp.ok {
-        let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
-        return ps.Outcome {
-            result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
-            logs: vm.logs.clone(),
+    match precompiled {
+        .Some(pc) => {
+            if pc.labels == vm.labels.cfg.enabled {
+                compiled_load_script_into_vm(mut vm, pc.clone())
+            } else {
+                // Transparently recompile when caller's spec.labels differs from compiled.labels
+                // so labeled comparison/branch locations are always exact.
+                let eff_n: str = if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" }
+                let comp: CompileResult = comp_compile_with(pc.program.source, eff_n, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+                if !comp.ok {
+                    let formatted: Diagnostic = diag_format_parse_error(comp.error, pc.program.source, eff_n)
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        logs: vm.logs.clone(),
+                    }
+                }
+                vm_load_program(mut vm, move comp.program)
+            }
+        }
+        .None => {
+            if use_code_store {
+                match ps.CodeStore.get(false, vm.labels.cfg.enabled, script_name, script.code) {
+                    .Some(hit) => {
+                        compiled_load_script_into_vm(mut vm, move hit)
+                    }
+                    .None => {
+                        match compiled_build(script_name, script.code, false, vm.labels.cfg.enabled, lim.max_source_bytes) {
+                            .Ok(built) => {
+                                ps.CodeStore.put(built.clone())
+                                compiled_load_script_into_vm(mut vm, move built)
+                            }
+                            .Err(err_d) => {
+                                let formatted: Diagnostic = diag_format_parse_error(err_d, script.code, script_name)
+                                return ps.Outcome {
+                                    result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                                    logs: vm.logs.clone(),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let comp: CompileResult = comp_compile_with(script.code, script_name, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+                if !comp.ok {
+                    let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        logs: vm.logs.clone(),
+                    }
+                }
+                vm_load_program(mut vm, move comp.program)
+            }
         }
     }
-    vm_load_program(mut vm, move comp.program)
     vm_run_program(mut vm)
     api_finish_outcome(mut vm, lim)
 }
 
-priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     if vm.labels.has_aborted {
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
