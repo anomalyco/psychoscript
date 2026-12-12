@@ -130,6 +130,26 @@ pub fn json_value(vm: &mut Vm, v: &Value, boundary: bool) -> Res {
     Ok(*v)
 }
 
+/// `json_value` for `JSON.stringify`'s native walk, which has no replacer or property list: bytes whose text can only
+/// be longer than a string may be are refused before their keys are made, as they would be once written.
+#[inline(always)]
+pub fn json_value_native(vm: &mut Vm, v: &Value) -> Res {
+    if let Value::Obj(id) = v
+        && has_json_form(&vm.heap[*id as usize].kind)
+    {
+        return json_special_native(vm, *id, v);
+    }
+    Ok(*v)
+}
+
+#[inline(never)]
+fn json_special_native(vm: &mut Vm, id: Id, v: &Value) -> Res {
+    if matches!(vm.heap[id as usize].kind, Kind::Bytes(_)) && bytes::json_too_long(vm, id) {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    json_special(vm, id, v, false)
+}
+
 #[inline(never)]
 fn json_special(vm: &mut Vm, id: Id, v: &Value, boundary: bool) -> Res {
     match &vm.heap[id as usize].kind {

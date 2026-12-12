@@ -2,13 +2,14 @@ import { fromJson, type Json } from "../data.js"
 import { conversions } from "../runtime/callback.js"
 import type { Builtins } from "../runtime/intrinsics.js"
 import { functionMarker } from "../runtime/contract.js"
-import { checkStringLength, DEFAULT_VALUE_DEPTH, WALK_DEPTH } from "../runtime/limits.js"
+import { checkStringLength, DEFAULT_VALUE_DEPTH, MAX_STRING_LENGTH, WALK_DEPTH } from "../runtime/limits.js"
 import { invalidData, rangeError, typeError } from "../runtime/model.js"
 import {
   Arr,
   Builtin,
   ArrayBufferObj,
   binaryBytes,
+  Bytes,
   Callable,
   coerceToNumber,
   coerceToString,
@@ -563,6 +564,7 @@ export const tryFastBoundaryOrJson = (
     if (flatOk) return { ok: true, json: flatOut }
   }
   let remainingRevisits = revisitBudget
+  let tooLong = false
   const ancestors = new Set<Obj>()
   const seen = new Set<Obj>()
   const objectProto = builtins.Object
@@ -609,6 +611,7 @@ export const tryFastBoundaryOrJson = (
       return { ok: false }
     }
     if (boundary && binaryBytes(cur) !== undefined) throw binaryAtBoundary(cur)
+
     if (boundary && cur instanceof URLSearchParamsObj) return { ok: true, json: cur.params.toString() }
     if (cur instanceof HeadersObj) return { ok: true, json: Object.fromEntries(cur.headers) }
     if (ancestors.has(cur)) throw typeError("Converting circular structure to JSON.")
@@ -634,6 +637,21 @@ export const tryFastBoundaryOrJson = (
           if (r.json !== undefined) out[k] = r.json
         }
       }
+      // `JSON.stringify` writes a key for every byte, so past about 1.5M bytes the text can only be too long. The keys
+      // aren't made, and the copy fails once the rest is copied, as the text's length check would, unless something
+      // else sends it to the prelude walk. A property of its own could hold anything, and bytes at the depth limit fail
+      // on their first element, so those are copied as before. (The boundary refused bytes above.)
+      if (
+        !plain &&
+        cur instanceof Bytes &&
+        cur.bytes.length > MAX_STRING_LENGTH / 12 &&
+        cur.props.size === 0 &&
+        depth < maxDepth &&
+        minBytesJsonLength(cur.bytes.length) > MAX_STRING_LENGTH
+      ) {
+        tooLong = true
+        return { ok: true, json: null }
+      }
       // A plain object's own data is its property table; a wrapper (bytes, say) presents its own keys.
       for (const [k, slot] of plain ? cur.props : keys(cur).map((key) => [key, undefined] as const)) {
         if (typeof k !== "string" || (slot !== undefined && !slot.enumerable)) continue
@@ -656,7 +674,18 @@ export const tryFastBoundaryOrJson = (
     }
   }
 
-  return visit(value, 0)
+  const copied = visit(value, 0)
+  if (copied.ok && tooLong) throw rangeError("Invalid string length")
+  return copied
+}
+
+// The shortest JSON text of `length` bytes as a plain object, `{"0":0,"1":0,...}`: braces, commas, and each key's
+// digits, quotes, colon and a one-digit value.
+const minBytesJsonLength = (length: number): number => {
+  if (length === 0) return 2
+  let digits = 0
+  for (let size = 1, from = 0, to = 10; from < length; size++, from = to, to *= 10) digits += (Math.min(to, length) - from) * size
+  return 1 + 5 * length + digits
 }
 
 /** The depth the prelude walk allows: its own, or the run's `limits.maxValueDepth` when that is deeper. */

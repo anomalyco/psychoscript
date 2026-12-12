@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
 import { Host, Runtime } from "../src/effect/index.js"
-import { MAX_ARRAY_LENGTH, MAX_PENDING_PROMISES, MAX_STRING_LENGTH } from "../src/runtime/limits.js"
+import { DEFAULT_VALUE_DEPTH, MAX_ARRAY_LENGTH, MAX_PENDING_PROMISES, MAX_STRING_LENGTH } from "../src/runtime/limits.js"
+import { createBuiltins } from "../src/runtime/intrinsics.js"
+import { Arr, Bytes, PromiseObj, type Value } from "../src/runtime/objects.js"
+import { tryFastBoundaryOrJson } from "../src/prelude/internal.js"
 
 const runtime = Runtime.make()
 
@@ -55,6 +58,73 @@ describe("one built-in cannot build an unbounded value", () => {
       )
     }
   }, 15_000)
+
+  // A long sparse array (holes past the cap) can't be copied, filled or spliced out whole, though the parts of it that
+  // fit can; bytes as JSON or text that can only be over the string cap are refused.
+  test("a sparse array's copies, bytes as JSON or text, joining and splitting past the caps", async () => {
+    const sparse = `const a = [1]; a[${A + 500_000}] = 2;`
+    const refused = async (code: string, message: string) =>
+      expect(await failure(`${sparse} try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(message)
+    for (const code of [
+      "a.slice()",
+      "a.slice(-10_000_001)",
+      "a.fill(0)",
+      "a.toReversed()",
+      "a.toSorted()",
+      "a.sort()",
+      "a.with(0, 1)",
+      "a.toSpliced(0, 0)",
+      "a.toSpliced(0, 1, 9, 9)",
+      "a.splice(0)",
+      "a.concat(a)",
+      "[1].concat(a)",
+      `"x".repeat(${A + 1}).split("")`,
+    ]) {
+      await refused(code, "RangeError: Invalid array length")
+    }
+    for (const code of [
+      "JSON.stringify(new Uint8Array(1_490_694))",
+      "JSON.stringify({ data: [new Uint8Array(2_000_000)] }, null, 2)",
+      `new Uint8Array(${S / 2 + 1}).join()`,
+      `new Uint8Array(${S / 2 + 1}).toString()`,
+      "new Uint8Array(5_000_000).fill(255).toString()",
+    ]) {
+      await refused(code, "RangeError: Invalid string length")
+    }
+    // Within the caps the same calls work, and only what is kept of a long sparse array is copied.
+    expect(
+      await value(
+        `${sparse} return [a.slice(-3).length, a.slice(500_000, 600_000).length, a.fill(0, ${A}).length, a.toSpliced(0, 600_000).length, a.splice(-2).length, "xyz".split("", 2), new Uint8Array(${S / 2}).join().length]`,
+      ),
+    ).toEqual([3, 100_000, A + 500_001, A - 99_999, 2, ["x", "y"], S - 1])
+    expect(
+      await value("const b = [1, , 3]; b[100_000_000] = 4; return [b.toSpliced(0), b.toSpliced(1, 100_000_000, 'x'), [0, , 2].toSpliced(1, 0, 9)]"),
+    ).toEqual([[], [1, "x"], [0, 9, null, 2]])
+    // What makes a JSON text other than the bytes' own keys is honored.
+    expect(
+      await value(
+        `const b = new Uint8Array(2_000_000); b.toJSON = () => "own"; Uint8Array.prototype.toJSON = () => "proto"; const c = new Uint8Array(2_000_000); return [JSON.stringify(b), JSON.stringify(c), JSON.stringify(Buffer.alloc(3))]`,
+      ),
+    ).toEqual(['"own"', '"proto"', '{"type":"Buffer","data":[0,0,0]}'])
+  }, 15_000)
+
+  // Deterministic: the copy throws for these bytes itself, before making their keys or any text.
+  test("JSON.stringify's copy refuses bytes whose text can only be too long, before making their keys", () => {
+    const builtins = createBuiltins()
+    const bytes = (length: number) => new Bytes(builtins.Uint8Array, new Uint8Array(length))
+    const copy = (value: Value, maxDepth = DEFAULT_VALUE_DEPTH) => tryFastBoundaryOrJson(builtins, value, false, 2048, maxDepth)
+    // {"0":0,...} for 1,490,693 bytes is 16,777,207 characters, the most under 2^24; one more byte passes it.
+    expect(() => copy(bytes(1_490_694))).toThrow("Invalid string length")
+    expect(() => copy(new Arr(builtins.Array, [1, bytes(2_000_000)]))).toThrow("Invalid string length")
+    expect(copy(bytes(3))).toEqual({ ok: true, json: { 0: 0, 1: 0, 2: 0 } })
+    // A promise after the bytes sends the copy to the prelude walk instead, which fails on the promise first.
+    const pending = new PromiseObj(builtins.Promise, 1)
+    expect(copy(new Arr(builtins.Array, [bytes(2_000_000), pending]))).toEqual({ ok: false })
+    // Bytes at the depth limit fail on their first element's depth, as before.
+    expect(() => copy(new Arr(builtins.Array, [bytes(2_000_000)]), 1)).toThrow("maximum depth of 1")
+    // The walk never sees the boundary's bytes: they're refused there for another reason.
+    expect(() => tryFastBoundaryOrJson(builtins, bytes(2_000_000), true)).toThrow("Uint8Array")
+  })
 
   test("buffers: alloc, allocUnsafe, concat, from array-likes, sparse arrays and strings", async () => {
     expect(await value(`return Buffer.alloc(${A}).length`)).toBe(A)

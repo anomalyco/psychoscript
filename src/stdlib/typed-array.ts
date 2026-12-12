@@ -1,4 +1,4 @@
-import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH } from "../runtime/limits.js"
+import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_STRING_LENGTH } from "../runtime/limits.js"
 import {
   constructor,
   iteratorMethods,
@@ -265,7 +265,18 @@ export const typedArrayGlobal = <R>(ctx: Interpreter<R>, kind: Kind, own: KindMe
         return joined
       },
     ],
-    ["toString", 0, (thisValue) => self(thisValue, "toString").bytes.join(",")],
+    [
+      "toString",
+      0,
+      (thisValue) => {
+        const bytes = self(thisValue, "toString").bytes
+        if (bytes.length > MAX_STRING_LENGTH >> 1) checkStringLength(2 * bytes.length - 1)
+        const joined = bytes.join(",")
+        // A value takes four characters at most ("255,"), so only past a quarter of the cap can the text be too long.
+        if (bytes.length > MAX_STRING_LENGTH >> 2) checkStringLength(joined.length)
+        return joined
+      },
+    ],
     ...own.methods,
     ...iteratorMethods(builtins, self),
     // The callback methods are the prelude's.

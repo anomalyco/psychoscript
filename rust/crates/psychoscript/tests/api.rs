@@ -85,6 +85,72 @@ fn console_text_of_shared_values_is_refused_past_the_string_limit() {
     );
 }
 
+// From 1,490,694 bytes on, `{"0":0,"1":0,...}` is longer than a string may be (the reference's limits.test.ts).
+#[test]
+fn json_of_bytes_that_can_only_be_too_long_is_refused_before_it_is_written() {
+    let rt = Runtime::make();
+    for code in [
+        "JSON.stringify(new Uint8Array(1_490_694))",
+        "JSON.stringify(new Uint8Array(2_000_000))",
+        "JSON.stringify({ data: [new Uint8Array(2_000_000)] }, null, 2)",
+    ] {
+        let outcome = run(
+            &rt,
+            &format!("try {{ {code} }} catch (e) {{ return e.name + ': ' + e.message }}"),
+        );
+        assert_eq!(
+            outcome.result.unwrap().to_json(),
+            json!("RangeError: Invalid string length"),
+            "{code}"
+        );
+    }
+    let outcome = run(
+        &rt,
+        r#"const b = new Uint8Array(2_000_000); b.toJSON = () => "own";
+        const c = new Uint8Array(2_000_000);
+        const fits = JSON.stringify(new Uint8Array(1_000_000)).length;
+        const replaced = JSON.stringify(c, (k, v) => (k === "" ? "replaced" : v));
+        Uint8Array.prototype.toJSON = () => "proto";
+        return [fits, JSON.stringify(b), JSON.stringify(c), replaced]"#,
+    );
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!([10_888_891, "\"own\"", "\"proto\"", "\"replaced\""])
+    );
+}
+
+// A typed array's `toString` is held to the string limit, as `join` is: refused before it is made past 2^23 elements,
+// and once made when its values are long.
+#[test]
+fn a_typed_array_text_over_the_string_limit_is_refused() {
+    let rt = Runtime::make();
+    for code in [
+        "new Uint8Array(2 ** 23 + 1).toString()",
+        "new Uint8Array(5_000_000).fill(255).toString()",
+        "new Float64Array(2 ** 23 + 1).toString()",
+        "new Int16Array(3_000_000).fill(-32768).toString()",
+        "new Uint8Array(2 ** 23 + 1).join()",
+    ] {
+        let outcome = run(
+            &rt,
+            &format!("try {{ {code} }} catch (e) {{ return e.name + ': ' + e.message }}"),
+        );
+        assert_eq!(
+            outcome.result.unwrap().to_json(),
+            json!("RangeError: Invalid string length"),
+            "{code}"
+        );
+    }
+    let outcome = run(
+        &rt,
+        "return [new Uint8Array(2 ** 23).join().length, new Uint8Array(4_000_000).fill(255).toString().length, new Uint8Array(3).toString(), new Int8Array([-1, 2]).join('')]",
+    );
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!([(1 << 24) - 1, 15_999_999, "0,0,0", "-12"])
+    );
+}
+
 #[test]
 fn output_limit_truncates_result_and_logs() {
     let rt = Runtime::make().limits(Limits {

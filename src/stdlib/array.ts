@@ -98,11 +98,13 @@ export const sortArray = <R>(
   into: SortInto,
 ): NativeResult => {
   const builtins = ctx.builtins
+  const callback = comparator === undefined ? undefined : requireCallback(comparator, into)
+  // A sparse array's copy holds every index, so one longer than the cap can't be copied.
+  if (target instanceof Arr) checkArrayLength(target.items.length)
   const items = target instanceof Arr ? [...target.items] : [...target.bytes]
   // Counted before any comparator runs; a comparator that changes the array does not change where holes go.
   let holes = 0
   if (target instanceof Arr) for (let index = 0; index < items.length; index++) if (!(index in target.items)) holes++
-  const callback = comparator === undefined ? undefined : requireCallback(comparator, into)
   if (callback === undefined) {
     // Plain objects and class instances have no order of their own: a default sort that would compare one asks for a
     // comparator instead. Built-ins with a text form (arrays, Dates, URLs, ...) sort by it, as in JavaScript.
@@ -330,7 +332,12 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
     [
       "slice",
       2,
-      (thisValue, args) => wrap(self(thisValue, "slice").items.slice(optNumber(args[0]), optNumber(args[1]))),
+      (thisValue, args) => {
+        const items = self(thisValue, "slice").items
+        // Only a sparse array longer than the cap can give a slice over it.
+        if (items.length > MAX_ARRAY_LENGTH) checkArrayLength(rangeLength(items.length, args[0], args[1]))
+        return wrap(items.slice(optNumber(args[0]), optNumber(args[1])))
+      },
     ],
     [
       "concat",
@@ -367,7 +374,15 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
     ],
     ["sort", 1, (thisValue, args) => sortArray(ctx, mutable(self(thisValue, "sort")), args[0], "Array.sort")],
     ["toSorted", 1, (thisValue, args) => sortArray(ctx, self(thisValue, "toSorted"), args[0], "Array.toSorted")],
-    ["toReversed", 0, (thisValue) => wrap([...self(thisValue, "toReversed").items].reverse())],
+    [
+      "toReversed",
+      0,
+      (thisValue) => {
+        const items = self(thisValue, "toReversed").items
+        checkArrayLength(items.length)
+        return wrap([...items].reverse())
+      },
+    ],
     [
       "with",
       2,
@@ -376,6 +391,7 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
         const index = optNumber(args[0]) ?? 0
         const resolved = index < 0 ? target.length + index : index
         if (resolved < 0 || resolved >= target.length) throw rangeError("Array.with index is out of range.")
+        checkArrayLength(target.length)
         const copied = [...target]
         copied[resolved] = args[1]
         return wrap(copied)
@@ -412,6 +428,7 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
         const from = start < 0 ? Math.max(length + start, 0) : Math.min(start, length)
         const deleteCount =
           args.length === 1 ? length - from : Math.min(Math.max(optNumber(args[1]) ?? 0, 0), length - from)
+        checkArrayLength(deleteCount)
         const inserted = args.slice(2)
         for (const item of inserted) rejectCircularInsertion(target, item, "Array.splice result")
         mutable(target, inserted.length - deleteCount)
@@ -422,7 +439,9 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
       "toSpliced",
       2,
       (thisValue, args) => {
-        const copied = [...self(thisValue, "toSpliced").items]
+        const items = self(thisValue, "toSpliced").items
+        if (items.length > MAX_ARRAY_LENGTH) return wrap(splicedLong(items, args))
+        const copied = [...items]
         if (args.length === 0) return wrap(copied)
         const start = optNumber(args[0]) ?? 0
         if (args.length === 1) copied.splice(start)
@@ -436,7 +455,10 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
       (thisValue, args) => {
         const target = mutable(self(thisValue, "fill"))
         rejectCircularInsertion(target, args[0], "Array.fill result")
-        target.items.fill(args[0], optNumber(args[1]), optNumber(args[2]))
+        const items = target.items
+        // A fill writes every index in its range, holes included, so a long sparse array can't be filled whole.
+        if (items.length > MAX_ARRAY_LENGTH) checkArrayLength(rangeLength(items.length, args[1], args[2]))
+        items.fill(args[0], optNumber(args[1]), optNumber(args[2]))
         return target
       },
     ],
@@ -492,6 +514,29 @@ export const arrayGlobal = <R>(ctx: Interpreter<R>) => {
   ])
   define(proto, IteratorSymbol, get(proto, "values"), hidden)
   return array
+}
+
+// How many elements `slice` or `fill` from `start` to `end` covers in an array of `length`.
+const rangeLength = (length: number, start: Value, end: Value): number =>
+  relativeIndex(end, length, length) - relativeIndex(start, length, 0)
+
+// Where a relative index lands in an array of `length`: from the end when negative, within the array either way.
+const relativeIndex = (at: Value, length: number, fallback: number): number => {
+  if (at === undefined) return fallback
+  const index = coerceToInteger(at)
+  return index < 0 ? Math.max(length + index, 0) : Math.min(index, length)
+}
+
+// `toSpliced` of a sparse array longer than the cap: refused when the result is too, and otherwise built from only
+// what it keeps, so the array is never copied whole. Holes read as undefined.
+const splicedLong = (items: Array<Value>, args: Array<Value>): Array<Value> => {
+  const length = items.length
+  const start = relativeIndex(args[0], length, 0)
+  const skipped =
+    args.length < 2 ? (args.length === 0 ? 0 : length - start) : Math.min(Math.max(coerceToInteger(args[1] ?? 0), 0), length - start)
+  const inserted = args.slice(2)
+  checkArrayLength(length - skipped + inserted.length)
+  return [...items.slice(0, start), ...inserted, ...items.slice(start + skipped)]
 }
 
 // Converts and joins, refusing before any conversion when the result would be too long: a BigInt's decimal form takes
