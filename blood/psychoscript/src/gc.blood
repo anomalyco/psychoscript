@@ -235,7 +235,7 @@ fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slo
 }
 
 /// A meter for `lim`. An unset `max_heap_bytes` means "no limit", not "zero bytes".
-fn gc_meter_new(lim: Limits) -> HeapMeter {
+fn gc_meter_new(lim: VmLimits) -> HeapMeter {
     let limit: u64 = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
     HeapMeter {
         limit
@@ -731,6 +731,12 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         }
         return
     }
+    if kind == KIND_HOST_ITEMS {
+        if p < heap.host_items.len() {
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.host_items[p])
+        }
+        return
+    }
 }
 
 // --- ephemeron fixpoint ------------------------------------------------------------------------
@@ -995,6 +1001,12 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         }
         return
     }
+    if kind == KIND_HOST_ITEMS {
+        if p < heap.host_items.len() {
+            heap.host_items[p] = SLOT_UNDEF
+        }
+        return
+    }
 }
 
 /// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand
@@ -1106,6 +1118,7 @@ priv fn gc_kind_bytes(heap: Heap, kind: u8, p: u64, mut counted: Vec<u32>) -> u6
         }
         return 0u64
     }
+    if kind == KIND_HOST_ITEMS { return HEAP_ELEMENT_BYTES }
     0u64
 }
 

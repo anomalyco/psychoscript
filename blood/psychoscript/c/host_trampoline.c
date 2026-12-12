@@ -118,6 +118,54 @@ int64_t ps_c_invoke_fetch(
         user_data, req_ptr, req_len, out_ptr, out_len);
 }
 
+__attribute__((visibility("hidden")))
+int64_t ps_c_invoke_module(
+    uint64_t fp,
+    uint64_t user_data,
+    const uint8_t *name_ptr, size_t name_len,
+    uint8_t *out_ptr, size_t out_len) {
+    if (fp == 0) return -3;
+    return ((ps_label_hook_t)(uintptr_t)fp)(
+        user_data, name_ptr, name_len, out_ptr, out_len);
+}
+
+// Single-call >64 KiB host reply buffer (thread-local): a C callback with a large answer may call
+// ps_host_write_reply(ptr, len) and return its result (-102 = PS_CB_TLS_REPLY) so the VM reads
+// the full answer without invoking a non-idempotent callback a second time.
+static _Thread_local uint8_t *g_ps_tls_reply = NULL;
+static _Thread_local size_t g_ps_tls_reply_len = 0;
+
+int64_t ps_host_write_reply(const uint8_t *ptr, size_t len) {
+    free(g_ps_tls_reply);
+    g_ps_tls_reply = NULL;
+    g_ps_tls_reply_len = 0;
+    if (len > 16777216ULL) return -4; // RangeError cap (16 MiB)
+    uint8_t *buf = (uint8_t *)malloc(len > 0 ? len : 1);
+    if (!buf) return -2;
+    if (len > 0 && ptr) memcpy(buf, ptr, len);
+    g_ps_tls_reply = buf;
+    g_ps_tls_reply_len = len;
+    return -102; // PS_CB_TLS_REPLY
+}
+
+__attribute__((visibility("hidden")))
+int64_t ps_c_reply_len(void) {
+    return (int64_t)g_ps_tls_reply_len;
+}
+
+__attribute__((visibility("hidden")))
+int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
+    size_t n = g_ps_tls_reply_len;
+    size_t cp = n < out_len ? n : out_len;
+    if (cp > 0 && g_ps_tls_reply && out_ptr) {
+        memcpy(out_ptr, g_ps_tls_reply, cp);
+    }
+    free(g_ps_tls_reply);
+    g_ps_tls_reply = NULL;
+    g_ps_tls_reply_len = 0;
+    return (int64_t)cp;
+}
+
 // ---------------------------------------------------------------------------
 // POSIX OS leaves for psychoscript-std (random, env, bounded fs, process, net)
 // ---------------------------------------------------------------------------

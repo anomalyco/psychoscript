@@ -1666,6 +1666,141 @@ static void test_12_c_std(void) {
 
     report("[12] C-ABI psychoscript-std", before);
 }
+
+/* ------------------------------------------------------------------ */
+/* [13] C-ABI plan mode, max_array_length, module hook, >64KiB reply  */
+/* ------------------------------------------------------------------ */
+
+extern int64_t ps_host_write_reply(const uint8_t *ptr, size_t len);
+
+typedef struct {
+    int big_calls;
+    int mod_calls;
+} c_ext_ctx_t;
+
+static int64_t c_big_non_idempotent_cb(
+    uint64_t user_data, uint64_t call_id,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *args_ptr, size_t args_len,
+    const uint8_t *lent_ptr, size_t lent_len, uint32_t lent_kind,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)call_id; (void)path_ptr; (void)path_len;
+    (void)args_ptr; (void)args_len; (void)lent_ptr; (void)lent_len; (void)lent_kind;
+    (void)out_ptr; (void)out_len;
+    c_ext_ctx_t *ctx = (c_ext_ctx_t *)(uintptr_t)user_data;
+    ctx->big_calls++;
+    /* 100 KiB JSON string delivered in ONE call without HOST_FLAG_IDEMPOTENT! */
+    size_t body = 102400;
+    uint8_t *buf = (uint8_t *)malloc(body + 2);
+    if (!buf) return -2;
+    buf[0] = '"';
+    memset(buf + 1, 'Z', body);
+    buf[body + 1] = '"';
+    int64_t rc = ps_host_write_reply(buf, body + 2);
+    free(buf);
+    return rc;
+}
+
+static int64_t c_interrupt_cb(
+    uint64_t user_data, uint64_t call_id,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *args_ptr, size_t args_len,
+    const uint8_t *lent_ptr, size_t lent_len, uint32_t lent_kind,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)user_data; (void)call_id; (void)path_ptr; (void)path_len;
+    (void)args_ptr; (void)args_len; (void)lent_ptr; (void)lent_len; (void)lent_kind;
+    (void)out_ptr; (void)out_len;
+    return -101; /* PS_CB_INTERRUPT */
+}
+
+static int64_t c_module_cb(
+    uint64_t user_data,
+    const uint8_t *name_ptr, size_t name_len,
+    uint8_t *out_ptr, size_t out_len) {
+    c_ext_ctx_t *ctx = (c_ext_ctx_t *)(uintptr_t)user_data;
+    ctx->mod_calls++;
+    if (name_len == 7 && memcmp(name_ptr, "mod/add", 7) == 0) {
+        const char *code = "return { add(a, b) { return a + b; } };";
+        size_t n = strlen(code);
+        if (n <= out_len) memcpy(out_ptr, code, n);
+        return (int64_t)n;
+    }
+    return -3;
+}
+
+static void test_13_dax_review_c_abi(void) {
+    int before = g_failures;
+    printf("\n[13] C-ABI plan mode, max_array_length, __ps_module, Interrupt & >64KiB TLS reply\n");
+
+    uint64_t rt = ps_runtime_new();
+    c_ext_ctx_t ctx = { 0, 0 };
+    uint8_t out[4096];
+
+    /* 1. Plan mode via C-ABI */
+    const char *nc = "no clock in plan";
+    const char *nr = "no random in plan";
+    check(ps_runtime_set_plan_mode(rt, 1, (const uint8_t *)nc, strlen(nc), (const uint8_t *)nr, strlen(nr)) == 0,
+          "ps_runtime_set_plan_mode ok");
+    const char *src_pm =
+        "let c = '', r = '';"
+        "try { Date.now(); } catch (e) { c = e.message; }"
+        "try { Math.random(); } catch (e) { r = e.message; }"
+        "const d = new Date(2026, 0, 1, 12);"
+        "return { c, r, loc: d.toLocaleString(), tz: d.getTimezoneOffset() };";
+    int64_t npm = ps_runtime_eval(rt, (const uint8_t *)src_pm, strlen(src_pm), out, sizeof(out) - 1);
+    check(npm > 0, "plan mode eval ok");
+    if (npm > 0) {
+        out[(size_t)(npm < 4095 ? npm : 4095)] = '\0';
+        check(strstr((const char *)out, "no clock in plan") != NULL, "plan mode refused Date.now()");
+        check(strstr((const char *)out, "no random in plan") != NULL, "plan mode refused Math.random()");
+        check(strstr((const char *)out, "1/1/2026, 12:00:00 PM") != NULL, "plan mode toLocaleString is UTC");
+    }
+
+    /* 2. max_array_length = 2^30 */
+    check(ps_runtime_set_max_array_length(rt, 1073741824ULL) == 0, "ps_runtime_set_max_array_length(2^30) ok");
+    const char *src_arr = "return new Array(1073741824).length;";
+    int64_t narr = ps_runtime_eval(rt, (const uint8_t *)src_arr, strlen(src_arr), out, sizeof(out) - 1);
+    check(narr > 0, "2^30 array eval ok");
+    if (narr > 0) {
+        out[(size_t)(narr < 4095 ? narr : 4095)] = '\0';
+        check(strstr((const char *)out, "1073741824") != NULL, "2^30 array length preserved");
+    }
+
+    /* 3. __ps_module caching + single-call >64 KiB non-idempotent host callback */
+    check(ps_runtime_set_module_hook(rt, (uint64_t)(uintptr_t)&c_module_cb, (uint64_t)(uintptr_t)&ctx) == 0,
+          "ps_runtime_set_module_hook ok");
+    check(ps_runtime_register_host_fn(rt, (const uint8_t *)"bigOnce", 7, 0, HOST_FLAG_SYNC,
+                                      (uint64_t)(uintptr_t)&c_big_non_idempotent_cb, (uint64_t)(uintptr_t)&ctx) == 0,
+          "register non-idempotent bigOnce ok");
+    check(ps_runtime_register_host_fn(rt, (const uint8_t *)"cutNow", 6, 0, HOST_FLAG_SYNC,
+                                      (uint64_t)(uintptr_t)&c_interrupt_cb, 0) == 0,
+          "register cutNow interrupt ok");
+    const char *src_mod = "const m1 = __ps_module('mod/add'); const m2 = __ps_module('mod/add'); return { same: m1 === m2, sum: m1.add(19, 23), big: bigOnce().length };";
+    int64_t nmod = ps_runtime_eval(rt, (const uint8_t *)src_mod, strlen(src_mod), out, sizeof(out) - 1);
+    check(nmod > 0, "module + >64KiB eval ok");
+    if (nmod > 0) {
+        out[(size_t)(nmod < 4095 ? nmod : 4095)] = '\0';
+        check(strstr((const char *)out, "\"same\":true") != NULL, "__ps_module cached module");
+        check(strstr((const char *)out, "\"sum\":42") != NULL, "__ps_module exported closure worked");
+        check(strstr((const char *)out, "\"big\":102400") != NULL, ">64KiB non-idempotent reply succeeded");
+    }
+    check(ctx.mod_calls == 1, "C module hook invoked exactly once");
+    check(ctx.big_calls == 1, ">64KiB non-idempotent host callback invoked exactly once");
+
+    /* 4. Uncatchable PS_CB_INTERRUPT skips catch & finally */
+    const char *src_int = "try { cutNow(); } catch (e) { console.log('c'); } finally { console.log('f'); }";
+    int64_t nint = ps_runtime_eval(rt, (const uint8_t *)src_int, strlen(src_int), out, sizeof(out) - 1);
+    check(nint > 0, "interrupt eval returned envelope");
+    if (nint > 0) {
+        out[(size_t)(nint < 4095 ? nint : 4095)] = '\0';
+        check(strstr((const char *)out, "\"Interrupted\"") != NULL && strstr((const char *)out, "\"logs\":[]") != NULL,
+              "PS_CB_INTERRUPT aborted uncatchably without running catch/finally");
+    }
+
+    ps_runtime_free(rt);
+    report("[13] C-ABI Dax review extensions", before);
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                               */
 /* ------------------------------------------------------------------ */
@@ -1686,6 +1821,7 @@ int main(void) {
     test_10_trap_isolation();
     test_11_c_labels_and_hooks();
     test_12_c_std();
+    test_13_dax_review_c_abi();
 
     printf("\n---------------------------------------------\n");
     printf("%d checks, %d failure(s)\n", g_checks, g_failures);

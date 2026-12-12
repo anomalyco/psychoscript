@@ -45,6 +45,7 @@ const SJSON_OBJ: u8 = 5u8
 struct SecretStore {
     open: str
     values: Vec<Vec<u8>>
+    use_host_secrets: bool
 }
 
 struct SecretRevealed {
@@ -94,6 +95,7 @@ fn secret_store_new_with_tag(tag_bytes: [u8]) -> SecretStore {
     SecretStore {
         open: "__secret_${hex}_"
         values: []
+        use_host_secrets: false
     }
 }
 
@@ -101,6 +103,7 @@ fn secret_store_blank() -> SecretStore {
     SecretStore {
         open: "__secret_0000000000000000_"
         values: []
+        use_host_secrets: false
     }
 }
 
@@ -116,6 +119,106 @@ fn secret_seal_slice(mut store: SecretStore, bs: [u8]) -> str {
     let copy_b: Vec<u8> = []
     for i in 0..bs.len { copy_b.push(bs[i]) }
     secret_seal(mut store, copy_b)
+}
+
+/// Seals `bytes` through the host's `ps.Secrets` service when active; falls back to the VM's
+/// internal `SecretStore` when running under `ps.InternalSecrets` (which returns `""`) or C-ABI.
+fn secret_seal_vm(mut store: SecretStore, bytes: Vec<u8>) -> str needs { ps.Secrets } {
+    if store.use_host_secrets {
+        let copy_b: Vec<u8> = []
+        for i in 0..bytes.len() { copy_b.push(bytes[i]) }
+        let tok: str = ps.Secrets.seal(copy_b)
+        if tok.len > 0u64 { return tok }
+        store.use_host_secrets = false
+    }
+    secret_seal(mut store, bytes)
+}
+
+fn secret_seal_slice_vm(mut store: SecretStore, bs: [u8]) -> str needs { ps.Secrets } {
+    let copy_b: Vec<u8> = []
+    for i in 0..bs.len { copy_b.push(bs[i]) }
+    secret_seal_vm(mut store, copy_b)
+}
+
+/// Expands secrets through the host's `ps.Secrets.split` when `store.use_host_secrets` is true,
+/// honoring per-piece `json` escape layers plus outer syntax encoding (`Raw`/`Url`/`Json`/`Form`/`Multipart`).
+fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: str) -> SecretRevealed needs { ps.Secrets } {
+    if !store.use_host_secrets {
+        return secret_reveal(store, data, syntax, boundary)
+    }
+    let data_vec: Vec<u8> = []
+    for i in 0..data.len { data_vec.push(data[i]) }
+    let pieces_opt: Option<Vec<ps.Piece>> = ps.Secrets.split(data_vec)
+    let pieces: Vec<ps.Piece> = match pieces_opt {
+        .Some(ps_list) => ps_list,
+        .None => {
+            return SecretRevealed {
+                ok: false
+                err_msg: "unknown secret handle in this run"
+                bytes: []
+                secrets: []
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    let seen: Vec<u8> = []
+    let secrets: Vec<Vec<u8>> = []
+    for i in 0..pieces.len() {
+        match pieces[i].clone() {
+            ps.Piece.Text { bytes } => {
+                for k in 0..bytes.len() {
+                    out.push(bytes[k])
+                    seen.push(bytes[k])
+                }
+            }
+            ps.Piece.Secret { bytes, json } => {
+                secrets.push(bytes.clone())
+                let cur: Vec<u8> = bytes
+                let layers: u64 = 0u64
+                while layers < json {
+                    match secret_encode_json_bytes(cur.view_of()) {
+                        .Some(enc) => { cur = move enc }
+                        .None => {
+                            return SecretRevealed {
+                                ok: false
+                                err_msg: "a binary secret cannot be placed inside a JSON string"
+                                bytes: []
+                                secrets: []
+                            }
+                        }
+                    }
+                    layers += 1u64
+                }
+                let enc_kind: u8 = secret_encoding_at(syntax, boundary, seen.view_of())
+                if enc_kind == SYNTAX_JSON {
+                    match secret_encode_json_bytes(cur.view_of()) {
+                        .Some(enc) => { cur = move enc }
+                        .None => {
+                            return SecretRevealed {
+                                ok: false
+                                err_msg: "a binary secret cannot be placed inside a JSON string"
+                                bytes: []
+                                secrets: []
+                            }
+                        }
+                    }
+                } else if enc_kind == SYNTAX_URL {
+                    cur = secret_encode_url_bytes(cur.view_of(), false)
+                } else if enc_kind == SYNTAX_FORM {
+                    cur = secret_encode_url_bytes(cur.view_of(), true)
+                }
+                for k in 0..cur.len() { out.push(cur[k]) }
+                // Push a neutral placeholder byte to `seen` so JSON string quote parity stays accurate.
+                seen.push(120u8)
+            }
+        }
+    }
+    SecretRevealed {
+        ok: true
+        err_msg: ""
+        bytes: move out
+        secrets: move secrets
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,7 +1132,7 @@ fn sjson_seal_all_node(
     mut store: SecretStore,
     mut count: u64,
     mut made: Map<str, u8>,
-) -> bool {
+) -> bool needs { ps.Secrets } {
     let at: u64 = nid.to_u64()
     if at >= doc.nodes.len() { return true }
     let k: u8 = doc.nodes[at].kind
@@ -1039,7 +1142,7 @@ fn sjson_seal_all_node(
         if count >= STD_MAX_SEALS { return false }
         count += 1u64
         let sb: [u8] = doc.nodes[at].sval
-        let handle: str = secret_seal_slice(mut store, sb)
+        let handle: str = secret_seal_slice_vm(mut store, sb)
         made.insert(handle.clone(), 1u8)
         doc.nodes[at].sval = move handle
         return true
@@ -1048,7 +1151,7 @@ fn sjson_seal_all_node(
         if count >= STD_MAX_SEALS { return false }
         count += 1u64
         let nb: [u8] = doc.nodes[at].raw_num
-        let handle: str = secret_seal_slice(mut store, nb)
+        let handle: str = secret_seal_slice_vm(mut store, nb)
         made.insert(handle.clone(), 1u8)
         doc.nodes[at].kind = SJSON_STR
         doc.nodes[at].sval = move handle
@@ -1060,7 +1163,7 @@ fn sjson_seal_all_node(
         count += 1u64
         let txt: str = if doc.nodes[at].bval { "true" } else { "false" }
         let tb: [u8] = txt
-        let handle: str = secret_seal_slice(mut store, tb)
+        let handle: str = secret_seal_slice_vm(mut store, tb)
         made.insert(handle.clone(), 1u8)
         doc.nodes[at].kind = SJSON_STR
         doc.nodes[at].sval = move handle
@@ -1093,7 +1196,7 @@ fn sjson_seal_path_rec(
     mut store: SecretStore,
     mut count: u64,
     mut made: Map<str, u8>,
-) -> bool {
+) -> bool needs { ps.Secrets } {
     if step_idx >= path.steps.len() {
         return sjson_seal_all_node(mut doc, nid, mut store, mut count, mut made)
     }
@@ -1263,7 +1366,7 @@ fn seal_apply_near(
     mut store: SecretStore,
     near: Vec<ByteRange>,
     needles: Vec<Vec<u8>>,
-) -> SealedResult {
+) -> SealedResult needs { ps.Secrets } {
     if data.len > STD_MAX_SEALED {
         return SealedResult { unseal_err: UNSEAL_TOO_LARGE, text: "", handles: [] }
     }
@@ -1387,7 +1490,7 @@ fn seal_apply_near(
         let rs: u64 = merged[i].start
         let re: u64 = merged[i].end
         for k in at..rs { out.push_byte(data[k]) }
-        let handle: str = secret_seal_slice(mut store, data[rs..re])
+        let handle: str = secret_seal_slice_vm(mut store, data[rs..re])
         let hs: u64 = out.len()
         out.push_str(handle)
         handles.push(ByteRange { start: hs, end: out.len() })
@@ -1401,7 +1504,7 @@ fn seal_apply_near(
     }
 }
 
-fn seal_apply(spec: SealSpec, data: [u8], mut store: SecretStore) -> SealedResult {
+fn seal_apply(spec: SealSpec, data: [u8], mut store: SecretStore) -> SealedResult needs { ps.Secrets } {
     seal_apply_near(spec, data, mut store, [], [])
 }
 

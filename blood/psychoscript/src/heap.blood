@@ -37,6 +37,7 @@ const KIND_TEXT_DECODER: u8 = 23u8
 const KIND_BOXED_PRIM: u8 = 24u8
 const KIND_COMBINATOR: u8 = 25u8
 const KIND_LABELED: u8 = 26u8
+const KIND_HOST_ITEMS: u8 = 27u8
 
 // -- TypedArray / Buffer / DataView element kinds -----------------------------------------
 
@@ -301,6 +302,8 @@ struct ErrorObj {
     host_kind: str,
     offset: u32,
     has_offset: bool,
+    module_id: u32,
+    suggestions: Vec<str>,
 }
 
 /// The cursor state of array/string/map/set/typed-array iteration and of the iterator helpers.
@@ -410,6 +413,7 @@ struct Heap {
     text_decoders: Vec<TextDecoderObj>,
     boxed_prims: Vec<Slot>,
     labeled: Vec<LabeledVal>,
+    host_items: Vec<Slot>,
     visit_stamp: u32,
     builtin_watermark: u32,
     /// The object ids of every live `WeakMap` / `WeakSet`, so the collector can find the two weak
@@ -461,6 +465,7 @@ fn heap_new() -> Heap {
         text_decoders: [],
         boxed_prims: [],
         labeled: [],
+        host_items: [],
         visit_stamp: 0u32,
         builtin_watermark: 0u32,
         weak_objs: [],
@@ -953,8 +958,17 @@ fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) ->
         host_kind: "",
         offset: 0u32,
         has_offset: false,
+        module_id: 0u32,
+        suggestions: [],
     })
     heap_alloc_obj(mut heap, KIND_ERROR, proto, idx)
+}
+
+/// A host-items object with prototype `proto` and fallback property handler `handler`.
+fn heap_alloc_host_items(mut heap: Heap, proto: i32, handler: Slot) -> u32 {
+    let idx: u32 = heap.host_items.len().to_u32()
+    heap.host_items.push(handler)
+    heap_alloc_obj(mut heap, KIND_HOST_ITEMS, proto, idx)
 }
 
 /// An iterator cursor at index 0 over `target`, not yet done.

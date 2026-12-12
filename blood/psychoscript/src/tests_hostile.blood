@@ -3,15 +3,15 @@
 /// NEVER trigger a Blood trap and always terminate cleanly with an error or result.
 namespace ps;
 
-priv fn thost_run(lim: Limits, code: str) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn thost_run(lim: VmLimits, code: str) -> OutcomeData needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
     let rt: PsRuntime = rt_new()
     let _ = rt_set_limits(mut rt, lim)
     rt_eval(mut rt, code)
 }
 
 test "hostile: deep recursion, mutual recursion, and parser AST depth bombs never trap" {
-    provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
-        let lim: Limits = diag_limits_default()
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
         lim.has_max_steps = true
         lim.max_steps = 200_000u64
 
@@ -43,8 +43,8 @@ test "hostile: deep recursion, mutual recursion, and parser AST depth bombs neve
 }
 
 test "hostile: i64::MIN / -1, 2^64, BigInt div-by-zero & shift bombs never trap" {
-    provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
-        let lim: Limits = diag_limits_default()
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
         lim.has_max_steps = true
         lim.max_steps = 100_000u64
         let code: str = "
@@ -72,8 +72,8 @@ test "hostile: i64::MIN / -1, 2^64, BigInt div-by-zero & shift bombs never trap"
 }
 
 test "hostile: lone surrogates, URI errors, and malformed UTF-8 at C-ABI never trap" {
-    provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
-        let lim: Limits = diag_limits_default()
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
         let code: str = "
             const s = '\\uD800\\uDC00\\uD800';
             const a = s.slice(0, 1).length;
@@ -94,9 +94,9 @@ test "hostile: lone surrogates, URI errors, and malformed UTF-8 at C-ABI never t
 }
 
 test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask loops terminate cleanly" {
-    provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
         // String doubling OOM bomb
-        let lim_mem: Limits = diag_limits_default()
+        let lim_mem: VmLimits = diag_limits_default()
         lim_mem.has_max_heap_bytes = true
         lim_mem.max_heap_bytes = 2_097_152u64
         lim_mem.has_max_steps = true
@@ -111,7 +111,7 @@ test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask lo
         assert !o3.ok
 
         // Sync infinite loop
-        let lim_step: Limits = diag_limits_default()
+        let lim_step: VmLimits = diag_limits_default()
         lim_step.has_max_steps = true
         lim_step.max_steps = 10_000u64
         let o4: OutcomeData = thost_run(lim_step, "while (true) {}")
@@ -124,7 +124,7 @@ test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask lo
 }
 
 test "hostile: corrupt and forged snapshots (incl. forged label tables) are cleanly rejected" {
-    provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
         let rt: PsRuntime = rt_new()
         let cfg: LabelConfig = lbl_config_default()
         cfg.enabled = true
@@ -152,8 +152,8 @@ test "hostile: corrupt and forged snapshots (incl. forged label tables) are clea
 }
 
 test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, oversized sealedBox" {
-    provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
-        let lim: Limits = diag_limits_default()
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
         lim.has_max_steps = true
         lim.max_steps = 100_000u64
 

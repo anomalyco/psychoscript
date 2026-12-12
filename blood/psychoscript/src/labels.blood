@@ -922,14 +922,15 @@ fn lbl_read_site(mut vm: Vm) -> ReadSite {
     } else {
         ""
     }
-    let cache_k: u64 = off.to_u64()
+    let (mod_name, mod_src, mod_id): (str, str, u32) = vm_proto_module_info(vm, fr.proto_id)
+    let cache_k: u64 = (mod_id.to_u64() << 32u64) | off.to_u64()
     let line: u32 = 1u32
     let col: u32 = 1u32
     if vm.labels.sites.lookup(cache_k) is .Some(packed) {
         line = (packed >> 32u64).to_u32()
         col = (packed & 0xFFFF_FFFFu64).to_u32()
     } else {
-        let lc: (u32, u32) = diag_line_col(vm.program.source, off)
+        let lc: (u32, u32) = diag_line_col(mod_src, off)
         line = lc.0
         col = lc.1
         if vm.labels.sites.len() >= LBL_MAX_SITES {
@@ -938,11 +939,11 @@ fn lbl_read_site(mut vm: Vm) -> ReadSite {
         vm.labels.sites.insert(cache_k, (line.to_u64() << 32u64) | col.to_u64())
     }
     ReadSite {
-        has_loc: vm.program.source.len > 0u64
+        has_loc: mod_src.len > 0u64
         line: line
         col: col
         offset: off
-        module: vm.program.module_name.clone()
+        module: move mod_name
         func_name: move fname
     }
 }
@@ -1507,6 +1508,11 @@ fn lbl_throw_failure(mut vm: Vm, f: LabelFailure, site: ReadSite) {
                     vm.heap.errors[ep].has_offset = true
                 }
             }
+            if kname != "Error" && kname != "TypeError" && kname != "RangeError" {
+                let nk: u32 = str_intern(mut vm.strs, "name")
+                let nv: u32 = str_alloc(mut vm.strs, kname)
+                obj_define_prop(mut vm.heap, val_as_id(err), nk, false, val_str(nv), PROP_DEFAULT)
+            }
         }
     }
     vm_throw(mut vm, err)
@@ -1659,7 +1665,7 @@ fn lbl_eval_builtin_verdict(cfg: LabelConfig, kind_name: str, labels: Vec<str>) 
     LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
 }
 
-fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { PsHostAbi } {
+fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, PsHostAbi } {
     if !vm.labels.cfg.enabled || set == 0u32 { return .None }
     let kind_name: str = lbl_decision_kind_name(kind)
     let labels: Vec<str> = lbl_labels_of(vm, set)
@@ -1692,7 +1698,42 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
         })
     }
 
-    let verdict: LabelVerdict = if vm.labels.cfg.decide_cb >= HOST_MIN_INDIRECT_FP {
+    let verdict: LabelVerdict = if vm.use_blood_host {
+        let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
+        let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
+        let val_opt: Option<ps.Value> = if has_val {
+            match api_slot_to_value(vm, val, cap_d, false) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        let orig_opt: Option<ps.Origin> = if has_val { api_origin_from_slot(vm, val) } else { .None }
+        let dec: ps.Decision = ps.Decision {
+            kind: api_decision_kind_from_u8(kind),
+            labels: ps.Labels { items: labels.clone() },
+            at: api_place_from_site(site.clone()),
+            detail: det_opt,
+            value: val_opt,
+            origin: orig_opt,
+        }
+        match ps.Host.decide(dec) {
+            ps.Verdict.Allow => LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() },
+            ps.Verdict.Take { answer } => LabelVerdict {
+                tag: if answer { VERDICT_TAKE_TRUE } else { VERDICT_TAKE_FALSE },
+                failure: lbl_failure_empty(),
+            },
+            ps.Verdict.Throw { failure } => LabelVerdict {
+                tag: VERDICT_ERR,
+                failure: api_label_failure_from_ps(failure),
+            },
+            ps.Verdict.Abort { failure } => LabelVerdict {
+                tag: VERDICT_ABORT,
+                failure: api_label_failure_from_ps(failure),
+            },
+        }
+    } else if vm.labels.cfg.decide_cb >= HOST_MIN_INDIRECT_FP {
         let payload: str = lbl_build_decision_json(
             kind_name, labels, site, detail, has_val, value_json, orig.0, orig.1, orig.2,
         )
@@ -1743,11 +1784,11 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
     .None
 }
 
-fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { PsHostAbi } {
+fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { ps.Host, ps.Secrets, PsHostAbi } {
     lbl_decide_on(mut vm, kind, set, detail, false, SLOT_UNDEF)
 }
 
-fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { PsHostAbi } {
+fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
     if !val_is_lbl(s) { return ops_truthy(vm, s) }
     let pair: (Slot, u32) = lbl_unlabel(vm, s)
     let ans: Option<bool> = lbl_decide_on(mut vm, kind, pair.1, detail, true, s)
@@ -1758,7 +1799,7 @@ fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { PsHost
     }
 }
 
-fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { PsHostAbi } {
+fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
     if !val_is_lbl(s) {
         return if undef_only { val_is_undef(s) } else { val_is_nullish(s) }
     }
@@ -1841,7 +1882,7 @@ fn lbl_eval_builtin_derived(cfg: LabelConfig, op: str, labels: Vec<str>) -> Labe
     LabelDerived { tag: DERIVED_ALLOW, give_json: "", failure: lbl_failure_empty() }
 }
 
-fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { PsHostAbi } {
+fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
     let labels: Vec<str> = lbl_labels_of(vm, set)
     let site: ReadSite = lbl_read_site(mut vm)
     let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
@@ -1874,6 +1915,47 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
             inputs_json: inputs_json.clone()
             result_json: result_json.clone()
         })
+    }
+
+    if vm.use_blood_host {
+        let v_inputs: Vec<ps.Value> = []
+        for i in 0..inputs.len() {
+            let iv: ps.Value = match api_slot_to_value(vm, inputs[i], cap_d, false) {
+                .Ok(v) => v,
+                .Err(_) => ps.Value.Undefined,
+            }
+            v_inputs.push(move iv)
+        }
+        let v_res: ps.Value = match api_slot_to_value(vm, plain_res, cap_d, false) {
+            .Ok(v) => v,
+            .Err(_) => ps.Value.Undefined,
+        }
+        let drv: ps.Derivation = ps.Derivation {
+            op: op.clone(),
+            labels: ps.Labels { items: labels.clone() },
+            inputs: move v_inputs,
+            result: move v_res,
+            at: api_place_from_site(site.clone()),
+        }
+        match ps.Host.derive(drv) {
+            ps.Derived.Allow => {
+                if parts.len() > 0u64 {
+                    return lbl_make_text(mut vm, plain_res, set, move parts)
+                }
+                return lbl_make_from(mut vm, plain_res, set, op, inputs)
+            }
+            ps.Derived.Give { value } => {
+                return api_value_to_slot(mut vm, value, "The derivation hook's value")
+            }
+            ps.Derived.Throw { failure } => {
+                lbl_throw_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+            ps.Derived.Abort { failure } => {
+                lbl_abort_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+        }
     }
 
     let answer: LabelDerived = if vm.labels.cfg.derive_cb >= HOST_MIN_INDIRECT_FP {
@@ -1930,7 +2012,7 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
     lbl_make_from(mut vm, plain_res, set, op, inputs)
 }
 
-fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { PsHostAbi } {
+fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
     if set == 0u32 || !vm.labels.cfg.enabled { return res }
     if !lbl_derives(vm, set) {
         return lbl_relabel(mut vm, res, set)
@@ -1938,7 +2020,7 @@ fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> S
     lbl_ask_derivation(mut vm, op, inputs, res, set, [])
 }
 
-fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { PsHostAbi } {
+fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
     if set == 0u32 || !vm.labels.cfg.enabled { return res }
     if !lbl_derives(vm, set) {
         return lbl_make_text(mut vm, res, set, move parts)
@@ -1959,7 +2041,7 @@ fn rt_show_err_msg(vm: Vm, err: Slot) -> str {
     "labeled value not allowed"
 }
 
-fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { PsHostAbi } {
+fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
     let set: u32 = vm.labels.crossed
     vm.labels.crossed = 0u32
     if set == 0u32 || !vm.labels.cfg.enabled { return true }
@@ -1989,6 +2071,7 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
 
     if native_id >= 1u32 && native_id < 100u32 { return (LBL_CLASS_STORE, move display) }
     if native_id >= 100u32 && native_id < 200u32 { return (LBL_CLASS_ITERATE, move display) }
+    if native_id >= 290u32 && native_id <= 292u32 { return (LBL_CLASS_HOST, move display) }
     if native_id >= 200u32 && native_id < 300u32 {
         if raw_name == "log" || raw_name == "warn" || raw_name == "error" || raw_name == "info"
             || raw_name == "debug" || raw_name == "trace" || raw_name == "table" || raw_name == "dir" {
@@ -2067,7 +2150,7 @@ fn lbl_dispatch_native(
     this_val: Slot,
     args: Vec<Slot>,
     is_ctor: bool,
-) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
     let info: (u8, str) = lbl_native_info(vm, callee_oid, native_id, is_ctor)
     let cls: u8 = info.0
     let op_name: str = info.1

@@ -51,6 +51,8 @@ struct FuncProto {
     length: u32 = 0u32
     source_start: u32 = 0u32
     source_end: u32 = 0u32
+    /// `0` for the main script, or `1 + idx` into `Vm.extra_mod_names` / `Vm.extra_mod_sources`.
+    module_id: u32 = 0u32
 }
 
 /// Everything a program image holds: prototypes, literal pools, globals, template sites and the
@@ -418,6 +420,7 @@ fn bc_proto_new(name: u32, is_async: bool, is_gen: bool, is_arrow: bool, is_prog
         length: 0u32
         source_start: 0u32
         source_end: 0u32
+        module_id: 0u32
     }
 }
 
