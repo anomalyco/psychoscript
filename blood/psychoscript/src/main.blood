@@ -61,7 +61,98 @@ priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
         let runs: u64 = cli_iterations(1u64)
         return cli_bench_plan_cache(runs)
     }
+    if mode == "--bench-label-plan" {
+        let creates: u64 = cli_iterations(1u64)
+        return cli_bench_label_plan(creates)
+    }
     cli_usage()
+}
+
+priv layer CliLabelBenchHost: ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "__pending" {
+            let tag: str = if args.len() > 0u64 { ps.Value.text(args[0u64]) ?? "pending:x" } else { "pending:x" }
+            return ps.Return.Value {
+                value: ps.Value.Labeled {
+                    value: ps.Value.Str { value: "", utf16: [] },
+                    labels: ps.Labels { items: [tag] },
+                    parts: [],
+                },
+            }
+        }
+        ps.Return.Value { value: ps.Value.Undefined }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "none") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn cli_bench_label_plan_one(sc: ps.Script) -> f64 needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.purpose = ps.Purpose.Plan
+    spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+    spec.labels = true
+    spec.derive_prefixes = ["pending:"]
+    spec.globals = [ps.Global.HostFn { name: "__pending" }]
+    let _ = ps.run_pure_cached(spec.clone(), sc)
+    let best: f64 = 1e9f64
+    for _r in 0..5u64 {
+        let t0: u64 = std.sys.Clock.now()
+        let o: ps.Outcome = ps.run_pure_cached(spec, sc)
+        let dt: f64 = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0f64
+        if o.result is ps.RunResult.Done { .. } && dt < best { best = dt }
+    }
+    best
+}
+
+priv fn cli_bench_label_plan_code(n: u64, outs: u64) -> str {
+    """
+const rows = [];
+for (let i = 0; i < ${n}; i++) {
+  const o0 = __pending("pending:res." + i + ".id");
+  const o1 = ${outs} > 1 ? __pending("pending:res." + i + ".arn") : "";
+  const o2 = ${outs} > 2 ? __pending("pending:res." + i + ".url") : "";
+  const o3 = ${outs} > 3 ? __pending("pending:res." + i + ".etag") : "";
+  const o4 = ${outs} > 4 ? __pending("pending:res." + i + ".region") : "";
+  const o5 = ${outs} > 5 ? __pending("pending:res." + i + ".zone") : "";
+  const d0 = o0 + "/k";
+  const d1 = ${outs} > 1 ? (o1 + "/k") : "";
+  const d2 = ${outs} > 2 ? (o2 + "/k") : "";
+  const d3 = ${outs} > 3 ? (o3 + "/k") : "";
+  const d4 = ${outs} > 4 ? (o4 + "/k") : "";
+  const d5 = ${outs} > 5 ? (o5 + "/k") : "";
+  if (d0 === "x") rows.push(1);
+  if (${outs} > 1 && d1 === "x") rows.push(1);
+  if (${outs} > 2 && d2 === "x") rows.push(1);
+  if (${outs} > 3 && d3 === "x") rows.push(1);
+  if (${outs} > 4 && d4 === "x") rows.push(1);
+  if (${outs} > 5 && d5 === "x") rows.push(1);
+  rows.push({ i, o0, o1, o2, o3, o4, o5 });
+}
+return rows.length;
+"""
+}
+
+/// Benchmarks `creates` (default 1000) resource creates with 1 vs 3 vs 6 pending outputs each,
+/// exercising native `ps.Host.derive` and `ps.Host.decide` with `record_events == false`.
+priv fn cli_bench_label_plan(creates: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+    let n: u64 = if creates == 0u64 { 1000u64 } else { creates }
+    let s1: ps.Script = ps.Script { name: "plan1.js", code: cli_bench_label_plan_code(n, 1u64) }
+    let s3: ps.Script = ps.Script { name: "plan3.js", code: cli_bench_label_plan_code(n, 3u64) }
+    let s6: ps.Script = ps.Script { name: "plan6.js", code: cli_bench_label_plan_code(n, 6u64) }
+    provide { CliLabelBenchHost, ps.InternalSecrets, ps.CodeStoreMem } {
+        let d1: f64 = cli_bench_label_plan_one(s1)
+        let d3: f64 = cli_bench_label_plan_one(s3)
+        let d6: f64 = cli_bench_label_plan_one(s6)
+        cli_write_line("label-plan-bench (n=${n}): 1-out=${cli_fixed3(d1)}ms | 3-out=${cli_fixed3(d3)}ms | 6-out=${cli_fixed3(d6)}ms")
+    }
+    0u8
 }
 
 priv layer CliPlanBenchHost: ps.Host {

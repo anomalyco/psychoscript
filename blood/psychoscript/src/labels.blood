@@ -519,8 +519,9 @@ fn lbl_table_get(tbl: LabelTable, set: u32) -> Vec<str> {
     let idx: u64 = set.to_u64()
     if set == 0u32 || idx >= tbl.sets.len() { return [] }
     if tbl.sets[idx].kind == LBL_SET_FLAT {
-        let out: Vec<str> = []
-        for i in 0..tbl.sets[idx].labels.len() {
+        let n: u64 = tbl.sets[idx].labels.len()
+        let out: Vec<str> = Vec.with_capacity<str>(n)
+        for i in 0..n {
             out.push(tbl.sets[idx].labels[i].clone())
         }
         return out
@@ -762,7 +763,7 @@ fn lbl_make_text(mut vm: Vm, text: Slot, set: u32, move parts: Vec<TextPart>) ->
 fn lbl_make_from(mut vm: Vm, val: Slot, set: u32, op: str, inputs: Vec<Slot>) -> Slot {
     if set == 0u32 || !vm.labels.cfg.enabled { return val }
     let inner: Slot = lbl_see_through(vm, val)
-    let rec: Vec<OriginInput> = []
+    let rec: Vec<OriginInput> = Vec.with_capacity<OriginInput>(inputs.len())
     for i in 0..inputs.len() {
         let p: (Slot, u32) = lbl_unlabel(vm, inputs[i])
         rec.push(OriginInput { val: p.0, set: p.1 })
@@ -888,6 +889,10 @@ fn lbl_array_join_parts(mut vm: Vm, recv: Slot, sep_slot: Slot, joined: Slot) ->
 // ---------------------------------------------------------------------------
 
 fn lbl_read_site(mut vm: Vm) -> ReadSite {
+    lbl_read_site_fast(mut vm, true)
+}
+
+fn lbl_read_site_fast(mut vm: Vm, need_func: bool) -> ReadSite {
     let n: u64 = vm.frames.len()
     if n == 0u64 {
         return ReadSite {
@@ -917,7 +922,7 @@ fn lbl_read_site(mut vm: Vm) -> ReadSite {
     } else {
         0u32
     }
-    let fname: str = if vm.program.protos[pid].name != 0u32 {
+    let fname: str = if need_func && vm.program.protos[pid].name != 0u32 {
         str_get_utf8(vm.strs, vm.program.protos[pid].name)
     } else {
         ""
@@ -1680,38 +1685,13 @@ fn lbl_eval_builtin_verdict(cfg: LabelConfig, kind_name: str, labels: Vec<str>) 
 
 fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm.labels.cfg.enabled || set == 0u32 { return .None }
-    let kind_name: str = lbl_decision_kind_name(kind)
     let labels: Vec<str> = lbl_labels_of(vm, set)
     if labels.len() == 0u64 { return .None }
-    let site: ReadSite = lbl_read_site(mut vm)
-    let value_json: str = if has_val { lbl_derived_copy_json(vm, val) } else { "" }
-    let orig: (bool, str, str) = if has_val { lbl_origin_info(vm, val) } else { (false, "", "[]") }
 
-    if vm.labels.cfg.record_events {
-        let lcopy: Vec<str> = []
-        for i in 0..labels.len() { lcopy.push(labels[i].clone()) }
-        vm.labels.decisions.push(DecisionRecord {
-            kind: kind
-            kind_name: kind_name.clone()
-            labels: move lcopy
-            site: ReadSite {
-                has_loc: site.has_loc
-                line: site.line
-                col: site.col
-                offset: site.offset
-                module: site.module.clone()
-                func_name: site.func_name.clone()
-            }
-            detail: detail.clone()
-            has_value: has_val
-            value_json: value_json.clone()
-            has_origin: orig.0
-            origin_op: orig.1.clone()
-            origin_inputs_json: orig.2.clone()
-        })
-    }
+    let native_fast: bool = vm.use_blood_host && !vm.labels.cfg.record_events
+    let site: ReadSite = lbl_read_site_fast(mut vm, !native_fast)
 
-    let verdict: LabelVerdict = if vm.use_blood_host {
+    let verdict: LabelVerdict = if native_fast {
         let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
         let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
         let val_opt: Option<ps.Value> = if has_val {
@@ -1725,8 +1705,8 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
         let orig_opt: Option<ps.Origin> = if has_val { api_origin_from_slot(vm, val) } else { .None }
         let dec: ps.Decision = ps.Decision {
             kind: api_decision_kind_from_u8(kind),
-            labels: ps.Labels { items: labels.clone() },
-            at: api_place_from_site(site.clone()),
+            labels: ps.Labels { items: move labels },
+            at: api_place_from_site(site),
             detail: det_opt,
             value: val_opt,
             origin: orig_opt,
@@ -1746,38 +1726,102 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
                 failure: api_label_failure_from_ps(failure),
             },
         }
-    } else if vm.labels.cfg.decide_cb >= HOST_MIN_INDIRECT_FP {
-        let payload: str = lbl_build_decision_json(
-            kind_name, labels, site, detail, has_val, value_json, orig.0, orig.1, orig.2,
-        )
-        if vm.labels.hook_out.len() < LBL_HOOK_OUT_BYTES {
-            vm.labels.hook_out = std.bytes.Bytes.zeroed(LBL_HOOK_OUT_BYTES)
-        }
-        let out_b: [u8] = vm.labels.hook_out.slice_mut(0u64, LBL_HOOK_OUT_BYTES)
-        let pay_b: [u8] = payload
-        let rc: i64 = OsAbi.label_decide(
-            vm.labels.cfg.decide_cb,
-            vm.labels.cfg.decide_user_data,
-            pay_b,
-            mut out_b,
-        )
-        if rc == 1i64 {
-            LabelVerdict { tag: VERDICT_TAKE_TRUE, failure: lbl_failure_empty() }
-        } else if rc == 2i64 {
-            LabelVerdict { tag: VERDICT_TAKE_FALSE, failure: lbl_failure_empty() }
-        } else if rc == 3i64 {
-            let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
-            LabelVerdict { tag: VERDICT_ERR, failure: lbl_parse_failure_text(mut vm, raw, "LabelCut") }
-        } else if rc == 4i64 {
-            let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
-            LabelVerdict { tag: VERDICT_ABORT, failure: lbl_parse_failure_text(mut vm, raw, "LabelAbort") }
-        } else {
-            LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
-        }
     } else {
-        lbl_eval_builtin_verdict(vm.labels.cfg, kind_name, labels)
-    }
+        let kind_name: str = lbl_decision_kind_name(kind)
+        let value_json: str = if has_val { lbl_derived_copy_json(vm, val) } else { "" }
+        let orig: (bool, str, str) = if has_val { lbl_origin_info(vm, val) } else { (false, "", "[]") }
 
+        if vm.labels.cfg.record_events {
+            let lcopy: Vec<str> = Vec.with_capacity<str>(labels.len())
+            for i in 0..labels.len() { lcopy.push(labels[i].clone()) }
+            vm.labels.decisions.push(DecisionRecord {
+                kind: kind
+                kind_name: kind_name.clone()
+                labels: move lcopy
+                site: ReadSite {
+                    has_loc: site.has_loc
+                    line: site.line
+                    col: site.col
+                    offset: site.offset
+                    module: site.module.clone()
+                    func_name: site.func_name.clone()
+                }
+                detail: detail.clone()
+                has_value: has_val
+                value_json: value_json.clone()
+                has_origin: orig.0
+                origin_op: orig.1.clone()
+                origin_inputs_json: orig.2.clone()
+            })
+        }
+
+        if vm.use_blood_host {
+            let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
+            let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
+            let val_opt: Option<ps.Value> = if has_val {
+                match api_slot_to_value(vm, val, cap_d, false) {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+            let orig_opt: Option<ps.Origin> = if has_val { api_origin_from_slot(vm, val) } else { .None }
+            let dec: ps.Decision = ps.Decision {
+                kind: api_decision_kind_from_u8(kind),
+                labels: ps.Labels { items: move labels },
+                at: api_place_from_site(site),
+                detail: det_opt,
+                value: val_opt,
+                origin: orig_opt,
+            }
+            match ps.Host.decide(dec) {
+                ps.Verdict.Allow => LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() },
+                ps.Verdict.Take { answer } => LabelVerdict {
+                    tag: if answer { VERDICT_TAKE_TRUE } else { VERDICT_TAKE_FALSE },
+                    failure: lbl_failure_empty(),
+                },
+                ps.Verdict.Throw { failure } => LabelVerdict {
+                    tag: VERDICT_ERR,
+                    failure: api_label_failure_from_ps(failure),
+                },
+                ps.Verdict.Abort { failure } => LabelVerdict {
+                    tag: VERDICT_ABORT,
+                    failure: api_label_failure_from_ps(failure),
+                },
+            }
+        } else if vm.labels.cfg.decide_cb >= HOST_MIN_INDIRECT_FP {
+            let payload: str = lbl_build_decision_json(
+                kind_name, labels, site, detail, has_val, value_json, orig.0, orig.1, orig.2,
+            )
+            if vm.labels.hook_out.len() < LBL_HOOK_OUT_BYTES {
+                vm.labels.hook_out = std.bytes.Bytes.zeroed(LBL_HOOK_OUT_BYTES)
+            }
+            let out_b: [u8] = vm.labels.hook_out.slice_mut(0u64, LBL_HOOK_OUT_BYTES)
+            let pay_b: [u8] = payload
+            let rc: i64 = OsAbi.label_decide(
+                vm.labels.cfg.decide_cb,
+                vm.labels.cfg.decide_user_data,
+                pay_b,
+                mut out_b,
+            )
+            if rc == 1i64 {
+                LabelVerdict { tag: VERDICT_TAKE_TRUE, failure: lbl_failure_empty() }
+            } else if rc == 2i64 {
+                LabelVerdict { tag: VERDICT_TAKE_FALSE, failure: lbl_failure_empty() }
+            } else if rc == 3i64 {
+                let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
+                LabelVerdict { tag: VERDICT_ERR, failure: lbl_parse_failure_text(mut vm, raw, "LabelCut") }
+            } else if rc == 4i64 {
+                let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
+                LabelVerdict { tag: VERDICT_ABORT, failure: lbl_parse_failure_text(mut vm, raw, "LabelAbort") }
+            } else {
+                LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
+            }
+        } else {
+            lbl_eval_builtin_verdict(vm.labels.cfg, kind_name, labels)
+        }
+    }
     if verdict.tag == VERDICT_TAKE_TRUE {
         if lbl_takes_answer(kind) { return .Some(true) }
         return .None
@@ -1897,41 +1941,13 @@ fn lbl_eval_builtin_derived(cfg: LabelConfig, op: str, labels: Vec<str>) -> Labe
 
 fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     let labels: Vec<str> = lbl_labels_of(vm, set)
-    let site: ReadSite = lbl_read_site(mut vm)
+    let native_fast: bool = vm.use_blood_host && !vm.labels.cfg.record_events
+    let site: ReadSite = lbl_read_site_fast(mut vm, !native_fast)
     let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
-    let budget: u64 = LBL_COPY_BYTES
-    let in_b: std.bytes.Bytes = std.bytes.Bytes.new()
-    in_b.push_byte(91u8)
-    for i in 0..inputs.len() {
-        if i > 0u64 { in_b.push_byte(44u8) }
-        lbl_copy_slot_json_rec(vm, inputs[i], 0u32, cap_d, mut budget, mut in_b)
-    }
-    in_b.push_byte(93u8)
-    let inputs_json: str = std.text.from_utf8_lossy(in_b.view_of())
     let plain_res: Slot = lbl_see_through(vm, res)
-    let result_json: str = lbl_derived_copy_json(vm, plain_res)
 
-    if vm.labels.cfg.record_events {
-        let lcopy: Vec<str> = []
-        for i in 0..labels.len() { lcopy.push(labels[i].clone()) }
-        vm.labels.derivations.push(DerivationRecord {
-            op: op.clone()
-            labels: move lcopy
-            site: ReadSite {
-                has_loc: site.has_loc
-                line: site.line
-                col: site.col
-                offset: site.offset
-                module: site.module.clone()
-                func_name: site.func_name.clone()
-            }
-            inputs_json: inputs_json.clone()
-            result_json: result_json.clone()
-        })
-    }
-
-    if vm.use_blood_host {
-        let v_inputs: Vec<ps.Value> = []
+    if native_fast {
+        let v_inputs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(inputs.len())
         for i in 0..inputs.len() {
             let iv: ps.Value = match api_slot_to_value(vm, inputs[i], cap_d, false) {
                 .Ok(v) => v,
@@ -1945,10 +1961,10 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
         }
         let drv: ps.Derivation = ps.Derivation {
             op: op.clone(),
-            labels: ps.Labels { items: labels.clone() },
+            labels: ps.Labels { items: move labels },
             inputs: move v_inputs,
             result: move v_res,
-            at: api_place_from_site(site.clone()),
+            at: api_place_from_site(site),
         }
         match ps.Host.derive(drv) {
             ps.Derived.Allow => {
@@ -1971,6 +1987,76 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
         }
     }
 
+    let budget: u64 = LBL_COPY_BYTES
+    let in_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_b.push_byte(91u8)
+    for i in 0..inputs.len() {
+        if i > 0u64 { in_b.push_byte(44u8) }
+        lbl_copy_slot_json_rec(vm, inputs[i], 0u32, cap_d, mut budget, mut in_b)
+    }
+    in_b.push_byte(93u8)
+    let inputs_json: str = std.text.from_utf8_lossy(in_b.view_of())
+    let result_json: str = lbl_derived_copy_json(vm, plain_res)
+
+    if vm.labels.cfg.record_events {
+        let lcopy: Vec<str> = Vec.with_capacity<str>(labels.len())
+        for i in 0..labels.len() { lcopy.push(labels[i].clone()) }
+        vm.labels.derivations.push(DerivationRecord {
+            op: op.clone()
+            labels: move lcopy
+            site: ReadSite {
+                has_loc: site.has_loc
+                line: site.line
+                col: site.col
+                offset: site.offset
+                module: site.module.clone()
+                func_name: site.func_name.clone()
+            }
+            inputs_json: inputs_json.clone()
+            result_json: result_json.clone()
+        })
+    }
+
+    if vm.use_blood_host {
+        let v_inputs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(inputs.len())
+        for i in 0..inputs.len() {
+            let iv: ps.Value = match api_slot_to_value(vm, inputs[i], cap_d, false) {
+                .Ok(v) => v,
+                .Err(_) => ps.Value.Undefined,
+            }
+            v_inputs.push(move iv)
+        }
+        let v_res: ps.Value = match api_slot_to_value(vm, plain_res, cap_d, false) {
+            .Ok(v) => v,
+            .Err(_) => ps.Value.Undefined,
+        }
+        let drv: ps.Derivation = ps.Derivation {
+            op: op.clone(),
+            labels: ps.Labels { items: move labels },
+            inputs: move v_inputs,
+            result: move v_res,
+            at: api_place_from_site(site),
+        }
+        match ps.Host.derive(drv) {
+            ps.Derived.Allow => {
+                if parts.len() > 0u64 {
+                    return lbl_make_text(mut vm, plain_res, set, move parts)
+                }
+                return lbl_make_from(mut vm, plain_res, set, op, inputs)
+            }
+            ps.Derived.Give { value } => {
+                return api_value_to_slot(mut vm, value, "The derivation hook's value")
+            }
+            ps.Derived.Throw { failure } => {
+                lbl_throw_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+            ps.Derived.Abort { failure } => {
+                lbl_abort_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+        }
+    }
     let answer: LabelDerived = if vm.labels.cfg.derive_cb >= HOST_MIN_INDIRECT_FP {
         let payload: str = lbl_build_derivation_json(op, labels, site, inputs_json, result_json)
         if vm.labels.hook_out.len() < LBL_HOOK_OUT_BYTES {

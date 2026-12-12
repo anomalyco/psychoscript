@@ -458,14 +458,24 @@ priv fn api_slot_to_value_rec(
             .Err(e) => return .Err(e),
         }
         let ls: Vec<str> = lbl_labels_of(vm, pair.1)
-        let raw_parts: Vec<TextPart> = lbl_parts_of(vm, s)
         let parts: Vec<ps.Part> = []
-        for i in 0..raw_parts.len() {
-            parts.push(ps.Part {
-                start: raw_parts[i].start.to_u64(),
-                end: raw_parts[i].end.to_u64(),
-                labels: ps.Labels { items: lbl_labels_of(vm, raw_parts[i].set) },
-            })
+        let loid: u64 = val_as_id(s).to_u64()
+        if loid < vm.heap.objs.len() && vm.heap.objs[loid].kind == KIND_LABELED {
+            let lp: u64 = vm.heap.objs[loid].payload.to_u64()
+            if lp < vm.heap.labeled.len() && vm.heap.labeled[lp].kind == LBL_KIND_TEXT {
+                let np: u64 = vm.heap.labeled[lp].parts.len()
+                if np > 0u64 {
+                    parts.reserve(np)
+                    for i in 0..np {
+                        let tp: TextPart = vm.heap.labeled[lp].parts[i]
+                        parts.push(ps.Part {
+                            start: tp.start.to_u64(),
+                            end: tp.end.to_u64(),
+                            labels: ps.Labels { items: lbl_labels_of(vm, tp.set) },
+                        })
+                    }
+                }
+            }
         }
         return .Ok(ps.Value.Labeled {
             value: inner,
@@ -691,8 +701,8 @@ fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
     let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
     let budget: u64 = LBL_COPY_BYTES
     let visited: Vec<u32> = []
-    let inputs: Vec<ps.Value> = []
     let ni: u64 = vm.heap.labeled[p].inputs.len()
+    let inputs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(ni)
     for i in 0..ni {
         let inp: OriginInput = vm.heap.labeled[p].inputs[i]
         let base_v: ps.Value = match api_slot_to_value_rec(vm, inp.val, 0u32, cap_d, false, mut budget, mut visited) {

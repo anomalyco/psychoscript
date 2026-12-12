@@ -2576,3 +2576,63 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
         assert elapsed_ms < 380u64
     }
 }
+
+test "thermite PR386: native label hooks skip JSON when record_events is false while preserving full Decision/Derivation parity" {
+    // 1. Native ps.run_pure (use_blood_host == true, record_events == false): exact typed Decision + Origin + Derivation
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.purpose = ps.Purpose.Plan
+        spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script {
+            name: "fast_hooks.js",
+            code: """
+const p = __h_pending_str();
+const d = p + "/suffix";
+if (d === "nope") { return 1; }
+return 2;
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 2.0f64,
+            _ => assert false,
+        }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 2u64
+        assert drvs[0u64].op == "+" && drvs[0u64].at.line == 2u32
+        assert drvs[1u64].op == "===" && drvs[1u64].at.line == 3u32
+        assert decs.len() == 1u64
+        assert (decs[0u64].kind is ps.DecisionKind.Branch) && decs[0u64].at.line == 3u32
+        match decs[0u64].origin {
+            .Some(orig) => assert orig.op == "===" && orig.inputs.len() == 2u64,
+            .None => assert false,
+        }
+    }
+
+    // 2. Non-native rt_eval with record_events == true: JSON DecisionRecord & DerivationRecord remain intact
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Host } {
+        let rt: PsRuntime = rt_new()
+        rt.label_cfg.enabled = true
+        rt.label_cfg.record_events = true
+        rt.label_cfg.pick_prefixes = ["pending:"]
+        let o: OutcomeData = rt_session_start(mut rt, """
+const p = __ps_label("val", "pending:a");
+const d = p + "/x";
+if (d === "nope") { return { v: 1 }; }
+return { v: 2 };
+""")
+        assert o.ok
+        let rec_drvs: Vec<DerivationRecord> = rt_label_derivations(rt)
+        let rec_decs: Vec<DecisionRecord> = rt_label_decisions(rt)
+        assert rec_drvs.len() == 2u64
+        assert rec_drvs[0u64].op == "+" && rec_drvs[0u64].inputs_json.contains("pending:a")
+        assert rec_decs.len() == 1u64
+        assert rec_decs[0u64].has_origin && rec_decs[0u64].origin_op == "==="
+        assert rec_decs[0u64].origin_inputs_json.contains("nope")
+    }
+}
