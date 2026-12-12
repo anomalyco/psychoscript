@@ -729,8 +729,9 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    // ModuleSource: a flags byte (0x01 typescript, 0x02 line_offset, 0x04 source_stripped),
-    // followed by the wrapper line offset when 0x02 is set.
+    // ModuleSource: a flags byte (0x01 typescript, 0x02 line_offset, 0x04 source_stripped, 0x08 positions),
+    // followed by the wrapper line offset when 0x02 is set, then the position map when 0x08 is: a count and
+    // `start, end, end_line, delta` per replacement, a count and `start, end, to` per anchor.
     write_str(&mut out, &source.name);
     write_str(&mut out, source_code);
     let mut flags = 0u8;
@@ -743,9 +744,28 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     if source_stripped {
         flags |= 0x04;
     }
+    if source.positions.is_some() {
+        flags |= 0x08;
+    }
     out.push(flags);
     if source.line_offset > 0 {
         write_var_u32(&mut out, source.line_offset);
+    }
+    if let Some(positions) = &source.positions {
+        let (shifts, anchors) = positions.to_parts();
+        write_len(&mut out, shifts.len());
+        for [start, end, end_line, delta] in shifts {
+            write_var_u32(&mut out, start as u32);
+            write_var_u32(&mut out, end as u32);
+            write_var_u32(&mut out, end_line as u32);
+            write_var_i32(&mut out, delta as i32);
+        }
+        write_len(&mut out, anchors.len());
+        for [start, end, to] in anchors {
+            write_var_u32(&mut out, start as u32);
+            write_var_u32(&mut out, end as u32);
+            write_var_u32(&mut out, to as u32);
+        }
     }
 
     // Delta Strings (relative to builtins::image().atoms):
@@ -949,7 +969,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let name = r.read_str()?;
     let code = r.read_str()?;
     let flags = r.read_u8()?;
-    if flags & !0x07 != 0 {
+    if flags & !0x0f != 0 {
         return Err(DecodeError::new(
             "Invalid module bytes: unknown module source flags.",
         ));
@@ -959,6 +979,33 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         r.read_var_u32()?
     } else {
         0
+    };
+    let positions = if (flags & 0x08) != 0 {
+        let count = r.read_var_u32()? as usize;
+        let mut shifts = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            shifts.push([
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_i32()?),
+            ]);
+        }
+        let count = r.read_var_u32()? as usize;
+        let mut anchors = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            anchors.push([
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+            ]);
+        }
+        Some(Arc::new(
+            crate::PositionMap::from_parts(&shifts, &anchors)
+                .ok_or_else(|| DecodeError::new("Invalid module bytes: invalid position map."))?,
+        ))
+    } else {
+        None
     };
     let source_stripped = (flags & 0x04) != 0;
     if source_stripped && !code.is_empty() {
@@ -971,6 +1018,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         code: Arc::from(code),
         typescript,
         line_offset,
+        positions,
         source_stripped,
     });
 
@@ -1862,6 +1910,7 @@ mod tests {
                 "test.js",
                 false,
                 0,
+                None,
                 1024,
             )
             .expect("compile_module");
@@ -1886,7 +1935,7 @@ mod tests {
             "// padding comment to make source text significantly larger than bytecode\n             {props}\n             function sumBig() {{\n                 return big.k0 + big.k50 + big.k99;\n             }}\n             function boom() {{\n                 return null.x;\n             }}\n             return {{ sumBig, boom, desc: () => sumBig.toString() }};"
         );
         let compiled =
-            crate::run::compile_module(&src, "stripped_mod.js", false, 2, src.len() + 64)
+            crate::run::compile_module(&src, "stripped_mod.js", false, 2, None, src.len() + 64)
                 .expect("compile_module");
         let full = compiled.to_bytes();
         let stripped = compiled.to_bytes_stripped();

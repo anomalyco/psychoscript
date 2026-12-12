@@ -812,6 +812,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if vm.line_offset > 0 {
         header["source"]["lineOffset"] = json!(vm.line_offset);
     }
+    // Likewise omitted for a source that wasn't lowered with a position map.
+    if let Some(positions) = &vm.positions {
+        header["source"]["positions"] = json!(positions.to_parts());
+    }
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
@@ -1146,7 +1150,9 @@ impl Enc<'_> {
                 "sources": loaded.sources[boot_sources..]
                     .iter()
                     .map(|s| {
-                        if s.line_offset > 0 {
+                        if let Some(positions) = &s.positions {
+                            json!([&*s.name, &*s.code, s.typescript, s.line_offset, positions.to_parts()])
+                        } else if s.line_offset > 0 {
                             json!([&*s.name, &*s.code, s.typescript, s.line_offset])
                         } else if s.typescript {
                             json!([&*s.name, &*s.code, true])
@@ -3536,12 +3542,39 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
         .collect()
 }
 
+/// A saved position map: `[shifts, anchors]`, a list of `[start, end, endLine, delta]` and one of `[start, end, to]`.
+fn position_map(v: &J) -> R<Arc<crate::PositionMap>> {
+    fn entries<const N: usize>(v: &J) -> Option<Vec<[i64; N]>> {
+        v.as_array()?
+            .iter()
+            .map(|p| {
+                let p = p.as_array().filter(|p| p.len() == N)?;
+                let mut entry = [0; N];
+                for (slot, n) in entry.iter_mut().zip(p) {
+                    *slot = n.as_i64()?;
+                }
+                Some(entry)
+            })
+            .collect()
+    }
+    let (shifts, anchors) = v
+        .as_array()
+        .filter(|parts| parts.len() == 2)
+        .and_then(|parts| Some((entries::<4>(&parts[0])?, entries::<3>(&parts[1])?)))
+        .ok_or_else(|| invalid("a position map is not two lists of integers."))?;
+    crate::PositionMap::from_parts(&shifts, &anchors)
+        .map(Arc::new)
+        .ok_or_else(|| invalid("a position map is out of order or out of range."))
+}
+
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
     pub code: String,
     pub typescript: bool,
     /// Wrapper lines prepended before the body, subtracted when reporting a position.
     pub line_offset: u32,
+    /// The source's positions as written, when it was lowered.
+    pub positions: Option<Arc<crate::PositionMap>>,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -3589,6 +3622,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         None | Some(J::Null) => 0,
         Some(v) => u32_(v)?,
     };
+    let positions = source.get("positions").map(position_map).transpose()?;
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -3613,6 +3647,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         code,
         typescript,
         line_offset,
+        positions,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -3739,23 +3774,23 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             let arr = pair
                 .as_array()
                 .ok_or_else(|| invalid("a module source is not a list."))?;
-            let (typescript, line_offset) = match arr.len() {
-                2 => (false, 0),
-                3 => (
-                    arr[2]
-                        .as_bool()
-                        .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
-                    0,
-                ),
-                4 => (
-                    arr[2]
-                        .as_bool()
-                        .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+            let flag = || {
+                arr[2]
+                    .as_bool()
+                    .ok_or_else(|| invalid("a module source's typescript flag is invalid."))
+            };
+            let (typescript, line_offset, positions) = match arr.len() {
+                2 => (false, 0, None),
+                3 => (flag()?, 0, None),
+                4 => (flag()?, u32_(at(pair, 3)?)?, None),
+                5 => (
+                    flag()?,
                     u32_(at(pair, 3)?)?,
+                    Some(position_map(at(pair, 4)?)?),
                 ),
                 _ => {
                     return Err(invalid(
-                        "a module source is not a list of two, three or four items.",
+                        "a module source is not a list of two to five items.",
                     ));
                 }
             };
@@ -3764,6 +3799,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 code: Arc::from(string(at(pair, 1)?)?),
                 typescript,
                 line_offset,
+                positions,
                 source_stripped: false,
             }));
         }

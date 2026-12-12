@@ -2158,12 +2158,37 @@ fn compiled_module_bytes_round_trip_preserves_line_offset() {
         .expect_err("the module throws on its first line");
     assert_eq!(diagnosis.location, Some((1, 23)));
 
-    // A flagged byte beyond the three known bits is refused before it can be read as an offset.
+    // A position map (0x08) is kept: `aaaa` on the third line was written `a`, so `null` is at 15 as written.
+    let lowered = "\nconst aaaa = 1;\nconst y = aaaa + null.x;";
+    let at = lowered.rfind("aaaa").unwrap() as u32;
+    let mapped = rt
+        .compile_module_with(
+            lowered,
+            "positions.js",
+            &CompileOptions::new()
+                .line_offset(1)
+                .positions(psychoscript::PositionMap::new(
+                    lowered,
+                    [(at..at + 4, "a")],
+                    std::iter::empty(),
+                )),
+        )
+        .expect("compile module");
+    let bytes = mapped.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("decode");
+    assert_eq!(decoded.to_bytes(), bytes);
+    let diagnosis = session
+        .eval_compiled(&decoded)
+        .result
+        .expect_err("the module throws on its second line");
+    assert_eq!(diagnosis.location, Some((2, 15)));
+
+    // A flagged byte beyond the four known bits is refused before it can be read as an offset.
     let plain = rt
         .compile_module("return 1;", "flags.js")
         .expect("compile")
         .to_bytes();
-    for flags in [0x08u8, 0x10, 0x80] {
+    for flags in [0x10u8, 0x20, 0x80] {
         let payload = [0u8, 0u8, flags];
         let signed = psbc_with_checksum(&plain[..16], &payload);
         let error = CompiledModule::from_bytes(&signed).expect_err("unknown flags are refused");

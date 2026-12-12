@@ -385,6 +385,8 @@ pub struct ModuleSource {
     pub typescript: bool,
     /// Wrapper lines prepended before the body, subtracted when reporting a position.
     pub line_offset: u32,
+    /// The positions of the source as written, when it was lowered (`CompileOptions::positions`).
+    pub positions: Option<Arc<crate::PositionMap>>,
     /// Whether the module's source text was stripped during `.psbc` serialization
     /// (`CompiledModule::to_bytes_stripped`).
     pub source_stripped: bool,
