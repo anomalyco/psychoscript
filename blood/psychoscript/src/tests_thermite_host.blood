@@ -319,6 +319,30 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
 
     fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
         TthMockCtrl.record_fetch(req.clone())
+        if req.url == "https://api.example.test/worker-multipart" {
+            let body_s: str = "--cfBnd42\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"main_module\":\"worker.js\"}\r\n--cfBnd42\r\nContent-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\nContent-Type: application/javascript+module\r\n\r\nexport default { fetch() { return 1 } }\r\n--cfBnd42--\r\n"
+            let rb: [u8] = body_s
+            let out: Vec<u8> = []
+            for i in 0..rb.len { out.push(rb[i]) }
+            return ps.FetchResponse.Ok {
+                status: 200u32,
+                status_text: "OK",
+                headers: [ps.FetchHeader { name: "content-type", value: "multipart/form-data; boundary=cfBnd42" }],
+                body: move out,
+            }
+        }
+        if req.url == "https://api.example.test/form-urlencoded" {
+            let body_s: str = "a=hello+world&b=2"
+            let rb: [u8] = body_s
+            let out: Vec<u8> = []
+            for i in 0..rb.len { out.push(rb[i]) }
+            return ps.FetchResponse.Ok {
+                status: 200u32,
+                status_text: "OK",
+                headers: [ps.FetchHeader { name: "content-type", value: "application/x-www-form-urlencoded" }],
+                body: move out,
+            }
+        }
         if req.url.starts_with("https://api.example.test/") {
             let auth: str = ""
             for i in 0..req.headers.len() {
@@ -1475,16 +1499,26 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             _ => assert false,
         }
 
-        // 2. Invalid RegExp literal validated at compile time (even inside an uncalled function)
-        let e2: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        // 2. Invalid RegExp literal validated at compile time (exact Rust 0.8.0 "Unterminated group")
+        let e2: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
             name: "re.js",
-            code: "function never() { const r = /(/ }\nreturn 1",
+            code: "const r = /(/",
         })
         match e2.result {
             ps.RunResult.Failed { error } => {
                 assert error.kind == "ParseError"
-                assert error.message.starts_with("SyntaxError: ")
-                assert error.message.contains("at re.js:1:")
+                assert error.message.starts_with("SyntaxError: Invalid regular expression: /(/: Unterminated group. Code must be plain JavaScript written as a program body.\n    at re.js:1:12")
+            }
+            _ => assert false,
+        }
+        let e2b: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "re2.js",
+            code: "function never() { const r = /(/ }\nreturn 1",
+        })
+        match e2b.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.contains("Unterminated group")
             }
             _ => assert false,
         }
@@ -1528,16 +1562,26 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             _ => assert false,
         }
 
-        // 5. break outside loop/switch or across function boundary fails at compile time
-        let e5: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        // 5. break/continue outside loop/switch fails at compile time with exact Rust 0.8.0 "Unsyntactic break/continue"
+        let e5: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
             name: "brk.js",
-            code: "function f() { break }\nreturn 1",
+            code: "function f() { break }",
         })
         match e5.result {
             ps.RunResult.Failed { error } => {
                 assert error.kind == "ParseError"
-                assert error.message.starts_with("SyntaxError: ")
-                assert error.message.contains("Code must be plain JavaScript written as a program body.")
+                assert error.message.starts_with("SyntaxError: Unsyntactic break. Code must be plain JavaScript written as a program body.\n    at brk.js:1:16")
+            }
+            _ => assert false,
+        }
+        let e5c: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "cnt.js",
+            code: "function f() { continue }",
+        })
+        match e5c.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Unsyntactic continue. Code must be plain JavaScript written as a program body.\n    at cnt.js:1:16")
             }
             _ => assert false,
         }
@@ -1556,15 +1600,15 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             _ => assert false,
         }
 
-        // 7. Legacy octal literal in strict mode fails at compile time (sloppy 017 == 15)
-        let e7: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        // 7. Legacy octal literal in strict mode fails at compile time with exact Rust 0.8.0 "Invalid number"
+        let e7: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
             name: "oct.js",
             code: "function f() { \"use strict\"; return 017 }",
         })
         match e7.result {
             ps.RunResult.Failed { error } => {
                 assert error.kind == "ParseError"
-                assert error.message.starts_with("SyntaxError: ")
+                assert error.message.starts_with("SyntaxError: Invalid number. Code must be plain JavaScript written as a program body.\n    at oct.js:1:37")
             }
             _ => assert false,
         }
@@ -1602,6 +1646,192 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             ps.RunResult.Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: ")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: Object.fromEntries label preservation + Key decision, and switch branch position" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        let lbl_spec: ps.RunSpec = ps.run_spec_default()
+        lbl_spec.labels = true
+        lbl_spec.derive_prefixes = ["p"]
+        lbl_spec.globals = [ps.Global.HostFn { name: "__h_inspect_labeled" }]
+
+        // 1. Object.fromEntries with labeled value: keeps label "p" on .host, ZERO Builtin decisions!
+        TthMockCtrl.reset()
+        let fe_val: ps.Outcome = ps.run(lbl_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const x = __ps_label(\"blue\", \"p\")\nconst obj = Object.fromEntries([[\"host\", x]])\nreturn __h_inspect_labeled(obj.host)",
+        })
+        match fe_val.result {
+            ps.RunResult.Done { value } => assert (ps.Value.text(value) ?? "") == "blue|nlabels=1|nparts=0",
+            _ => assert false,
+        }
+        let fe_val_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert fe_val_decs.len() == 0u64
+
+        // 2. Object.fromEntries with labeled key: asks Key decision (NOT Builtin)!
+        TthMockCtrl.reset()
+        let fe_key: ps.Outcome = ps.run(lbl_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const x = __ps_label(\"blue\", \"p\")\nreturn Object.fromEntries([[x, 1]])",
+        })
+        assert fe_key.result is ps.RunResult.Done { .. }
+        let fe_key_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert fe_key_decs.len() == 1u64
+        assert fe_key_decs[0u64].kind is ps.DecisionKind.Key
+        assert fe_key_decs[0u64].labels.contains("p")
+
+        // 3. switch branch & comparison stamped at switch statement line (line 2), NOT case line (line 3)!
+        TthMockCtrl.reset()
+        let sw_out: ps.Outcome = ps.run(lbl_spec, ps.Script {
+            name: "<program>",
+            code: "const x = __ps_label(\"blue\", \"p\")\nswitch (x) {\n  case \"blue\": return 1\n  default: return 0\n}",
+        })
+        match sw_out.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            _ => assert false,
+        }
+        let sw_drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let sw_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert sw_drvs.len() == 1u64
+        assert sw_drvs[0u64].op == "===" && sw_drvs[0u64].at.line == 2u32 && sw_drvs[0u64].at.column == 1u32
+        assert sw_decs.len() == 1u64
+        assert (sw_decs[0u64].kind is ps.DecisionKind.Branch) && sw_decs[0u64].at.line == 2u32 && sw_decs[0u64].at.column == 1u32
+    }
+}
+
+test "thermite PR386: Response bodyUsed, body.cancel/getReader, blob, and multipart/urlencoded formData" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "<program>",
+            code: """
+// 1. Exact Dax repro: [typeof r.bodyUsed, typeof r.body, typeof r.formData] + r.body.cancel()
+const r1 = await fetch("https://api.example.test/hello");
+const info = [typeof r1.bodyUsed, typeof r1.body, typeof r1.formData];
+const usedBefore = r1.bodyUsed;
+if (!r1.bodyUsed && r1.body !== null) await r1.body.cancel();
+const usedAfterCancel = r1.bodyUsed;
+let doubleAfterCancel = "";
+try { await r1.text(); } catch (e) { doubleAfterCancel = e.name + ":" + e.message; }
+
+// 2. Double-read after .text() rejects
+const r2 = await fetch("https://api.example.test/hello");
+const txt = await r2.text();
+const usedAfterText = r2.bodyUsed;
+let doubleAfterText = "";
+try { await r2.json(); } catch (e) { doubleAfterText = e.name + ":" + e.message; }
+
+// 3. r.body.getReader() reads bytes and marks bodyUsed
+const r3 = await fetch("https://api.example.test/hello");
+const reader = r3.body.getReader();
+const c1 = await reader.read();
+const c2 = await reader.read();
+const usedAfterReader = r3.bodyUsed;
+
+// 4. multipart/form-data (Cloudflare Worker modules shape)
+const r4 = await fetch("https://api.example.test/worker-multipart");
+const fd = await r4.formData();
+const meta = fd.get("metadata");
+const mod = fd.get("worker.js");
+const modText = await mod.text();
+const modBytes = await mod.bytes();
+const modBuf = await mod.arrayBuffer();
+const allKeys = [...fd.keys()];
+const iterPairs = [];
+for (const [k, v] of fd) iterPairs.push(k + ":" + (typeof v === "string" ? v : v.name));
+const forEachSeen = [];
+fd.forEach((v, k) => forEachSeen.push(k));
+
+// 5. application/x-www-form-urlencoded formData()
+const r5 = await fetch("https://api.example.test/form-urlencoded");
+const fd2 = await r5.formData();
+
+return {
+  info,
+  usedBefore,
+  usedAfterCancel,
+  doubleAfterCancel,
+  txtOk: txt.includes("api.example.test"),
+  usedAfterText,
+  doubleAfterText,
+  readerChunkOk: !c1.done && c1.value instanceof Uint8Array && c1.value.length > 0 && c2.done,
+  usedAfterReader,
+  meta,
+  modName: mod.name,
+  modType: mod.type,
+  modSize: mod.size,
+  modText,
+  modBytesLen: modBytes.length,
+  modBufLen: modBuf.byteLength,
+  hasMeta: fd.has("metadata"),
+  hasMissing: fd.has("nope"),
+  getAllLen: fd.getAll("worker.js").length,
+  allKeys,
+  iterPairs,
+  forEachSeen,
+  urlFormA: fd2.get("a"),
+  urlFormB: fd2.get("b"),
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                // info = ["boolean", "object", "function"]
+                match values[0u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 3u64
+                        assert (ps.Value.text(items[0u64]) ?? "") == "boolean"
+                        assert (ps.Value.text(items[1u64]) ?? "") == "object"
+                        assert (ps.Value.text(items[2u64]) ?? "") == "function"
+                    }
+                    _ => assert false,
+                }
+                match values[1u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[3u64]) ?? "") == "TypeError:The body was already read."
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[6u64]) ?? "") == "TypeError:The body was already read."
+                match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[9u64]) ?? "") == "{\"main_module\":\"worker.js\"}"
+                assert (ps.Value.text(values[10u64]) ?? "") == "worker.js"
+                assert (ps.Value.text(values[11u64]) ?? "") == "application/javascript+module"
+                match values[12u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                assert (ps.Value.text(values[13u64]) ?? "") == "export default { fetch() { return 1 } }"
+                match values[14u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[15u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[16u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[17u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[18u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match values[19u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 2u64
+                        assert (ps.Value.text(items[0u64]) ?? "") == "metadata"
+                        assert (ps.Value.text(items[1u64]) ?? "") == "worker.js"
+                    }
+                    _ => assert false,
+                }
+                match values[20u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 2u64
+                        assert (ps.Value.text(items[1u64]) ?? "") == "worker.js:worker.js"
+                    }
+                    _ => assert false,
+                }
+                match values[21u64] {
+                    ps.Value.Array { items } => assert items.len() == 2u64,
+                    _ => assert false,
+                }
+                assert (ps.Value.text(values[22u64]) ?? "") == "hello world"
+                assert (ps.Value.text(values[23u64]) ?? "") == "2"
             }
             _ => assert false,
         }

@@ -28,6 +28,24 @@ const BI_STD_RESP_BYTES: u32 = 818u32
 const BI_STD_RESP_ARRAY_BUFFER: u32 = 819u32
 const BI_STD_TIME_NOW: u32 = 820u32
 const BI_STD_TIME_SLEEP: u32 = 821u32
+const BI_STD_RESP_BLOB: u32 = 822u32
+const BI_STD_RESP_FORM_DATA: u32 = 823u32
+const BI_STD_RESP_BODY_CANCEL: u32 = 824u32
+const BI_STD_RESP_BODY_GET_READER: u32 = 825u32
+const BI_STD_RESP_READER_READ: u32 = 826u32
+const BI_STD_RESP_READER_CANCEL: u32 = 827u32
+const BI_STD_RESP_READER_RELEASE: u32 = 828u32
+const BI_STD_BLOB_TEXT: u32 = 829u32
+const BI_STD_BLOB_BYTES: u32 = 830u32
+const BI_STD_BLOB_ARRAY_BUFFER: u32 = 831u32
+const BI_STD_FD_GET: u32 = 832u32
+const BI_STD_FD_GET_ALL: u32 = 833u32
+const BI_STD_FD_HAS: u32 = 834u32
+const BI_STD_FD_APPEND: u32 = 835u32
+const BI_STD_FD_SET: u32 = 836u32
+const BI_STD_FD_DELETE: u32 = 837u32
+const BI_STD_FD_FOR_EACH: u32 = 838u32
+const BI_STD_FD_ITER: u32 = 839u32
 const STD_TIME_MAX_SLEEP_MS: u64 = 3_600_000u64 // 1 hour
 
 const STD_EXEC_MAX_OUT: u64 = 4_194_304u64    // 4 MiB
@@ -667,6 +685,24 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
     if native_id == BI_STD_RESP_JSON { return std_op_resp_json(mut vm, this_val) }
     if native_id == BI_STD_RESP_BYTES { return std_op_resp_bytes(mut vm, this_val) }
     if native_id == BI_STD_RESP_ARRAY_BUFFER { return std_op_resp_array_buffer(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BLOB { return std_op_resp_blob(mut vm, this_val) }
+    if native_id == BI_STD_RESP_FORM_DATA { return std_op_resp_form_data(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BODY_CANCEL { return std_op_resp_body_cancel(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BODY_GET_READER { return std_op_resp_body_get_reader(mut vm, this_val) }
+    if native_id == BI_STD_RESP_READER_READ { return std_op_resp_reader_read(mut vm, this_val) }
+    if native_id == BI_STD_RESP_READER_CANCEL { return std_op_resp_reader_cancel(mut vm, this_val) }
+    if native_id == BI_STD_RESP_READER_RELEASE { return std_op_resp_reader_release(mut vm, this_val) }
+    if native_id == BI_STD_BLOB_TEXT { return std_op_blob_text(mut vm, this_val) }
+    if native_id == BI_STD_BLOB_BYTES { return std_op_blob_bytes(mut vm, this_val) }
+    if native_id == BI_STD_BLOB_ARRAY_BUFFER { return std_op_blob_array_buffer(mut vm, this_val) }
+    if native_id == BI_STD_FD_GET { return std_op_fd_get(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_GET_ALL { return std_op_fd_get_all(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_HAS { return std_op_fd_has(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_APPEND { return std_op_fd_append_or_set(mut vm, this_val, args, false) }
+    if native_id == BI_STD_FD_SET { return std_op_fd_append_or_set(mut vm, this_val, args, true) }
+    if native_id == BI_STD_FD_DELETE { return std_op_fd_delete(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_FOR_EACH { return std_op_fd_for_each(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_ITER { return std_op_fd_iter(mut vm, this_val, data) }
     if native_id == BI_STD_TIME_NOW {
         if !vm_check_clock(mut vm) { return SLOT_UNDEF }
         return val_num(vm_now_ms().to_f64())
@@ -1879,6 +1915,418 @@ fn std_parse_http1_response(raw: [u8]) -> StdHttpResp {
     }
 }
 
+priv fn std_set_own_prop(mut vm: Vm, oid: u32, name: str, val: Slot, flags: u8) {
+    let k: u32 = str_intern(mut vm.strs, name)
+    let _ = obj_define_prop(mut vm.heap, oid, k, false, val, flags)
+}
+
+priv fn std_make_blob_obj(mut vm: Vm, move data: Vec<u8>, mime_type: str, has_file_name: bool, file_name: str) -> Slot needs { std.sys.Time } {
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let sz: u64 = data.len()
+    let low_type: str = std_ascii_lower(mime_type)
+    let vt: u32 = str_alloc(mut vm.strs, low_type)
+    std_set_own_prop(mut vm, oid, "size", val_num(sz.to_f64()), PROP_DEFAULT)
+    std_set_own_prop(mut vm, oid, "type", val_str(vt), PROP_DEFAULT)
+    if has_file_name {
+        let vn: u32 = str_alloc(mut vm.strs, file_name)
+        std_set_own_prop(mut vm, oid, "name", val_str(vn), PROP_DEFAULT)
+        let now_ms: f64 = vm_now_ms().to_f64()
+        std_set_own_prop(mut vm, oid, "lastModified", val_num(now_ms), PROP_DEFAULT)
+    }
+    let bytes_slot: Slot = std_make_uint8_array(mut vm, move data)
+    std_set_own_prop(mut vm, oid, "_bytes", bytes_slot, PROP_HIDDEN)
+    vm_define_native_method(mut vm, oid, "text", BI_STD_BLOB_TEXT, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "bytes", BI_STD_BLOB_BYTES, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "arrayBuffer", BI_STD_BLOB_ARRAY_BUFFER, 0i64, 0u8)
+    val_obj(oid)
+}
+
+priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let txt: str = std.text.from_utf8_lossy(data.view_of())
+    let sid: u32 = str_alloc(mut vm.strs, txt)
+    std_resolve_promise(mut vm, val_str(sid))
+}
+
+priv fn std_op_blob_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let u: Slot = std_make_uint8_array(mut vm, move data)
+    std_resolve_promise(mut vm, u)
+}
+
+priv fn std_op_blob_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let ab: Slot = std_make_array_buffer(mut vm, move data)
+    std_resolve_promise(mut vm, ab)
+}
+
+priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let arr_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let ap: u64 = vm.heap.objs[arr_id.to_u64()].payload.to_u64()
+    for i in 0..entries.len() {
+        let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+        let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+        let ks: u32 = str_alloc(mut vm.strs, entries[i].0)
+        vm.heap.arrays[pp].push(val_str(ks))
+        vm.heap.arrays[pp].push(entries[i].1)
+        vm.heap.arrays[ap].push(val_obj(pair_id))
+    }
+    std_set_own_prop(mut vm, oid, "_entries", val_obj(arr_id), PROP_HIDDEN)
+    vm_define_native_method(mut vm, oid, "get", BI_STD_FD_GET, 0i64, 1u8)
+    vm_define_native_method(mut vm, oid, "getAll", BI_STD_FD_GET_ALL, 0i64, 1u8)
+    vm_define_native_method(mut vm, oid, "has", BI_STD_FD_HAS, 0i64, 1u8)
+    vm_define_native_method(mut vm, oid, "append", BI_STD_FD_APPEND, 0i64, 2u8)
+    vm_define_native_method(mut vm, oid, "set", BI_STD_FD_SET, 0i64, 2u8)
+    vm_define_native_method(mut vm, oid, "delete", BI_STD_FD_DELETE, 0i64, 1u8)
+    vm_define_native_method(mut vm, oid, "forEach", BI_STD_FD_FOR_EACH, 0i64, 1u8)
+    vm_define_native_method(mut vm, oid, "entries", BI_STD_FD_ITER, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "keys", BI_STD_FD_ITER, 1i64, 0u8)
+    vm_define_native_method(mut vm, oid, "values", BI_STD_FD_ITER, 2i64, 0u8)
+    let iter_name: u32 = str_intern(mut vm.strs, "[Symbol.iterator]")
+    let iter_fn: u32 = heap_alloc_native(mut vm.heap, vm.protos.function_proto.to_i32(), BI_STD_FD_ITER, iter_name, 0u8, false, false, 0u32)
+    let _ = obj_define_prop(mut vm.heap, oid, SYM_ITERATOR, true, val_obj(iter_fn), PROP_WRIT | PROP_FIXED)
+    let tag: u32 = str_intern(mut vm.strs, "FormData")
+    let _ = obj_define_prop(mut vm.heap, oid, SYM_TO_STRING_TAG, true, val_str(tag), PROP_FIXED)
+    val_obj(oid)
+}
+
+priv fn std_fd_entries_arr(mut vm: Vm, this_val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let es: Slot = std_opt_field(mut vm, this_val, "_entries")
+    if !val_is_obj(es) { return .None }
+    let oid: u64 = val_as_id(es).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_ARRAY { return .None }
+    .Some(vm.heap.objs[oid].payload.to_u64())
+}
+
+priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
+    if !val_is_obj(pair_slot) { return .None }
+    let oid: u64 = val_as_id(pair_slot).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_ARRAY { return .None }
+    let pp: u64 = vm.heap.objs[oid].payload.to_u64()
+    if vm.heap.arrays[pp].len() < 2u64 { return .None }
+    let ks: Slot = vm.heap.arrays[pp][0u64]
+    let kstr: str = if val_is_str(ks) { str_get_utf8(vm.strs, val_as_id(ks)) } else { "" }
+    .Some((kstr, vm.heap.arrays[pp][1u64]))
+}
+
+priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    let ap_opt: Option<u64> = std_fd_entries_arr(mut vm, this_val)
+    let ap: u64 = match ap_opt { .Some(p) => p, .None => return SLOT_NULL }
+    for i in 0..vm.heap.arrays[ap].len() {
+        if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+            if pair.0 == want { return pair.1 }
+        }
+    }
+    SLOT_NULL
+}
+
+priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        let n: u64 = vm.heap.arrays[ap].len()
+        for i in 0..n {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+                if pair.0 == want { vm.heap.arrays[out_p].push(pair.1) }
+            }
+        }
+    }
+    val_obj(out_id)
+}
+
+priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        for i in 0..vm.heap.arrays[ap].len() {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+                if pair.0 == want { return SLOT_TRUE }
+            }
+        }
+    }
+    SLOT_FALSE
+}
+
+priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_set: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if args.len() < 2u64 {
+        vm_throw_type(mut vm, "FormData requires name and value arguments")
+        return SLOT_UNDEF
+    }
+    let ks_opt: Option<u32> = ops_to_string(mut vm, args[0u64])
+    let ksid: u32 = match ks_opt { .Some(sid) => sid, .None => return SLOT_UNDEF }
+    let key_str: str = str_get_utf8(vm.strs, ksid)
+    let raw_v: Slot = args[1u64]
+    let val_slot: Slot = if val_is_obj(raw_v) && !val_is_undef(std_opt_field(mut vm, raw_v, "_bytes")) {
+        raw_v
+    } else {
+        let vs_opt: Option<u32> = ops_to_string(mut vm, raw_v)
+        match vs_opt { .Some(sid) => val_str(sid), .None => return SLOT_UNDEF }
+    }
+    let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+    vm.heap.arrays[pp].push(val_str(ksid))
+    vm.heap.arrays[pp].push(val_slot)
+    let pair_slot: Slot = val_obj(pair_id)
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        if !is_set {
+            vm.heap.arrays[ap].push(pair_slot)
+        } else {
+            let kept: Vec<Slot> = []
+            let placed: bool = false
+            for i in 0..vm.heap.arrays[ap].len() {
+                let cur: Slot = vm.heap.arrays[ap][i]
+                if std_fd_pair(vm, cur) is .Some(p) {
+                    if p.0 == key_str {
+                        if !placed {
+                            kept.push(pair_slot)
+                            placed = true
+                        }
+                    } else {
+                        kept.push(cur)
+                    }
+                }
+            }
+            if !placed { kept.push(pair_slot) }
+            vm.heap.arrays[ap] = move kept
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        let kept: Vec<Slot> = []
+        for i in 0..vm.heap.arrays[ap].len() {
+            let cur: Slot = vm.heap.arrays[ap][i]
+            if std_fd_pair(vm, cur) is .Some(p) {
+                if p.0 != want { kept.push(cur) }
+            }
+        }
+        vm.heap.arrays[ap] = move kept
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !ops_is_callable(vm, args[0u64]) {
+        vm_throw_type(mut vm, "FormData.forEach expects a callback function")
+        return SLOT_UNDEF
+    }
+    let cb: Slot = args[0u64]
+    let this_arg: Slot = if args.len() >= 2u64 { args[1u64] } else { SLOT_UNDEF }
+    let snap: Vec<(str, Slot)> = []
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        for i in 0..vm.heap.arrays[ap].len() {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(p) {
+                snap.push(p)
+            }
+        }
+    }
+    for i in 0..snap.len() {
+        let ks: u32 = str_alloc(mut vm.strs, snap[i].0)
+        let _ = vm_call(mut vm, cb, this_arg, [snap[i].1, val_str(ks), this_val])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_fd_iter(mut vm: Vm, this_val: Slot, kind: i64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        let n: u64 = vm.heap.arrays[ap].len()
+        for i in 0..n {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(p) {
+                if kind == 1i64 {
+                    let ks: u32 = str_alloc(mut vm.strs, p.0)
+                    vm.heap.arrays[out_p].push(val_str(ks))
+                } else if kind == 2i64 {
+                    vm.heap.arrays[out_p].push(p.1)
+                } else {
+                    let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+                    let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+                    let ks: u32 = str_alloc(mut vm.strs, p.0)
+                    vm.heap.arrays[pp].push(val_str(ks))
+                    vm.heap.arrays[pp].push(p.1)
+                    vm.heap.arrays[out_p].push(val_obj(pair_id))
+                }
+            }
+        }
+    }
+    let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_ARRAY, val_obj(out_id))
+    val_obj(it)
+}
+
+priv fn std_bytes_find(hay: [u8], needle: [u8], from: u64) -> i64 {
+    if needle.len == 0u64 { return from.to_i64() }
+    if hay.len < needle.len || from > hay.len - needle.len { return -1i64 }
+    let limit: u64 = hay.len - needle.len
+    let i: u64 = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn std_form_unescape_param(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw.byte(i) == 37u8 && i + 2u64 < raw.len {
+            let b1: u8 = raw.byte(i + 1u64)
+            let b2: u8 = raw.byte(i + 2u64)
+            if b1 == 48u8 && (b2 == 65u8 || b2 == 97u8) {
+                out.push_byte(10u8)
+                i += 3u64
+                continue
+            }
+            if b1 == 48u8 && (b2 == 68u8 || b2 == 100u8) {
+                out.push_byte(13u8)
+                i += 3u64
+                continue
+            }
+            if b1 == 50u8 && b2 == 50u8 {
+                out.push_byte(34u8)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn std_extract_disp_param(disp: str, param: str) -> Option<str> {
+    let want: str = "${param}=\""
+    let i: u64 = 0u64
+    while i + want.len <= disp.len {
+        let prev_ok: bool = i == 0u64 || disp.byte(i - 1u64) == 59u8 || disp.byte(i - 1u64) == 32u8 || disp.byte(i - 1u64) == 9u8
+        if prev_ok {
+            let m: bool = true
+            let j: u64 = 0u64
+            while j < want.len {
+                if disp.byte(i + j) != want.byte(j) { m = false; break }
+                j += 1u64
+            }
+            if m {
+                let start: u64 = i + want.len
+                let k: u64 = start
+                while k < disp.len && disp.byte(k) != 34u8 { k += 1u64 }
+                if k < disp.len {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k - start)
+                    let p: u64 = start
+                    while p < k { b.push_byte(disp.byte(p)); p += 1u64 }
+                    return .Some(std_form_unescape_param(std.text.from_utf8_lossy(b.view_of())))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn std_extract_boundary(ct: str) -> Option<str> {
+    let low: str = std_ascii_lower(ct)
+    let want: str = "boundary="
+    let i: u64 = 0u64
+    while i + want.len <= low.len {
+        let prev_ok: bool = i == 0u64 || low.byte(i - 1u64) == 59u8 || low.byte(i - 1u64) == 32u8 || low.byte(i - 1u64) == 9u8
+        if prev_ok {
+            let m: bool = true
+            let j: u64 = 0u64
+            while j < want.len {
+                if low.byte(i + j) != want.byte(j) { m = false; break }
+                j += 1u64
+            }
+            if m {
+                let start: u64 = i + want.len
+                if start < ct.len && ct.byte(start) == 34u8 {
+                    let k: u64 = start + 1u64
+                    while k < ct.len && ct.byte(k) != 34u8 { k += 1u64 }
+                    if k < ct.len && k > start + 1u64 {
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k - start - 1u64)
+                        let p: u64 = start + 1u64
+                        while p < k { b.push_byte(ct.byte(p)); p += 1u64 }
+                        return .Some(std.text.from_utf8_lossy(b.view_of()))
+                    }
+                } else {
+                    let k: u64 = start
+                    while k < ct.len && ct.byte(k) != 59u8 && ct.byte(k) != 32u8 && ct.byte(k) != 9u8 && ct.byte(k) != 13u8 && ct.byte(k) != 10u8 {
+                        k += 1u64
+                    }
+                    if k > start {
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k - start)
+                        let p: u64 = start
+                        while p < k { b.push_byte(ct.byte(p)); p += 1u64 }
+                        return .Some(std.text.from_utf8_lossy(b.view_of()))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) { return "" }
+    let hs: Slot = std_opt_field(mut vm, this_val, "headers")
+    if !val_is_obj(hs) { return "" }
+    let hoid: u64 = val_as_id(hs).to_u64()
+    if hoid >= vm.heap.objs.len() || vm.heap.objs[hoid].kind != KIND_HEADERS { return "" }
+    let hp: u64 = vm.heap.objs[hoid].payload.to_u64()
+    if hp >= vm.heap.headers.len() { return "" }
+    let out: str = ""
+    for i in 0..vm.heap.headers[hp].entries.len() {
+        if std_ascii_lower(vm.heap.headers[hp].entries[i].key) == low_name {
+            if out.len > 0u64 { out.push(", ") }
+            out.push(vm.heap.headers[hp].entries[i].val)
+        }
+    }
+    out
+}
+
+priv fn std_resp_consume_bytes(mut vm: Vm, this_val: Slot) -> Result<Vec<u8>, Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) {
+        return .Err(std_reject_coded(mut vm, "TypeError", "Invalid Response receiver", ""))
+    }
+    let used_s: Slot = std_opt_field(mut vm, this_val, "bodyUsed")
+    if val_is_bool(used_s) && val_as_bool(used_s) {
+        return .Err(std_reject_coded(mut vm, "TypeError", "The body was already read.", ""))
+    }
+    let oid: u32 = val_as_id(this_val)
+    std_set_own_prop(mut vm, oid, "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    .Ok(move data)
+}
+
 priv fn std_make_response_obj(
     mut vm: Vm,
     status: u32,
@@ -1908,6 +2356,7 @@ priv fn std_make_response_obj(
     let _ = obj_define_prop(mut vm.heap, oid, ku, false, val_str(vu), PROP_DEFAULT)
     let _ = obj_define_prop(mut vm.heap, oid, kr, false, val_bool(redirected), PROP_DEFAULT)
     let _ = obj_define_prop(mut vm.heap, oid, kt, false, val_str(vt), PROP_DEFAULT)
+    std_set_own_prop(mut vm, oid, "bodyUsed", SLOT_FALSE, PROP_DEFAULT)
 
     let hid: u32 = heap_alloc_headers(mut vm.heap, vm.protos.headers_proto.to_i32())
     let hp: u64 = vm.heap.objs[hid.to_u64()].payload.to_u64()
@@ -1918,24 +2367,134 @@ priv fn std_make_response_obj(
 
     let body_slot: Slot = std_make_uint8_array(mut vm, move body)
     let _ = obj_define_prop(mut vm.heap, oid, kb, false, body_slot, PROP_HIDDEN)
+
+    // Response.body: ReadableStream-compatible object with .locked, .cancel(), and .getReader()
+    let stream_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    std_set_own_prop(mut vm, stream_oid, "locked", SLOT_FALSE, PROP_DEFAULT)
+    std_set_own_prop(mut vm, stream_oid, "_owner", val_obj(oid), PROP_HIDDEN)
+    std_set_own_prop(mut vm, stream_oid, "_disturbed", SLOT_FALSE, PROP_HIDDEN)
+    vm_define_native_method(mut vm, stream_oid, "cancel", BI_STD_RESP_BODY_CANCEL, 0i64, 1u8)
+    vm_define_native_method(mut vm, stream_oid, "getReader", BI_STD_RESP_BODY_GET_READER, 0i64, 0u8)
+    std_set_own_prop(mut vm, oid, "body", val_obj(stream_oid), PROP_DEFAULT)
+
     vm_define_native_method(mut vm, oid, "text", BI_STD_RESP_TEXT, 0i64, 0u8)
     vm_define_native_method(mut vm, oid, "json", BI_STD_RESP_JSON, 0i64, 0u8)
     vm_define_native_method(mut vm, oid, "bytes", BI_STD_RESP_BYTES, 0i64, 0u8)
     vm_define_native_method(mut vm, oid, "arrayBuffer", BI_STD_RESP_ARRAY_BUFFER, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "blob", BI_STD_RESP_BLOB, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "formData", BI_STD_RESP_FORM_DATA, 0i64, 0u8)
     val_obj(oid)
 }
 
-priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
+priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_obj(this_val) {
+        let soid: u32 = val_as_id(this_val)
+        std_set_own_prop(mut vm, soid, "_disturbed", SLOT_TRUE, PROP_HIDDEN)
+        let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+        if val_is_obj(owner) {
+            std_set_own_prop(mut vm, val_as_id(owner), "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+        }
+    }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
+}
+
+priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) {
+        vm_throw_type(mut vm, "Invalid ReadableStream receiver")
+        return SLOT_UNDEF
+    }
+    let locked_s: Slot = std_opt_field(mut vm, this_val, "locked")
+    if val_is_bool(locked_s) && val_as_bool(locked_s) {
+        vm_throw_type(mut vm, "ReadableStream is locked")
+        return SLOT_UNDEF
+    }
+    let soid: u32 = val_as_id(this_val)
+    std_set_own_prop(mut vm, soid, "locked", SLOT_TRUE, PROP_DEFAULT)
+    let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+    let roid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    std_set_own_prop(mut vm, roid, "_stream", this_val, PROP_HIDDEN)
+    std_set_own_prop(mut vm, roid, "_owner", owner, PROP_HIDDEN)
+    std_set_own_prop(mut vm, roid, "_done", SLOT_FALSE, PROP_HIDDEN)
+    vm_define_native_method(mut vm, roid, "read", BI_STD_RESP_READER_READ, 0i64, 0u8)
+    vm_define_native_method(mut vm, roid, "cancel", BI_STD_RESP_READER_CANCEL, 0i64, 1u8)
+    vm_define_native_method(mut vm, roid, "releaseLock", BI_STD_RESP_READER_RELEASE, 0i64, 0u8)
+    val_obj(roid)
+}
+
+priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let done_s: Slot = std_opt_field(mut vm, this_val, "_done")
+    let already_done: bool = val_is_bool(done_s) && val_as_bool(done_s)
+    let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+    let used_s: Slot = if val_is_obj(owner) { std_opt_field(mut vm, owner, "bodyUsed") } else { SLOT_TRUE }
+    let owner_used: bool = val_is_bool(used_s) && val_as_bool(used_s)
+    if already_done || owner_used {
+        let res_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        std_set_own_prop(mut vm, res_oid, "value", SLOT_UNDEF, PROP_DEFAULT)
+        std_set_own_prop(mut vm, res_oid, "done", SLOT_TRUE, PROP_DEFAULT)
+        return std_resolve_promise(mut vm, val_obj(res_oid))
+    }
+    if val_is_obj(this_val) {
+        std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
+    }
+    let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
+    if val_is_obj(stream_s) {
+        std_set_own_prop(mut vm, val_as_id(stream_s), "_disturbed", SLOT_TRUE, PROP_HIDDEN)
+    }
+    if val_is_obj(owner) {
+        std_set_own_prop(mut vm, val_as_id(owner), "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+    }
+    let bs_slot: Slot = std_opt_field(mut vm, owner, "_body")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let res_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    if data.len() == 0u64 {
+        std_set_own_prop(mut vm, res_oid, "value", SLOT_UNDEF, PROP_DEFAULT)
+        std_set_own_prop(mut vm, res_oid, "done", SLOT_TRUE, PROP_DEFAULT)
+    } else {
+        let chunk: Slot = std_make_uint8_array(mut vm, move data)
+        std_set_own_prop(mut vm, res_oid, "value", chunk, PROP_DEFAULT)
+        std_set_own_prop(mut vm, res_oid, "done", SLOT_FALSE, PROP_DEFAULT)
+    }
+    std_resolve_promise(mut vm, val_obj(res_oid))
+}
+
+priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_obj(this_val) {
+        std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
+    }
+    let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
+    if val_is_obj(stream_s) {
+        std_set_own_prop(mut vm, val_as_id(stream_s), "_disturbed", SLOT_TRUE, PROP_HIDDEN)
+    }
+    let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+    if val_is_obj(owner) {
+        std_set_own_prop(mut vm, val_as_id(owner), "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+    }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
+}
+
+priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
+    if val_is_obj(stream_s) {
+        std_set_own_prop(mut vm, val_as_id(stream_s), "locked", SLOT_FALSE, PROP_DEFAULT)
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
     let txt: str = std.text.from_utf8_lossy(data.view_of())
     let sid: u32 = str_alloc(mut vm.strs, txt)
     std_resolve_promise(mut vm, val_str(sid))
 }
 
 priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
-    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
     let txt: str = std.text.from_utf8_lossy(data.view_of())
     match bi_json_parse_str(mut vm, txt) {
         .Some(v) => std_resolve_promise(mut vm, v)
@@ -1951,17 +2510,177 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
 }
 
 priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
-    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
     let u: Slot = std_make_uint8_array(mut vm, move data)
     std_resolve_promise(mut vm, u)
 }
 
 priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
-    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
     let b: Slot = std_make_array_buffer(mut vm, move data)
     std_resolve_promise(mut vm, b)
+}
+
+priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let blob: Slot = std_make_blob_obj(mut vm, move data, ct, false, "")
+    std_resolve_promise(mut vm, blob)
+}
+
+priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let semi: u64 = ct.len
+    for i in 0..ct.len {
+        if ct.byte(i) == 59u8 { semi = i; break }
+    }
+    let ebuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(semi)
+    let es: u64 = 0u64
+    while es < semi && (ct.byte(es) == 32u8 || ct.byte(es) == 9u8) { es += 1u64 }
+    let ee: u64 = semi
+    while ee > es && (ct.byte(ee - 1u64) == 32u8 || ct.byte(ee - 1u64) == 9u8) { ee -= 1u64 }
+    let ep: u64 = es
+    while ep < ee { ebuf.push_byte(ct.byte(ep)); ep += 1u64 }
+    let essence: str = std_ascii_lower(std.text.from_utf8_lossy(ebuf.view_of()))
+
+    if essence == "application/x-www-form-urlencoded" {
+        let qs: str = std.text.from_utf8_lossy(data.view_of())
+        let pairs: Vec<KeyValPair> = bi_web_parse_query(qs)
+        let entries: Vec<(str, Slot)> = []
+        for i in 0..pairs.len() {
+            let vs: u32 = str_alloc(mut vm.strs, pairs[i].val)
+            entries.push((pairs[i].key.clone(), val_str(vs)))
+        }
+        let fd: Slot = std_make_form_data_obj(mut vm, entries)
+        return std_resolve_promise(mut vm, fd)
+    }
+
+    if essence != "multipart/form-data" {
+        return std_reject_coded(mut vm, "TypeError", "The body is not form data.", "")
+    }
+    let boundary: str = match std_extract_boundary(ct) {
+        .Some(b) => b,
+        .None => return std_reject_coded(mut vm, "TypeError", "The body is not form data.", ""),
+    }
+    let mark_str: str = "--${boundary}"
+    let mark: [u8] = mark_str
+    let crlf2_str: str = "\r\n\r\n"
+    let crlf2: [u8] = crlf2_str
+    let lf2_str: str = "\n\n"
+    let lf2: [u8] = lf2_str
+    let hay: [u8] = data.view_of()
+
+    let entries: Vec<(str, Slot)> = []
+    let at: i64 = std_bytes_find(hay, mark, 0u64)
+    while at >= 0i64 {
+        let start: u64 = at.to_u64() + mark.len
+        if start + 1u64 < hay.len && hay[start] == 45u8 && hay[start + 1u64] == 45u8 {
+            break
+        }
+        let next_i: i64 = std_bytes_find(hay, mark, start)
+        if next_i < 0i64 {
+            return std_reject_coded(mut vm, "TypeError", "The form's last part has no end.", "")
+        }
+        let next: u64 = next_i.to_u64()
+        let split_i: i64 = std_bytes_find(hay, crlf2, start)
+        let sep_len: u64 = 4u64
+        if split_i < 0i64 || split_i.to_u64() > next {
+            split_i = std_bytes_find(hay, lf2, start)
+            sep_len = 2u64
+        }
+        if split_i < 0i64 || split_i.to_u64() > next {
+            return std_reject_coded(mut vm, "TypeError", "A part of the form has no headers.", "")
+        }
+        let split: u64 = split_i.to_u64()
+        let h_start: u64 = start
+        if h_start + 1u64 < split && hay[h_start] == 13u8 && hay[h_start + 1u64] == 10u8 {
+            h_start += 2u64
+        } else if h_start < split && hay[h_start] == 10u8 {
+            h_start += 1u64
+        }
+        let disp: str = ""
+        let part_ct: str = ""
+        let li: u64 = h_start
+        while li < split {
+            let le: u64 = li
+            while le < split && hay[le] != 10u8 { le += 1u64 }
+            let trim_e: u64 = if le > li && hay[le - 1u64] == 13u8 { le - 1u64 } else { le }
+            let colon: u64 = trim_e
+            let ci: u64 = li
+            while ci < trim_e {
+                if hay[ci] == 58u8 { colon = ci; break }
+                ci += 1u64
+            }
+            if colon > li && colon < trim_e {
+                let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(colon - li)
+                let ks_i: u64 = li
+                while ks_i < colon && (hay[ks_i] == 32u8 || hay[ks_i] == 9u8) { ks_i += 1u64 }
+                let ke_i: u64 = colon
+                while ke_i > ks_i && (hay[ke_i - 1u64] == 32u8 || hay[ke_i - 1u64] == 9u8) { ke_i -= 1u64 }
+                let kp: u64 = ks_i
+                while kp < ke_i { kb.push_byte(hay[kp]); kp += 1u64 }
+                let hname: str = std_ascii_lower(std.text.from_utf8_lossy(kb.view_of()))
+
+                let vs_i: u64 = colon + 1u64
+                while vs_i < trim_e && (hay[vs_i] == 32u8 || hay[vs_i] == 9u8) { vs_i += 1u64 }
+                let ve_i: u64 = trim_e
+                while ve_i > vs_i && (hay[ve_i - 1u64] == 32u8 || hay[ve_i - 1u64] == 9u8) { ve_i -= 1u64 }
+                let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ve_i - vs_i)
+                let vp: u64 = vs_i
+                while vp < ve_i { vb.push_byte(hay[vp]); vp += 1u64 }
+                let hval: str = std.text.from_utf8_lossy(vb.view_of())
+                if hname == "content-disposition" { disp = hval }
+                else if hname == "content-type" { part_ct = hval }
+            }
+            li = if le < split { le + 1u64 } else { split }
+        }
+
+        let body_start: u64 = split + sep_len
+        let body_end: u64 = next
+        if body_end >= body_start + 2u64 && hay[body_end - 2u64] == 13u8 && hay[body_end - 1u64] == 10u8 {
+            body_end -= 2u64
+        } else if body_end >= body_start + 1u64 && hay[body_end - 1u64] == 10u8 {
+            body_end -= 1u64
+        }
+        let part_bytes: Vec<u8> = []
+        let bi: u64 = body_start
+        while bi < body_end {
+            part_bytes.push(hay[bi])
+            bi += 1u64
+        }
+
+        let pname: str = match std_extract_disp_param(disp, "name") {
+            .Some(nm) => nm,
+            .None => return std_reject_coded(mut vm, "TypeError", "A part of the form has no name.", ""),
+        }
+        match std_extract_disp_param(disp, "filename") {
+            .Some(fname) => {
+                let fobj: Slot = std_make_blob_obj(mut vm, move part_bytes, part_ct, true, fname)
+                entries.push((pname, fobj))
+            }
+            .None => {
+                let ptxt: str = std.text.from_utf8_lossy(part_bytes.view_of())
+                let psid: u32 = str_alloc(mut vm.strs, ptxt)
+                entries.push((pname, val_str(psid)))
+            }
+        }
+        at = next_i
+    }
+    let fd: Slot = std_make_form_data_obj(mut vm, entries)
+    std_resolve_promise(mut vm, fd)
 }
 
 priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {

@@ -800,8 +800,27 @@ fn bi_re_validate_literal(source: str, raw_flags: str) -> Option<str> {
         let _ = regex.compile_pcre_with(translated, opts)?
         .None
     } catch {
-        regex.Refused { .. } => .Some(bi_re_invalid_message(source, "the pattern is not valid in the PCRE engine")),
+        regex.Refused { why, .. } => .Some(bi_re_invalid_message(source, bi_re_literal_reason(why))),
     }
+}
+
+priv fn bi_re_literal_reason(why: str) -> str {
+    if why == "a group needs `)`" { return "Unterminated group" }
+    if why == "an unmatched `)`" { return "Unmatched ')'" }
+    if why == "a repetition has nothing before it to repeat"
+        || why == "a repetition bound has nothing before it to repeat"
+        || why == "quantifier does not follow a repeatable item" {
+        return "Nothing to repeat"
+    }
+    if why == "duplicate capture group name" { return "Duplicate capture group name" }
+    if why == "a capture group name needs `>`"
+        || why == "a capture group name may not be empty"
+        || why == "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" {
+        return "Invalid capture group name"
+    }
+    if why == "an unknown group prefix is refused" { return "Invalid group" }
+    if why.contains("character class") && why.contains("]") { return "Unterminated character class" }
+    "the pattern is not valid in the PCRE engine"
 }
 
 // Allocate a RegExp after validating its pattern; None after a SyntaxError.

@@ -2380,7 +2380,8 @@ priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
 
 /// Defines one `[key, value]` entry, throwing the TypeError a non-object entry gets.
 priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    if !val_is_obj(item) || ops_obj_kind(vm, val_as_id(item)) == KIND_NAMESPACE {
+    let raw_item: Slot = lbl_see_through(vm, item);
+    if !val_is_obj(raw_item) || ops_obj_kind(vm, val_as_id(raw_item)) == KIND_NAMESPACE {
         vm_throw_type(mut vm, "Object.fromEntries expects [key, value] entry objects.");
         return false
     }

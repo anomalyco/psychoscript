@@ -3760,7 +3760,7 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
     let pos: u32 = a.exprs[eid].pos
     if k == EXPR_NUM {
         if a.exprs[eid].flag_a && c.fns[c.cur_fn].strict {
-            comp_set_err(mut c, "Octal literal in strict mode", pos)
+            comp_set_err(mut c, "Invalid number", pos)
             return
         }
         comp_push_num(mut c, a.exprs[eid].num_val, pos)
@@ -5683,8 +5683,8 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
         } else {
             comp_emit(mut c, OP_GET_LOCAL, disc, 0u32, pos)
             comp_expr(mut c, a, mut strs, a.cases[start + k].test_expr)
-            comp_emit(mut c, OP_STRICT_EQ, 0u32, 0u32, a.cases[start + k].pos)
-            let pc: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, a.cases[start + k].pos)
+            comp_emit(mut c, OP_STRICT_EQ, 0u32, 0u32, pos)
+            let pc: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
             case_pcs.push(pc)
         }
         k = k + 1u32
@@ -5820,9 +5820,9 @@ priv fn comp_break_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, 
     let idx: u32 = comp_find_loop(c, want_break, lid)
     if idx == COMP_NONE {
         if want_break {
-            comp_set_err(mut c, "Illegal break statement", pos)
+            comp_set_err(mut c, "Unsyntactic break", pos)
         } else {
-            comp_set_err(mut c, "Illegal continue statement: no surrounding iteration statement", pos)
+            comp_set_err(mut c, "Unsyntactic continue", pos)
         }
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         return
