@@ -453,6 +453,8 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// The program's positions as written, when it was lowered (`CompileOptions::positions`).
+    pub(crate) positions: Option<Arc<crate::PositionMap>>,
     /// Immutable `BootImage` prefix lengths in `protos` and `consts`, skipped by `reach::roots_but`
     /// because all boot atoms, strings, and heap objects live in the permanent boot prefix.
     pub(crate) boot_protos_len: u32,
@@ -698,6 +700,7 @@ impl Vm {
             log_bytes: 0,
             log_dropped: 0,
             line_offset: 0,
+            positions: None,
             boot_protos_len: 0,
             boot_consts_len: 0,
             shapes: crate::shape::ShapeTable::default(),
@@ -835,19 +838,37 @@ impl Vm {
         }
     }
 
-    /// Source name, text and line offset for `source` (`0` = `Vm::code`, `1..` = loaded module).
+    /// Source name, text, line offset and position map for `source` (`0` = `Vm::code`, `1..` = loaded module).
     #[inline]
-    pub(crate) fn source_info(&self, source: u32) -> (&str, &str, u32) {
+    pub(crate) fn source_info(
+        &self,
+        source: u32,
+    ) -> (&str, &str, u32, Option<&crate::PositionMap>) {
         if source == 0 {
-            return ("<program>", &self.code, self.line_offset);
+            return (
+                "<program>",
+                &self.code,
+                self.line_offset,
+                self.positions.as_deref(),
+            );
         }
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (&src.name, &src.code, src.line_offset),
-            None => ("<program>", &self.code, self.line_offset),
+            Some(src) => (
+                &src.name,
+                &src.code,
+                src.line_offset,
+                src.positions.as_deref(),
+            ),
+            None => (
+                "<program>",
+                &self.code,
+                self.line_offset,
+                self.positions.as_deref(),
+            ),
         }
     }
 
@@ -862,26 +883,29 @@ impl Vm {
     pub(crate) fn call_site_code(
         &self,
         site: Option<crate::bytecode::CallSite>,
-    ) -> Option<(u32, u32, Arc<str>)> {
+    ) -> Option<crate::host_function::SiteCode> {
         let s = site?;
-        let (code, line_offset) = if s.is_program() {
-            (self.code.clone(), self.line_offset)
+        let (code, line_offset, positions) = if s.is_program() {
+            (self.code.clone(), self.line_offset, self.positions.clone())
         } else {
             self.module_source_code_arc(s.source())
         };
-        Some((s.offset(), line_offset, code))
+        Some((s.offset(), line_offset, code, positions))
     }
 
     #[cold]
     #[inline(never)]
-    fn module_source_code_arc(&self, source: u32) -> (Arc<str>, u32) {
+    fn module_source_code_arc(
+        &self,
+        source: u32,
+    ) -> (Arc<str>, u32, Option<Arc<crate::PositionMap>>) {
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (src.code.clone(), src.line_offset),
-            None => (self.code.clone(), self.line_offset),
+            Some(src) => (src.code.clone(), src.line_offset, src.positions.clone()),
+            None => (self.code.clone(), self.line_offset, self.positions.clone()),
         }
     }
 
@@ -8996,6 +9020,7 @@ mod string_ic_tests {
             "string_ic.js",
             false,
             0,
+            None,
             1024,
         )
         .expect("compile failed");
@@ -9057,8 +9082,8 @@ mod string_ic_tests {
             return { pureMath, propOps, makeZeroCapture, makeWithCapture };
         "#;
 
-        let compiled =
-            crate::run::compile_module(src, "shared_meta.js", false, 0, 1 << 20).expect("compile");
+        let compiled = crate::run::compile_module(src, "shared_meta.js", false, 0, None, 1 << 20)
+            .expect("compile");
         let psbc = compiled.to_bytes();
         let decoded = crate::CompiledModule::from_bytes(&psbc).expect("from_bytes");
         assert_eq!(decoded.to_bytes(), psbc);

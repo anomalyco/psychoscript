@@ -1349,8 +1349,8 @@ impl Vm {
         if let Some(lc) = state.sites.borrow().get(&key) {
             return Some(*lc);
         }
-        let (offset, line_offset, code) = self.call_site_code(Some(s))?;
-        let lc = crate::run::line_col_with_offset(&code, offset, line_offset);
+        let (offset, line_offset, code, positions) = self.call_site_code(Some(s))?;
+        let lc = crate::run::line_col_with_offset(&code, offset, line_offset, positions.as_deref());
         let mut sites = state.sites.borrow_mut();
         if sites.len() >= MAX_SITES {
             sites.clear();
