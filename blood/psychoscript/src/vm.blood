@@ -1528,6 +1528,20 @@ fn vm_throw_ref(mut vm: Vm, msg: str) {
     vm_throw_err(mut vm, "ReferenceError", msg)
 }
 
+/// Throws the exact TDZ ReferenceError naming the uninitialized binding, or derived-class `this` before `super()`.
+fn vm_throw_tdz(mut vm: Vm, name_sid: u32) {
+    let name: str = if name_sid != ATOM_EMPTY { str_get_utf8(vm.strs, name_sid) } else { "" }
+    if name == "this" {
+        vm_throw_ref(mut vm, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+        return
+    }
+    if name.len > 0u64 {
+        vm_throw_ref(mut vm, "Cannot access '${name}' before initialization.")
+    } else {
+        vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization.")
+    }
+}
+
 fn vm_throw_syntax(mut vm: Vm, msg: str) {
     vm_throw_err(mut vm, "SyntaxError", msg)
 }
@@ -2527,7 +2541,7 @@ priv fn vm_exec_fast_cb(mut vm: Vm, stop: u64, at: u64, base: u64) -> bool {
 /// `1` when a frame was pushed and the caller must reload its registers, and `2` when the call
 /// raised, so the caller's tail must unwind. The two `u32`s are the caller's `fuel_batch` and
 /// `fuel`: a path that runs program code settles the batch first, and the caller adopts the pair.
-fn vm_op_call1_slow(mut vm: Vm, op: u8, a: u32, fi: u64, base: u64, fuel_batch: u32, fuel: u32) -> (u8, u32, u32) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+fn vm_op_call1_slow(mut vm: Vm, op: u8, a: u32, b: u32, fi: u64, base: u64, fuel_batch: u32, fuel: u32) -> (u8, u32, u32) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let callee: Slot = SLOT_UNDEF
     if op == OP_CALL_UPVAL_1 {
         let cid: u32 = vm_frame_upval(vm, fi, a)
@@ -2535,7 +2549,7 @@ fn vm_op_call1_slow(mut vm: Vm, op: u8, a: u32, fi: u64, base: u64, fuel_batch: 
             callee = vm.cells[cid.to_u64()]
         }
         if val_is_uninit(callee) {
-            vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+            vm_throw_tdz(mut vm, b)
             return (2u8, fuel_batch, fuel)
         }
     } else {
@@ -4809,7 +4823,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, st
                 }
                 if val_is_uninit(v) {
                     vm.frames[fi].pc = pc.to_u32()
-                    vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+                    vm_throw_tdz(mut vm, b)
                 } else {
                     vm.stack.push(v)
                     continue
@@ -7528,7 +7542,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, st
                         }
                     }
                     vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                    let call: (u8, u32, u32) = vm_op_call1_slow(mut vm, op, a, fi, base, fuel_batch, fuel)
+                    let call: (u8, u32, u32) = vm_op_call1_slow(mut vm, op, a, b, fi, base, fuel_batch, fuel)
                     fuel_batch = call.1
                     fuel = call.2
                     if call.0 == 1u8 {
@@ -7539,7 +7553,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, st
                         continue
                     }
                 } else {
-                    vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+                    vm_throw_tdz(mut vm, b)
                 }
             }
             169u8 => { // OP_CALL_LOCAL_1
@@ -7654,7 +7668,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, st
                     }
                 }
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                let call: (u8, u32, u32) = vm_op_call1_slow(mut vm, op, a, fi, base, fuel_batch, fuel)
+                let call: (u8, u32, u32) = vm_op_call1_slow(mut vm, op, a, b, fi, base, fuel_batch, fuel)
                 fuel_batch = call.1
                 fuel = call.2
                 if call.0 == 1u8 {
@@ -8515,7 +8529,7 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             v = vm.cells[cid.to_u64()]
         }
         if val_is_uninit(v) {
-            vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+            vm_throw_tdz(mut vm, b)
         } else {
             vm.stack.push(v)
         }
@@ -8526,7 +8540,7 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             v = vm.cells[cid.to_u64()]
         }
         if val_is_uninit(v) {
-            vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+            vm_throw_tdz(mut vm, b)
         } else {
             vm.stack.push(v)
         }
@@ -9217,17 +9231,7 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         let is_null: bool = if val_is_lbl(cond) { lbl_nullish(mut vm, cond, false) } else { val_is_nullish(cond) }
         if !vm.has_exception && !vm.has_fatal {
             if !is_null {
-                let pidx: u64 = vm.frames[fi].proto_id.to_u64()
-                let cnt: u64 = if pidx < vm.program.protos.len() { vm.program.protos[pidx].code.len() } else { 0u64 }
-                let tgt: u64 = a.to_u64()
-                let land: u64 = tgt
-                if tgt < cnt && vm.program.protos[pidx].code[tgt].op == OP_POP && tgt + 1u64 < cnt {
-                    let nxt: u8 = vm.program.protos[pidx].code[tgt + 1u64].op
-                    if nxt == OP_GET_PROP || nxt == OP_GET_ELEM || nxt == OP_GET_METHOD || nxt == OP_GET_SUPER {
-                        land = tgt + 1u64
-                    }
-                }
-                vm.frames[fi].pc = land.to_u32()
+                vm.frames[fi].pc = a
                 return 1u8
             }
             let _ = vm_pop(mut vm)

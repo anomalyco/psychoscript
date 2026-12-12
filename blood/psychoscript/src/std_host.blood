@@ -27,6 +27,8 @@ const BI_STD_RESP_JSON: u32 = 817u32
 const BI_STD_RESP_BYTES: u32 = 818u32
 const BI_STD_RESP_ARRAY_BUFFER: u32 = 819u32
 const BI_STD_TIME_NOW: u32 = 820u32
+const BI_STD_TIME_SLEEP: u32 = 821u32
+const STD_TIME_MAX_SLEEP_MS: u64 = 3_600_000u64 // 1 hour
 
 const STD_EXEC_MAX_OUT: u64 = 4_194_304u64    // 4 MiB
 const STD_EXEC_MAX_LOOKAHEAD: u64 = 65_536u64 // 64 KiB
@@ -633,6 +635,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi } {
     // time
     let time_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
     vm_define_native_method(mut vm, time_id, "now", BI_STD_TIME_NOW, 0i64, 0u8)
+    vm_define_native_method(mut vm, time_id, "sleep", BI_STD_TIME_SLEEP, 0i64, 1u8)
     vm_define_global(mut vm, "time", val_obj(time_id))
 }
 
@@ -668,7 +671,45 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
         if !vm_check_clock(mut vm) { return SLOT_UNDEF }
         return val_num(vm_now_ms().to_f64())
     }
+    if native_id == BI_STD_TIME_SLEEP {
+        return std_op_time_sleep(mut vm, args)
+    }
     SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// time.sleep(ms)
+// ---------------------------------------------------------------------------
+
+/// Sleeps for `ms` milliseconds (capped at 1 hour, respecting VM timeout limits) and resolves to
+/// `undefined`. Matches `rust/crates/psychoscript-std/src/time.rs`: negative, NaN, infinite, or
+/// non-number arguments sleep for 0 ms.
+priv fn std_op_time_sleep(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if !vm_check_clock(mut vm) { return SLOT_UNDEF }
+    let wait_ms: u64 = 0u64
+    if args.len() > 0u64 {
+        let raw: Slot = lbl_see_through(vm, args[0u64])
+        if val_is_num(raw) {
+            let f: f64 = val_as_num(raw)
+            if std.f64.is_finite(f) && f > 0.0f64 {
+                if f >= STD_TIME_MAX_SLEEP_MS.to_f64() {
+                    wait_ms = STD_TIME_MAX_SLEEP_MS
+                } else {
+                    wait_ms = f.to_u64()
+                }
+            }
+        }
+    }
+    if wait_ms > 0u64 {
+        let start_ns: u64 = std.sys.Clock.now()
+        let target_ns: u64 = start_ns + wait_ms * 1_000_000u64
+        loop {
+            if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+            if std.sys.Clock.now() >= target_ns { break }
+        }
+    }
+    if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
 }
 
 // ---------------------------------------------------------------------------
@@ -2069,8 +2110,13 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
 
         let blood_resp: Option<StdHttpResp> = if vm.use_blood_host {
             let fhdrs: Vec<ps.FetchHeader> = []
+            let has_ua_hdr: bool = false
             for i in 0..cur_hkeys.len() {
+                if std_ascii_lower(cur_hkeys[i]) == "user-agent" { has_ua_hdr = true }
                 fhdrs.push(ps.FetchHeader { name: cur_hkeys[i].clone(), value: cur_hvals[i].clone() })
+            }
+            if !has_ua_hdr && vm.std_state.cfg.user_agent.len > 0u64 {
+                fhdrs.push(ps.FetchHeader { name: "User-Agent", value: vm.std_state.cfg.user_agent.clone() })
             }
             let fbody: Vec<u8> = []
             if cur_has_body {

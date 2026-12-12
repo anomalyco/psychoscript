@@ -168,6 +168,15 @@ layer TthMockHost: ps.Host needs { TthMockCtrl } {
                 },
             }
         }
+        if name == "__h_fail_ehost" {
+            return ps.Return.Fail {
+                failure: ps.Failure {
+                    kind: "E_HOST",
+                    message: "boom failed",
+                    suggestions: [],
+                },
+            }
+        }
         if name == "__h_interrupt" {
             return ps.Return.Interrupt
         }
@@ -291,6 +300,12 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             return ps.ModuleSource.Code {
                 name: "lib/math.js",
                 code: "const base = 40; return { add(x) { return base + x; } };",
+            }
+        }
+        if name == "lib/bad_await.js" {
+            return ps.ModuleSource.Code {
+                name: "lib/bad_await.js",
+                code: "const v = await 1; return v;",
             }
         }
         ps.ModuleSource.Missing {
@@ -504,7 +519,7 @@ return {
                 match values[1u64] { ps.Value.Number { value: n } => assert n == 131072.0f64, _ => assert false }
                 assert (ps.Value.text(values[2u64]) ?? "") == "arn:placeholder:end|nlabels=1|nparts=1"
                 assert (ps.Value.text(values[3u64]) ?? "") == "thrown-by-host"
-                assert (ps.Value.text(values[4u64]) ?? "") == "E_CUSTOM_HOST:host failure detail"
+                assert (ps.Value.text(values[4u64]) ?? "") == "Error:host failure detail"
                 match values[5u64] {
                     ps.Value.Array { items } => {
                         assert items.len() == 3u64
@@ -667,7 +682,7 @@ return { isFn, r1, r2, r3, lastIdentityOk, lastLabelInfo, missingErr };
                 assert (ps.Value.text(values[3u64]) ?? "") == "aws~1a2b|s3.Bucket|b3"
                 match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[5u64]) ?? "") == "placeholder|nlabels=1|nparts=0"
-                assert (ps.Value.text(values[6u64]) ?? "").contains("E_UNKNOWN_TYPE")
+                assert (ps.Value.text(values[6u64]) ?? "") == "Error:unknown resource type __thermite_ns.aws~1a2b.s3.NotAResource"
             }
             _ => assert false,
         }
@@ -736,7 +751,7 @@ return { sameCache, loads, sum, fromPrelude, preludeStack, missingMod, sameId, w
                 assert (ps.Value.text(values[3u64]) ?? "") == "prelude-yes"
                 let pstk: str = ps.Value.text(values[4u64]) ?? ""
                 assert pstk.contains("thermite:prelude:") && pstk.contains("app.js:")
-                assert (ps.Value.text(values[5u64]) ?? "").contains("E_MODULE_MISSING")
+                assert (ps.Value.text(values[5u64]) ?? "") == "Error:cannot find module does/not/exist.js"
                 match values[6u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[7u64]) ?? "") == "meta-1"
                 assert (ps.Value.text(values[8u64]) ?? "") == "{\"id\":\"bucket-1\",\"region\":\"us-east-1\"}"
@@ -1093,7 +1108,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
         assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
         assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
 
-        // 2. Fused if (p > 2) and while (p < 0): derive >/< at p, decide Branch at if/while!
+        // 2. Fused if (p > 2) and while (p < 0): both derive >/< AND decide Branch at comparison start (matching Rust 0.8.0)!
         TthMockCtrl.reset()
         let out_cmp: ps.Outcome = ps.run(spec.clone(), ps.Script {
             name: "<program>",
@@ -1106,8 +1121,8 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
         assert drvs2[0u64].op == ">" && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
         assert drvs2[1u64].op == "<" && drvs2[1u64].at.line == 3u32 && drvs2[1u64].at.column == 10u32
         assert decs2.len() == 2u64
-        assert (decs2[0u64].kind is ps.DecisionKind.Branch) && decs2[0u64].at.line == 2u32 && decs2[0u64].at.column == 3u32
-        assert (decs2[1u64].kind is ps.DecisionKind.Branch) && decs2[1u64].at.line == 3u32 && decs2[1u64].at.column == 3u32
+        assert (decs2[0u64].kind is ps.DecisionKind.Branch) && decs2[0u64].at.line == 2u32 && decs2[0u64].at.column == 7u32
+        assert (decs2[1u64].kind is ps.DecisionKind.Branch) && decs2[1u64].at.line == 3u32 && decs2[1u64].at.column == 10u32
 
         // 3. String(p).slice(0, 1) and other constructor/static/prototype derivation op names
         TthMockCtrl.reset()
@@ -1148,49 +1163,6 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
 // Test 8: A1 — Real `blood fuzz` in-process trap-freedom target over ps.run
 // ---------------------------------------------------------------------------
 
-@overflow(wrap)
-priv fn tth_rng(mut s: u64) -> u64 {
-    if s == 0u64 { s = 0x9e37_79b9_7f4a_7c15u64 }
-    s ^= s << 13u64
-    s ^= s >> 7u64
-    s ^= s << 17u64
-    s
-}
-
-fn tth_gen_hostile_js(seed: u64) -> str {
-    let toks: Vec<str> = [
-        "0", "-0", "1", "2147483647", "-2147483648", "9007199254740991", "1e308", "NaN", "Infinity",
-        "null", "undefined", "true", "false", "\"\"", "\"a\\uD800b\"", "\"🔥\"", "0n", "1n", "(1n<<100n)",
-        "[]", "[, ,]", "{}", "({a:1,__proto__:null})", "new Date(NaN)", "new Date(8.64e15)",
-        "new Uint8Array(4)", "new Float64Array(2)", "new Map()", "new Set()", "/a+/g",
-        "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "==", "===", "!=", "<", "<=",
-        "&&", "||", "??", "?.", "!", "~", "typeof ", "void ", "delete ",
-        "function f(x){return x}", "(()=>1)", "(async()=>await 1)", "function*g(){yield 1}",
-        "try{", "}catch(e){}", "finally{}", "if(", "){", "}else{", "for(let i=0;i<3;i++){",
-        "JSON.stringify(", "JSON.parse(", "Object.keys(", "Array.from(", "Math.pow(", "Date.parse(",
-        "String.fromCharCode(", "encodeURIComponent(", "decodeURI(", "new RegExp(", "new URL(",
-        "__ps_label(", "__ps_items(Object.prototype, (k)=>k)", "__ps_module(\"x\")",
-        "(", ")", "[", "]", "{", "}", ";", ",", ".", ":", "?", "=", "return ", "throw ", "let x=",
-    ]
-    let st: u64 = seed ^ 0xa5a5_5a5a_1234_5678u64
-    let count: u64 = 1u64 + (tth_rng(mut st) % 24u64)
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
-    for _i in 0..count {
-        let pick: u64 = tth_rng(mut st) % toks.len()
-        out.push_str(toks[pick])
-        if (tth_rng(mut st) & 3u64) == 0u64 { out.push_byte(32u8) }
-    }
-    // Also inject raw random ASCII/UTF-8 bytes occasionally to stress lexer/parser boundaries
-    if (seed & 7u64) == 0u64 {
-        let nraw: u64 = tth_rng(mut st) % 16u64
-        for _j in 0..nraw {
-            let b: u8 = (32u64 + (tth_rng(mut st) % 95u64)).to_u8()
-            out.push_byte(b)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 /// Real `blood fuzz` seeded property test proving `ps.run` never traps on hostile/mutated JS!
 test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
     provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
@@ -1203,12 +1175,435 @@ test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
         spec.limits.max_source_bytes = .Some(65536u64)
         spec.limits.max_value_depth = .Some(32u64)
         spec.limits.max_array_length = .Some(4096u64)
-        let code: str = tth_gen_hostile_js(seed)
+        let code: str = ps_fuzz_gen_hostile_js(seed)
         let out: ps.Outcome = ps.run(spec, ps.Script { name: "<fuzz>", code: code })
         // Any valid Done or clean Failed diagnostic proves 0 traps!
         match out.result {
             ps.RunResult.Done { .. } => assert true,
             ps.RunResult.Failed { error } => assert error.kind.len > 0u64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: PR #386 — All 10 Thermite Real-Run Regression Tests
+// ---------------------------------------------------------------------------
+
+test "thermite PR386: R2/R3 optional computed member, R1 catch lexicals, R4 regex class [, TDZ name" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }, ps.Global.HostFn { name: "__h_inspect_labeled" }]
+
+        // R2: o?.["a"] (was a bounds_check trap!)
+        let r2: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const o = { a: 1 }\nconst r = o?.[\"a\"]\nreturn r",
+        })
+        match r2.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            _ => assert false,
+        }
+
+        // R3 + full optional computed matrix: chained, short-circuit, method call, delete, labeled
+        let r3: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const o = { a: 1, m() { return this.a + 10 } };
+const k = "a";
+const mk = "m";
+const f = (obj, key) => String(obj?.[key]);
+const nested = { b: { a: 99 } };
+let side = 0;
+const bump = () => { side += 1; return "a"; };
+const scNull = null?.[bump()];
+const scUndef = undefined?.["a"];
+const callRes = o?.[mk]();
+const callNull = null?.[mk]();
+const delObj = { a: 1 };
+const delOk = delete delObj?.["a"];
+const delNull = delete null?.["a"];
+const lblObj = __ps_label({ a: __h_pending_str() }, "pending:obj");
+const lblVal = __h_inspect_labeled(lblObj?.[k]);
+return {
+  direct: o?.[k],
+  wrapped: f(o, k),
+  chained: nested?.["b"]?.[k],
+  side,
+  scNull: scNull === undefined,
+  scUndef: scUndef === undefined,
+  callRes,
+  callNull: callNull === undefined,
+  delOk,
+  delGone: !("a" in delObj),
+  delNull,
+  lblVal,
+};
+""",
+        })
+        match r3.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                assert (ps.Value.text(values[1u64]) ?? "") == "1"
+                match values[2u64] { ps.Value.Number { value: n } => assert n == 99.0f64, _ => assert false }
+                match values[3u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[6u64] { ps.Value.Number { value: n } => assert n == 11.0f64, _ => assert false }
+                match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[9u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[10u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[11u64]) ?? "") == "placeholder|nlabels=2|nparts=0"
+            }
+            _ => assert false,
+        }
+
+        // R1: const/let declared in catch block (with param, binding-less, in fn, nested, captured by closure)
+        let r1: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+let a = 0;
+try { throw 1 } catch (e) { const x = e; a = x; }
+function inFn() {
+  try { throw 10 } catch (e) {
+    let y = e + 5;
+    const fn = () => y * 2;
+    try { throw 2 } catch {
+      const z = 3;
+      return fn() + z;
+    }
+  }
+}
+let noBind = 0;
+try { throw 1 } catch { const x = 2; noBind = x; }
+return [a, inFn(), noBind];
+""",
+        })
+        match r1.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert items.len() == 3u64
+                match items[0u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match items[1u64] { ps.Value.Number { value: n } => assert n == 33.0f64, _ => assert false }
+                match items[2u64] { ps.Value.Number { value: n } => assert n == 2.0f64, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // R4: RegExp character class with unescaped [ and escaped ]
+        let r4: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+return "a.b[0]".match(/[^.[\\]]+|\\[[^\\]]*\\]/g)
+""",
+        })
+        match r4.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert items.len() == 3u64
+                assert (ps.Value.text(items[0u64]) ?? "") == "a"
+                assert (ps.Value.text(items[1u64]) ?? "") == "b"
+                assert (ps.Value.text(items[2u64]) ?? "") == "[0]"
+            }
+            _ => assert false,
+        }
+
+        // TDZ: exact ReferenceError message naming the binding + trailing period
+        let tdz: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+let m1 = "", m2 = "", m3 = "";
+try { webUrl; const webUrl = 1; } catch (e) { m1 = e.message; }
+try { letVal; let letVal = 2; } catch (e) { m2 = e.message; }
+try { const readUp = () => upVar; readUp(); const upVar = 3; } catch (e) { m3 = e.message; }
+return [m1, m2, m3];
+""",
+        })
+        match tdz.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert (ps.Value.text(items[0u64]) ?? "") == "Cannot access 'webUrl' before initialization."
+                assert (ps.Value.text(items[1u64]) ?? "") == "Cannot access 'letVal' before initialization."
+                assert (ps.Value.text(items[2u64]) ?? "") == "Cannot access 'upVar' before initialization."
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: A7 time.sleep + User-Agent on ps.Host.fetch, A11 if comparison Branch, A8 E_HOST error" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        // A7: time.sleep(ms) + default & custom User-Agent on ps.Host.fetch
+        TthMockCtrl.reset()
+        let std_spec: ps.RunSpec = ps.run_spec_default()
+        std_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        let out_a7: ps.Outcome = ps.run(std_spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const t0 = time.now();
+const s1 = await time.sleep(5);
+const elapsed = time.now() - t0;
+const sNeg = await time.sleep(-10);
+const sNan = await time.sleep(NaN);
+const sStr = await time.sleep("nope");
+await fetch("https://api.example.test/ua-default");
+await fetch("https://api.example.test/ua-custom", { headers: { "user-agent": "custom-ua/2.0" } });
+return {
+  undefAll: s1 === undefined && sNeg === undefined && sNan === undefined && sStr === undefined,
+  elapsed,
+};
+""",
+        })
+        match out_a7.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Number { value: ms } => assert ms >= 3.0f64, _ => assert false }
+            }
+            _ => assert false,
+        }
+        let reqs: Vec<ps.FetchRequest> = TthMockCtrl.fetches_snapshot()
+        assert reqs.len() == 2u64
+        let ua0: str = ""
+        for i in 0..reqs[0u64].headers.len() {
+            if std_ascii_lower(reqs[0u64].headers[i].name) == "user-agent" {
+                ua0 = reqs[0u64].headers[i].value.clone()
+            }
+        }
+        assert ua0 == "thermite/0.8"
+        let ua1: str = ""
+        let ua1_count: u64 = 0u64
+        for i in 0..reqs[1u64].headers.len() {
+            if std_ascii_lower(reqs[1u64].headers[i].name) == "user-agent" {
+                ua1 = reqs[1u64].headers[i].value.clone()
+                ua1_count += 1u64
+            }
+        }
+        assert ua1 == "custom-ua/2.0" && ua1_count == 1u64
+
+        // A7: time.sleep respects timeout_ms cleanly
+        let to_spec: ps.RunSpec = std_spec.clone()
+        to_spec.limits.timeout_ms = .Some(35u64)
+        let out_to: ps.Outcome = ps.run(to_spec, ps.Script {
+            name: "<program>",
+            code: "await time.sleep(5000); return 1",
+        })
+        match out_to.result {
+            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            _ => assert false,
+        }
+
+        // A11: if (d.stdout === "yes") { 1 } -> BOTH derive === AND decide Branch at 2:5!
+        TthMockCtrl.reset()
+        let lbl_spec: ps.RunSpec = ps.run_spec_default()
+        lbl_spec.labels = true
+        lbl_spec.derive_prefixes = ["pending:"]
+        lbl_spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        let out_a11: ps.Outcome = ps.run(lbl_spec, ps.Script {
+            name: "<program>",
+            code: "const d = { stdout: __h_pending_str() }\nif (d.stdout === \"yes\") { 1 }",
+        })
+        assert out_a11.result is ps.RunResult.Done { .. }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 1u64
+        assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 5u32
+        assert decs.len() == 1u64
+        assert (decs[0u64].kind is ps.DecisionKind.Branch) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 5u32
+
+        // A8: Return.Fail { kind: "E_HOST", message: "boom failed" }
+        TthMockCtrl.reset()
+        let fail_spec: ps.RunSpec = ps.run_spec_default()
+        fail_spec.globals = [ps.Global.HostFn { name: "__h_fail_ehost" }]
+        // 1) Uncaught: kind == "E_HOST", message == "Error: boom failed\n    at <program>:1:1"
+        let out_uncaught: ps.Outcome = ps.run(fail_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "__h_fail_ehost()",
+        })
+        match out_uncaught.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "E_HOST"
+                assert error.message == "Error: boom failed\n    at <program>:1:1"
+            }
+            _ => assert false,
+        }
+        // 2) Caught: e.name === "Error" (NOT "E_HOST")
+        let out_caught: ps.Outcome = ps.run(fail_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "try { __h_fail_ehost() } catch (e) { return [e.name, e.message] }",
+        })
+        match out_caught.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert (ps.Value.text(items[0u64]) ?? "") == "Error"
+                assert (ps.Value.text(items[1u64]) ?? "") == "boom failed"
+            }
+            _ => assert false,
+        }
+        // 3) Caught and rethrown: preserves kind == "E_HOST" AND message starts with "Error: boom failed"
+        let out_rethrow: ps.Outcome = ps.run(fail_spec, ps.Script {
+            name: "<program>",
+            code: "try { __h_fail_ehost() } catch (e) { throw e }",
+        })
+        match out_rethrow.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "E_HOST"
+                assert error.message.starts_with("Error: boom failed\n")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust SyntaxError diagnostic format" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        let base_spec: ps.RunSpec = ps.run_spec_default()
+        let check_spec: ps.RunSpec = ps.run_spec_default()
+        check_spec.purpose = ps.Purpose.Check
+
+        // 1. Duplicate parameter in strict mode ("use strict" directive in body)
+        let e1: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "dup.js",
+            code: "function f(a, a) { \"use strict\"; }",
+        })
+        match e1.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+                assert error.message.contains("Code must be plain JavaScript written as a program body.")
+                assert error.message.contains("at dup.js:1:")
+                assert error.message.contains("^")
+            }
+            _ => assert false,
+        }
+
+        // 2. Invalid RegExp literal validated at compile time (even inside an uncalled function)
+        let e2: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "re.js",
+            code: "function never() { const r = /(/ }\nreturn 1",
+        })
+        match e2.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+                assert error.message.contains("at re.js:1:")
+            }
+            _ => assert false,
+        }
+
+        // 3. Top-level await refused in synchronous module (Purpose.Check AND __ps_module)
+        let e3: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "mod.js",
+            code: "const v = await 1",
+        })
+        match e3.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Top-level `await` is not supported in synchronous modules.")
+                assert error.message.contains("at mod.js:1:11")
+            }
+            _ => assert false,
+        }
+        let mod_spec: ps.RunSpec = ps.run_spec_default()
+        let e3b: ps.Outcome = ps.run(mod_spec, ps.Script {
+            name: "main.js",
+            code: "return __ps_module(\"lib/bad_await.js\")",
+        })
+        match e3b.result {
+            ps.RunResult.Failed { error } => {
+                assert error.message.contains("SyntaxError:")
+                assert error.message.contains("Top-level `await` is not supported in synchronous modules.")
+            }
+            _ => assert false,
+        }
+
+        // 4. super() outside derived subclass constructor fails at compile time
+        let e4: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "sup.js",
+            code: "class A { constructor() { super() } }\nreturn 1",
+        })
+        match e4.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+            }
+            _ => assert false,
+        }
+
+        // 5. break outside loop/switch or across function boundary fails at compile time
+        let e5: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "brk.js",
+            code: "function f() { break }\nreturn 1",
+        })
+        match e5.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+                assert error.message.contains("Code must be plain JavaScript written as a program body.")
+            }
+            _ => assert false,
+        }
+
+        // 6. Duplicate lexical let/const in same scope fails at compile time
+        let e6: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "duplet.js",
+            code: "let a = 1\nlet a = 2",
+        })
+        match e6.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+                assert error.line == 2u32
+            }
+            _ => assert false,
+        }
+
+        // 7. Legacy octal literal in strict mode fails at compile time (sloppy 017 == 15)
+        let e7: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "oct.js",
+            code: "function f() { \"use strict\"; return 017 }",
+        })
+        match e7.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+            }
+            _ => assert false,
+        }
+        let sloppy_oct: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "return 017",
+        })
+        match sloppy_oct.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 15.0f64,
+            _ => assert false,
+        }
+
+        // Sloppy `let = 3` compiles & runs cleanly; strict `let = 3` fails at compile time
+        let sloppy_let: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "var let = 0; function f() { let = 3; return let; } return f()",
+        })
+        match sloppy_let.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 3.0f64,
+            _ => assert false,
+        }
+        let sloppy_let_only: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "function f() { let = 3 } return 1",
+        })
+        match sloppy_let_only.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            _ => assert false,
+        }
+        let strict_let: ps.Outcome = ps.run(base_spec, ps.Script {
+            name: "strict_let.js",
+            code: "function f() { \"use strict\"; let = 3 }",
+        })
+        match strict_let.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+            }
+            _ => assert false,
         }
     }
 }

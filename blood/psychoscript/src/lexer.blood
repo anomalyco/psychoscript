@@ -128,6 +128,7 @@ struct Token {
     utf16_val: Vec<u16>
     has_utf16: bool
     cooked_invalid: bool
+    legacy_octal: bool
 }
 
 /// A pull lexer over one source string. `pos` is the byte offset the next scan starts at and
@@ -272,6 +273,7 @@ priv fn lex_tok_new(kind: u8, start: u64, end: u64) -> Token {
         utf16_val: Vec.new<u16>(),
         has_utf16: false,
         cooked_invalid: false,
+        legacy_octal: false,
     }
 }
 
@@ -1049,11 +1051,57 @@ priv fn lex_scan_decimal(mut lex: Lexer, start: u64) -> Token {
         let at: u64 = if i > start { i } else { start + 1u64 }
         return lex_err_at(mut lex, start, at, "invalid numeric literal")
     }
+    // Leading-zero integer literals (`017`, `00`, `08`, `09`) are legacy octals / non-octal
+    // decimals: forbidden in strict mode, and pure octal digits (`0`..`7`) evaluate in base 8 in
+    // sloppy mode. Leading zero with a numeric separator (`0_1`) is always a syntax error.
+    let is_legacy_octal: bool = false
+    if b0 == '0' && start + 1u64 < i {
+        let b1: u8 = lex.src.byte(start + 1u64)
+        if b1 == '_' {
+            return lex_err_at(mut lex, start, start + 2u64, "invalid numeric literal")
+        }
+        if lex_is_digit(b1) {
+            is_legacy_octal = true
+            // Numeric separators are forbidden inside legacy octal / non-octal decimal literals.
+            let si: u64 = start
+            while si < i {
+                if lex.src.byte(si) == '_' {
+                    return lex_err_at(mut lex, start, si + 1u64, "invalid numeric literal")
+                }
+                si = si + 1u64
+            }
+            if !is_float {
+                let all_oct: bool = true
+                let oi: u64 = start + 1u64
+                while oi < i {
+                    let ob: u8 = lex.src.byte(oi)
+                    if ob < '0' || ob > '7' {
+                        all_oct = false
+                        break
+                    }
+                    oi = oi + 1u64
+                }
+                if all_oct {
+                    let acc: f64 = 0.0
+                    let oi2: u64 = start + 1u64
+                    while oi2 < i {
+                        acc = acc * 8.0 + (lex.src.byte(oi2) - '0').to_f64()
+                        oi2 = oi2 + 1u64
+                    }
+                    let tok: Token = lex_num_tok(TOK_NUM, start, i, acc)
+                    tok.legacy_octal = true
+                    return tok
+                }
+            }
+        }
+    }
     // The grammar above already refused malformed literals, so a parse failure here is a
     // library limit rather than a syntax error; keep the token and let the value fall back.
     let text: str = lex_numeric_text(lex.src, start, i)
     let v: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => 0.0 }
-    lex_num_tok(TOK_NUM, start, i, v)
+    let tok: Token = lex_num_tok(TOK_NUM, start, i, v)
+    tok.legacy_octal = is_legacy_octal
+    tok
 }
 
 @overflow(wrap)

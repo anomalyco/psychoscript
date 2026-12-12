@@ -167,7 +167,7 @@ fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
     let strs: StrTable = str_table_new()
     let comp: CompileResult = comp_compile(source, "<program>", rt.limits.max_source_bytes, mut strs)
     if !comp.ok {
-        let err: Diagnostic = comp.error.clone()
+        let err: Diagnostic = diag_format_parse_error(comp.error.clone(), source, "<program>")
         let kept: Diagnostic = err.clone()
         rt_finish_error(mut rt, err)
         return .Err(kept)
@@ -528,7 +528,12 @@ priv fn rt_boot_vm(mut rt: PsRuntime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAb
 
 /// Compiles into the VM's own string table, the table the loaded image will run against.
 priv fn rt_compile_vm(mut vm: Vm, source: str, module_name: str, max_source_bytes: u64) -> CompileResult {
-    comp_compile_with(source, module_name, max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+    let comp: CompileResult = comp_compile_with(source, module_name, max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+    if !comp.ok {
+        let formatted: Diagnostic = diag_format_parse_error(comp.error, source, module_name)
+        return CompileResult { ok: false, program: comp.program, error: formatted }
+    }
+    comp
 }
 
 /// Interns `s` in the VM's string table.

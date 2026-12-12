@@ -60,6 +60,49 @@ priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys
     cli_usage()
 }
 
+@overflow(wrap)
+priv fn ps_fuzz_rng(mut s: u64) -> u64 {
+    if s == 0u64 { s = 0x9e37_79b9_7f4a_7c15u64 }
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s
+}
+
+/// Generates a randomized/mutated hostile JavaScript program from `seed` for fuzzing.
+fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
+    let toks: Vec<str> = [
+        "0", "-0", "1", "2147483647", "-2147483648", "9007199254740991", "1e308", "NaN", "Infinity",
+        "null", "undefined", "true", "false", "\"\"", "\"a\\uD800b\"", "\"🔥\"", "0n", "1n", "(1n<<100n)",
+        "[]", "[, ,]", "{}", "({a:1,__proto__:null})", "new Date(NaN)", "new Date(8.64e15)",
+        "new Uint8Array(4)", "new Float64Array(2)", "new Map()", "new Set()", "/a+/g",
+        "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "==", "===", "!=", "<", "<=",
+        "&&", "||", "??", "?.", "!", "~", "typeof ", "void ", "delete ",
+        "function f(x){return x}", "(()=>1)", "(async()=>await 1)", "function*g(){yield 1}",
+        "try{", "}catch(e){}", "finally{}", "if(", "){", "}else{", "for(let i=0;i<3;i++){",
+        "JSON.stringify(", "JSON.parse(", "Object.keys(", "Array.from(", "Math.pow(", "Date.parse(",
+        "String.fromCharCode(", "encodeURIComponent(", "decodeURI(", "new RegExp(", "new URL(",
+        "__ps_label(", "__ps_items(Object.prototype, (k)=>k)", "__ps_module(\"x\")",
+        "(", ")", "[", "]", "{", "}", ";", ",", ".", ":", "?", "=", "return ", "throw ", "let x=",
+    ]
+    let st: u64 = seed ^ 0xa5a5_5a5a_1234_5678u64
+    let count: u64 = 1u64 + (ps_fuzz_rng(mut st) % 24u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for _i in 0..count {
+        let pick: u64 = ps_fuzz_rng(mut st) % toks.len()
+        out.push_str(toks[pick])
+        if (ps_fuzz_rng(mut st) & 3u64) == 0u64 { out.push_byte(32u8) }
+    }
+    if (seed & 7u64) == 0u64 {
+        let nraw: u64 = ps_fuzz_rng(mut st) % 16u64
+        for _j in 0..nraw {
+            let b: u8 = (32u64 + (ps_fuzz_rng(mut st) % 95u64)).to_u8()
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Runs `count` randomized/mutated hostile JS programs in-process via `ps.run` to verify 0 traps.
 @overflow(wrap)
 priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
@@ -77,7 +120,7 @@ priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.O
         spec.limits.max_source_bytes = .Some(65536u64)
         spec.limits.max_value_depth = .Some(32u64)
         spec.limits.max_array_length = .Some(4096u64)
-        let code: str = tth_gen_hostile_js(seed)
+        let code: str = ps_fuzz_gen_hostile_js(seed)
         let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "<fuzz>", code: code })
         match out.result {
             ps.RunResult.Done { .. } => { ok_done += 1u64 }

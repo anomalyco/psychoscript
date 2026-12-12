@@ -401,6 +401,7 @@ fn pe_tok_empty() -> Token {
         utf16_val: [],
         has_utf16: false,
         cooked_invalid: false,
+        legacy_octal: false,
     }
 }
 
@@ -699,7 +700,7 @@ fn pe_starts_expr(p: Parser) -> bool {
     if k == TOK_KW_NEW || k == TOK_KW_FUNCTION || k == TOK_KW_CLASS { return true }
     if k == TOK_KW_THIS || k == TOK_KW_SUPER || k == TOK_KW_IMPORT { return true }
     if k == TOK_KW_TRUE || k == TOK_KW_FALSE || k == TOK_KW_NULL { return true }
-    if k == TOK_KW_AWAIT || k == TOK_KW_YIELD { return true }
+    if k == TOK_KW_AWAIT || k == TOK_KW_YIELD || k == TOK_KW_LET { return true }
     return false
 }
 
@@ -1115,6 +1116,7 @@ fn pe_parse_primary_inner(mut p: Parser) -> u32 {
         let t: Token = pe_take(mut p)
         let n: ExprNode = pe_expr_shell(EXPR_NUM, pos)
         n.num_val = t.num_val
+        n.flag_a = t.legacy_octal
         n.end_pos = t.end
         return ast_push_expr(mut p.arena, move n)
     }
@@ -1174,7 +1176,7 @@ fn pe_parse_primary_inner(mut p: Parser) -> u32 {
         n.end_pos = end
         return ast_push_expr(mut p.arena, move n)
     }
-    if k == TOK_KW_AWAIT || k == TOK_KW_YIELD {
+    if k == TOK_KW_AWAIT || k == TOK_KW_YIELD || k == TOK_KW_LET {
         let t: Token = pe_take(mut p)
         let n: ExprNode = pe_expr_shell(EXPR_IDENT, pos)
         n.str_val = pe_kw_name(t.kind)
@@ -1757,11 +1759,11 @@ fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
         pe_leave(mut p)
         return out
     }
-    if k == TOK_IDENT || k == TOK_KW_AWAIT || k == TOK_KW_YIELD {
-        // `await` and `yield` are ordinary names wherever they are not the operator.
+    if k == TOK_IDENT || k == TOK_KW_AWAIT || k == TOK_KW_YIELD || k == TOK_KW_LET {
+        // `await`, `yield`, and sloppy-mode `let` are ordinary names wherever allowed.
         let t: Token = pe_take(mut p)
         let n: PatNode = pe_pat_shell(PAT_IDENT, pos)
-        n.str_val = t.str_val
+        n.str_val = pe_ident_text(move t)
         let base: u32 = ast_push_pat(mut p.arena, move n)
         let out: u32 = base
         if defaults { out = pe_pat_default(mut p, base, pos) }

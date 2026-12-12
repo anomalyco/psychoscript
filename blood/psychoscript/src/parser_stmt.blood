@@ -334,8 +334,15 @@ priv fn ps_parse_stmt_inner(mut p: Parser) -> u32 {
     }
     if k == TOK_LBRACE { return ps_parse_block_stmt(mut p) }
     if k == TOK_SEMI { return ps_parse_empty_stmt(mut p) }
-    if k == TOK_KW_VAR || k == TOK_KW_LET || k == TOK_KW_CONST {
+    if k == TOK_KW_VAR || k == TOK_KW_CONST {
         return ps_parse_var_stmt(mut p, ps_var_sub_kind(p))
+    }
+    if k == TOK_KW_LET {
+        let nk: u8 = ps_peek_kind(mut p)
+        if nk == TOK_IDENT || nk == TOK_KW_AWAIT || nk == TOK_KW_YIELD || nk == TOK_KW_LET || nk == TOK_LBRACKET || nk == TOK_LBRACE {
+            return ps_parse_var_stmt(mut p, VAR_LET)
+        }
+        return ps_parse_expr_stmt(mut p)
     }
     if k == TOK_KW_FUNCTION { return ps_parse_func_decl(mut p) }
     if k == TOK_KW_CLASS { return ps_parse_class_decl(mut p) }
@@ -877,7 +884,12 @@ priv fn ps_parse_for_head(mut p: Parser) -> (u32, bool) {
     let prev_allow_in: bool = p.allow_in
     p.allow_in = false
     let head_kind: u8 = p.lex.cur.kind
-    let is_decl: bool = head_kind == TOK_KW_VAR || head_kind == TOK_KW_LET || head_kind == TOK_KW_CONST
+    let is_let_decl: bool = false
+    if head_kind == TOK_KW_LET {
+        let nk: u8 = ps_peek_kind(mut p)
+        is_let_decl = nk == TOK_IDENT || nk == TOK_KW_AWAIT || nk == TOK_KW_YIELD || nk == TOK_KW_LET || nk == TOK_LBRACKET || nk == TOK_LBRACE
+    }
+    let is_decl: bool = head_kind == TOK_KW_VAR || head_kind == TOK_KW_CONST || is_let_decl
     let init: u32 = AST_NONE
     if is_decl {
         let dpos: u32 = ps_pos(p)

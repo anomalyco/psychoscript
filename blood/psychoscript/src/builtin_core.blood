@@ -741,9 +741,21 @@ priv fn bi_core_ps_module(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
         return SLOT_UNDEF
     }
 
-    let comp: CompileResult = comp_compile_with(mod_code, mod_name, vm.limits.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+    let comp: CompileResult = comp_compile_module_with(mod_code, mod_name, vm.limits.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
     if !comp.ok {
-        vm_throw_syntax(mut vm, comp.error.message)
+        let formatted: Diagnostic = diag_format_parse_error(comp.error, mod_code, mod_name)
+        let smsg: str = if formatted.message.starts_with("SyntaxError: ") {
+            let bs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(formatted.message.len - 13u64)
+            let si: u64 = 13u64
+            while si < formatted.message.len {
+                bs.push_byte(formatted.message.byte(si))
+                si += 1u64
+            }
+            std.text.from_utf8_lossy(bs.view_of())
+        } else {
+            formatted.message
+        }
+        vm_throw_syntax(mut vm, smsg)
         return SLOT_UNDEF
     }
     let entry_proto: u32 = vm_merge_module_program(mut vm, move comp.program, mod_name, mod_code)

@@ -718,6 +718,9 @@ fn bi_re_translate_pattern(pat: str, flags: u8) -> str {
                     i = i + 1u64
                 }
             }
+        } else if in_class && b == 91u8 && (flags & BI_RE_FLAG_V) == 0u8 {
+            out.push("\\[")
+            i = i + 1u64
         } else if in_class && b == 93u8 {
             out.push_byte(93u8)
             in_class = false
@@ -767,6 +770,37 @@ fn bi_re_compile(mut vm: Vm, pat_id: u32, flags: u8) -> Option<regex.PcreMatcher
             vm_throw_syntax(mut vm, msg)
             .None
         }
+    }
+}
+
+// Validates a RegExp literal (pattern and flags) at compile time; Some(msg) on SyntaxError.
+fn bi_re_validate_literal(source: str, raw_flags: str) -> Option<str> {
+    let flags: u8 = 0u8
+    let i: u64 = 0u64
+    while i < raw_flags.len {
+        let bit: u8 = bi_re_flag_bit(raw_flags.byte(i))
+        if bit == 0u8 || (flags & bit) != 0u8 {
+            return .Some("Invalid regular expression flag")
+        }
+        flags = flags | bit
+        i = i + 1u64
+    }
+    if (flags & BI_RE_FLAG_U) != 0u8 && (flags & BI_RE_FLAG_V) != 0u8 {
+        return .Some("Invalid regular expression flag")
+    }
+    let translated: str = bi_re_translate_pattern(source, flags)
+    let opts: regex.PcreOptions = regex.PcreOptions {
+        case_insensitive: (flags & BI_RE_FLAG_I) != 0u8,
+        multi_line: (flags & BI_RE_FLAG_M) != 0u8,
+        dot_all: (flags & BI_RE_FLAG_S) != 0u8,
+        crlf: false,
+        need_captures: true,
+    }
+    try {
+        let _ = regex.compile_pcre_with(translated, opts)?
+        .None
+    } catch {
+        regex.Refused { .. } => .Some(bi_re_invalid_message(source, "the pattern is not valid in the PCRE engine")),
     }
 }
 

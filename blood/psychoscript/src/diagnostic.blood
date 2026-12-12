@@ -500,3 +500,147 @@ fn diag_outcome_to_json(out: OutcomeData) -> str {
     b.push_byte('}')
     b.to_str() ?? ""
 }
+
+// ---------------------------------------------------------------------------
+// Rust-compatible SyntaxError diagnostic formatting (code frame + location)
+// ---------------------------------------------------------------------------
+
+priv fn diag_line_text(src: str, line_1based: u32) -> str {
+    if line_1based == 0u32 { return "" }
+    let cur: u32 = 1u32
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n && cur < line_1based {
+        if src.byte(i) == 10u8 {
+            cur += 1u32
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if cur != line_1based { return "" }
+    let end: u64 = start
+    while end < n && src.byte(end) != 10u8 {
+        end += 1u64
+    }
+    if end > start && src.byte(end - 1u64) == 13u8 {
+        end -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let j: u64 = start
+    while j < end {
+        out.push_byte(src.byte(j))
+        j += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn diag_push_pad_u32(mut out: str, n: u32, width: u64) {
+    let s: str = "${n}"
+    let pad: u64 = if width > s.len { width - s.len } else { 0u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push(" ")
+        i += 1u64
+    }
+    out.push(s)
+}
+
+priv fn diag_code_frame(src: str, line: u32, col: u32) -> str {
+    if line == 0u32 || col == 0u32 || src.len == 0u64 { return "" }
+    let text: str = diag_line_text(src, line)
+    let width: u64 = "${line}".len
+    let out: str = "\n\n"
+    if line > 1u32 {
+        let prev: str = diag_line_text(src, line - 1u32)
+        out.push("  ")
+        diag_push_pad_u32(mut out, line - 1u32, width)
+        out.push(" | ")
+        out.push(prev)
+        out.push("\n")
+    }
+    out.push("> ")
+    diag_push_pad_u32(mut out, line, width)
+    out.push(" | ")
+    out.push(text)
+    out.push("\n  ")
+    let wi: u64 = 0u64
+    while wi < width {
+        out.push(" ")
+        wi += 1u64
+    }
+    out.push(" | ")
+    let caret_cols: u64 = if col > 1u32 { (col - 1u32).to_u64() } else { 0u64 }
+    let ci: u64 = 0u64
+    let bi: u64 = 0u64
+    while ci < caret_cols {
+        let is_tab: bool = bi < text.len && text.byte(bi) == 9u8
+        if is_tab {
+            out.push("\t")
+        } else {
+            out.push(" ")
+        }
+        if bi < text.len {
+            let b: u8 = text.byte(bi)
+            if b < 0x80u8 {
+                bi += 1u64
+                ci += 1u64
+            } else if (b & 0xE0u8) == 0xC0u8 {
+                bi += 2u64
+                ci += 1u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                bi += 3u64
+                ci += 1u64
+            } else {
+                bi += 4u64
+                ci += 2u64
+            }
+        } else {
+            ci += 1u64
+        }
+    }
+    out.push("^")
+    out
+}
+
+/// Formats a `DIAG_PARSE_ERROR` diagnostic to match Rust PsychoScript's `compile_diagnostic`
+/// (`SyntaxError: <reason>. Code must be plain JavaScript written as a program body.\n    at file:line:col` + source frame).
+fn diag_format_parse_error(d: Diagnostic, src: str, file_name: str) -> Diagnostic {
+    if d.kind != DIAG_PARSE_ERROR { return d.clone() }
+    let msg: str = d.message.clone()
+    if msg == "Code cannot be empty." || msg.starts_with("Program is larger than ") {
+        return d.clone()
+    }
+    if msg.starts_with("SyntaxError: ") {
+        return d.clone()
+    }
+    let header: str = if msg == "Exports aren't available. Return the result instead." {
+        "SyntaxError: Exports aren't available. Return the result instead."
+    } else if msg == "Top-level `await` is not supported in synchronous modules." {
+        "SyntaxError: Top-level `await` is not supported in synchronous modules."
+    } else if msg == "Decorators are not supported." {
+        "SyntaxError: Decorators are not supported."
+    } else if msg == "Private class members (#name) are not supported. Use a regular property instead." {
+        "SyntaxError: Private class members (#name) are not supported. Use a regular property instead."
+    } else {
+        let dot: str = if msg.ends_with(".") { "" } else { "." }
+        "SyntaxError: ${msg}${dot} Code must be plain JavaScript written as a program body."
+    }
+    let fname: str = if file_name.len > 0u64 { file_name.clone() } else { "<program>" }
+    let full: str = header
+    if d.has_loc && d.line > 0u32 && d.col > 0u32 {
+        full.push("\n    at ")
+        full.push(fname)
+        full.push(":${d.line}:${d.col}")
+        full.push(diag_code_frame(src, d.line, d.col))
+    }
+    Diagnostic {
+        kind: d.kind,
+        host_kind: d.host_kind.clone(),
+        message: full,
+        has_loc: d.has_loc,
+        line: d.line,
+        col: d.col,
+        suggestions: d.suggestions.clone(),
+    }
+}
