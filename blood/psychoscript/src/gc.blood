@@ -139,6 +139,7 @@ fn gc_new() -> GcState {
 ///
 /// Returns how many objects this collection freed.
 fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>) -> u64 {
+    strs.sole_grow_id = STR_NO_GROW
     gc_reset_marks(mut gc, heap, strs, cells)
     let big_marks: Vec<u8> = []
     let grey: Vec<u32> = []

@@ -139,6 +139,9 @@ struct StrTable {
     /// Every hit is verified against `alive` and exact bytes; entries are never GC roots.
     ci_tag: Vec<u64>,
     ci_id: Vec<u32>,
+    /// Freshly allocated private grow-buffer id owned exclusively by an in-progress loop-local
+    /// `OP_STR_APPEND_LOCAL (b=1)` builder, or `STR_NO_GROW`. Cleared at loop exit, unwind, and GC.
+    sole_grow_id: u32,
 }
 
 /// The table with all `ATOM_BASE_COUNT` atoms interned as ids `0..52`.
@@ -156,6 +159,7 @@ fn str_table_new() -> StrTable {
         grow_allocs_since_gc: 0u32,
         ci_tag: std.Vec.new<u64>(),
         ci_id: std.Vec.new<u32>(),
+        sole_grow_id: STR_NO_GROW,
     };
     str_seed_atoms(mut tbl);
     tbl
@@ -493,6 +497,52 @@ fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32 {
 /// grow buffer: the bytes of `b` are appended to that buffer (or to the shared arena) and the
 /// result is a new id over the same bytes. A loop that builds one string a piece at a time is
 /// linear, where copying both sides per step made it quadratic.
+/// In-place builder append for a loop-local string proved unaliased inside its loop (`b == 1` on
+/// `OP_STR_APPEND_LOCAL`): when `a == tbl.sole_grow_id`, appends `b`'s bytes straight onto `a`'s
+/// private grow buffer and advances `grow_refs[a].len` in place with zero `StrEntry` allocation.
+/// On the first call (or any non-sole string), allocates a fresh entry via `str_concat` so any
+/// pre-loop alias keeps its original immutable text, then marks the newly allocated private grow
+/// entry as `sole_grow_id`.
+fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
+    if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a };
+    let ai: u64 = a.to_u64();
+    let bi: u64 = b.to_u64();
+    if a != STR_NO_GROW && a == tbl.sole_grow_id && ai < tbl.grow_refs.len() && bi < tbl.entries.len() {
+        let ra: StrGrowRef = tbl.grow_refs[ai];
+        if ra.buf_id != STR_NO_GROW && ra.buf_id != tbl.arena_id && tbl.entries[ai].alive {
+            let ga: u64 = ra.buf_id.to_u64();
+            let a_end: u64 = ra.off.to_u64() + ra.len.to_u64();
+            if ga < tbl.grow_bufs.len() && tbl.grow_bufs[ga].len() == a_end && tbl.entries[bi].alive && tbl.entries[bi].is_ascii {
+                if bi >= tbl.grow_refs.len() || tbl.grow_refs[bi].buf_id == STR_NO_GROW {
+                    let blen: u64 = tbl.entries[bi].utf8.len;
+                    if blen == 1u64 && ra.len.to_u64() < MAX_STRING_LEN {
+                        tbl.grow_bufs[ga].push_byte(tbl.entries[bi].utf8.byte(0u64));
+                        tbl.grow_refs[ai].len = ra.len + 1u32;
+                        tbl.entries[ai].hash = 0u64;
+                        return a
+                    };
+                    if blen > 0u64 && ra.len.to_u64() + blen <= MAX_STRING_LEN {
+                        tbl.grow_bufs[ga].push_str(tbl.entries[bi].utf8);
+                        tbl.grow_refs[ai].len = ra.len + blen.to_u32();
+                        tbl.entries[ai].hash = 0u64;
+                        return a
+                    };
+                };
+            };
+        };
+    };
+    tbl.sole_grow_id = STR_NO_GROW;
+    let out: u32 = str_concat(mut tbl, a, b);
+    let oi: u64 = out.to_u64();
+    if oi < tbl.grow_refs.len() && out != a && out != b {
+        let ro: StrGrowRef = tbl.grow_refs[oi];
+        if ro.buf_id != STR_NO_GROW && ro.buf_id != tbl.arena_id {
+            tbl.sole_grow_id = out;
+        };
+    };
+    out
+}
+
 fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a };
     if a == ATOM_EMPTY && str_entry_ok(tbl, b) { return b };
@@ -1051,46 +1101,53 @@ fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
                 let an: u64 = tbl.entries[a].utf8.len;
                 if an + 6u64 < STR_GROW_MIN {
                     let nu: u64 = n.to_u64();
-                    let tag: u64 = (ai << 24u64) | nu | 0x8000_0000_0000_0000u64;
-                    let slot: u64 = str_ci_slot(ai, nu);
-                    if tbl.ci_tag.len() == 8192u64 && tbl.ci_tag[slot] == tag {
-                        let cid: u32 = tbl.ci_id[slot];
-                        let ci: u64 = cid.to_u64();
-                        if ci < tbl.entries.len() && tbl.entries[ci].alive && ci < tbl.grow_refs.len() {
-                            let cr: StrGrowRef = tbl.grow_refs[ci];
-                            let cg: u64 = cr.buf_id.to_u64();
-                            let cl: u64 = cr.len.to_u64();
-                            if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
-                                let v: [u8] = tbl.grow_bufs[cg].view_range(cr.off.to_u64(), cr.off.to_u64() + cl);
-                                let pa: [u8] = tbl.entries[a].utf8;
-                                if std.bytes.eq(v[0u64..an], pa) {
-                                    // Verify exact decimal suffix matches `nu` (handles any recycled id safely).
-                                    let acc: u64 = 0u64;
-                                    let d_ok: bool = true;
-                                    let di: u64 = an;
-                                    if cl - an > 1u64 && v[an] == 0x30u8 { d_ok = false };
-                                    while di < cl && d_ok {
-                                        let ch: u8 = v[di];
-                                        if ch < 0x30u8 || ch > 0x39u8 { d_ok = false } else { acc = acc * 10u64 + (ch - 0x30u8).to_u64() };
-                                        di += 1u64;
-                                    };
-                                    if d_ok && acc == nu { return cid };
+                    if nu < 8192u64 {
+                        let tag: u64 = (ai << 24u64) | nu | 0x8000_0000_0000_0000u64;
+                        let slot: u64 = str_ci_slot(ai, nu);
+                        if tbl.ci_tag.len() == 8192u64 && tbl.ci_tag[slot] == tag {
+                            let cid: u32 = tbl.ci_id[slot];
+                            let ci: u64 = cid.to_u64();
+                            if ci < tbl.entries.len() && tbl.entries[ci].alive && ci < tbl.grow_refs.len() {
+                                let cr: StrGrowRef = tbl.grow_refs[ci];
+                                let cg: u64 = cr.buf_id.to_u64();
+                                let cl: u64 = cr.len.to_u64();
+                                if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
+                                    let v: [u8] = tbl.grow_bufs[cg].view_range(cr.off.to_u64(), cr.off.to_u64() + cl);
+                                    let pa: [u8] = tbl.entries[a].utf8;
+                                    if std.bytes.eq(v[0u64..an], pa) {
+                                        // Verify exact decimal suffix matches `nu` (handles any recycled id safely).
+                                        let acc: u64 = 0u64;
+                                        let d_ok: bool = true;
+                                        let di: u64 = an;
+                                        if cl - an > 1u64 && v[an] == 0x30u8 { d_ok = false };
+                                        while di < cl && d_ok {
+                                            let ch: u8 = v[di];
+                                            if ch < 0x30u8 || ch > 0x39u8 { d_ok = false } else { acc = acc * 10u64 + (ch - 0x30u8).to_u64() };
+                                            di += 1u64;
+                                        };
+                                        if d_ok && acc == nu { return cid };
+                                    }
                                 }
                             }
-                        }
+                        };
+                        let base: u64 = tbl.grow_bufs[ag].len();
+                        tbl.grow_bufs[ag].push_str(tbl.entries[a].utf8);
+                        tbl.grow_bufs[ag].push_u64(nu);
+                        let plen: u64 = tbl.grow_bufs[ag].len() - base;
+                        let nid: u32 = str_push_grow_fast(mut tbl, ar, base.to_u32(), plen.to_u32());
+                        if tbl.ci_tag.len() == 0u64 {
+                            tbl.ci_tag = std.Vec.filled<u64>(8192u64, 0u64);
+                            tbl.ci_id = std.Vec.filled<u32>(8192u64, STR_NO_GROW);
+                        };
+                        tbl.ci_tag[slot] = tag;
+                        tbl.ci_id[slot] = nid;
+                        return nid
                     };
                     let base: u64 = tbl.grow_bufs[ag].len();
                     tbl.grow_bufs[ag].push_str(tbl.entries[a].utf8);
                     tbl.grow_bufs[ag].push_u64(nu);
                     let plen: u64 = tbl.grow_bufs[ag].len() - base;
-                    let nid: u32 = str_push_grow_fast(mut tbl, ar, base.to_u32(), plen.to_u32());
-                    if tbl.ci_tag.len() == 0u64 {
-                        tbl.ci_tag = std.Vec.filled<u64>(8192u64, 0u64);
-                        tbl.ci_id = std.Vec.filled<u32>(8192u64, STR_NO_GROW);
-                    };
-                    tbl.ci_tag[slot] = tag;
-                    tbl.ci_id[slot] = nid;
-                    return nid
+                    return str_push_grow_fast(mut tbl, ar, base.to_u32(), plen.to_u32())
                 };
             }
         }
@@ -1408,6 +1465,65 @@ fn str_alloc_from_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
 
 /// Adopts an already-validated clean ASCII `Bytes` buffer straight into the string table with
 /// zero copy when its length qualifies for a grow buffer (`>= STR_GROW_MIN` and `<= MAX_STRING_LEN`).
+/// Fast two-pass exact-size join for dense arrays of ASCII strings (or nullish/holes), running
+/// inside `strings.blood` with direct access to `entries`/`grow_refs`/`grow_bufs` and zero
+/// per-element cross-module calls. Returns `.None` if any element is non-ASCII/non-string or the
+/// joined length exceeds `MAX_STRING_LEN`.
+fn str_join_dense_ascii(mut tbl: StrTable, elems: Vec<Slot>, sep: u32, has_sep: bool) -> Option<u32> {
+    let len: u64 = elems.len();
+    if len == 0u64 { return .Some(ATOM_EMPTY) };
+    let sep_len: u64 = if has_sep { str_len_utf16(tbl, sep) } else { 1u64 };
+    let sep_one: bool = !has_sep || sep_len == 1u64;
+    let sep_byte: u8 = if !has_sep { 0x2cu8 } else if sep_len == 1u64 { str_ascii_view(tbl, sep)[0u64] } else { 0u8 };
+    let total: u64 = if sep_len > 0u64 { sep_len * (len - 1u64) } else { 0u64 };
+    if total > MAX_STRING_LEN { return .None };
+    let elen: u64 = tbl.entries.len();
+    let glen: u64 = tbl.grow_refs.len();
+    let si: u64 = 0u64;
+    while si < len {
+        let sv: Slot = elems[si];
+        if !(val_is_uninit(sv) || val_is_nullish(sv)) {
+            if !val_is_str(sv) { return .None };
+            let sid: u64 = val_as_id(sv).to_u64();
+            if sid >= elen || !tbl.entries[sid].alive || !tbl.entries[sid].is_ascii { return .None };
+            let sl: u64 = if sid < glen && tbl.grow_refs[sid].buf_id != STR_NO_GROW {
+                tbl.grow_refs[sid].len.to_u64()
+            } else {
+                tbl.entries[sid].utf8.len
+            };
+            if sl > MAX_STRING_LEN - total { return .None };
+            total += sl;
+        };
+        si += 1u64;
+    };
+    if total == 0u64 { return .Some(ATOM_EMPTY) };
+    let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total);
+    let sep_view: [u8] = if !sep_one && sep_len > 0u64 { str_ascii_view(tbl, sep) } else { "" };
+    let wi: u64 = 0u64;
+    while wi < len {
+        if wi > 0u64 {
+            if sep_one {
+                exact.push_byte(sep_byte);
+            } else if sep_len > 0u64 {
+                exact.push_bytes(sep_view);
+            };
+        };
+        let wv: Slot = elems[wi];
+        if val_is_str(wv) {
+            let sid: u64 = val_as_id(wv).to_u64();
+            if sid < glen && tbl.grow_refs[sid].buf_id != STR_NO_GROW {
+                let r: StrGrowRef = tbl.grow_refs[sid];
+                let off: u64 = r.off.to_u64();
+                exact.push_bytes(tbl.grow_bufs[r.buf_id.to_u64()].view_range(off, off + r.len.to_u64()));
+            } else {
+                exact.push_str(tbl.entries[sid].utf8);
+            };
+        };
+        wi += 1u64;
+    };
+    .Some(str_alloc_adopt_ascii_bytes(mut tbl, move exact))
+}
+
 fn str_alloc_adopt_ascii_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes) -> u32 {
     let n: u64 = buf.len();
     if n == 0u64 { return ATOM_EMPTY };
@@ -1581,6 +1697,7 @@ priv fn str_push_entry(
 ///
 /// The common case appends a slot: `grow_refs` is already in step with `entries`, so the
 /// entry goes in whole instead of a blank one being pushed, caught up and then overwritten.
+@inline
 @inline
 priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -> u32 {
     if tbl.free_ids.is_empty() && tbl.grow_refs.len() == tbl.entries.len() {

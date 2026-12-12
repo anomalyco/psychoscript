@@ -215,7 +215,8 @@ fn prom_finally_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot {
 /// The promise a prototype method was called on, or a TypeError when the receiver is not one.
 fn prom_receiver(mut vm: Vm, this_val: Slot, method: str) -> u32 {
     if prom_is_promise(vm, this_val) { return val_as_id(this_val) }
-    let msg: str = "$method called on incompatible receiver."
+    let desc: str = ops_describe(vm, this_val)
+    let msg: str = "${method} called on incompatible receiver ${desc}."
     vm_throw_type(mut vm, msg)
     PROM_BAD
 }
@@ -300,6 +301,10 @@ fn prom_comb_name(kind: u8) -> str {
 /// getter that threw, which the caller tells apart through `vm.has_exception`.
 fn prom_iterable_method(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if val_is_nullish(iterable) { return .None }
+    if val_is_obj(iterable) {
+        let k: u8 = ops_obj_kind(vm, val_as_id(iterable))
+        if k == KIND_PROMISE || k == KIND_NAMESPACE { return .None }
+    }
     ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
 }
 
@@ -313,7 +318,7 @@ fn prom_dense_array_input(vm: Vm, iterable: Slot, method: Slot) -> bool {
     if !vm.heap.objs[id.to_u64()].alive { return false }
     if vm.heap.objs[id.to_u64()].kind != KIND_ARRAY { return false }
     if ops_arr_sparse(vm, id) { return false }
-    prom_builtin_native(vm, method)
+    prom_builtin_native(vm, method) && iter_proto_next_intact(vm)
 }
 
 /// Whether a slot holds a live built-in (native) function: the test for "the array's @@iterator is
@@ -381,7 +386,6 @@ fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u3
             if !got {
                 let err: Slot = vm.exception
                 vm.has_exception = false
-                iter_close(mut vm, it)
                 prom_reject(mut vm, out, err)
                 ok = false
                 more = false
@@ -658,7 +662,16 @@ fn prom_supported_callback(vm: Vm, s: Slot) -> bool {
     if kind == KIND_NATIVE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
         if payload >= vm.heap.natives.len() { return false }
-        return !vm.heap.natives[payload].is_host
+        if vm.heap.natives[payload].is_host { return false }
+        let nid: u32 = vm.heap.natives[payload].native_id
+        if nid == PROM_NATIVE_RESOLVE || nid == PROM_NATIVE_REJECT
+            || nid == PROM_NATIVE_ALL || nid == PROM_NATIVE_ALL_SETTLED
+            || nid == PROM_NATIVE_RACE || nid == PROM_NATIVE_ANY
+            || nid == PROM_NATIVE_WITH_RESOLVERS || nid == PROM_NATIVE_TRY
+            || nid == BI_SYMBOL_CTOR {
+            return false
+        }
+        return true
     }
     false
 }
@@ -668,6 +681,17 @@ fn prom_supported_callback(vm: Vm, s: Slot) -> bool {
 /// reported as a non-function.
 fn prom_refused_callable(vm: Vm, s: Slot) -> bool {
     if ops_is_callable(vm, s) { return !prom_supported_callback(vm, s) }
+    false
+}
+
+/// Shared callback gate matching Rust's `builtins::require_callback`.
+fn vm_require_callback(mut vm: Vm, cb: Slot, label: str) -> bool {
+    if prom_supported_callback(vm, cb) { return true }
+    if prom_refused_callable(vm, cb) {
+        vm_throw_type(mut vm, "${label} cannot use this callable as a callback; wrap it in an arrow function, e.g. (value) => fn(value).")
+        return false
+    }
+    vm_throw_type(mut vm, "${label} expects a function callback.")
     false
 }
 
@@ -1157,7 +1181,7 @@ fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps
 /// promise at all: the reaction goes straight onto the job queue, which is the same single turn
 /// (and the same `REACT_AWAIT` shape) a settled wrapper would have produced, minus one promise
 /// allocation and one settlement.
-fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) {
+fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if !val_is_obj(awaited) {
         // The job is written straight into the queue (and paid for where it is written) instead of
         // being built in a local and handed to prom_enqueue_job, which is one 88-byte job passed by
@@ -1187,7 +1211,7 @@ fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) {
     } else {
         let made: u32 = prom_new(mut vm)
         if made == PROM_BAD { return }
-        prom_fulfill(mut vm, made, awaited)
+        prom_resolve(mut vm, made, awaited)
         source = made
     }
     prom_attach_reaction(mut vm, source, Reaction {
@@ -1366,6 +1390,14 @@ fn prom_run_reaction(mut vm: Vm, kind: u8, on_f: Slot, on_r: Slot, child: i32, a
         prom_run_finally(mut vm, child, on_f, on_r, aux_id, is_reject, value)
         return
     }
+    if kind == REACT_AWAIT_GEN {
+        iter_async_gen_resume_await(mut vm, aux_id, is_reject, value)
+        return
+    }
+    if kind == REACT_GEN_RETURN {
+        iter_async_gen_return_done(mut vm, aux_id, child.to_u32(), is_reject, value)
+        return
+    }
     prom_run_comb(mut vm, kind, aux_id, aux_idx, is_reject, value)
 }
 
@@ -1435,10 +1467,25 @@ fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: u32, 
         prom_forward(mut vm, child, true, err)
         return
     }
-    let waiter: u32 = prom_new(mut vm)
-    if waiter == PROM_BAD { return }
-    prom_resolve(mut vm, waiter, returned)
-    prom_attach_reaction(mut vm, waiter, Reaction {
+    let q: u32 = if prom_is_promise(vm, returned) {
+        val_as_id(returned)
+    } else {
+        let w: u32 = prom_new(mut vm)
+        if w == PROM_BAD { return }
+        prom_resolve(mut vm, w, returned)
+        w
+    }
+    let cleaned: u32 = prom_new(mut vm)
+    if cleaned == PROM_BAD { return }
+    prom_attach_reaction(mut vm, q, Reaction {
+        kind: REACT_RESOLVE,
+        on_fulfill: SLOT_UNDEF,
+        on_reject: SLOT_UNDEF,
+        child_promise: cleaned.to_i32(),
+        aux_id: 0u32,
+        aux_idx: 0u32,
+    })
+    prom_attach_reaction(mut vm, cleaned, Reaction {
         kind: REACT_FINALLY,
         on_fulfill: value,
         on_reject: val_bool(is_reject),

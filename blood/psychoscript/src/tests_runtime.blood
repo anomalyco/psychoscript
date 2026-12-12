@@ -835,3 +835,83 @@ for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
         ps_runtime_free(h)
     }
 }
+
+test "runtime: PR #390 named imports without semicolons, ASI, tagged template, unbraced control flow, and this === undefined" {
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        // Build a module object with JS closures `a`, `b`, `t` and expose it as `./m.js`.
+        let setup: str = """
+const log = [];
+return {
+  a() { log.push(this === undefined ? "a:undef" : "a:bound"); return 40 },
+  b() { log.push(this === undefined ? "b:undef" : "b:bound"); return 2.5 },
+  t(parts, ...vals) { log.push(this === undefined ? "t:undef" : "t:bound"); return parts[0] + vals.join(",") },
+  log,
+};
+"""
+        let sc: CompileResult = comp_compile(setup, "<setup>", 65536u64, mut vm.strs)
+        assert sc.ok
+        vm.program = sc.program
+        vm_rebuild_code_flat(mut vm)
+        vm_run_program(mut vm)
+        assert vm.program_done && !vm.has_exception && !vm.has_fatal
+        let mod_slot: Slot = vm.program_result
+        vm_define_global(mut vm, "./m.js", mod_slot)
+
+        // Program with zero semicolons exercising every PR #390 ASI / lowering edge case:
+        // 1) `const x = a()\nb()\nreturn ...`
+        // 2) tagged template `t`k``
+        // 3) chained call `b().toFixed()`
+        // 4) unbraced `if`/`else`/`for`
+        // 5) assignment followed by `a()`
+        // 6) `this === undefined` on every direct call of named imports
+        let prog: str = """
+import { a, b, t, log } from './m.js'
+const x = a()
+b()
+const tag = t`k`
+const fixed = b().toFixed()
+let sum = 0
+if (x > 0) sum += a()
+else sum += b()
+if (x < 0) sum += b()
+else sum += a()
+for (let i = 0; i < 2; i++) a()
+let y = 0
+y = 1
+a()
+return JSON.stringify({ x, tag, fixed, sum, y, log })
+"""
+        let pc: CompileResult = comp_compile(prog, "<pr390>", 65536u64, mut vm.strs)
+        assert pc.ok
+        let entry_proto: u32 = vm_merge_module_program(mut vm, move pc.program, "<pr390>", prog)
+        let res_opt: Option<Slot> = vm_exec_module_sync(mut vm, entry_proto)
+        assert !vm.has_exception && !vm.has_fatal
+        let res_slot: Slot = match res_opt { .Some(v) => v, .None => SLOT_UNDEF }
+        assert val_is_str(res_slot)
+        let out: str = str_get_utf8(vm.strs, val_as_id(res_slot))
+        assert out == "{\"x\":40,\"tag\":\"k\",\"fixed\":\"3\",\"sum\":80,\"y\":1,\"log\":[\"a:undef\",\"b:undef\",\"t:undef\",\"b:undef\",\"a:undef\",\"a:undef\",\"a:undef\",\"a:undef\",\"a:undef\"]}"
+
+        // Verify sole-owner loop string builder preserves pre-loop aliases and outer-loop snapshots.
+        let alias_src: str = """
+let out = "pre-";
+const pre = out;
+const snaps = [];
+for (let k = 0; k < 3; k++) {
+  for (let i = 0; i < 100; i++) out += String.fromCharCode(97 + ((k + i) % 26));
+  snaps.push(out.length + ":" + out.slice(0, 6) + ":" + out.slice(-2));
+}
+return JSON.stringify({ pre, snaps, finalLen: out.length });
+"""
+        let ac: CompileResult = comp_compile(alias_src, "<sole-alias>", 65536u64, mut vm.strs)
+        assert ac.ok
+        let a_entry: u32 = vm_merge_module_program(mut vm, move ac.program, "<sole-alias>", alias_src)
+        let a_opt: Option<Slot> = vm_exec_module_sync(mut vm, a_entry)
+        assert !vm.has_exception && !vm.has_fatal
+        let a_slot: Slot = match a_opt { .Some(v) => v, .None => SLOT_UNDEF }
+        assert val_is_str(a_slot)
+        let a_out: str = str_get_utf8(vm.strs, val_as_id(a_slot))
+        assert a_out == "{\"pre\":\"pre-\",\"snaps\":[\"104:pre-ab:uv\",\"204:pre-ab:vw\",\"304:pre-ab:wx\"],\"finalLen\":304}"
+    }
+}

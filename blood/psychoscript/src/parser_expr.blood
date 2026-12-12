@@ -981,20 +981,20 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
         if p.has_err { break }
         let k: u8 = p.lex.cur.kind
         if k == TOK_DOT {
-            let dot_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+            let obj_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let name: str = pe_parse_prop_name(mut p)
-            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, dot_pos)
+            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, obj_pos)
             n.a = expr
             n.str_val = name
             n.end_pos = p.lex.cur.start
             expr = ast_push_expr(mut p.arena, move n)
         } else if k == TOK_LBRACKET {
-            let br_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+            let obj_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let prop: u32 = pe_parse_expr(mut p)
             let _ = pe_expect(mut p, TOK_RBRACKET)
-            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, br_pos)
+            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, obj_pos)
             n.a = expr
             n.b = prop
             n.flag_a = true
@@ -1002,12 +1002,12 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
             n.end_pos = p.lex.cur.start
             expr = ast_push_expr(mut p.arena, move n)
         } else if k == TOK_QDOT {
-            let q_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+            let obj_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let nk: u8 = p.lex.cur.kind
             if nk == TOK_LPAREN {
                 let args: (u32, u32) = pe_parse_args(mut p)
-                let n: ExprNode = pe_expr_shell(EXPR_OPT_CALL, q_pos)
+                let n: ExprNode = pe_expr_shell(EXPR_OPT_CALL, obj_pos)
                 n.a = expr
                 n.c = args.0
                 n.d = args.1
@@ -1017,7 +1017,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
                 let _ = pe_take(mut p)
                 let prop: u32 = pe_parse_expr(mut p)
                 let _ = pe_expect(mut p, TOK_RBRACKET)
-                let n: ExprNode = pe_expr_shell(EXPR_OPT_MEMBER, q_pos)
+                let n: ExprNode = pe_expr_shell(EXPR_OPT_MEMBER, obj_pos)
                 n.a = expr
                 n.b = prop
                 n.flag_a = true
@@ -1026,7 +1026,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
                 expr = ast_push_expr(mut p.arena, move n)
             } else {
                 let name: str = pe_parse_prop_name(mut p)
-                let n: ExprNode = pe_expr_shell(EXPR_OPT_MEMBER, q_pos)
+                let n: ExprNode = pe_expr_shell(EXPR_OPT_MEMBER, obj_pos)
                 n.a = expr
                 n.str_val = name
                 n.end_pos = p.lex.cur.start

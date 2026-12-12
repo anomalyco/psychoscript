@@ -10,19 +10,19 @@ Measured on `m5.lan (Darwin arm64)`.
 
 | Benchmark | Rust (ms) | Blood Native (ms) | Blood C-ABI (ms) | Blood Native / Rust | Blood C-ABI / Rust | C-ABI / Native |
 |---|---:|---:|---:|---:|---:|---:|
-| `numeric-loop` | 4.22 | 3.33 | 3.73 | 0.79x | 0.88x | 1.12x |
-| `closure-recursion` | 1.30 | 1.18 | 1.20 | 0.91x | 0.92x | 1.01x |
-| `array-callbacks` | 8.95 | 7.48 | 7.40 | 0.84x | 0.83x | 0.99x |
-| `promise-fan-out` | 0.86 | 0.72 | 0.75 | 0.83x | 0.86x | 1.03x |
-| `tool-fan-out` | 0.49 | 0.18 | 0.24 | 0.37x | 0.50x | 1.35x |
-| `json-round-trip` | 8.36 | 7.51 | 7.27 | 0.90x | 0.87x | 0.97x |
-| `generator-iteration` | 1.21 | 1.03 | 1.02 | 0.85x | 0.85x | 0.99x |
-| `string-building` | 3.22 | 2.87 | 2.84 | 0.89x | 0.88x | 0.99x |
-| `map-set-ops` | 4.63 | 3.47 | 3.39 | 0.75x | 0.73x | 0.98x |
-| `typed-fill` | 20.63 | 18.69 | 18.72 | 0.91x | 0.91x | 1.00x |
-| `typed-matrix` | 23.23 | 20.33 | 19.92 | 0.88x | 0.86x | 0.98x |
-| `vertex-transform` | 10.49 | 7.83 | 7.98 | 0.75x | 0.76x | 1.02x |
-| `host-bytes` | 1.15 | 0.73 | 0.83 | 0.63x | 0.72x | 1.14x |
+| `numeric-loop` | 4.21 | 3.60 | 3.90 | 0.85x | 0.93x | 1.08x |
+| `closure-recursion` | 1.31 | 1.17 | 1.26 | 0.89x | 0.96x | 1.08x |
+| `array-callbacks` | 8.77 | 5.74 | 5.81 | 0.66x | 0.66x | 1.01x |
+| `promise-fan-out` | 0.94 | 0.77 | 0.76 | 0.82x | 0.81x | 0.99x |
+| `tool-fan-out` | 0.41 | 0.21 | 0.28 | 0.51x | 0.69x | 1.35x |
+| `json-round-trip` | 8.26 | 7.20 | 7.22 | 0.87x | 0.87x | 1.00x |
+| `generator-iteration` | 1.12 | 0.94 | 0.98 | 0.83x | 0.87x | 1.04x |
+| `string-building` | 2.97 | 2.44 | 2.50 | 0.82x | 0.84x | 1.02x |
+| `map-set-ops` | 4.45 | 3.31 | 3.31 | 0.74x | 0.74x | 1.00x |
+| `typed-fill` | 19.38 | 16.77 | 16.87 | 0.86x | 0.87x | 1.01x |
+| `typed-matrix` | 21.87 | 16.60 | 15.12 | 0.76x | 0.69x | 0.91x |
+| `vertex-transform` | 9.76 | 7.03 | 7.20 | 0.72x | 0.74x | 1.02x |
+| `host-bytes` | 1.03 | 0.66 | 0.78 | 0.64x | 0.76x | 1.19x |
 
 ### Result Value Verification
 
@@ -46,37 +46,37 @@ Measured on `m5.lan (Darwin arm64)`.
 
 | Runtime | Median (ms) | Min (ms) | Max (ms) | Peak RSS (MiB) |
 |---|---:|---:|---:|---:|
-| Rust `embed` | 2.49 | 2.40 | 2.85 | 4.36 |
-| Blood Native CLI | 2.37 | 2.06 | 2.60 | 3.45 |
-| Rust + Blood C11 `.dylib` (`embed_blood`) | 2.61 | 2.44 | 2.98 | 3.91 |
+| Rust `embed` | 2.43 | 2.18 | 3.12 | 4.33 |
+| Blood Native CLI | 2.19 | 2.01 | 2.52 | 3.62 |
+| Rust + Blood C11 `.dylib` (`embed_blood`) | 2.37 | 2.15 | 2.61 | 3.81 |
 
 ## 3. Peak RSS per Benchmark Case (MiB, `/usr/bin/time -l`)
 
 | Benchmark | Rust (MiB) | Blood Native (MiB) | Blood C-ABI (MiB) |
 |---|---:|---:|---:|
-| `numeric-loop` | 4.72 | 3.66 | 4.11 |
-| `closure-recursion` | 4.77 | 3.66 | 4.22 |
-| `array-callbacks` | 7.73 | 5.48 | 6.03 |
-| `promise-fan-out` | 8.47 | 7.69 | 8.20 |
-| `tool-fan-out` | 7.00 | 4.47 | 5.00 |
-| `json-round-trip` | 14.95 | 19.61 | 20.03 |
-| `generator-iteration` | 4.83 | 3.83 | 4.36 |
-| `string-building` | 7.95 | 11.19 | 11.67 |
-| `map-set-ops` | 8.05 | 6.16 | 6.80 |
-| `typed-fill` | 5.48 | 4.25 | 4.70 |
-| `typed-matrix` | 5.16 | 3.86 | 4.31 |
-| `vertex-transform` | 5.19 | 3.94 | 4.36 |
-| `host-bytes` | 5.42 | 4.08 | 4.50 |
+| `numeric-loop` | 4.72 | 3.83 | 4.11 |
+| `closure-recursion` | 4.78 | 3.92 | 4.14 |
+| `array-callbacks` | 7.73 | 5.70 | 5.98 |
+| `promise-fan-out` | 8.45 | 7.88 | 8.06 |
+| `tool-fan-out` | 7.03 | 5.00 | 5.31 |
+| `json-round-trip` | 15.03 | 19.72 | 19.98 |
+| `generator-iteration` | 4.81 | 4.03 | 4.27 |
+| `string-building` | 7.92 | 8.53 | 8.78 |
+| `map-set-ops` | 8.00 | 5.91 | 6.19 |
+| `typed-fill` | 5.45 | 4.48 | 4.75 |
+| `typed-matrix` | 5.12 | 4.08 | 4.38 |
+| `vertex-transform` | 5.22 | 4.16 | 4.38 |
+| `host-bytes` | 5.42 | 4.23 | 4.53 |
 
 ## 4. Artifact Sizes & Build Store Footprint
 
 | Artifact | Unstripped | Stripped |
 |---|---:|---:|
-| `blood/bin/libpsychoscript_blood.dylib` (`--cdylib`) | 4.30 MiB (4,508,992 B) | 3.03 MiB (3,176,896 B) |
-| `blood/bin/psychoscript-blood` (native Blood CLI) | 2.62 MiB (2,743,776 B) | 2.62 MiB (2,743,792 B) |
+| `blood/bin/libpsychoscript_blood.dylib` (`--cdylib`) | 4.70 MiB (4,923,632 B) | 3.34 MiB (3,506,992 B) |
+| `blood/bin/psychoscript-blood` (native Blood CLI) | 3.67 MiB (3,847,680 B) | 3.67 MiB (3,847,696 B) |
 | `blood/crates/psychoscript-blood/target/release/examples/embed_blood` (Rust FFI host binary) | 0.59 MiB (614,624 B) | 0.47 MiB (493,640 B) |
 | `rust/target/release/examples/embed` (Rust `psychoscript`) | 12.61 MiB (13,220,208 B) | 11.67 MiB (12,239,464 B) |
 | `rust/target/release/psychoscript-bench` (Rust bench binary) | 12.73 MiB (13,348,736 B) | 11.77 MiB (12,339,368 B) |
 | `libpsychoscript.rlib` (Rust release rlib) | 25.49 MiB (26,729,320 B) | n/a |
-| Blood `.blood/` store footprint | 493M | — |
+| Blood `.blood/` store footprint | 484M | — |
 | Rust `target/` footprint (debug + release) | 464M | — |

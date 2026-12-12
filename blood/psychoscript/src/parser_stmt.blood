@@ -820,7 +820,14 @@ priv fn ps_parse_for(mut p: Parser) -> u32 {
         if is_decl {
             s.d = init
         } else {
-            s.a = init
+            let ik: u8 = p.arena.exprs[init].kind
+            if ik == EXPR_ARRAY || ik == EXPR_OBJECT {
+                let pat: u32 = pe_expr_to_pat(mut p, init)
+                if p.has_err { return AST_NONE }
+                s.b = pat
+            } else {
+                s.a = init
+            }
         }
         return ps_add_stmt(mut p, move s)
     }

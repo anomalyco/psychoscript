@@ -167,6 +167,33 @@ priv fn bi_str_this_id(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> nee
     ops_to_string(mut vm, this_val)
 }
 
+/// Rejects an opaque runtime reference passed to a String.prototype method.
+priv fn bi_str_check_data(mut vm: Vm, s: Slot, name: str, idx1: u64) -> bool {
+    if ops_is_opaque(vm, s) {
+        vm_throw_invalid_data(mut vm, "String.${name} expects argument ${idx1} to be a data value.");
+        return false;
+    };
+    true
+}
+
+priv fn bi_str_arg_num_d(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let s: Slot = if i < args.len() { args[i] } else { SLOT_UNDEF };
+    if !bi_str_check_data(mut vm, s, name, i + 1u64) { return .None };
+    ops_to_number(mut vm, s)
+}
+
+priv fn bi_str_arg_int_d(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let n: Option<f64> = bi_str_arg_num_d(mut vm, args, i, name);
+    let v: f64 = match n { .Some(x) => x, .None => return .None };
+    .Some(val_to_integer_or_inf(v))
+}
+
+priv fn bi_str_arg_text_d(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let s: Slot = if i < args.len() { args[i] } else { SLOT_UNDEF };
+    if !bi_str_check_data(mut vm, s, name, i + 1u64) { return .None };
+    ops_to_string(mut vm, s)
+}
+
 /// Argument `i` as a string id; a missing argument is `undefined`.
 priv fn bi_str_arg_id(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let s: Slot = if i < args.len() { args[i] } else { SLOT_UNDEF };
@@ -174,6 +201,7 @@ priv fn bi_str_arg_id(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<
         vm_throw_type(mut vm, "String.$name cannot take a regular expression; use String.search or a RegExp method instead.");
         return .None;
     };
+    if !bi_str_check_data(mut vm, s, name, i + 1u64) { return .None };
     ops_to_string(mut vm, s)
 }
 
@@ -367,6 +395,10 @@ priv fn bi_str_symbol_str(mut vm: Vm, sym_id: u32) -> u32 {
 
 /// String(value) and new String(value): a Symbol becomes its text, and new boxes the primitive.
 priv fn bi_str_m_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if is_ctor {
+        vm_throw_type(mut vm, "new String(...) is not supported; call String(...) without new instead.");
+        return SLOT_UNDEF;
+    };
     let sid: u32 = ATOM_EMPTY;
     if args.len() > 0u64 {
         if val_is_sym(args[0]) {
@@ -388,7 +420,7 @@ priv fn bi_str_m_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs 
 priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 { return val_str(ATOM_EMPTY) };
     if args.len() == 1u64 {
-        let n: Option<f64> = ops_to_number(mut vm, args[0]);
+        let n: Option<f64> = ops_builtin_number(mut vm, args[0]);
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF };
         let c: u32 = val_to_uint32(x) & 0xffffu32;
         if c < 128u32 { return val_str(str_from_ascii_byte(mut vm.strs, c.to_u8())) };
@@ -398,7 +430,7 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
     };
     let units: Vec<u16> = std.Vec.with_capacity<u16>(args.len());
     for i: u64 in 0..args.len() {
-        let n: Option<f64> = ops_to_number(mut vm, args[i]);
+        let n: Option<f64> = ops_builtin_number(mut vm, args[i]);
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF };
         units.push((val_to_uint32(x) & 0xffffu32).to_u16());
     };
@@ -410,11 +442,10 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
 priv fn bi_str_m_from_code_point(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let units: Vec<u16> = std.Vec.with_capacity<u16>(args.len());
     for i: u64 in 0..args.len() {
-        let n: Option<f64> = ops_to_number(mut vm, args[i]);
+        let n: Option<f64> = ops_builtin_number(mut vm, args[i]);
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF };
         if std.f64.is_nan(x) || std.f64.is_infinite(x) || x != x.trunc() || x < 0.0f64 || x > 1114111.0f64 {
-            let text: str = val_f64_to_str(x);
-            vm_throw_range(mut vm, "Invalid code point $text");
+            vm_throw_range(mut vm, "Arguments contain a value that is out of range of code points");
             return SLOT_UNDEF;
         };
         bi_str_push_cp(mut units, x.to_u32());
@@ -424,12 +455,16 @@ priv fn bi_str_m_from_code_point(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
 
 /// String.raw(template, ...subs): the raw text of each literal joined with its substitution.
 priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    if args.len() == 0u64 {
+    if args.len() == 0u64 || !val_is_obj(args[0]) {
         vm_throw_type(mut vm, "String.raw expects a template object with a raw array.");
         return SLOT_UNDEF;
     };
-    let tpl_obj: Option<u32> = ops_to_object(mut vm, args[0]);
-    let tpl: u32 = match tpl_obj { .Some(v) => v, .None => return SLOT_UNDEF };
+    let tpl: u32 = val_as_id(args[0]);
+    let tk: u8 = ops_obj_kind(vm, tpl);
+    if tk == KIND_NAMESPACE || tk == KIND_PROMISE {
+        vm_throw_type(mut vm, "String.raw expects a template object with a raw array.");
+        return SLOT_UNDEF;
+    };
     let raw_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(tpl), ATOM_RAW, false);
     let raw: Slot = match raw_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let out: Vec<u16> = std.Vec.new<u16>();
@@ -495,7 +530,7 @@ priv fn bi_str_m_to_string(mut vm: Vm, this_val: Slot) -> Slot {
 /// String.prototype.charAt.
 priv fn bi_str_m_char_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "charAt") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "charAt");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     if pos < 0.0f64 || pos >= n.to_f64() { return val_str(ATOM_EMPTY) };
@@ -508,7 +543,7 @@ priv fn bi_str_m_char_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
 /// String.prototype.charCodeAt.
 priv fn bi_str_m_char_code_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "charCodeAt") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "charCodeAt");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     if pos < 0.0f64 || pos >= n.to_f64() { return SLOT_NAN };
@@ -518,7 +553,7 @@ priv fn bi_str_m_char_code_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Sl
 /// String.prototype.codePointAt.
 priv fn bi_str_m_code_point_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "codePointAt") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "codePointAt");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     if pos < 0.0f64 || pos >= n.to_f64() { return SLOT_UNDEF };
@@ -529,7 +564,7 @@ priv fn bi_str_m_code_point_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> S
 /// String.prototype.at.
 priv fn bi_str_m_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "at") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "at");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let idx: f64 = if pos < 0.0f64 { n.to_f64() + pos } else { pos };
@@ -549,6 +584,7 @@ priv fn bi_str_m_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
     let all_ascii: bool = str_is_ascii_fast(vm.strs, this_id);
     let total: u64 = str_len_utf16(vm.strs, this_id);
     for i: u64 in 0..args.len() {
+        if !bi_str_check_data(mut vm, args[i], "concat", i + 1u64) { return SLOT_UNDEF };
         let s: Option<u32> = ops_to_string(mut vm, args[i]);
         let sid: u32 = match s { .Some(v) => v, .None => return SLOT_UNDEF };
         ids.push(sid);
@@ -578,14 +614,14 @@ priv fn bi_str_m_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 /// String.prototype.slice.
 priv fn bi_str_m_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "slice") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let start_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let start_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "slice");
     let startp: f64 = match start_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let from: u64 = bi_str_rel_index(startp, n);
     let to: u64 = if args.len() <= 1u64 || val_is_undef(args[1]) {
         n
     } else {
-        let end_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+        let end_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "slice");
         let endp: f64 = match end_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         bi_str_rel_index(endp, n)
     };
@@ -598,12 +634,12 @@ priv fn bi_str_m_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
 priv fn bi_str_m_substring(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "substring") { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
-    let start_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let start_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "substring");
     let startp: f64 = match start_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let endp: f64 = if args.len() <= 1u64 || val_is_undef(args[1]) {
         n.to_f64()
     } else {
-        let end_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+        let end_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "substring");
         match end_opt { .Some(v) => v, .None => return SLOT_UNDEF }
     };
     let a: u64 = bi_str_clamp_index(startp, n);
@@ -619,14 +655,14 @@ priv fn bi_str_m_substring(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 priv fn bi_str_m_substr(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "substr") { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
-    let start_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let start_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 0u64, "substr");
     let startp: f64 = match start_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let start: u64 = bi_str_rel_index(startp, n);
     let room: u64 = n - start;
     let count: u64 = if args.len() <= 1u64 || val_is_undef(args[1]) {
         room
     } else {
-        let count_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+        let count_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "substr");
         let countp: f64 = match count_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         if countp <= 0.0f64 { 0u64 } else if countp > room.to_f64() { room } else { countp.to_u64() }
     };
@@ -638,8 +674,8 @@ priv fn bi_str_m_substr(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 /// String.prototype.indexOf.
 priv fn bi_str_m_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "indexOf") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let search: u32 = match bi_str_arg_text(mut vm, args, 0u64) { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+    let search: u32 = match bi_str_arg_text_d(mut vm, args, 0u64, "indexOf") { .Some(v) => v, .None => return SLOT_UNDEF };
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "indexOf");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let at: u64 = bi_str_clamp_index(pos, n);
@@ -650,12 +686,12 @@ priv fn bi_str_m_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
 /// String.prototype.lastIndexOf.
 priv fn bi_str_m_last_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "lastIndexOf") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let search: u32 = match bi_str_arg_text(mut vm, args, 0u64) { .Some(v) => v, .None => return SLOT_UNDEF };
+    let search: u32 = match bi_str_arg_text_d(mut vm, args, 0u64, "lastIndexOf") { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let pos: f64 = if args.len() <= 1u64 || val_is_undef(args[1]) {
         std.f64.INFINITY
     } else {
-        let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+        let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "lastIndexOf");
         let p: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         if std.f64.is_nan(p) { std.f64.INFINITY } else { p }
     };
@@ -668,7 +704,7 @@ priv fn bi_str_m_last_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> S
 priv fn bi_str_m_includes(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "includes") { .Some(v) => v, .None => return SLOT_UNDEF };
     let search: u32 = match bi_str_arg_id(mut vm, args, 0u64, "includes") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "includes");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let at: u64 = bi_str_clamp_index(pos, n);
@@ -680,7 +716,7 @@ priv fn bi_str_m_includes(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
 priv fn bi_str_m_starts_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "startsWith") { .Some(v) => v, .None => return SLOT_UNDEF };
     let search: u32 = match bi_str_arg_id(mut vm, args, 0u64, "startsWith") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let pos_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+    let pos_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "startsWith");
     let pos: f64 = match pos_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let at: u64 = bi_str_clamp_index(pos, n);
@@ -697,7 +733,7 @@ priv fn bi_str_m_ends_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     let end: u64 = if args.len() <= 1u64 || val_is_undef(args[1]) {
         n
     } else {
-        let end_opt: Option<f64> = bi_str_arg_int(mut vm, args, 1u64);
+        let end_opt: Option<f64> = bi_str_arg_int_d(mut vm, args, 1u64, "endsWith");
         let endp: f64 = match end_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         bi_str_clamp_index(endp, n)
     };
@@ -1094,11 +1130,17 @@ priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u3
 /// String.prototype.split.
 priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "split") { .Some(v) => v, .None => return SLOT_UNDEF };
+    let sep: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF };
+    if !val_is_undef(sep) && !bi_str_is_regexp(vm, sep) {
+        if !bi_str_check_data(mut vm, sep, "split", 1u64) { return SLOT_UNDEF };
+    };
+    if args.len() > 1u64 && !val_is_undef(args[1]) {
+        if !bi_str_check_data(mut vm, args[1], "split", 2u64) { return SLOT_UNDEF };
+    };
     let limit_opt: Option<u32> = bi_str_split_limit(mut vm, args);
     let limit: u32 = match limit_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let arr: u32 = bi_str_new_array(mut vm);
     if limit == 0u32 { return val_obj(arr) };
-    let sep: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF };
     if val_is_undef(sep) {
         bi_str_array_push(mut vm, arr, val_str(this_id));
         return val_obj(arr);
@@ -1220,9 +1262,17 @@ priv fn bi_str_m_replace(mut vm: Vm, this_val: Slot, args: Vec<Slot>, all: bool)
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, name) { .Some(v) => v, .None => return SLOT_UNDEF };
     let search: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF };
     let repl: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF };
-    let is_fn: bool = ops_is_callable(vm, repl);
+    if !bi_str_is_regexp(vm, search) {
+        if !bi_str_check_data(mut vm, search, name, 1u64) { return SLOT_UNDEF };
+    };
+    let is_fn: bool = prom_supported_callback(vm, repl);
     let repl_id: u32 = 0u32;
     if !is_fn {
+        if prom_refused_callable(vm, repl) {
+            vm_throw_type(mut vm, "String.${name} cannot use this callable as a replacer; wrap it in an arrow function, e.g. (match) => fn(match).");
+            return SLOT_UNDEF;
+        };
+        if !bi_str_check_data(mut vm, repl, name, 2u64) { return SLOT_UNDEF };
         let rs: Option<u32> = ops_to_string(mut vm, repl);
         repl_id = match rs { .Some(v) => v, .None => return SLOT_UNDEF };
     };
@@ -1300,6 +1350,16 @@ priv fn bi_str_m_match_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     let arr: u32 = bi_str_new_array(mut vm);
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let scan: u64 = 0u64;
+    if bi_str_is_regexp(vm, arg) {
+        let li_opt: Option<Slot> = ops_get_prop(mut vm, re, ATOM_LAST_INDEX, false);
+        if li_opt is .None { return SLOT_UNDEF };
+        let li_v: Slot = if li_opt is .Some(v) { v } else { SLOT_ZERO };
+        let li_n: Option<f64> = ops_to_number(mut vm, li_v);
+        if li_n is .None { return SLOT_UNDEF };
+        let li_f: f64 = if li_n is .Some(x) { x } else { 0.0 };
+        let li_len: u64 = val_to_length(li_f);
+        scan = if li_len > n + 1u64 { n + 1u64 } else { li_len };
+    };
     let going: bool = true;
     while going {
         if !vm_check_limits(mut vm, 1u64) { return SLOT_UNDEF };
@@ -1332,7 +1392,17 @@ priv fn bi_str_m_search(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 
 /// String.prototype[Symbol.iterator]: a code-point iterator over this string.
 priv fn bi_str_m_iterator(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let this_id: u32 = match bi_str_this_id(mut vm, this_val, "[Symbol.iterator]") { .Some(v) => v, .None => return SLOT_UNDEF };
+    if val_is_nullish(this_val) {
+        vm_throw_type(mut vm, "String.prototype.[Symbol.iterator] called on null or undefined.");
+        return SLOT_UNDEF;
+    };
+    let this_id: u32 = if val_is_str(this_val) {
+        val_as_id(this_val)
+    } else if val_is_obj(this_val) {
+        str_alloc(mut vm.strs, ops_show(mut vm, this_val))
+    } else {
+        match bi_str_this_id(mut vm, this_val, "[Symbol.iterator]") { .Some(v) => v, .None => return SLOT_UNDEF }
+    };
     let proto: i32 = vm.protos.iter_proto.to_i32();
     let iter_id: u32 = heap_alloc_iter(mut vm.heap, proto, ITER_STRING, val_str(this_id));
     val_obj(iter_id)
@@ -1355,6 +1425,7 @@ priv fn bi_str_m_case(mut vm: Vm, this_val: Slot, _args: Vec<Slot>, name: str, u
 priv fn bi_str_m_normalize(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "normalize") { .Some(v) => v, .None => return SLOT_UNDEF };
     if args.len() > 0u64 && !val_is_undef(args[0]) {
+        if !bi_str_check_data(mut vm, args[0], "normalize", 1u64) { return SLOT_UNDEF };
         let form_opt: Option<u32> = ops_to_string(mut vm, args[0]);
         let form: u32 = match form_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         if !bi_str_is_normal_form(mut vm, form) {
@@ -1369,13 +1440,15 @@ priv fn bi_str_m_normalize(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 /// String.prototype.repeat.
 priv fn bi_str_m_repeat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "repeat") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let count_opt: Option<f64> = bi_str_arg_int(mut vm, args, 0u64);
+    let arg0: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF };
+    if !bi_str_check_data(mut vm, arg0, "repeat", 1u64) { return SLOT_UNDEF };
+    let count_opt: Option<f64> = ops_to_number(mut vm, arg0);
     let count: f64 = match count_opt { .Some(v) => v, .None => return SLOT_UNDEF };
-    if count < 0.0f64 || std.f64.is_infinite(count) {
-        let text: str = val_f64_to_str(count);
-        vm_throw_range(mut vm, "Invalid count value: $text");
+    if !std.f64.is_finite(count) || count < 0.0f64 {
+        vm_throw_range(mut vm, "String.repeat expects a finite non-negative count.");
         return SLOT_UNDEF;
     };
+    count = count.trunc();
     let n: u64 = str_len_utf16(vm.strs, this_id);
     if count == 0.0f64 || n == 0u64 { return val_str(ATOM_EMPTY) };
     if n.to_f64() * count > MAX_STRING_LEN.to_f64() {
@@ -1427,7 +1500,7 @@ priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: boo
 priv fn bi_str_m_pad(mut vm: Vm, this_val: Slot, args: Vec<Slot>, at_start: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let name: str = if at_start { "padStart" } else { "padEnd" };
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, name) { .Some(v) => v, .None => return SLOT_UNDEF };
-    let len_opt: Option<f64> = bi_str_arg_num(mut vm, args, 0u64);
+    let len_opt: Option<f64> = bi_str_arg_num_d(mut vm, args, 0u64, name);
     let len_f: f64 = match len_opt { .Some(v) => v, .None => return SLOT_UNDEF };
     let target: u64 = val_to_length(len_f);
     if target > MAX_STRING_LEN {
@@ -1435,6 +1508,7 @@ priv fn bi_str_m_pad(mut vm: Vm, this_val: Slot, args: Vec<Slot>, at_start: bool
         return SLOT_UNDEF;
     };
     let fill: u32 = if args.len() > 1u64 && !val_is_undef(args[1]) {
+        if !bi_str_check_data(mut vm, args[1], name, 2u64) { return SLOT_UNDEF };
         match ops_to_string(mut vm, args[1]) { .Some(v) => v, .None => return SLOT_UNDEF }
     } else {
         str_intern(mut vm.strs, " ")
@@ -1816,6 +1890,237 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
     .None
 }
 
+// -- JSON.parse reference error classifier (port of rust/src/streaming.rs::json_parse_error) --
+
+const BI_JR_EOF: u8 = 0u8;
+const BI_JR_PUNCT: u8 = 1u8;
+const BI_JR_STR: u8 = 2u8;
+const BI_JR_NUM: u8 = 3u8;
+const BI_JR_LIT: u8 = 4u8;
+const BI_JR_IDENT: u8 = 5u8;
+const BI_JR_ERR: u8 = 6u8;
+
+struct BiJsonRefCursor {
+    text: str,
+    pos: u64,
+    depth: u32,
+}
+
+struct BiJsonRefTok {
+    kind: u8,
+    ch: u8,
+    text: str,
+}
+
+priv fn bi_jr_is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn bi_jr_is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn bi_jr_is_hex(c: u8) -> bool {
+    bi_jr_is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn bi_jr_first_char(s: str, at: u64) -> str {
+    if at >= s.len { return " " }
+    let b: u8 = s.byte(at);
+    let w: u64 = if b < 0x80u8 { 1u64 } else if (b & 0xe0u8) == 0xc0u8 { 2u64 } else if (b & 0xf0u8) == 0xe0u8 { 3u64 } else { 4u64 };
+    let end: u64 = if at + w <= s.len { at + w } else { s.len };
+    s[at..end].clone()
+}
+
+priv fn bi_jr_lex_str(mut c: BiJsonRefCursor) -> BiJsonRefTok {
+    c.pos += 1u64;
+    while c.pos < c.text.len {
+        let ch: u8 = c.text.byte(c.pos);
+        if ch == 34u8 {
+            c.pos += 1u64;
+            return BiJsonRefTok { kind: BI_JR_STR, ch: 0u8, text: "" }
+        }
+        if ch <= 0x1fu8 {
+            return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Unterminated string" }
+        }
+        if ch == 92u8 {
+            if c.pos + 1u64 >= c.text.len {
+                return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Unterminated string" }
+            }
+            let e: u8 = c.text.byte(c.pos + 1u64);
+            c.pos += 2u64;
+            if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+                continue
+            }
+            if e != 117u8 {
+                let bad: str = bi_jr_first_char(c.text, c.pos - 1u64);
+                return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Invalid escape character ${bad}" }
+            }
+            if c.pos + 4u64 > c.text.len || !bi_jr_is_hex(c.text.byte(c.pos)) || !bi_jr_is_hex(c.text.byte(c.pos + 1u64))
+                || !bi_jr_is_hex(c.text.byte(c.pos + 2u64)) || !bi_jr_is_hex(c.text.byte(c.pos + 3u64)) {
+                return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "\\u must be followed by 4 hex digits" }
+            }
+            c.pos += 4u64;
+            continue
+        }
+        c.pos += 1u64;
+    }
+    BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Unterminated string" }
+}
+
+priv fn bi_jr_lex_num(mut c: BiJsonRefCursor) -> BiJsonRefTok {
+    if c.pos < c.text.len && c.text.byte(c.pos) == 45u8 { c.pos += 1u64; }
+    if c.pos >= c.text.len {
+        return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Invalid number" }
+    }
+    let d0: u8 = c.text.byte(c.pos);
+    if d0 == 48u8 {
+        c.pos += 1u64;
+    } else if d0 >= 49u8 && d0 <= 57u8 {
+        while c.pos < c.text.len && bi_jr_is_digit(c.text.byte(c.pos)) { c.pos += 1u64; }
+    } else {
+        return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Invalid number" }
+    }
+    if c.pos < c.text.len && c.text.byte(c.pos) == 46u8 {
+        c.pos += 1u64;
+        let from: u64 = c.pos;
+        while c.pos < c.text.len && bi_jr_is_digit(c.text.byte(c.pos)) { c.pos += 1u64; }
+        if c.pos == from {
+            return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Invalid digits after decimal point" }
+        }
+    }
+    if c.pos < c.text.len && (c.text.byte(c.pos) == 101u8 || c.text.byte(c.pos) == 69u8) {
+        let at: u64 = c.pos + 1u64;
+        if at < c.text.len && (c.text.byte(at) == 43u8 || c.text.byte(at) == 45u8) { at += 1u64; }
+        if at < c.text.len && bi_jr_is_digit(c.text.byte(at)) {
+            c.pos = at;
+            while c.pos < c.text.len && bi_jr_is_digit(c.text.byte(c.pos)) { c.pos += 1u64; }
+        }
+    }
+    BiJsonRefTok { kind: BI_JR_NUM, ch: 0u8, text: "" }
+}
+
+priv fn bi_jr_lex(mut c: BiJsonRefCursor) -> BiJsonRefTok {
+    while c.pos < c.text.len {
+        let ch: u8 = c.text.byte(c.pos);
+        if ch != 32u8 && ch != 9u8 && ch != 10u8 && ch != 13u8 { break }
+        c.pos += 1u64;
+    }
+    if c.pos >= c.text.len { return BiJsonRefTok { kind: BI_JR_EOF, ch: 0u8, text: "" } }
+    let ch: u8 = c.text.byte(c.pos);
+    if ch == 123u8 || ch == 125u8 || ch == 91u8 || ch == 93u8 || ch == 44u8 || ch == 58u8
+        || ch == 46u8 || ch == 40u8 || ch == 41u8 || ch == 61u8 || ch == 59u8 {
+        c.pos += 1u64;
+        return BiJsonRefTok { kind: BI_JR_PUNCT, ch: ch, text: "" }
+    }
+    if ch == 34u8 { return bi_jr_lex_str(mut c) }
+    if ch == 39u8 { return BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Single quotes (') are not allowed in JSON" } }
+    if ch == 45u8 || bi_jr_is_digit(ch) { return bi_jr_lex_num(mut c) }
+    if bi_jr_is_alpha(ch) || ch == 95u8 || ch == 36u8 {
+        let rest: str = c.text[c.pos..c.text.len];
+        if rest.starts_with("true") { c.pos += 4u64; return BiJsonRefTok { kind: BI_JR_LIT, ch: 0u8, text: "" } }
+        if rest.starts_with("false") { c.pos += 5u64; return BiJsonRefTok { kind: BI_JR_LIT, ch: 0u8, text: "" } }
+        if rest.starts_with("null") { c.pos += 4u64; return BiJsonRefTok { kind: BI_JR_LIT, ch: 0u8, text: "" } }
+        let start: u64 = c.pos;
+        while c.pos < c.text.len {
+            let b: u8 = c.text.byte(c.pos);
+            if !(bi_jr_is_alpha(b) || bi_jr_is_digit(b) || b == 95u8 || b == 36u8) { break }
+            c.pos += 1u64;
+        }
+        return BiJsonRefTok { kind: BI_JR_IDENT, ch: 0u8, text: c.text[start..c.pos].clone() }
+    }
+    let bad: str = bi_jr_first_char(c.text, c.pos);
+    BiJsonRefTok { kind: BI_JR_ERR, ch: 0u8, text: "Unrecognized token '${bad}'" }
+}
+
+priv fn bi_jr_value(mut c: BiJsonRefCursor, tok: BiJsonRefTok) -> Option<str> {
+    if c.depth > 512u32 { return .Some("Unable to parse JSON string") }
+    if tok.kind == BI_JR_ERR { return .Some(tok.text.clone()) }
+    if tok.kind == BI_JR_EOF { return .Some("Unexpected EOF") }
+    if tok.kind == BI_JR_STR || tok.kind == BI_JR_NUM || tok.kind == BI_JR_LIT { return .None }
+    if tok.kind == BI_JR_IDENT { return .Some("Unexpected identifier \"${tok.text}\"") }
+    if tok.kind == BI_JR_PUNCT && tok.ch == 91u8 {
+        c.depth += 1u32;
+        let t: BiJsonRefTok = bi_jr_lex(mut c);
+        if t.kind == BI_JR_PUNCT && t.ch == 93u8 { c.depth -= 1u32; return .None }
+        let going: bool = true;
+        while going {
+            let ve: Option<str> = bi_jr_value(mut c, t);
+            if ve is .Some(msg) { c.depth -= 1u32; return .Some(msg) }
+            let sep: BiJsonRefTok = bi_jr_lex(mut c);
+            if sep.kind == BI_JR_ERR { c.depth -= 1u32; return .Some(sep.text) }
+            if sep.kind == BI_JR_PUNCT && sep.ch == 44u8 {
+                t = bi_jr_lex(mut c);
+                if t.kind == BI_JR_PUNCT && t.ch == 93u8 {
+                    c.depth -= 1u32;
+                    return .Some("Unexpected comma at the end of array expression")
+                }
+            } else if sep.kind == BI_JR_PUNCT && sep.ch == 93u8 {
+                c.depth -= 1u32;
+                return .None
+            } else {
+                c.depth -= 1u32;
+                return .Some("Expected ']'")
+            }
+        }
+        c.depth -= 1u32;
+        return .None
+    }
+    if tok.kind == BI_JR_PUNCT && tok.ch == 123u8 {
+        c.depth += 1u32;
+        let kt: BiJsonRefTok = bi_jr_lex(mut c);
+        if kt.kind == BI_JR_ERR { c.depth -= 1u32; return .Some(kt.text) }
+        if kt.kind == BI_JR_PUNCT && kt.ch == 125u8 { c.depth -= 1u32; return .None }
+        if kt.kind != BI_JR_STR { c.depth -= 1u32; return .Some("Expected '}'") }
+        let going: bool = true;
+        while going {
+            let col: BiJsonRefTok = bi_jr_lex(mut c);
+            if col.kind == BI_JR_ERR { c.depth -= 1u32; return .Some(col.text) }
+            if !(col.kind == BI_JR_PUNCT && col.ch == 58u8) {
+                c.depth -= 1u32;
+                return .Some("Expected ':' before value in object property definition")
+            }
+            let vt: BiJsonRefTok = bi_jr_lex(mut c);
+            let ve: Option<str> = bi_jr_value(mut c, vt);
+            if ve is .Some(msg) { c.depth -= 1u32; return .Some(msg) }
+            let sep: BiJsonRefTok = bi_jr_lex(mut c);
+            if sep.kind == BI_JR_ERR { c.depth -= 1u32; return .Some(sep.text) }
+            if sep.kind == BI_JR_PUNCT && sep.ch == 44u8 {
+                let nk: BiJsonRefTok = bi_jr_lex(mut c);
+                if nk.kind == BI_JR_ERR { c.depth -= 1u32; return .Some(nk.text) }
+                if nk.kind != BI_JR_STR {
+                    c.depth -= 1u32;
+                    return .Some("Property name must be a string literal")
+                }
+            } else if sep.kind == BI_JR_PUNCT && sep.ch == 125u8 {
+                c.depth -= 1u32;
+                return .None
+            } else {
+                c.depth -= 1u32;
+                return .Some("Expected '}'")
+            }
+        }
+        c.depth -= 1u32;
+        return .None
+    }
+    let ch_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64);
+    ch_b.push_byte(tok.ch);
+    let cs: str = std.text.from_utf8_lossy(ch_b.view_of());
+    .Some("Unexpected token '${cs}'")
+}
+
+priv fn bi_json_ref_error(text: str) -> str {
+    let cur: BiJsonRefCursor = BiJsonRefCursor { text: text.clone(), pos: 0u64, depth: 0u32 };
+    let t0: BiJsonRefTok = bi_jr_lex(mut cur);
+    let e: Option<str> = bi_jr_value(mut cur, t0);
+    if e is .Some(msg) { return "JSON.parse received invalid JSON: JSON Parse error: ${msg}" }
+    let tail: BiJsonRefTok = bi_jr_lex(mut cur);
+    if tail.kind == BI_JR_EOF {
+        return "JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string"
+    }
+    "JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string"
+}
+
 /// Parses a whole document; raise selects whether an invalid document throws a SyntaxError.
 priv fn bi_json_parse_units_value(mut vm: Vm, move units: Vec<u16>, raise: bool) -> Option<Slot> {
     let st: BiJsonParseState = BiJsonParseState {
@@ -1830,8 +2135,9 @@ priv fn bi_json_parse_units_value(mut vm: Vm, move units: Vec<u16>, raise: bool)
         if st.ok && st.pos == st.units.len() { return .Some(slot) };
     };
     if raise {
-        let at: u64 = st.pos;
-        vm_throw_syntax(mut vm, "JSON.parse received invalid JSON at position $at.");
+        let full_id: u32 = str_alloc_utf16(mut vm.strs, st.units.clone());
+        let full_text: str = str_get_utf8(vm.strs, full_id);
+        vm_throw_syntax(mut vm, bi_json_ref_error(full_text));
     };
     .None
 }
@@ -2615,8 +2921,8 @@ priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise:
         if st.ok && st.pos == st.bytes.len() { return .Some(slot) };
     };
     if raise {
-        let at: u64 = st.pos;
-        vm_throw_syntax(mut vm, "JSON.parse received invalid JSON at position $at.");
+        let full_text: str = std.text.from_utf8_lossy(st.bytes.view_of());
+        vm_throw_syntax(mut vm, bi_json_ref_error(full_text));
     };
     .None
 }
@@ -2649,8 +2955,30 @@ fn bi_json_parse_str(mut vm: Vm, text: str) -> Option<Slot> {
 /// String.prototype.localeCompare: code-unit order, the collation a host without ICU can give.
 priv fn bi_str_m_locale_compare(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "localeCompare") { .Some(v) => v, .None => return SLOT_UNDEF };
-    let that: u32 = match bi_str_arg_text(mut vm, args, 0u64) { .Some(v) => v, .None => return SLOT_UNDEF };
-    val_int(str_cmp(vm.strs, this_id, that))
+    let that: u32 = match bi_str_arg_text_d(mut vm, args, 0u64, "localeCompare") { .Some(v) => v, .None => return SLOT_UNDEF };
+    let a: str = str_get_utf8(vm.strs, this_id);
+    let b: str = str_get_utf8(vm.strs, that);
+    let la: str = bi_web_lower_ascii(a);
+    let lb: str = bi_web_lower_ascii(b);
+    let n: u64 = if la.len < lb.len { la.len } else { lb.len };
+    let i: u64 = 0u64;
+    while i < n {
+        let ca: u8 = la.byte(i);
+        let cb: u8 = lb.byte(i);
+        if ca != cb { return val_int(if ca < cb { -1i32 } else { 1i32 }) };
+        i += 1u64;
+    };
+    if la.len != lb.len { return val_int(if la.len < lb.len { -1i32 } else { 1i32 }) };
+    let j: u64 = 0u64;
+    while j < n {
+        let ra: u8 = a.byte(j);
+        let rb: u8 = b.byte(j);
+        if ra != rb {
+            return val_int(if ra > rb { -1i32 } else { 1i32 })
+        };
+        j += 1u64;
+    };
+    val_int(0i32)
 }
 
 /// One property of a holder: an array element by index, otherwise a normal property read.
@@ -2666,13 +2994,18 @@ priv fn bi_json_get(mut vm: Vm, holder: Slot, key: u32) -> Option<Slot> needs { 
                     // the property table, where a hole falls to the prototype chain just as
                     // `[[Get]]` does and an absent index answers `undefined`.
                     if (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) != 0u8 {
-                        return ops_get_prop(mut vm, holder, key, false);
+                        let own: Option<Prop> = obj_get_own(vm.heap, id, key, false);
+                        if own is .Some(prop) {
+                            if (prop.flags & PROP_ACCESSOR) == 0u8 { return .Some(prop.val) };
+                            return ops_prop_read(mut vm, prop, holder);
+                        };
+                        return .Some(SLOT_UNDEF);
                     };
                     let n: u64 = bi_str_array_len(vm, id);
                     if i.to_u64() < n {
                         let payload: u32 = vm.heap.objs[id.to_u64()].payload;
                         let elem: Slot = vm.heap.arrays[payload.to_u64()][i.to_u64()];
-                        if val_is_uninit(elem) { return ops_get_prop(mut vm, holder, key, false) };
+                        if val_is_uninit(elem) { return .Some(SLOT_UNDEF) };
                         return .Some(elem);
                     };
                     return .Some(SLOT_UNDEF);
@@ -2726,10 +3059,219 @@ priv fn bi_json_delete(mut vm: Vm, holder: Slot, key: u32) {
     let _d: i32 = obj_delete_prop(mut vm.heap, id, key, false);
 }
 
-/// JSON.parse's reviver walk: children first, then the callback on (key, value).
-priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+/// Snapshot node captured during `JSON.parse(text, reviver)` to supply `context.source`.
+struct BiJsonSnap {
+    raw_val: Slot,
+    source_sid: u32,
+    is_array: bool,
+    child_keys: Vec<u32>,
+    child_snaps: Vec<i32>,
+}
+
+/// Parses JSON source into a parallel snapshot tree for `JSON.parse(text, reviver)` context.
+priv fn bi_json_snap_parse(mut vm: Vm, text_id: u32, mut snaps: Vec<BiJsonSnap>) -> Option<(Slot, i32)> {
+    let units: Vec<u16> = str_to_utf16(vm.strs, text_id);
+    let pos: u64 = 0u64;
+    let res: Option<(Slot, i32)> = bi_json_snap_val(mut vm, units, mut pos, 0u32, mut snaps);
+    if res is .Some(pair) {
+        while pos < units.len() && bi_json_u_ws(units[pos]) { pos += 1u64 };
+        if pos == units.len() { return .Some(pair) };
+    };
+    .None
+}
+
+priv fn bi_json_u_ws(c: u16) -> bool {
+    c == 0x20u16 || c == 0x09u16 || c == 0x0au16 || c == 0x0du16
+}
+
+priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut snaps: Vec<BiJsonSnap>) -> Option<(Slot, i32)> {
+    while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+    if pos >= u.len() { return .None };
+    let c: u16 = u[pos];
+    if c == 0x7bu16 {
+        if depth >= 512u32 { return .None };
+        pos += 1u64;
+        let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32);
+        let sidx: i32 = snaps.len().to_i32();
+        snaps.push(BiJsonSnap { raw_val: SLOT_UNINIT, source_sid: 0u32, is_array: false, child_keys: [], child_snaps: [] });
+        while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+        if pos < u.len() && u[pos] == 0x7du16 {
+            pos += 1u64;
+            return .Some((val_obj(oid), sidx));
+        };
+        loop {
+            while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+            let k_opt: Option<u32> = bi_json_snap_str(mut vm, u, mut pos);
+            let kid_raw: u32 = match k_opt { .Some(v) => v, .None => return .None };
+            let kid: u32 = str_intern(mut vm.strs, str_get_utf8(vm.strs, kid_raw));
+            while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+            if pos >= u.len() || u[pos] != 0x3au16 { return .None };
+            pos += 1u64;
+            let v_opt: Option<(Slot, i32)> = bi_json_snap_val(mut vm, u, mut pos, depth + 1u32, mut snaps);
+            let (vv, vs): (Slot, i32) = match v_opt { .Some(p) => p, .None => return .None };
+            obj_define_prop(mut vm.heap, oid, kid, false, vv, PROP_DEFAULT);
+            let replaced: bool = false;
+            let ci: u64 = 0u64;
+            while ci < snaps[sidx.to_u64()].child_keys.len() {
+                if snaps[sidx.to_u64()].child_keys[ci] == kid {
+                    snaps[sidx.to_u64()].child_snaps[ci] = vs;
+                    replaced = true;
+                    break;
+                };
+                ci += 1u64;
+            };
+            if !replaced {
+                snaps[sidx.to_u64()].child_keys.push(kid);
+                snaps[sidx.to_u64()].child_snaps.push(vs);
+            };
+            while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+            if pos >= u.len() { return .None };
+            if u[pos] == 0x2cu16 { pos += 1u64; continue };
+            if u[pos] == 0x7du16 { pos += 1u64; return .Some((val_obj(oid), sidx)) };
+            return .None;
+        };
+    };
+    if c == 0x5bu16 {
+        if depth >= 512u32 { return .None };
+        pos += 1u64;
+        let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32());
+        let ap: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64();
+        let sidx: i32 = snaps.len().to_i32();
+        snaps.push(BiJsonSnap { raw_val: SLOT_UNINIT, source_sid: 0u32, is_array: true, child_keys: [], child_snaps: [] });
+        while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+        if pos < u.len() && u[pos] == 0x5du16 {
+            pos += 1u64;
+            return .Some((val_obj(aid), sidx));
+        };
+        loop {
+            let v_opt: Option<(Slot, i32)> = bi_json_snap_val(mut vm, u, mut pos, depth + 1u32, mut snaps);
+            let (vv, vs): (Slot, i32) = match v_opt { .Some(p) => p, .None => return .None };
+            vm.heap.arrays[ap].push(vv);
+            snaps[sidx.to_u64()].child_snaps.push(vs);
+            while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 };
+            if pos >= u.len() { return .None };
+            if u[pos] == 0x2cu16 { pos += 1u64; continue };
+            if u[pos] == 0x5du16 { pos += 1u64; return .Some((val_obj(aid), sidx)) };
+            return .None;
+        };
+    };
+    let start: u64 = pos;
+    let prim: Slot = SLOT_UNDEF;
+    if c == 0x22u16 {
+        let s_opt: Option<u32> = bi_json_snap_str(mut vm, u, mut pos);
+        let sid: u32 = match s_opt { .Some(v) => v, .None => return .None };
+        prim = val_str(sid);
+    } else if c == 0x74u16 && pos + 4u64 <= u.len() && u[pos + 1u64] == 0x72u16 && u[pos + 2u64] == 0x75u16 && u[pos + 3u64] == 0x65u16 {
+        pos += 4u64;
+        prim = SLOT_TRUE;
+    } else if c == 0x66u16 && pos + 5u64 <= u.len() && u[pos + 1u64] == 0x61u16 && u[pos + 2u64] == 0x6cu16 && u[pos + 3u64] == 0x73u16 && u[pos + 4u64] == 0x65u16 {
+        pos += 5u64;
+        prim = SLOT_FALSE;
+    } else if c == 0x6eu16 && pos + 4u64 <= u.len() && u[pos + 1u64] == 0x75u16 && u[pos + 2u64] == 0x6cu16 && u[pos + 3u64] == 0x6cu16 {
+        pos += 4u64;
+        prim = SLOT_NULL;
+    } else {
+        if pos < u.len() && u[pos] == 0x2du16 { pos += 1u64 };
+        if pos >= u.len() { return .None };
+        if u[pos] == 0x30u16 {
+            pos += 1u64;
+        } else if u[pos] >= 0x31u16 && u[pos] <= 0x39u16 {
+            while pos < u.len() && u[pos] >= 0x30u16 && u[pos] <= 0x39u16 { pos += 1u64 };
+        } else {
+            return .None;
+        };
+        if pos < u.len() && u[pos] == 0x2eu16 {
+            pos += 1u64;
+            if pos >= u.len() || u[pos] < 0x30u16 || u[pos] > 0x39u16 { return .None };
+            while pos < u.len() && u[pos] >= 0x30u16 && u[pos] <= 0x39u16 { pos += 1u64 };
+        };
+        if pos < u.len() && (u[pos] == 0x65u16 || u[pos] == 0x45u16) {
+            pos += 1u64;
+            if pos < u.len() && (u[pos] == 0x2bu16 || u[pos] == 0x2du16) { pos += 1u64 };
+            if pos >= u.len() || u[pos] < 0x30u16 || u[pos] > 0x39u16 { return .None };
+            while pos < u.len() && u[pos] >= 0x30u16 && u[pos] <= 0x39u16 { pos += 1u64 };
+        };
+        let nb: Vec<u8> = [];
+        let ni: u64 = start;
+        while ni < pos { nb.push(u[ni].to_u8()); ni += 1u64 };
+        let ntxt: str = std.text.from_utf8_lossy(nb.view_of());
+        let nv: f64 = std.num.parse_f64(ntxt) ?? std.f64.NAN;
+        if std.f64.is_nan(nv) { return .None };
+        prim = val_num(nv);
+    };
+    let slice_u: Vec<u16> = [];
+    let si: u64 = start;
+    while si < pos { slice_u.push(u[si]); si += 1u64 };
+    let src_id: u32 = str_alloc_utf16(mut vm.strs, slice_u);
+    let sidx: i32 = snaps.len().to_i32();
+    snaps.push(BiJsonSnap { raw_val: prim, source_sid: src_id, is_array: false, child_keys: [], child_snaps: [] });
+    .Some((prim, sidx))
+}
+
+priv fn bi_json_snap_str(mut vm: Vm, u: Vec<u16>, mut pos: u64) -> Option<u32> {
+    if pos >= u.len() || u[pos] != 0x22u16 { return .None };
+    pos += 1u64;
+    let out: Vec<u16> = [];
+    while pos < u.len() {
+        let ch: u16 = u[pos];
+        pos += 1u64;
+        if ch == 0x22u16 { return .Some(str_alloc_utf16(mut vm.strs, out)) };
+        if ch < 0x20u16 { return .None };
+        if ch == 0x5cu16 {
+            if pos >= u.len() { return .None };
+            let esc: u16 = u[pos];
+            pos += 1u64;
+            if esc == 0x22u16 || esc == 0x5cu16 || esc == 0x2fu16 { out.push(esc) }
+            else if esc == 0x62u16 { out.push(0x08u16) }
+            else if esc == 0x66u16 { out.push(0x0cu16) }
+            else if esc == 0x6eu16 { out.push(0x0au16) }
+            else if esc == 0x72u16 { out.push(0x0du16) }
+            else if esc == 0x74u16 { out.push(0x09u16) }
+            else if esc == 0x75u16 {
+                if pos + 4u64 > u.len() { return .None };
+                let code: u16 = 0u16;
+                let h: u64 = 0u64;
+                while h < 4u64 {
+                    let hc: u16 = u[pos + h];
+                    let hv: u16 = if hc >= 0x30u16 && hc <= 0x39u16 { hc - 0x30u16 }
+                        else if hc >= 0x61u16 && hc <= 0x66u16 { hc - 0x61u16 + 10u16 }
+                        else if hc >= 0x41u16 && hc <= 0x46u16 { hc - 0x41u16 + 10u16 }
+                        else { return .None };
+                    code = (code << 4u16) | hv;
+                    h += 1u64;
+                };
+                pos += 4u64;
+                out.push(code);
+            } else {
+                return .None;
+            };
+        } else {
+            out.push(ch);
+        };
+    };
+    .None
+}
+
+/// JSON.parse's reviver walk: children first, then the callback on `(key, value, context)`.
+priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, snap_idx: i32, snaps: Vec<BiJsonSnap>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let got: Option<Slot> = bi_json_get(mut vm, holder, key);
     let value: Slot = match got { .Some(v) => v, .None => return .None };
+    let ctx_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32);
+    if !val_is_obj(value) && snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() {
+        let sid: u32 = snaps[snap_idx.to_u64()].source_sid;
+        let rv_s: Slot = snaps[snap_idx.to_u64()].raw_val;
+        let same_p: bool = if val_is_num(value) && val_is_num(rv_s) {
+            val_as_num(value).to_bits() == val_as_num(rv_s).to_bits()
+        } else if val_is_str(value) && val_is_str(rv_s) {
+            str_eq(vm.strs, val_as_id(value), val_as_id(rv_s))
+        } else {
+            value.raw == rv_s.raw
+        };
+        if sid != 0u32 && same_p {
+            let src_key: u32 = str_intern(mut vm.strs, "source");
+            obj_define_prop(mut vm.heap, ctx_oid, src_key, false, val_str(sid), PROP_DEFAULT);
+        };
+    };
     if val_is_obj(value) {
         let id: u32 = val_as_id(value);
         if id.to_u64() < vm.heap.objs.len() {
@@ -2739,7 +3281,10 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot) -
                 let i: u64 = 0u64;
                 while i < n {
                     let ik: u32 = str_from_u32(mut vm.strs, i.to_u32());
-                    let child: Option<Slot> = bi_json_internalize(mut vm, value, ik, reviver);
+                    let csnap: i32 = if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && snaps[snap_idx.to_u64()].is_array && i < snaps[snap_idx.to_u64()].child_snaps.len() {
+                        snaps[snap_idx.to_u64()].child_snaps[i]
+                    } else { -1i32 };
+                    let child: Option<Slot> = bi_json_internalize(mut vm, value, ik, reviver, csnap, snaps);
                     let cv: Slot = match child { .Some(v) => v, .None => return .None };
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, ik);
@@ -2751,7 +3296,18 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot) -
             } else {
                 let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false);
                 for k in keys {
-                    let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver);
+                    let csnap: i32 = -1i32;
+                    if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && !snaps[snap_idx.to_u64()].is_array {
+                        let ci: u64 = 0u64;
+                        while ci < snaps[snap_idx.to_u64()].child_keys.len() {
+                            if snaps[snap_idx.to_u64()].child_keys[ci] == k.key {
+                                csnap = snaps[snap_idx.to_u64()].child_snaps[ci];
+                                break;
+                            };
+                            ci += 1u64;
+                        };
+                    };
+                    let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver, csnap, snaps);
                     let cv: Slot = match child { .Some(v) => v, .None => return .None };
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, k.key);
@@ -2762,7 +3318,7 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot) -
             };
         };
     };
-    let call_args: Vec<Slot> = [val_str(key), value];
+    let call_args: Vec<Slot> = [val_str(key), value, val_obj(ctx_oid)];
     vm_call(mut vm, reviver, holder, call_args)
 }
 
@@ -2784,6 +3340,7 @@ struct BiJsonEmitState {
     has_props: bool,
     ancestors: Vec<u32>,
     max_depth: u32,
+    walk_depth: u32,
     raise: bool,
     has_non_ascii: bool,
     fast_mode: bool,
@@ -3144,7 +3701,7 @@ priv fn bi_json_quote(mut out: std.bytes.Bytes, tbl: StrTable, id: u32) -> bool 
 }
 
 /// The keys a JSON walk writes: an Error's name and message first, then its own enumerable keys.
-priv fn bi_json_obj_keys(vm: Vm, id: u32) -> Vec<u32> {
+priv fn bi_json_obj_keys(mut vm: Vm, id: u32) -> Vec<u32> {
     let out: Vec<u32> = std.Vec.new<u32>();
     if id.to_u64() >= vm.heap.objs.len() { return out };
     let is_err: bool = vm.heap.objs[id.to_u64()].kind == KIND_ERROR;
@@ -3152,7 +3709,7 @@ priv fn bi_json_obj_keys(vm: Vm, id: u32) -> Vec<u32> {
         out.push(ATOM_NAME);
         out.push(ATOM_MESSAGE);
     };
-    let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false);
+    let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false);
     for k in keys {
         if is_err && (k.key == ATOM_NAME || k.key == ATOM_MESSAGE) { continue };
         out.push(k.key);
@@ -3164,7 +3721,7 @@ priv fn bi_json_obj_keys(vm: Vm, id: u32) -> Vec<u32> {
 priv fn bi_json_prepare(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot, key: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     // A member read is user code when the property it answers is an accessor; the value alone
     // cannot say so afterwards, and every earlier answer has to be redone once one ran.
-    if bi_json_read_runs_user(vm, holder, key) { bi_json_note_user_call(mut st) };
+    if bi_json_read_runs_user(vm, holder, key) { bi_json_note_user_call(mut st); if st.walk_depth > st.max_depth { st.max_depth = st.walk_depth } };
     let got: Option<Slot> = bi_json_get(mut vm, holder, key);
     let value: Slot = match got { .Some(v) => v, .None => return .None };
     bi_json_prepare_value(mut vm, mut st, holder, value, key)
@@ -3181,6 +3738,9 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
         let tj: Option<Slot> = ops_get_prop(mut vm, cur, ATOM_TO_JSON, false);
         let tojson: Slot = match tj { .Some(v) => v, .None => return .None };
         if ops_is_callable(vm, tojson) {
+            if val_is_obj(tojson) && ops_obj_kind(vm, val_as_id(tojson)) != KIND_NATIVE {
+                if st.walk_depth > st.max_depth { st.max_depth = st.walk_depth }
+            }
             let call_args: Vec<Slot> = [val_str(key)];
             let called: Option<Slot> = vm_call(mut vm, tojson, cur, call_args);
             bi_json_note_user_call(mut st);
@@ -3204,7 +3764,6 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
     };
     if val_is_undef(cur) { return .Some(SLOT_UNDEF) };
     if val_is_uninit(cur) { return .Some(SLOT_UNDEF) };
-    if val_is_sym(cur) { return .Some(SLOT_UNDEF) };
     if val_is_obj(cur) && ops_is_callable(vm, cur) { return .Some(SLOT_UNDEF) };
     .Some(cur)
 }
@@ -3251,7 +3810,6 @@ priv fn bi_json_elem_keyless(vm: Vm, plain_obj: bool, plain_arr: bool, v: Slot) 
 priv fn bi_json_resolve_member(mut vm: Vm, mut st: BiJsonEmitState, v: Slot, key: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if val_is_undef(v) { return .Some(SLOT_UNDEF) };
     if val_is_uninit(v) { return .Some(SLOT_UNDEF) };
-    if val_is_sym(v) { return .Some(SLOT_UNDEF) };
     if val_is_num(v) || val_is_str(v) || val_is_bool(v) || val_is_null(v) { return .Some(v) };
     if val_is_big(v) { return bi_json_prepare_value(mut vm, mut st, SLOT_UNDEF, v, key) };
     if !val_is_obj(v) { return .Some(v) };
@@ -3277,6 +3835,10 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
     };
     if val_is_null(value) {
         st.out.push_str("null");
+        return .Some(true);
+    };
+    if val_is_sym(value) {
+        st.out.push_str("{}");
         return .Some(true);
     };
     if val_is_bool(value) {
@@ -3383,9 +3945,13 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
             pi = pi + 1u64;
             if (p.flags & PROP_ENUM) == 0u8 { continue };
             let v: Slot = p.val;
+            if depth + 1u32 > st.max_depth {
+                let dt: str = val_f64_to_str(st.max_depth.to_f64());
+                bi_json_raise_range(mut vm, st.raise, "Value exceeds the maximum depth of ${dt}.");
+                return .None;
+            };
             if val_is_undef(v) { continue };
             if val_is_uninit(v) { continue };
-            if val_is_sym(v) { continue };
             let calls_before: u64 = st.user_calls;
             let prep: Option<Slot> = bi_json_resolve_member(mut vm, mut st, v, p.key);
             let item: Slot = match prep { .Some(x) => x, .None => return .None };
@@ -3408,7 +3974,7 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
         st.ancestors.truncate(last - 1u64);
         return .Some(true);
     };
-    let keys: Vec<u32> = if st.has_props { st.props.clone() } else { bi_json_obj_keys(vm, id) };
+    let keys: Vec<u32> = if st.has_props { st.props.clone() } else { bi_json_obj_keys(mut vm, id) };
     st.out.push_byte(0x7bu8);
     let first: bool = true;
     for key in keys {
@@ -3631,8 +4197,12 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
             pi = pi + 1u64;
             if (p.flags & PROP_ENUM) == 0u8 { continue };
             let raw: Slot = p.val;
+            if depth + 1u32 > st.max_depth {
+                let dt: str = val_f64_to_str(st.max_depth.to_f64());
+                bi_json_raise_range(mut vm, st.raise, "Value exceeds the maximum depth of ${dt}.");
+                return false;
+            };
             if raw.raw == SLOT_UNDEF.raw || raw.raw == SLOT_UNINIT.raw { continue };
-            if val_is_sym(raw) { continue };
             let calls_before: u64 = st.user_calls;
             let item: Slot = raw;
             if !(val_is_num(raw) || val_is_str(raw) || val_is_bool(raw) || val_is_null(raw)) {
@@ -3774,7 +4344,8 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
         props: props.clone(),
         has_props: has_props,
         ancestors: std.Vec.new<u32>(),
-        max_depth: max_depth,
+        max_depth: if has_replacer || has_props { if max_depth > 100u32 { max_depth } else { 100u32 } } else { max_depth },
+        walk_depth: if max_depth > 100u32 { max_depth } else { 100u32 },
         raise: raise,
         has_non_ascii: false,
         fast_mode: fast_mode,
@@ -3920,9 +4491,7 @@ priv fn bi_json_already_parsed(vm: Vm, s: Slot) -> bool {
     let id: u32 = val_as_id(s);
     if id.to_u64() >= vm.heap.objs.len() { return false };
     let kind: u8 = vm.heap.objs[id.to_u64()].kind;
-    if kind == KIND_ARRAY { return true };
-    if kind != KIND_ORDINARY { return false };
-    vm.heap.objs[id.to_u64()].proto == vm.protos.object_proto.to_i32()
+    kind == KIND_ARRAY || kind == KIND_ORDINARY
 }
 
 /// JSON.parse(text, reviver).
@@ -3934,11 +4503,22 @@ priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     let parsed: Option<Slot> = bi_json_parse_id(mut vm, text_id, true);
     let value: Slot = match parsed { .Some(v) => v, .None => return SLOT_UNDEF };
     let reviver: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF };
-    if !ops_is_callable(vm, reviver) { return value };
+    if prom_refused_callable(vm, reviver) {
+        vm_throw_type(mut vm, "JSON.parse cannot use this callable as a callback; wrap it in an arrow function, e.g. (value) => fn(value).");
+        return SLOT_UNDEF;
+    };
+    if !prom_supported_callback(vm, reviver) { return value };
+    let snaps: Vec<BiJsonSnap> = [];
+    let snap_val: Slot = value;
+    let root_snap: i32 = -1i32;
+    if bi_json_snap_parse(mut vm, text_id, mut snaps) is .Some(pair) {
+        snap_val = pair.0;
+        root_snap = pair.1;
+    };
     let proto: i32 = vm.protos.object_proto.to_i32();
     let holder: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32);
-    obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, value, PROP_DEFAULT);
-    let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver);
+    obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, snap_val, PROP_DEFAULT);
+    let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps);
     match out { .Some(v) => v, .None => SLOT_UNDEF }
 }
 
@@ -3947,7 +4527,11 @@ priv fn bi_json_m_stringify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     let val: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF };
     let replacer: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF };
     let space: Slot = if args.len() > 2u64 { args[2] } else { SLOT_UNDEF };
-    let has_replacer: bool = ops_is_callable(vm, replacer);
+    if prom_refused_callable(vm, replacer) {
+        vm_throw_type(mut vm, "JSON.stringify cannot use this callable as a callback; wrap it in an arrow function, e.g. (value) => fn(value).");
+        return SLOT_UNDEF;
+    };
+    let has_replacer: bool = prom_supported_callback(vm, replacer);
     let has_props: bool = !has_replacer && bi_str_is_array(vm, replacer);
     let props: Vec<u32> = if has_props { bi_json_property_list(mut vm, replacer) } else { std.Vec.new<u32>() };
     let gap: str = bi_json_space_gap(mut vm, space);
@@ -4016,7 +4600,7 @@ fn bi_str_setup(mut vm: Vm) {
     vm_define_native_method(mut vm, json_id, "parse", BI_JSON_ID_PARSE, 0i64, 2u8);
     vm_define_native_method(mut vm, json_id, "stringify", BI_JSON_ID_STRINGIFY, 0i64, 3u8);
     let tag: u32 = str_intern(mut vm.strs, "JSON");
-    obj_define_prop(mut vm.heap, json_id, SYM_TO_STRING_TAG, true, val_str(tag), 0u8);
+    obj_define_prop(mut vm.heap, json_id, SYM_TO_STRING_TAG, true, val_str(tag), PROP_WRIT);
     vm_define_global(mut vm, "JSON", val_obj(json_id));
 }
 

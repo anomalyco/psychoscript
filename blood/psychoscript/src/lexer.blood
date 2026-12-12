@@ -435,6 +435,12 @@ priv fn lex_acc_char(mut a: LexAcc, cp: u32) {
 /// Copy the one source scalar at `at`; answers the next offset.
 @overflow(wrap)
 priv fn lex_acc_scalar(mut a: LexAcc, src: str, at: u64) -> u64 {
+    if a.pending != 0u32 {
+        let hi: u32 = a.pending
+        a.pending = 0u32
+        a.units.push(hi.to_u16())
+        a.text.push("\u{fffd}")
+    }
     let b: u8 = src.byte(at)
     // A raw CR or CRLF in a template is one LF, in both the cooked and the raw text.
     if b == '\r' {

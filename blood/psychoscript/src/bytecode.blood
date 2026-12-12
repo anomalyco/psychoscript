@@ -43,9 +43,13 @@ struct FuncProto {
     is_async: bool = false
     is_generator: bool = false
     is_arrow: bool = false
+    home: bool = false
     is_program: bool = false
+    implicit: bool = false
     /// `CLASS_NONE`, `CLASS_BASE` or `CLASS_DERIVED` for a class constructor body.
     class_kind: u8 = CLASS_NONE
+    /// Callee name hints for call-site errors: `(pc, name_sid)`.
+    callees: Vec<(u32, u32)> = []
     captures: Vec<Capture> = []
     /// `fn.length`: parameters before the first default or rest parameter.
     length: u32 = 0u32
@@ -366,6 +370,14 @@ const OP_ITER_STEP_PAIR: u8 = 174u8
 /// yielded value directly into `local[dst_slot]`, or jump to `b` when done. Eliminates the
 /// operand-stack push and `OP_SET_LOCAL` pop on every `for (const/let/var x of iter)` step.
 const OP_ITER_STEP_LOCAL: u8 = 175u8
+/// `a = iter_slot`: call `next()` with no arguments on `local[a]` and push raw result (for `for await`).
+const OP_ITER_ASYNC_NEXT: u8 = 176u8
+/// `a = iter_slot`, `b = done_pc`: pop awaited iterator result, check object, jump to `b` if done else push value.
+const OP_ITER_RESULT: u8 = 177u8
+/// `a = iter_slot`, `b = skip_pc`: look up `return` on `local[a]`; if absent jump to `b`, else call and push result.
+const OP_ITER_ASYNC_CLOSE: u8 = 178u8
+/// Pop awaited close result and throw TypeError if not an object.
+const OP_CHECK_OBJ_RESULT: u8 = 179u8
 
 // Sub-operation kinds, packed into the `a` operand (or the `kind` bits of it) of the fused
 // arithmetic, comparison and local-store opcodes.
@@ -525,7 +537,7 @@ fn bc_assign_ic_slots(mut prog: ProgramData) -> u64 {
 // ---------------------------------------------------------------- disassembly
 
 /// The mnemonic of each opcode, indexed by opcode value.
-priv const BC_OP_NAMES: [str; 176] = [
+priv const BC_OP_NAMES: [str; 180] = [
     "OP_NOP", "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP", "OP_ROT3", "OP_UNDEF", "OP_NULL",
     "OP_TRUE", "OP_FALSE", "OP_UNINIT", "OP_INT", "OP_CONST", "OP_STR", "OP_BIGINT", "OP_REGEXP",
     "OP_TEMPLATE",
@@ -562,12 +574,13 @@ priv const BC_OP_NAMES: [str; 176] = [
     "OP_GET_ELEM_K", "OP_SET_ELEM_K", "OP_JUMP_UNLESS_LOCAL_I", "OP_LOCAL_SUB_I", "OP_LOCAL_MUL_I",
     "OP_CALL_UPVAL_1", "OP_CALL_LOCAL_1", "OP_MUL_CONST",
     "OP_LOCAL_MUL_CONST", "OP_YIELD_LOCAL", "OP_ADD_ELEM_LOCAL", "OP_ITER_STEP_PAIR", "OP_ITER_STEP_LOCAL",
+    "OP_ITER_ASYNC_NEXT", "OP_ITER_RESULT", "OP_ITER_ASYNC_CLOSE", "OP_CHECK_OBJ_RESULT",
 ]
 
 /// The disassembly mnemonic for an opcode (`"OP_UNKNOWN"` past the defined range), so a trace or a
 /// compiler dump reads `OP_JUMP_IF_FALSE` instead of a bare number.
 fn bc_op_name(op: u8) -> str {
-    if op.to_u32() < 176u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
+    if op.to_u32() < 180u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
 }
 
 /// A readable dump of one prototype: its shape, its captures, then one line per instruction with

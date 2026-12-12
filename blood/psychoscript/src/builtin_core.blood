@@ -219,7 +219,9 @@ fn bi_core_setup(mut vm: Vm) {
     vm_define_global(mut vm, "__ps_module", mod_fn);
     let gobj: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32);
     vm.global_obj = gobj;
-    vm_define_global(mut vm, "globalThis", val_obj(gobj))
+    if vm.use_blood_host {
+        vm_define_global(mut vm, "globalThis", val_obj(gobj))
+    }
 }
 
 /// Installs `__ps_items` and `__ps_label` after `vm_init_builtins` (above `builtin_watermark`)
@@ -255,18 +257,15 @@ priv fn bi_core_setup_object(mut vm: Vm) {
     bi_core_method(mut vm, cid, "isSealed", BI_OBJECT_STATIC, BI_OS_IS_SEALED.to_i64(), 1u8);
     bi_core_method(mut vm, cid, "isExtensible", BI_OBJECT_STATIC, BI_OS_IS_EXTENSIBLE.to_i64(), 1u8);
     bi_core_method(mut vm, cid, "getPrototypeOf", BI_OBJECT_STATIC, BI_OS_GET_PROTO.to_i64(), 1u8);
-    bi_core_method(mut vm, cid, "setPrototypeOf", BI_OBJECT_STATIC, BI_OS_SET_PROTO.to_i64(), 2u8);
     bi_core_method(mut vm, cid, "create", BI_OBJECT_STATIC, BI_OS_CREATE.to_i64(), 2u8);
     bi_core_method(mut vm, cid, "defineProperty", BI_OBJECT_STATIC, BI_OS_DEFINE_PROP.to_i64(), 3u8);
     bi_core_method(mut vm, cid, "defineProperties", BI_OBJECT_STATIC, BI_OS_DEFINE_PROPS.to_i64(), 2u8);
     bi_core_method(mut vm, cid, "getOwnPropertyDescriptor", BI_OBJECT_STATIC, BI_OS_GET_DESC.to_i64(), 2u8);
     bi_core_method(mut vm, cid, "getOwnPropertyDescriptors", BI_OBJECT_STATIC, BI_OS_GET_DESCS.to_i64(), 1u8);
-    bi_core_method(mut vm, cid, "getOwnPropertyNames", BI_OBJECT_STATIC, BI_OS_GET_NAMES.to_i64(), 1u8);
     bi_core_method(mut vm, cid, "getOwnPropertySymbols", BI_OBJECT_STATIC, BI_OS_GET_SYMS.to_i64(), 1u8);
-    bi_core_method(mut vm, cid, "fromEntries", BI_OBJECT_STATIC, BI_OS_FROM_ENTRIES.to_i64(), 1u8);
+    bi_core_method(mut vm, cid, "getOwnPropertyNames", BI_OBJECT_STATIC, BI_OS_GET_NAMES.to_i64(), 1u8);
     bi_core_method(mut vm, cid, "groupBy", BI_OBJECT_STATIC, BI_OS_GROUP_BY.to_i64(), 2u8);
-    bi_core_def(mut vm, cid, "length", val_int(1i32), 2u8);
-    bi_core_def_name(mut vm, cid, "Object", 2u8);
+    bi_core_method(mut vm, cid, "fromEntries", BI_OBJECT_STATIC, BI_OS_FROM_ENTRIES.to_i64(), 1u8);
     bi_core_method(mut vm, op, "hasOwnProperty", BI_OBJECT_PROTO, BI_OP_HAS_OWN.to_i64(), 1u8);
     bi_core_method(mut vm, op, "isPrototypeOf", BI_OBJECT_PROTO, BI_OP_IS_PROTO.to_i64(), 1u8);
     bi_core_method(mut vm, op, "propertyIsEnumerable", BI_OBJECT_PROTO, BI_OP_PROP_ENUM.to_i64(), 1u8);
@@ -300,8 +299,8 @@ priv fn bi_core_setup_function(mut vm: Vm) {
         vm.heap.objs[fp.to_u64()].payload = idx
     }
     vm.heap.objs[fp.to_u64()].proto = vm.protos.object_proto.to_i32();
-    bi_core_def(mut vm, fp, "length", val_int(0i32), 2u8);
-    bi_core_def(mut vm, fp, "name", val_str(name_id), 4u8);
+    bi_core_def(mut vm, fp, "length", val_int(0i32), 0u8);
+    bi_core_def(mut vm, fp, "name", val_str(name_id), 0u8);
     let ctor: Slot = bi_core_new_native(mut vm, "Function", BI_FUNCTION_CTOR, 0i64, 1u8, true);
     let cid: u32 = val_as_id(ctor);
     vm.heap.objs[cid.to_u64()].proto = fp.to_i32();
@@ -312,8 +311,8 @@ priv fn bi_core_setup_function(mut vm: Vm) {
     bi_core_method(mut vm, fp, "call", BI_FUNCTION_PROTO, BI_FP_CALL.to_i64(), 1u8);
     bi_core_method(mut vm, fp, "apply", BI_FUNCTION_PROTO, BI_FP_APPLY.to_i64(), 2u8);
     bi_core_method(mut vm, fp, "bind", BI_FUNCTION_PROTO, BI_FP_BIND.to_i64(), 1u8);
-    bi_core_def(mut vm, cid, "length", val_int(1i32), 2u8);
-    bi_core_def_name(mut vm, cid, "Function", 2u8)
+    bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8);
+    bi_core_def_name(mut vm, cid, "Function", 0u8)
 }
 
 /// `Boolean`: a ToBoolean call, a boxed wrapper under `new`, and the prototype pair.
@@ -327,7 +326,7 @@ priv fn bi_core_setup_boolean(mut vm: Vm) {
     bi_core_def(mut vm, cid, "prototype", val_obj(bp), 6u8);
     bi_core_def(mut vm, bp, "constructor", ctor, 2u8);
     vm_define_global(mut vm, "Boolean", ctor);
-    bi_core_def(mut vm, cid, "length", val_int(1i32), 2u8);
+    bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8);
     bi_core_def_name(mut vm, cid, "Boolean", 2u8);
     bi_core_method(mut vm, bp, "toString", BI_BOOLEAN_PROTO, 0i64, 0u8);
     bi_core_method(mut vm, bp, "valueOf", BI_BOOLEAN_PROTO, 1i64, 0u8)
@@ -358,7 +357,7 @@ priv fn bi_core_setup_number(mut vm: Vm) {
     bi_core_method(mut vm, cid, "isSafeInteger", BI_NUMBER_STATIC, BI_NS_IS_SAFE_INTEGER.to_i64(), 1u8);
     bi_core_method(mut vm, cid, "parseInt", BI_NUMBER_STATIC, BI_NS_PARSE_INT.to_i64(), 2u8);
     bi_core_method(mut vm, cid, "parseFloat", BI_NUMBER_STATIC, BI_NS_PARSE_FLOAT.to_i64(), 1u8);
-    bi_core_def(mut vm, cid, "length", val_int(1i32), 2u8);
+    bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8);
     bi_core_def_name(mut vm, cid, "Number", 2u8);
     bi_core_method(mut vm, np, "toFixed", BI_NUMBER_PROTO, BI_NP_TO_FIXED.to_i64(), 1u8);
     bi_core_method(mut vm, np, "toExponential", BI_NUMBER_PROTO, BI_NP_TO_EXP.to_i64(), 1u8);
@@ -381,7 +380,7 @@ priv fn bi_core_setup_math(mut vm: Vm) {
     bi_core_def(mut vm, oid, "SQRT2", val_num(1.4142135623730951), 4u8);
     bi_core_def(mut vm, oid, "SQRT1_2", val_num(0.7071067811865476), 4u8);
     let math_tag: u32 = str_intern(mut vm.strs, "Math");
-    bi_core_def_sym(mut vm, oid, SYM_TO_STRING_TAG, val_str(math_tag), 4u8);
+    bi_core_def_sym(mut vm, oid, SYM_TO_STRING_TAG, val_str(math_tag), PROP_WRIT);
     bi_core_method(mut vm, oid, "abs", BI_MATH, BI_M_ABS.to_i64(), 1u8);
     bi_core_method(mut vm, oid, "acos", BI_MATH, BI_M_ACOS.to_i64(), 1u8);
     bi_core_method(mut vm, oid, "acosh", BI_MATH, BI_M_ACOSH.to_i64(), 1u8);
@@ -431,19 +430,19 @@ priv fn bi_core_setup_symbol(mut vm: Vm) {
     vm.heap.objs[sp.to_u64()].proto = vm.protos.object_proto.to_i32();
     let ctor: Slot = bi_core_new_native(mut vm, "Symbol", BI_SYMBOL_CTOR, 0i64, 0u8, true);
     let cid: u32 = val_as_id(ctor);
-    bi_core_def(mut vm, cid, "prototype", val_obj(sp), 6u8);
-    bi_core_def(mut vm, sp, "constructor", ctor, 2u8);
-    bi_core_def(mut vm, cid, "iterator", val_sym(SYM_ITERATOR), 4u8);
-    bi_core_def(mut vm, cid, "asyncIterator", val_sym(SYM_ASYNC_ITERATOR), 4u8);
-    bi_core_def(mut vm, cid, "toPrimitive", val_sym(SYM_TO_PRIMITIVE), 4u8);
-    bi_core_def(mut vm, cid, "toStringTag", val_sym(SYM_TO_STRING_TAG), 4u8);
-    bi_core_def(mut vm, cid, "length", val_int(0i32), 2u8);
-    bi_core_def_name(mut vm, cid, "Symbol", 2u8);
+    bi_core_def(mut vm, cid, "prototype", val_obj(sp), PROP_FIXED);
+    bi_core_def(mut vm, sp, "constructor", ctor, PROP_WRIT);
+    bi_core_def(mut vm, cid, "asyncIterator", val_sym(SYM_ASYNC_ITERATOR), PROP_FIXED);
+    bi_core_def(mut vm, cid, "iterator", val_sym(SYM_ITERATOR), PROP_FIXED);
+    bi_core_def(mut vm, cid, "toPrimitive", val_sym(SYM_TO_PRIMITIVE), PROP_FIXED);
+    bi_core_def(mut vm, cid, "toStringTag", val_sym(SYM_TO_STRING_TAG), PROP_FIXED);
     let symbol_tag: u32 = str_intern(mut vm.strs, "Symbol");
     bi_core_def_sym(mut vm, sp, SYM_TO_STRING_TAG, val_str(symbol_tag), 4u8);
     bi_core_method(mut vm, sp, "toString", BI_SYMBOL_PROTO, BI_SYM_TO_STRING.to_i64(), 0u8);
     bi_core_method(mut vm, sp, "valueOf", BI_SYMBOL_PROTO, BI_SYM_VALUE_OF.to_i64(), 0u8);
     bi_core_getter(mut vm, sp, "description", BI_SYMBOL_PROTO, BI_SYM_DESCRIPTION.to_i64(), 0u32, 0i64);
+    let sym_tp: Slot = bi_core_new_native(mut vm, "[Symbol.toPrimitive]", BI_SYMBOL_PROTO, 3i64, 1u8, false);
+    bi_core_def_sym(mut vm, sp, SYM_TO_PRIMITIVE, sym_tp, 0u8);
     vm_define_global(mut vm, "Symbol", ctor)
 }
 
@@ -462,7 +461,7 @@ priv fn bi_core_setup_errors(mut vm: Vm) {
     let error_atom: u32 = str_intern(mut vm.strs, "Error");
     bi_core_def(mut vm, ep, "name", val_str(error_atom), 2u8);
     bi_core_def(mut vm, ep, "message", val_str(ATOM_EMPTY), 2u8);
-    bi_core_def(mut vm, cid, "length", val_int(1i32), 2u8);
+    bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8);
     bi_core_def_name(mut vm, cid, "Error", 2u8);
     bi_core_method(mut vm, ep, "toString", BI_ERROR_PROTO, 0i64, 0u8);
     bi_core_method(mut vm, cid, "isError", BI_ERROR_STATIC, 0i64, 1u8);
@@ -504,7 +503,7 @@ priv fn bi_core_setup_errors(mut vm: Vm) {
     let agg_atom: u32 = str_intern(mut vm.strs, "AggregateError");
     bi_core_def(mut vm, ap, "name", val_str(agg_atom), 2u8);
     bi_core_def(mut vm, ap, "message", val_str(ATOM_EMPTY), 2u8);
-    bi_core_def(mut vm, acid, "length", val_int(2i32), 2u8);
+    bi_core_def(mut vm, acid, "length", val_int(2i32), 0u8);
     bi_core_def_name(mut vm, acid, "AggregateError", 4u8);
     vm_define_global(mut vm, "AggregateError", ac)
 }
@@ -523,7 +522,7 @@ priv fn bi_core_error_kind(mut vm: Vm, ctor_name: str, kind_name: str, kind: u64
     let kind_atom: u32 = str_intern(mut vm.strs, kind_name);
     bi_core_def(mut vm, proto_id, "name", val_str(kind_atom), 2u8);
     bi_core_def(mut vm, proto_id, "message", val_str(ATOM_EMPTY), 2u8);
-    bi_core_def(mut vm, cid, "length", val_int(1i32), 2u8);
+    bi_core_def(mut vm, cid, "length", val_int(1i32), 0u8);
     bi_core_def_name(mut vm, cid, kind_name, 4u8);
     vm_define_global(mut vm, ctor_name, ctor)
 }
@@ -632,7 +631,11 @@ fn bi_core_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args:
         return bi_core_math(mut vm, data.to_u64(), args)
     }
     if native_id == BI_SYMBOL_CTOR {
-        vm_throw_type(mut vm, "Symbol is not a constructor; only the well-known symbols exist.");
+        if is_ctor {
+            vm_throw_type(mut vm, "new Symbol(...) is not supported; call Symbol(...) without new instead.");
+        } else {
+            vm_throw_type(mut vm, "Symbol is not callable; only Symbol.asyncIterator, Symbol.iterator, Symbol.toPrimitive and Symbol.toStringTag are available.");
+        }
         return SLOT_UNDEF
     }
     if native_id == BI_SYMBOL_PROTO {
@@ -890,7 +893,8 @@ priv fn bi_core_def(mut vm: Vm, obj_id: u32, name: str, val: Slot, flags: u8) {
 /// A `name`-style own property whose value is its own key text.
 priv fn bi_core_def_name(mut vm: Vm, obj_id: u32, name: str, flags: u8) {
     let k: u32 = str_intern(mut vm.strs, name);
-    obj_define_prop(mut vm.heap, obj_id, k, false, val_str(k), flags)
+    let _ = flags;
+    obj_define_prop(mut vm.heap, obj_id, ATOM_NAME, false, val_str(k), 0u8)
 }
 
 /// A symbol-keyed own property on `obj_id`.
@@ -1049,9 +1053,24 @@ priv fn bi_core_has_own(vm: Vm, value: Slot, key: u32, is_sym: bool) -> bool {
     }
     if !val_is_obj(value) { return false }
     let oid: u32 = val_as_id(value);
+    if !is_sym && ops_obj_kind(vm, oid) == KIND_TYPED_VIEW {
+        if str_parse_array_index(vm.strs, key) is .Some(i) {
+            let tv_p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
+            if tv_p < vm.heap.typed_views.len() && vm.heap.typed_views[tv_p].elem_kind != ELEM_DATA_VIEW {
+                return i.to_u64() < vm.heap.typed_views[tv_p].elem_len
+            }
+        }
+    }
     if bi_core_is_indexed(vm, oid) && !is_sym {
         if key == ATOM_LENGTH { return true }
         if str_parse_array_index(vm.strs, key) is .Some(i) {
+            let k_oid: u8 = ops_obj_kind(vm, oid);
+            if k_oid == KIND_ARRAY {
+                if ops_arr_sparse(vm, oid) {
+                    return obj_get_own(vm.heap, oid, key, false) is .Some(_)
+                }
+                return ops_dense_has(vm, oid, i.to_u64())
+            }
             if i.to_u64() < bi_core_array_len(vm, oid) { return true }
         }
     }
@@ -1072,6 +1091,15 @@ priv fn bi_core_is_enumerable(vm: Vm, value: Slot, key: u32, is_sym: bool) -> bo
     let oid: u32 = val_as_id(value);
     if bi_core_is_indexed(vm, oid) && !is_sym {
         if str_parse_array_index(vm.strs, key) is .Some(i) {
+            let k_oid: u8 = ops_obj_kind(vm, oid);
+            if k_oid == KIND_ARRAY {
+                if ops_arr_sparse(vm, oid) {
+                    let sp: Option<Prop> = obj_get_own(vm.heap, oid, key, false);
+                    if sp is .Some(pr) { return (pr.flags & PROP_ENUM) != 0u8 }
+                    return false
+                }
+                return ops_dense_has(vm, oid, i.to_u64())
+            }
             if i.to_u64() < bi_core_array_len(vm, oid) { return true }
         }
     }
@@ -1097,6 +1125,9 @@ priv fn bi_core_same_value(vm: Vm, a: Slot, b: Slot) -> bool {
     if val_is_str(a) && val_is_str(b) {
         return str_eq(vm.strs, val_as_id(a), val_as_id(b))
     }
+    if val_is_big(a) && val_is_big(b) {
+        return big_eq(vm.heap.bigints[val_as_id(a).to_u64()].clone(), vm.heap.bigints[val_as_id(b).to_u64()].clone())
+    }
     a.raw == b.raw
 }
 
@@ -1111,7 +1142,7 @@ priv fn bi_core_this_num(mut vm: Vm, this_val: Slot, method: str) -> Option<f64>
             if val_is_num(inner) { return .Some(val_as_num(inner)) }
         }
     }
-    vm_throw_type(mut vm, "Number.prototype.${method} called on a value that is not a number.");
+    vm_throw_type(mut vm, "Number.prototype.${method} requires that 'this' be a Number.");
     .None
 }
 
@@ -1212,7 +1243,12 @@ priv fn bi_core_charge_elem(mut vm: Vm, held: u64) -> bool {
 priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let out: Vec<Slot> = Vec.new<Slot>();
     if val_is_nullish(s) { return .Some(out) }
-    if val_is_obj(s) && bi_core_is_indexed(vm, val_as_id(s)) {
+    if !val_is_obj(s) || ops_obj_kind(vm, val_as_id(s)) == KIND_NAMESPACE {
+        vm_throw_type(mut vm, "Function.prototype.apply expects an array-like argument list.");
+        return .None
+    }
+    if ops_obj_kind(vm, val_as_id(s)) == KIND_PROMISE { return .Some(out) }
+    if val_is_obj(s) && ops_obj_kind(vm, val_as_id(s)) == KIND_ARRAY && !ops_arr_sparse(vm, val_as_id(s)) {
         let oid: u32 = val_as_id(s);
         let n: u64 = bi_core_array_len(vm, oid);
         let held: u64 = 0u64;
@@ -1223,7 +1259,8 @@ priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.
             if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) { return .None }
             held = held + HEAP_ELEMENT_BYTES;
             if !bi_core_charge_elem(mut vm, held) { return .None }
-            out.push(bi_core_array_get(vm, oid, i));
+            let el_al: Slot = bi_core_array_get(vm, oid, i);
+            out.push(if val_is_uninit(el_al) { SLOT_UNDEF } else { el_al });
             i = i + 1u64
         }
         return .Some(out)
@@ -1321,13 +1358,20 @@ priv fn bi_core_zeros(n: u64) -> str {
 /// object, and a primitive is boxed.
 priv fn bi_core_object_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let first: Slot = bi_core_arg(args, 0u64);
-    if val_is_obj(first) { return first }
     if val_is_nullish(first) {
         let op: i32 = vm.protos.object_proto.to_i32();
         let oid: u32 = bi_core_new_object(mut vm, op);
         return val_obj(oid)
     }
-    bi_core_box(mut vm, first)
+    if val_is_token(first) { return first }
+    if val_is_obj(first) {
+        if ops_obj_kind(vm, val_as_id(first)) != KIND_NAMESPACE { return first }
+        vm_throw_type(mut vm, "Object(object) wrapper objects are not supported; use the primitive value directly.");
+        return SLOT_UNDEF
+    }
+    let tn: str = ops_type_of(first);
+    vm_throw_type(mut vm, "Object(${tn}) wrapper objects are not supported; use the primitive value directly.");
+    SLOT_UNDEF
 }
 
 /// The oid of `s` when it is a plain ordinary object: live, `KIND_ORDINARY`, and every own
@@ -1472,6 +1516,7 @@ priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool
             if vm.has_exception { return .Some(false) }
         } else {
             let v: Slot = if got is .Some(x) { x } else { SLOT_UNDEF };
+            if val_is_obj(v) && ops_check_cycle(mut vm, target, v, "Object.assign result") { return .Some(false) }
             let ok: bool = ops_set_prop(mut vm, target, k, false, v);
             if ok == false {
                 vm_throw_type(mut vm, "Cannot assign to a read-only property.");
@@ -1489,6 +1534,7 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         let src: Slot = bi_core_arg(args, 0u64);
         let fast: Option<Slot> = bi_core_keys_plain(mut vm, src);
         if fast is .Some(out) { return out }
+        if !ops_enumerable_source(mut vm, "Object.keys(...)", src, true) { return SLOT_UNDEF }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, false);
         return bi_core_keys_array(mut vm, list)
     }
@@ -1496,6 +1542,7 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         let src: Slot = bi_core_arg(args, 0u64);
         let fast: Option<Slot> = bi_core_values_plain(mut vm, src);
         if fast is .Some(out) { return out }
+        if !ops_enumerable_source(mut vm, "Object.values(...)", src, false) { return SLOT_UNDEF }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
@@ -1514,6 +1561,7 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         let src: Slot = bi_core_arg(args, 0u64);
         let fast: Option<Slot> = bi_core_entries_plain(mut vm, src);
         if fast is .Some(out) { return out }
+        if !ops_enumerable_source(mut vm, "Object.entries(...)", src, false) { return SLOT_UNDEF }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
@@ -1537,10 +1585,7 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
     }
     if op == BI_OS_HAS_OWN {
         let src: Slot = bi_core_arg(args, 0u64);
-        if val_is_nullish(src) {
-            vm_throw_type(mut vm, "Object.hasOwn cannot convert undefined or null to object.");
-            return SLOT_UNDEF
-        }
+        if !ops_enumerable_source(mut vm, "Object.hasOwn(...)", src, false) { return SLOT_UNDEF }
         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 1u64));
         if k is .Some(key) {
             return val_bool(bi_core_has_own(vm, src, key.key, key.is_sym))
@@ -1572,10 +1617,16 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         let v: Slot = bi_core_arg(args, 0u64);
         if !val_is_obj(v) { return SLOT_FALSE }
         let oid: u32 = val_as_id(v);
+        if ops_obj_kind(vm, oid) == KIND_NAMESPACE { return SLOT_FALSE }
         return val_bool((vm.heap.objs[oid.to_u64()].flags & OBJ_NON_EXTENSIBLE) == 0u8)
     }
     if op == BI_OS_GET_PROTO {
         let v: Slot = bi_core_arg(args, 0u64);
+        if val_is_nullish(v) || (val_is_obj(v) && ops_obj_kind(vm, val_as_id(v)) == KIND_NAMESPACE) {
+            let desc: str = ops_describe(vm, v);
+            vm_throw_type(mut vm, "Object.getPrototypeOf cannot convert ${desc} to an object.");
+            return SLOT_UNDEF
+        }
         if val_is_obj(v) { return bi_core_proto_slot(vm, val_as_id(v)) }
         let p: Option<Slot> = bi_core_primitive_proto(mut vm, v);
         if p is .Some(x) { return x }
@@ -1600,10 +1651,7 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
     }
     if op == BI_OS_GET_DESC {
         let v: Slot = bi_core_arg(args, 0u64);
-        if val_is_nullish(v) {
-            vm_throw_type(mut vm, "Object.getOwnPropertyDescriptor cannot convert undefined or null to object.");
-            return SLOT_UNDEF
-        }
+        if !bi_core_require_coercible(mut vm, v, "getOwnPropertyDescriptor") { return SLOT_UNDEF }
         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 1u64));
         if k is .Some(key) {
             let d: Option<Slot> = bi_core_own_desc(mut vm, v, key.key, key.is_sym);
@@ -1620,7 +1668,9 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         return bi_core_keys_array(mut vm, list)
     }
     if op == BI_OS_GET_SYMS {
-        let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, bi_core_arg(args, 0u64), true, true);
+        let sym_src: Slot = bi_core_arg(args, 0u64);
+        if !bi_core_require_coercible(mut vm, sym_src, "getOwnPropertySymbols") { return SLOT_UNDEF }
+        let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, sym_src, true, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
             let i: u64 = 0u64;
@@ -1663,15 +1713,18 @@ priv fn bi_core_keys_array(mut vm: Vm, list: Option<Vec<PropKey>>) -> Slot {
 /// `Object.assign(target, ...sources)`: own enumerable string and symbol keys, get then set.
 priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let target: Slot = bi_core_arg(args, 0u64);
-    if !val_is_obj(target) {
-        vm_throw_type(mut vm, "Object.assign expects an object target.");
+    if !val_is_obj(target) || ops_obj_kind(vm, val_as_id(target)) == KIND_NAMESPACE {
+        let desc: str = ops_describe(vm, target);
+        vm_throw_type(mut vm, "Object.assign expects a data object or array target, received ${desc}.");
         return SLOT_UNDEF
     }
+    let target_is_prom: bool = ops_obj_kind(vm, val_as_id(target)) == KIND_PROMISE;
     let i: u64 = 1u64;
     while i < args.len() {
         let src: Slot = args[i];
         if val_is_nullish(src) == false {
-            let plain: Option<bool> = bi_core_assign_plain(mut vm, target, src);
+            if !ops_enumerable_source(mut vm, "Object.assign(...)", src, false) { return SLOT_UNDEF }
+            let plain: Option<bool> = if target_is_prom { .None } else { bi_core_assign_plain(mut vm, target, src) };
             if plain is .Some(done) {
                 if !done { return SLOT_UNDEF }
             } else {
@@ -1682,10 +1735,13 @@ priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Ho
                         let k: PropKey = keys[j];
                         let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
                         if v is .Some(x) {
-                            let ok: bool = ops_set_prop(mut vm, target, k.key, k.is_sym, x);
-                            if ok == false {
-                                vm_throw_type(mut vm, "Cannot assign to a read-only property.");
-                                return SLOT_UNDEF
+                            if val_is_obj(x) && ops_check_cycle(mut vm, target, x, "Object.assign result") { return SLOT_UNDEF }
+                            if target_is_prom {
+                                let tid: u32 = val_as_id(target);
+                                if !ops_set_own(mut vm, tid, target, k.key, k.is_sym, x) { return SLOT_UNDEF }
+                            } else {
+                                let ok: bool = ops_set_prop(mut vm, target, k.key, k.is_sym, x);
+                                if ok == false { return SLOT_UNDEF }
                             }
                         } else {
                             return SLOT_UNDEF
@@ -1749,6 +1805,7 @@ priv fn bi_core_integrity(mut vm: Vm, level: u64, value: Slot) -> Slot {
 priv fn bi_core_integrity_test(vm: Vm, value: Slot, frozen: bool) -> bool {
     if !val_is_obj(value) { return true }
     let oid: u32 = val_as_id(value);
+    if ops_obj_kind(vm, oid) == KIND_NAMESPACE { return true }
     let flags: u8 = vm.heap.objs[oid.to_u64()].flags;
     if (flags & OBJ_NON_EXTENSIBLE) == 0u8 { return false }
     // The level flag can only be set by a walk that fixed every property, so it answers both
@@ -1829,7 +1886,7 @@ priv fn bi_core_proto_would_cycle(vm: Vm, target: u32, proto: i32) -> bool {
 priv fn bi_core_object_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let proto: Slot = bi_core_arg(args, 0u64);
     let proto_id: i32 = -1i32;
-    if val_is_obj(proto) {
+    if val_is_obj(proto) && ops_obj_kind(vm, val_as_id(proto)) != KIND_NAMESPACE {
         proto_id = val_as_id(proto).to_i32()
     } else if !val_is_null(proto) {
         vm_throw_type(mut vm, "Object prototype may only be an Object or null.");
@@ -1865,7 +1922,7 @@ priv fn bi_core_define_properties(mut vm: Vm, target: Slot, props: Slot) -> Slot
 priv fn bi_core_define_property(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let target: Slot = bi_core_arg(args, 0u64);
     if !val_is_obj(target) {
-        vm_throw_type(mut vm, "Object.defineProperty called on a non-object.");
+        vm_throw_type(mut vm, "Object.defineProperty called on non-object");
         return SLOT_UNDEF
     }
     let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 1u64));
@@ -1894,28 +1951,82 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
         vm_throw_type(mut vm, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute.");
         return false
     }
-    let enumerable: bool = bi_core_desc_bool(mut vm, desc, ATOM_ENUMERABLE, own_only);
-    let configurable: bool = bi_core_desc_bool(mut vm, desc, ATOM_CONFIGURABLE, own_only);
+    let has_enum: bool = if own_only { bi_core_has_own(vm, desc, ATOM_ENUMERABLE, false) } else { bi_core_has_prop(mut vm, desc, ATOM_ENUMERABLE) };
+    let has_conf: bool = if own_only { bi_core_has_own(vm, desc, ATOM_CONFIGURABLE, false) } else { bi_core_has_prop(mut vm, desc, ATOM_CONFIGURABLE) };
+    let existing: Option<Prop> = if val_is_obj(target) {
+        let tid_ex: u32 = val_as_id(target);
+        let own_ex: Option<Prop> = obj_get_own(vm.heap, tid_ex, key, is_sym);
+        if own_ex is .Some(_) {
+            own_ex
+        } else if !is_sym && vm.heap.objs[tid_ex.to_u64()].kind == KIND_ARRAY {
+            let ofl_ex: u8 = vm.heap.objs[tid_ex.to_u64()].flags;
+            if key == ATOM_LENGTH {
+                let lf: u8 = (if (ofl_ex & OBJ_FROZEN) == 0u8 { PROP_WRIT } else { 0u8 }) | PROP_FIXED;
+                .Some(Prop { key: key, is_sym: false, val: val_num(bi_core_array_len(vm, tid_ex).to_f64()), flags: lf })
+            } else if str_parse_array_index(vm.strs, key) is .Some(at_ex) && ops_dense_has(vm, tid_ex, at_ex.to_u64()) {
+                let ef: u8 = PROP_ENUM | (if (ofl_ex & OBJ_FROZEN) == 0u8 { PROP_WRIT } else { 0u8 }) | (if (ofl_ex & (OBJ_FROZEN | OBJ_SEALED)) != 0u8 { PROP_FIXED } else { 0u8 });
+                .Some(Prop { key: key, is_sym: false, val: bi_core_array_get(vm, tid_ex, at_ex.to_u64()), flags: ef })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else { .None };
+    let has_ex: bool = existing is .Some(_);
+    let ex_prop: Prop = if existing is .Some(ep) { ep } else { Prop { key: key, is_sym: is_sym, val: SLOT_UNDEF, flags: 0u8 } };
+    let ex_is_acc: bool = has_ex && (ex_prop.flags & PROP_ACCESSOR) != 0u8;
+    let enumerable: bool = if has_enum {
+        bi_core_desc_bool(mut vm, desc, ATOM_ENUMERABLE, own_only)
+    } else if has_ex {
+        (ex_prop.flags & PROP_ENUM) != 0u8
+    } else {
+        false
+    };
+    let configurable: bool = if has_conf {
+        bi_core_desc_bool(mut vm, desc, ATOM_CONFIGURABLE, own_only)
+    } else if has_ex {
+        (ex_prop.flags & PROP_FIXED) == 0u8
+    } else {
+        false
+    };
     let ebit: u8 = if enumerable { PROP_ENUM } else { 0u8 };
     let cbit: u8 = if configurable { 0u8 } else { PROP_FIXED };
     let flags: u8 = ebit | cbit;
-    if has_get || has_set {
-        let getter: Slot = bi_core_desc_attr(mut vm, desc, ATOM_GET, own_only);
-        let setter: Slot = bi_core_desc_attr(mut vm, desc, ATOM_SET, own_only);
+    if has_get || has_set || (ex_is_acc && !has_value && !has_writable) {
+        let ex_get: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].get } else { SLOT_UNDEF };
+        let ex_set: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].set } else { SLOT_UNDEF };
+        let getter: Slot = if has_get { bi_core_desc_attr(mut vm, desc, ATOM_GET, own_only) } else { ex_get };
+        let setter: Slot = if has_set { bi_core_desc_attr(mut vm, desc, ATOM_SET, own_only) } else { ex_set };
         if !val_is_undef(getter) && !ops_is_callable(vm, getter) {
-            vm_throw_type(mut vm, "Getter must be a function.");
+            let gd: str = ops_describe(vm, getter);
+            vm_throw_type(mut vm, "Getter must be a function: ${gd}");
             return false
         }
         if !val_is_undef(setter) && !ops_is_callable(vm, setter) {
-            vm_throw_type(mut vm, "Setter must be a function.");
+            let sd: str = ops_describe(vm, setter);
+            vm_throw_type(mut vm, "Setter must be a function: ${sd}");
             return false
         }
         let acc: u32 = heap_alloc_accessor(mut vm.heap, getter, setter);
         return bi_core_store_prop(mut vm, target, key, is_sym, Slot { raw: acc.to_u64() }, flags | PROP_ACCESSOR)
     }
-    let value: Slot = bi_core_desc_attr(mut vm, desc, ATOM_VALUE, own_only);
-    let writable: bool = bi_core_desc_bool(mut vm, desc, ATOM_WRITABLE, own_only);
-    let vflags: u8 = if writable { flags | PROP_WRIT } else { flags };
+    let value: Slot = if has_value {
+        bi_core_desc_attr(mut vm, desc, ATOM_VALUE, own_only)
+    } else if has_ex && !ex_is_acc {
+        ex_prop.val
+    } else {
+        SLOT_UNDEF
+    };
+    let writable: bool = if has_writable {
+        bi_core_desc_bool(mut vm, desc, ATOM_WRITABLE, own_only)
+    } else if has_ex && !ex_is_acc {
+        (ex_prop.flags & PROP_WRIT) != 0u8
+    } else {
+        false
+    };
+    let pending_bit: u8 = if has_ex && !ex_is_acc && !has_value { ex_prop.flags & PROP_PENDING_STACK } else { 0u8 };
+    let vflags: u8 = (if writable { flags | PROP_WRIT } else { flags }) | pending_bit;
     bi_core_store_prop(mut vm, target, key, is_sym, value, vflags)
 }
 
@@ -1990,50 +2101,64 @@ priv fn bi_core_store_prop(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val
     let exists: bool = bi_core_has_own(vm, target, key, is_sym);
     if exists == false {
         if closed {
-            vm_throw_type(mut vm, "Cannot define a property on a non-extensible object.");
+            let kn: str = ops_key_text(vm, key, is_sym);
+            vm_throw_type(mut vm, "Cannot define property ${kn}, object is not extensible");
             return false
         }
     } else {
-        if frozen {
-            vm_throw_type(mut vm, "Cannot modify a property of a frozen object.");
-            return false
-        }
         let prev: Option<Prop> = obj_get_own(vm.heap, oid, key, is_sym);
         if prev is .Some(p) {
             if (p.flags & PROP_FIXED) != 0u8 {
-                // A non-configurable property cannot become configurable, change accessor kind,
-                // or take a different value while it is non-writable.
-                let was_acc: bool = (p.flags & PROP_ACCESSOR) != 0u8
-                let is_acc: bool = (flags & PROP_ACCESSOR) != 0u8
-                if (flags & PROP_FIXED) == 0u8 || was_acc != is_acc {
-                    vm_throw_type(mut vm, "Cannot redefine a non-configurable property.");
+                let was_acc: bool = (p.flags & PROP_ACCESSOR) != 0u8;
+                let is_acc: bool = (flags & PROP_ACCESSOR) != 0u8;
+                let kn: str = ops_key_text(vm, key, is_sym);
+                if (flags & PROP_FIXED) == 0u8 || was_acc != is_acc || ((p.flags & PROP_ENUM) != (flags & PROP_ENUM)) {
+                    vm_throw_type(mut vm, "Cannot redefine property: ${kn}");
                     return false
                 }
                 if !is_acc && (p.flags & PROP_WRIT) == 0u8 {
-                    if !ops_strict_eq(vm, p.val, value) {
-                        vm_throw_type(mut vm, "Cannot assign to a read-only property.");
+                    if (flags & PROP_WRIT) != 0u8 || !ops_strict_eq(vm, p.val, value) {
+                        vm_throw_type(mut vm, "Cannot redefine property: ${kn}");
                         return false
                     }
                 }
             }
         }
+        if frozen {
+            let kn: str = ops_key_text(vm, key, is_sym);
+            vm_throw_type(mut vm, "Cannot redefine property: ${kn}");
+            return false
+        }
     }
-    if is_sym == false && bi_core_is_indexed(vm, oid) {
+    if is_sym == false && vm.heap.objs[oi].kind == KIND_ARRAY {
         if key == ATOM_LENGTH {
+            if (flags & PROP_ACCESSOR) != 0u8 || (flags & PROP_WRIT) == 0u8 {
+                vm_throw_type(mut vm, "Making an array's length read-only is not supported; use Object.freeze.");
+                return false
+            }
             if frozen || sealed {
-                vm_throw_type(mut vm, "Cannot modify the length of a frozen or sealed array.");
+                vm_throw_type(mut vm, "Cannot redefine property: length");
                 return false
             }
             return bi_core_set_array_length(mut vm, oid, value)
         }
         if str_parse_array_index(vm.strs, key) is .Some(at) {
+            if (flags & PROP_ACCESSOR) != 0u8 {
+                vm_throw_type(mut vm, "Accessor properties are not supported on array elements; store the value or use a plain object.");
+                return false
+            }
+            let want_w: bool = !frozen;
+            let want_c: bool = !frozen && !sealed;
+            let got_w: bool = (flags & PROP_WRIT) != 0u8;
+            let got_e: bool = (flags & PROP_ENUM) != 0u8;
+            let got_c: bool = (flags & PROP_FIXED) == 0u8;
+            if got_w != want_w || !got_e || got_c != want_c {
+                vm_throw_type(mut vm, "Array elements share their attributes; only writable, enumerable and configurable equal to the array's are supported.");
+                return false
+            }
             let idx: u64 = vm.heap.objs[oi].payload.to_u64();
             let i: u64 = at.to_u64();
-            if i < vm.heap.arrays[idx].len() {
-                if frozen || sealed {
-                    vm_throw_type(mut vm, "Cannot modify an element of a frozen or sealed array.");
-                    return false
-                }
+            if !ops_arr_sparse(vm, oid) && i < vm.heap.arrays[idx].len() {
                 vm.heap.arrays[idx][i] = value;
                 return true
             }
@@ -2151,15 +2276,21 @@ priv fn bi_core_own_desc(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -> Opt
     }
     if !val_is_obj(value) { return .None }
     let oid: u32 = val_as_id(value);
+    let okind: u8 = vm.heap.objs[oid.to_u64()].kind;
+    if okind == KIND_ERROR && !is_sym && key == ATOM_STACK {
+        vm_fix_stack(mut vm, oid);
+    }
     if bi_core_is_indexed(vm, oid) && !is_sym {
-        if key == ATOM_LENGTH {
+        if okind == KIND_ARRAY && key == ATOM_LENGTH {
             let n: u64 = bi_core_array_len(vm, oid);
-            return .Some(bi_core_data_desc(mut vm, val_num(n.to_f64()), true, false, false))
+            let wr: bool = (vm.heap.objs[oid.to_u64()].flags & OBJ_FROZEN) == 0u8;
+            return .Some(bi_core_data_desc(mut vm, val_num(n.to_f64()), wr, false, false))
         }
         if str_parse_array_index(vm.strs, key) is .Some(at) {
-            if at.to_u64() < bi_core_array_len(vm, oid) {
+            if ops_dense_has(vm, oid, at.to_u64()) {
                 let v: Slot = bi_core_array_get(vm, oid, at.to_u64());
-                return .Some(bi_core_data_desc(mut vm, v, true, true, true))
+                let ofl: u8 = vm.heap.objs[oid.to_u64()].flags;
+                return .Some(bi_core_data_desc(mut vm, v, (ofl & OBJ_FROZEN) == 0u8, true, (ofl & (OBJ_FROZEN | OBJ_SEALED)) == 0u8))
             }
         }
     }
@@ -2237,7 +2368,7 @@ priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
 
 /// Defines one `[key, value]` entry, throwing the TypeError a non-object entry gets.
 priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    if !val_is_obj(item) {
+    if !val_is_obj(item) || ops_obj_kind(vm, val_as_id(item)) == KIND_NAMESPACE {
         vm_throw_type(mut vm, "Object.fromEntries expects [key, value] entry objects.");
         return false
     }
@@ -2285,7 +2416,12 @@ priv fn bi_core_drop(mut vm: Vm, s: Slot, old: u8) {
 
 /// `Object.groupBy(items, callback)`: a null-prototype object of arrays.
 priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64));
+    let arg0: Slot = bi_core_arg(args, 0u64);
+    if val_is_nullish(arg0) {
+        vm_throw_type(mut vm, "Object.groupBy expects an iterable collection.");
+        return SLOT_UNDEF
+    }
+    let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, arg0);
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() };
     let cb: Slot = bi_core_arg(args, 1u64);
@@ -2385,11 +2521,9 @@ priv fn bi_core_find_group(keys: Vec<PropKey>, k: PropKey) -> i64 {
 /// One `Object.prototype.*`.
 priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if op == BI_OP_HAS_OWN {
-        if val_is_nullish(this_val) {
-            vm_throw_type(mut vm, "Object.prototype.hasOwnProperty called on null or undefined.");
-            return SLOT_UNDEF
-        }
         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 0u64));
+        if k is .None { return SLOT_UNDEF }
+        if !bi_core_require_coercible(mut vm, this_val, "prototype.hasOwnProperty") { return SLOT_UNDEF }
         if k is .Some(key) {
             return val_bool(bi_core_has_own(vm, this_val, key.key, key.is_sym))
         }
@@ -2399,11 +2533,9 @@ priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
         return bi_core_is_prototype_of(mut vm, this_val, bi_core_arg(args, 0u64))
     }
     if op == BI_OP_PROP_ENUM {
-        if val_is_nullish(this_val) {
-            vm_throw_type(mut vm, "Object.prototype.propertyIsEnumerable called on null or undefined.");
-            return SLOT_UNDEF
-        }
         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 0u64));
+        if k is .None { return SLOT_UNDEF }
+        if !bi_core_require_coercible(mut vm, this_val, "prototype.propertyIsEnumerable") { return SLOT_UNDEF }
         if k is .Some(key) {
             return val_bool(bi_core_is_enumerable(vm, this_val, key.key, key.is_sym))
         }
@@ -2414,6 +2546,10 @@ priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
         return val_str(str_intern(mut vm.strs, "[object ${tag}]"))
     }
     if op == BI_OP_TO_LOCALE {
+        if val_is_nullish(this_val) || (val_is_obj(this_val) && ops_obj_kind(vm, val_as_id(this_val)) == KIND_NAMESPACE) {
+            vm_throw_type(mut vm, "Object.prototype.toLocaleString called on null or undefined.");
+            return SLOT_UNDEF
+        }
         let f: Option<Slot> = ops_get_prop(mut vm, this_val, ATOM_TO_STRING, false);
         if f is .Some(func) {
             let r: Option<Slot> = vm_call(mut vm, func, this_val, Vec.new<Slot>());
@@ -2432,13 +2568,30 @@ priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
 }
 
 /// `Object.prototype.isPrototypeOf`.
+priv fn bi_core_require_coercible(mut vm: Vm, v: Slot, name: str) -> bool {
+    if val_is_null(v) {
+        vm_throw_type(mut vm, "Object.${name} cannot convert null to an object.");
+        return false
+    }
+    if val_is_undef(v) {
+        vm_throw_type(mut vm, "Object.${name} cannot convert undefined to an object.");
+        return false
+    }
+    if val_is_obj(v) && ops_obj_kind(vm, val_as_id(v)) == KIND_NAMESPACE {
+        let root: str = ops_ns_root(vm, val_as_id(v));
+        vm_throw_invalid_data(mut vm, "Object.${name} cannot read ${root}: it is a namespace of host functions, not an object.");
+        return false
+    }
+    true
+}
+
 priv fn bi_core_is_prototype_of(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
-    if val_is_nullish(this_val) {
-        vm_throw_type(mut vm, "Object.prototype.isPrototypeOf called on null or undefined.");
+    if !val_is_obj(this_val) || ops_obj_kind(vm, val_as_id(this_val)) == KIND_NAMESPACE {
+        let desc: str = ops_describe(vm, this_val);
+        vm_throw_type(mut vm, "Object.prototype.isPrototypeOf called on incompatible receiver ${desc}.");
         return SLOT_UNDEF
     }
-    if !val_is_obj(this_val) { return SLOT_FALSE }
-    if !val_is_obj(value) { return SLOT_FALSE }
+    if !val_is_obj(value) || ops_obj_kind(vm, val_as_id(value)) == KIND_NAMESPACE { return SLOT_FALSE }
     let target: u32 = val_as_id(this_val);
     let vid: u64 = val_as_id(value).to_u64()
     if vid >= vm.heap.objs.len() { return SLOT_FALSE }
@@ -2471,7 +2624,25 @@ priv fn bi_core_class_tag(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secret
     if tagged is .Some(t) {
         if val_is_str(t) { return str_get_utf8(vm.strs, val_as_id(t)) }
     }
-    bi_core_kind_tag(vm, val_as_id(s))
+    let oid_ct: u32 = val_as_id(s);
+    let mkey: u32 = str_intern(mut vm.strs, "Math");
+    let jkey: u32 = str_intern(mut vm.strs, "JSON");
+    let ckey: u32 = str_intern(mut vm.strs, "crypto");
+    let math_id: i32 = match vm.globals.lookup(mkey) { .Some(v) => if val_is_obj(v) { val_as_id(v).to_i32() } else { -1i32 }, .None => -1i32 };
+    let json_id: i32 = match vm.globals.lookup(jkey) { .Some(v) => if val_is_obj(v) { val_as_id(v).to_i32() } else { -1i32 }, .None => -1i32 };
+    let cryp_id: i32 = match vm.globals.lookup(ckey) { .Some(v) => if val_is_obj(v) { val_as_id(v).to_i32() } else { -1i32 }, .None => -1i32 };
+    let cur_ct: i32 = oid_ct.to_i32();
+    let hops_ct: u32 = 0u32;
+    while cur_ct >= 0i32 && hops_ct < BI_CORE_PROTO_HOPS {
+        if cur_ct == math_id { return "Math" }
+        if cur_ct == json_id { return "JSON" }
+        if cur_ct == cryp_id { return "Crypto" }
+        let u: u64 = cur_ct.to_u64();
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { break }
+        cur_ct = vm.heap.objs[u].proto;
+        hops_ct += 1u32
+    }
+    bi_core_kind_tag(vm, oid_ct)
 }
 
 /// The built-in tag of an object by its heap kind.
@@ -2489,9 +2660,15 @@ priv fn bi_core_kind_tag(vm: Vm, oid: u32) -> str {
     if kind == KIND_ERROR { return "Error" }
     if kind == KIND_GENERATOR { return "Generator" }
     if kind == KIND_ASYNC_GENERATOR { return "AsyncGenerator" }
+    if kind == KIND_ITER {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
+        if p < vm.heap.iters.len() { return ops_iter_tag(vm.heap.iters[p].kind) }
+        return "Iterator"
+    }
     if kind == KIND_URL { return "URL" }
     if kind == KIND_SEARCH_PARAMS { return "URLSearchParams" }
-    if kind == KIND_NAMESPACE { return "Module" }
+
+    if kind == KIND_NAMESPACE { return "Object" }
     if kind == KIND_BOXED_PRIM {
         let px: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
         let inner: Slot = vm.heap.boxed_prims[px]
@@ -2524,8 +2701,10 @@ priv fn bi_core_function_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Sl
     if op == BI_FP_TO_STRING {
         return bi_core_function_to_string(mut vm, this_val)
     }
-    if !ops_is_callable(vm, this_val) {
-        vm_throw_type(mut vm, "Function.prototype method called on a non-function.");
+    if !ops_is_callable(vm, this_val) || (val_is_obj(this_val) && ops_obj_kind(vm, val_as_id(this_val)) == KIND_NAMESPACE) {
+        let mname: str = if op == BI_FP_CALL { "call" } else if op == BI_FP_APPLY { "apply" } else { "bind" };
+        let desc: str = ops_describe(vm, this_val);
+        vm_throw_type(mut vm, "Function.prototype.${mname} called on incompatible receiver ${desc}.");
         return SLOT_UNDEF
     }
     if op == BI_FP_CALL {
@@ -2553,8 +2732,34 @@ priv fn bi_core_function_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Sl
             bound.push(args[i]);
             i = i + 1u64
         }
+        let bcount: f64 = bound.len().to_f64();
+        let tlen_opt: Option<Slot> = ops_get_prop(mut vm, this_val, ATOM_LENGTH, false);
+        if tlen_opt is .None { return SLOT_UNDEF }
+        let tlen_slot: Slot = if tlen_opt is .Some(v) { v } else { SLOT_UNDEF };
+        let new_len: f64 = 0.0;
+        if val_is_num(tlen_slot) {
+            let x: f64 = val_as_num(tlen_slot);
+            if std.f64.is_infinite(x) && x > 0.0 {
+                new_len = std.f64.INFINITY
+            } else if !std.f64.is_nan(x) && !std.f64.is_infinite(x) {
+                let tr: f64 = x.trunc() - bcount;
+                new_len = if tr > 0.0 { tr } else { 0.0 }
+            }
+        }
+        let tname_opt: Option<Slot> = ops_get_prop(mut vm, this_val, ATOM_NAME, false);
+        if tname_opt is .None { return SLOT_UNDEF }
+        let tname_slot: Slot = if tname_opt is .Some(v) { v } else { SLOT_UNDEF };
+        let bname: str = if val_is_str(tname_slot) {
+            let tn: str = str_get_utf8(vm.strs, val_as_id(tname_slot));
+            "bound ${tn}"
+        } else {
+            "bound "
+        };
+        let bname_id: u32 = str_intern(mut vm.strs, bname);
         let fp: i32 = vm.protos.function_proto.to_i32();
         let oid: u32 = heap_alloc_bound(mut vm.heap, fp, this_val, bi_core_arg(args, 0u64), bound);
+        obj_define_prop(mut vm.heap, oid, ATOM_LENGTH, false, val_num(new_len), 0u8);
+        obj_define_prop(mut vm.heap, oid, ATOM_NAME, false, val_str(bname_id), 0u8);
         return val_obj(oid)
     }
     SLOT_UNDEF
@@ -2582,7 +2787,8 @@ priv fn bi_core_function_to_string(mut vm: Vm, this_val: Slot) -> Slot {
         let src_id: u32 = str_intern(mut vm.strs, src);
         return val_str(bi_core_trim_tail(mut vm, src_id))
     }
-    let out: str = "function () { [native code] }";
+    let bnm: str = ops_fn_name(vm, this_val);
+    let out: str = "function ${bnm}() { [native code] }";
     val_str(str_intern(mut vm.strs, out))
 }
 
@@ -2592,13 +2798,11 @@ priv fn bi_core_function_to_string(mut vm: Vm, this_val: Slot) -> Slot {
 
 /// `Boolean(x)` / `new Boolean(x)`.
 priv fn bi_core_boolean_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot {
-    let b: bool = ops_truthy(vm, bi_core_arg(args, 0u64));
     if is_ctor {
-        let bp: i32 = vm.protos.boolean_proto.to_i32();
-        let oid: u32 = heap_alloc_boxed_prim(mut vm.heap, bp, val_bool(b));
-        return val_obj(oid)
+        vm_throw_type(mut vm, "new Boolean(...) is not supported; call Boolean(...) without new instead.");
+        return SLOT_UNDEF
     }
-    val_bool(b)
+    val_bool(ops_truthy(vm, bi_core_arg(args, 0u64)))
 }
 
 /// `Boolean.prototype.{toString, valueOf}`.
@@ -2619,11 +2823,22 @@ priv fn bi_core_boolean_proto(mut vm: Vm, op: u64, this_val: Slot) -> Slot {
 
 /// `Number(x)` / `new Number(x)`.
 priv fn bi_core_number_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if is_ctor {
+        vm_throw_type(mut vm, "new Number(...) is not supported; call Number(...) without new instead.");
+        return SLOT_UNDEF
+    }
     let n: f64 = 0.0;
     if args.len() > 0u64 {
-        let x: Option<f64> = ops_to_number(mut vm, args[0u64]);
-        if x is .None { return SLOT_UNDEF }
-        n = if x is .Some(v) { v } else { std.f64.NAN }
+        let p_opt: Option<Slot> = ops_to_primitive(mut vm, args[0u64], HINT_NUMBER);
+        if p_opt is .None { return SLOT_UNDEF }
+        let pv: Slot = if p_opt is .Some(v) { v } else { SLOT_UNDEF };
+        if val_is_big(pv) {
+            n = big_to_f64(vm.heap.bigints[val_as_id(pv).to_u64()].clone())
+        } else {
+            let x: Option<f64> = ops_to_number(mut vm, pv);
+            if x is .None { return SLOT_UNDEF }
+            n = if x is .Some(v) { v } else { std.f64.NAN }
+        }
     }
     if is_ctor {
         let np: i32 = vm.protos.number_proto.to_i32();
@@ -2669,7 +2884,13 @@ priv fn bi_core_number_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
         return val_num(x)
     }
     if op == BI_NP_TO_LOCALE {
-        return val_str(str_intern(mut vm.strs, val_f64_to_str(x)))
+        let loc_arg: Slot = bi_core_arg(args, 0u64);
+        let opt_arg: Slot = bi_core_arg(args, 1u64);
+        if val_is_null(loc_arg) || val_is_null(opt_arg) {
+            vm_throw_type(mut vm, "Cannot convert undefined or null to object.");
+            return SLOT_UNDEF
+        }
+        return val_str(str_alloc(mut vm.strs, bi_core_group_decimal(val_f64_to_str(x))))
     }
     if op == BI_NP_TO_STRING {
         let ro: Option<f64> = bi_core_opt_number(mut vm, bi_core_arg(args, 0u64));
@@ -2725,6 +2946,43 @@ priv fn bi_core_number_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
     SLOT_UNDEF
 }
 
+/// Inserts en-US thousands commas into a plain decimal string (leaves NaN/Infinity/scientific alone).
+fn bi_core_group_decimal(s: str) -> str {
+    if s.len == 0u64 { return s.clone() }
+    let neg: bool = s.byte(0u64) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let i: u64 = start
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if c == 101u8 || c == 69u8 || c == 73u8 || c == 78u8 { return s.clone() }
+        i += 1u64
+    }
+    let dot: u64 = s.len
+    let k: u64 = start
+    while k < s.len {
+        if s.byte(k) == 46u8 {
+            dot = k
+            break
+        }
+        k += 1u64
+    }
+    let int_len: u64 = dot - start
+    if int_len <= 3u64 { return s.clone() }
+    let out: str = if neg { "-" } else { "" }
+    let j: u64 = 0u64
+    while j < int_len {
+        if j > 0u64 && ((int_len - j) % 3u64) == 0u64 { out.push(",") }
+        let ch_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        ch_b.push_byte(s.byte(start + j))
+        out.push(std.text.from_utf8_lossy(ch_b.view_of()))
+        j += 1u64
+    }
+    if dot < s.len {
+        out.push(s[dot..s.len])
+    }
+    out
+}
+
 /// The method name used in error messages for a Number.prototype op.
 priv fn bi_core_number_name(op: u64) -> str {
     if op == BI_NP_TO_FIXED { return "toFixed" }
@@ -2762,7 +3020,7 @@ priv fn bi_core_math(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Ho
     if op == BI_M_POW {
         let b: f64 = bi_core_opt_num(mut vm, bi_core_arg(args, 0u64));
         let e: f64 = bi_core_opt_num(mut vm, bi_core_arg(args, 1u64));
-        return val_num(b.pow(e))
+        return val_num(ops_js_pow(b, e))
     }
     if op == BI_M_HYPOT {
         return bi_core_math_hypot(mut vm, args)
@@ -2904,43 +3162,256 @@ priv fn bi_core_math_extreme(mut vm: Vm, args: Vec<Slot>, maximum: bool) -> Slot
     val_num(acc)
 }
 
-/// `Math.sumPrecise`: Kahan-compensated summation over an iterable.
+const XSUM_M_BITS: i64 = 52i64
+const XSUM_E_MASK: i64 = 2047i64
+const XSUM_M_MASK: i64 = 4503599627370495i64
+const XSUM_E_BIAS: i64 = 1023i64
+const XSUM_SIGN_U: u64 = 0x8000_0000_0000_0000u64
+const XSUM_LOW_EXP_BITS: i64 = 5i64
+const XSUM_LOW_EXP_MASK: i64 = 31i64
+const XSUM_CHUNKS: u64 = 67u64
+const XSUM_LOW_M_BITS: i64 = 32i64
+const XSUM_LOW_M_MASK: i64 = 4294967295i64
+const XSUM_CARRY_TERMS: i64 = 2047i64
+
+struct BiXsum {
+    chunk: Vec<i64>,
+    adds_until_propagate: i64,
+    inf: i64,
+    nan: i64,
+    count: u64,
+    has_pos: bool,
+}
+
+@overflow(wrap)
+priv fn bi_xsum_add_inf_nan(mut s: BiXsum, ivalue: i64) {
+    let mantissa: i64 = ivalue & XSUM_M_MASK
+    if mantissa == 0i64 {
+        if s.inf == 0i64 {
+            s.inf = ivalue
+        } else if s.inf != ivalue {
+            s.inf = std.f64.NAN.to_bits().to_i64()
+        }
+    } else if (s.nan & XSUM_M_MASK) <= mantissa {
+        s.nan = (ivalue.to_u64() & (0xffff_ffff_ffff_ffffu64 ^ XSUM_SIGN_U)).to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn bi_xsum_propagate(mut s: BiXsum) -> u64 {
+    let u: i64 = (XSUM_CHUNKS - 1u64).to_i64()
+    while u >= 0i64 && s.chunk[u.to_u64()] == 0i64 {
+        if u == 0i64 {
+            s.adds_until_propagate = XSUM_CARRY_TERMS - 1i64
+            return 0u64
+        }
+        u -= 1i64
+    }
+    let i: i64 = 0i64
+    let uix: i64 = -1i64
+    while i <= u {
+        let cv: i64 = 0i64
+        while i <= u {
+            cv = s.chunk[i.to_u64()]
+            if cv != 0i64 { break }
+            i += 1i64
+        }
+        if i > u { break }
+        let chigh: i64 = cv >> XSUM_LOW_M_BITS
+        if chigh == 0i64 {
+            uix = i
+            i += 1i64
+            continue
+        }
+        if u == i {
+            if chigh == -1i64 {
+                uix = i
+                break
+            }
+            u = i + 1i64
+        }
+        let clow: i64 = cv & XSUM_LOW_M_MASK
+        if clow != 0i64 { uix = i }
+        s.chunk[i.to_u64()] = clow
+        if i + 1i64 >= XSUM_CHUNKS.to_i64() {
+            bi_xsum_add_inf_nan(mut s, (XSUM_E_MASK << XSUM_M_BITS) | XSUM_M_MASK)
+            u = i
+        } else {
+            s.chunk[(i + 1i64).to_u64()] = s.chunk[(i + 1i64).to_u64()] + chigh
+        }
+        i += 1i64
+    }
+    if uix < 0i64 {
+        s.adds_until_propagate = XSUM_CARRY_TERMS - 1i64
+        return 0u64
+    }
+    while s.chunk[uix.to_u64()] == -1i64 && uix > 0i64 {
+        s.chunk[(uix - 1i64).to_u64()] = s.chunk[(uix - 1i64).to_u64()] - (1i64 << XSUM_LOW_M_BITS)
+        s.chunk[uix.to_u64()] = 0i64
+        uix -= 1i64
+    }
+    s.adds_until_propagate = XSUM_CARRY_TERMS - 1i64
+    uix.to_u64()
+}
+
+@overflow(wrap)
+priv fn bi_xsum_add(mut s: BiXsum, value: f64) {
+    s.count += 1u64
+    if value > 0.0 || (value == 0.0 && !val_is_neg_zero(value)) {
+        s.has_pos = true
+    }
+    if s.adds_until_propagate == 0i64 {
+        let _ = bi_xsum_propagate(mut s)
+    }
+    let ivalue: i64 = value.to_bits().to_i64()
+    let exp: i64 = (ivalue >> XSUM_M_BITS) & XSUM_E_MASK
+    let mantissa: i64 = ivalue & XSUM_M_MASK
+    let high: u64 = (exp >> XSUM_LOW_EXP_BITS).to_u64()
+    let low: i64 = exp & XSUM_LOW_EXP_MASK
+    if exp == 0i64 {
+        if mantissa == 0i64 {
+            s.adds_until_propagate -= 1i64
+            return
+        }
+        low = 1i64
+    } else if exp == XSUM_E_MASK {
+        bi_xsum_add_inf_nan(mut s, ivalue)
+        s.adds_until_propagate -= 1i64
+        return
+    } else {
+        mantissa = mantissa | (1i64 << XSUM_M_BITS)
+    }
+    let lo: i64 = ((mantissa.to_u64() << low.to_u64()).to_i64()) & XSUM_LOW_M_MASK
+    let hi: i64 = mantissa >> (XSUM_LOW_M_BITS - low)
+    if ivalue < 0i64 {
+        s.chunk[high] = s.chunk[high] - lo
+        s.chunk[high + 1u64] = s.chunk[high + 1u64] - hi
+    } else {
+        s.chunk[high] = s.chunk[high] + lo
+        s.chunk[high + 1u64] = s.chunk[high + 1u64] + hi
+    }
+    s.adds_until_propagate -= 1i64
+}
+
+@overflow(wrap)
+priv fn bi_xsum_nonzero_below(chunk: Vec<i64>, start: i64) -> bool {
+    let j: i64 = start
+    while j > 0i64 {
+        j -= 1i64
+        if chunk[j.to_u64()] != 0i64 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn bi_xsum_compute(mut s: BiXsum) -> f64 {
+    if s.nan != 0i64 { return std.f64.from_bits(s.nan.to_u64()) }
+    if s.inf != 0i64 { return std.f64.from_bits(s.inf.to_u64()) }
+    if s.count == 0u64 { return -0.0 }
+    let i: u64 = bi_xsum_propagate(mut s)
+    let ivalue: i64 = s.chunk[i]
+    let xsign: i64 = XSUM_SIGN_U.to_i64()
+    if i <= 1u64 {
+        if ivalue == 0i64 {
+            return if s.has_pos { 0.0 } else { -0.0 }
+        }
+        if i == 0u64 {
+            let intv: i64 = if ivalue >= 0i64 { ivalue } else { -ivalue }
+            intv = intv >> 1i64
+            if ivalue < 0i64 { intv = intv | xsign }
+            return std.f64.from_bits(intv.to_u64())
+        }
+        let intv: i64 = ivalue * (1i64 << (XSUM_LOW_M_BITS - 1i64)) + (s.chunk[0u64] >> 1i64)
+        if intv < 0i64 {
+            if intv > -(1i64 << XSUM_M_BITS) {
+                return std.f64.from_bits(((-intv) | xsign).to_u64())
+            }
+        } else if intv.to_u64() < (1u64 << XSUM_M_BITS.to_u64()) {
+            return std.f64.from_bits(intv.to_u64())
+        }
+    }
+    let fltv: f64 = ivalue.to_f64()
+    let intv: i64 = fltv.to_bits().to_i64()
+    let e: i64 = (intv >> XSUM_M_BITS) & XSUM_E_MASK
+    let more: i64 = 2i64 + XSUM_M_BITS + XSUM_E_BIAS - e
+    ivalue = ivalue * (1i64 << (more & 63i64))
+    let j: i64 = i.to_i64() - 1i64
+    let lower: i64 = s.chunk[j.to_u64()]
+    if more >= XSUM_LOW_M_BITS {
+        more -= XSUM_LOW_M_BITS
+        ivalue = ivalue + (lower << (more & 63i64))
+        j -= 1i64
+        lower = if j < 0i64 { 0i64 } else { s.chunk[j.to_u64()] }
+    }
+    ivalue = ivalue + (lower >> (XSUM_LOW_M_BITS - more))
+    lower = lower & ((1i64 << (XSUM_LOW_M_BITS - more)) - 1i64)
+    let away: bool = false
+    if ivalue >= 0i64 {
+        intv = 0i64
+        if (ivalue & 2i64) == 0i64 {
+            away = false
+        } else if (ivalue & 1i64) != 0i64 || (ivalue & 4i64) != 0i64 {
+            away = true
+        } else {
+            if lower == 0i64 && bi_xsum_nonzero_below(s.chunk, j) { lower = 1i64 }
+            if lower != 0i64 { away = true }
+        }
+    } else {
+        if ((-ivalue) & (1i64 << (XSUM_M_BITS + 2i64))) == 0i64 {
+            let pos: i64 = 1i64 << (XSUM_LOW_M_BITS - 1i64 - more)
+            ivalue = ivalue * 2i64
+            if (lower & pos) != 0i64 {
+                ivalue += 1i64
+                lower = lower & (-1i64 ^ pos)
+            }
+            e -= 1i64
+        }
+        intv = xsign
+        ivalue = -ivalue
+        if (ivalue & 3i64) == 3i64 { away = true }
+        if lower == 0i64 && bi_xsum_nonzero_below(s.chunk, j) { lower = 1i64 }
+        if lower == 0i64 { away = true }
+    }
+    if away {
+        ivalue += 4i64
+        if (ivalue & (1i64 << (XSUM_M_BITS + 3i64))) != 0i64 {
+            ivalue = ivalue >> 1i64
+            e += 1i64
+        }
+    }
+    ivalue = ivalue >> 2i64
+    e += (i.to_i64() << XSUM_LOW_EXP_BITS) - XSUM_E_BIAS - XSUM_M_BITS
+    if e >= XSUM_E_MASK {
+        intv = intv | (XSUM_E_MASK << XSUM_M_BITS)
+        return std.f64.from_bits(intv.to_u64())
+    }
+    intv = intv + ((e << XSUM_M_BITS) + (ivalue & XSUM_M_MASK))
+    std.f64.from_bits(intv.to_u64())
+}
+
+/// `Math.sumPrecise`: exact xsum summation over an iterable of numbers.
 priv fn bi_core_math_sum_precise(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64));
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() };
-    let sum: f64 = 0.0;
-    let comp: f64 = 0.0;
-    let started: bool = false;
-    let pos_inf: bool = false;
-    let neg_inf: bool = false;
+    let xsum: BiXsum = BiXsum {
+        chunk: Vec.filled<i64>(XSUM_CHUNKS, 0i64),
+        adds_until_propagate: XSUM_CARRY_TERMS,
+        inf: 0i64,
+        nan: 0i64,
+        count: 0u64,
+        has_pos: false,
+    };
     let i: u64 = 0u64;
     while i < items.len() {
-        let xo: Option<f64> = ops_to_number(mut vm, items[i]);
-        if xo is .None { return SLOT_UNDEF }
-        let x: f64 = if xo is .Some(v) { v } else { 0.0 };
-        if std.f64.is_nan(x) { return val_num(std.f64.NAN) }
-        if std.f64.is_infinite(x) {
-            if x > 0.0 { pos_inf = true } else { neg_inf = true }
-        } else if !started {
-            sum = x;
-            started = true
-        } else {
-            let t: f64 = sum + x;
-            if sum.abs() >= x.abs() {
-                comp = comp + ((sum - t) + x)
-            } else {
-                comp = comp + ((x - t) + sum)
-            }
-            sum = t
+        if !val_is_num(items[i]) {
+            vm_throw_type(mut vm, "Math.sumPrecise expects an iterable of numbers.");
+            return SLOT_UNDEF
         }
+        bi_xsum_add(mut xsum, val_as_num(items[i]));
         i = i + 1u64
     }
-    if pos_inf && neg_inf { return val_num(std.f64.NAN) }
-    if pos_inf { return val_num(std.f64.INFINITY) }
-    if neg_inf { return val_num(std.f64.NEG_INFINITY) }
-    if comp == 0.0 { return val_num(sum) }
-    val_num(sum + comp)
+    val_num(bi_xsum_compute(mut xsum))
 }
 
 /// `Math.acosh`, the inverse hyperbolic cosine.
@@ -3218,14 +3689,15 @@ priv fn bi_core_to_precision(x: f64, p: u64) -> str {
 /// One `Symbol.prototype.*`; `description` is installed as a getter.
 priv fn bi_core_symbol_proto(mut vm: Vm, op: u64, this_val: Slot) -> Slot {
     if !val_is_sym(this_val) {
-        vm_throw_type(mut vm, "Symbol.prototype method called on a non-symbol.");
+        let nm: str = if op == BI_SYM_TO_STRING { "toString" } else if op == BI_SYM_VALUE_OF { "valueOf" } else if op == BI_SYM_DESCRIPTION { "description" } else { "[Symbol.toPrimitive]" };
+        vm_throw_type(mut vm, "Symbol.prototype.${nm} requires that 'this' be a Symbol.");
         return SLOT_UNDEF
     }
     let id: u32 = val_as_id(this_val);
     if op == BI_SYM_TO_STRING {
         return val_str(str_intern(mut vm.strs, bi_core_symbol_text(id)))
     }
-    if op == BI_SYM_VALUE_OF {
+    if op == BI_SYM_VALUE_OF || op == 3u64 {
         return this_val
     }
     if op == BI_SYM_DESCRIPTION {
@@ -3241,12 +3713,26 @@ priv fn bi_core_symbol_proto(mut vm: Vm, op: u64, this_val: Slot) -> Slot {
 // ---------------------------------------------------------------------------
 
 /// `Error(...)`, `TypeError(...)`, ..., `AggregateError(errors, message, options)`.
+priv fn bi_core_take_error_proto(mut vm: Vm, fallback: u32) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let nt: Slot = vm.pending_new_target;
+    vm.pending_new_target = SLOT_UNDEF;
+    if val_is_obj(nt) {
+        let p_opt: Option<Slot> = ops_get_prop(mut vm, nt, ATOM_PROTOTYPE, false);
+        if p_opt is .Some(pv) && val_is_obj(pv) {
+            return val_as_id(pv)
+        }
+    }
+    fallback
+}
+
 priv fn bi_core_error_construct(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let def_proto: u32 = bi_core_error_proto_for(vm, kind);
+    let proto: u32 = bi_core_take_error_proto(mut vm, def_proto);
+    if vm.has_exception { return SLOT_UNDEF }
     if kind == BI_EK_AGGREGATE {
-        return bi_core_aggregate_error(mut vm, args)
+        return bi_core_aggregate_error_with_proto(mut vm, proto, args)
     }
     let name: str = bi_core_error_name(kind);
-    let proto: u32 = bi_core_error_proto_for(vm, kind);
     bi_core_make_error(mut vm, name, proto, args)
 }
 
@@ -3305,7 +3791,7 @@ priv fn bi_core_apply_cause(mut vm: Vm, oid: u32, options: Slot) needs { ps.Host
 }
 
 /// `AggregateError(errors, message, options)`: an Error carrying a `.errors` array.
-priv fn bi_core_aggregate_error(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64));
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() };
@@ -3318,7 +3804,7 @@ priv fn bi_core_aggregate_error(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
     }
     let name: str = "AggregateError";
     let kind_id: u32 = str_intern(mut vm.strs, name);
-    let ap: i32 = vm.protos.agg_error_proto.to_i32();
+    let ap: i32 = proto.to_i32();
     let oid: u32 = heap_alloc_error(mut vm.heap, ap, kind_id, msg);
     if has_msg {
         bi_core_def(mut vm, oid, "message", val_str(msg), 2u8)
@@ -3486,8 +3972,18 @@ priv fn bi_core_reflect(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps
 
 /// One `console.*`.
 priv fn bi_core_console(mut vm: Vm, op: u64, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    if op == BI_C_LOG || op == BI_C_INFO || op == BI_C_DEBUG || op == BI_C_DIR {
+    if op == BI_C_LOG || op == BI_C_INFO {
         bi_core_console_emit(mut vm, "", args)
+    } else if op == BI_C_DEBUG {
+        bi_core_console_emit(mut vm, "[debug] ", args)
+    } else if op == BI_C_DIR {
+        if args.len() == 0u64 {
+            bi_core_log_line(mut vm, "", "undefined")
+        } else {
+            let one: Vec<Slot> = []
+            one.push(args[0u64])
+            bi_core_console_emit(mut vm, "", one)
+        }
     } else if op == BI_C_WARN {
         bi_core_console_emit(mut vm, "[warn] ", args)
     } else if op == BI_C_ERROR {
@@ -3500,7 +3996,11 @@ priv fn bi_core_console(mut vm: Vm, op: u64, args: Vec<Slot>) needs { ps.Host, p
         bi_core_console_count(mut vm, args)
     } else if op == BI_C_COUNT_RESET {
         let label: str = bi_core_console_label(mut vm, args, "default");
-        if vm.console.counts.remove(label) is .Some(_) { () };
+        if vm.console.counts.lookup_str(label) is .Some(_) {
+            vm.console.counts.insert(label, 0u64)
+        } else {
+            bi_core_log_line(mut vm, "[warn] ", "Count for '${label}' does not exist")
+        }
     } else if op == BI_C_GROUP {
         bi_core_console_group(mut vm, args)
     } else if op == BI_C_GROUP_COLLAPSED {
@@ -3532,10 +4032,25 @@ priv fn bi_core_indent(vm: Vm) -> str {
 
 /// Appends a fully formatted line to the log sink.
 priv fn bi_core_log_line(mut vm: Vm, prefix: str, body: str) {
-    let line: str = std.text.with_capacity(128u64);
-    line.push(bi_core_indent(vm));
+    let ind: str = bi_core_indent(vm);
+    let line: str = std.text.with_capacity(body.len + prefix.len + ind.len + 16u64);
     if prefix.len > 0u64 { line.push(prefix) }
-    line.push(body);
+    if ind.len > 0u64 {
+        line.push(ind);
+        let i: u64 = 0u64;
+        while i < body.len {
+            let b: u8 = body.byte(i);
+            if b == 10u8 {
+                line.push("\n");
+                line.push(ind);
+            } else {
+                line.push(body[i..(i + 1u64)]);
+            }
+            i += 1u64
+        }
+    } else {
+        line.push(body);
+    }
     vm_push_log(mut vm, line)
 }
 
@@ -3551,33 +4066,295 @@ priv fn bi_core_console_emit(mut vm: Vm, prefix: str, args: Vec<Slot>) needs { p
     bi_core_log_line(mut vm, prefix, body)
 }
 
-/// One console argument: top-level strings unquoted, everything else readable.
-priv fn bi_core_format_arg(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+/// Quotes a string as JSON for nested console formatting.
+priv fn bi_core_quote_str(vm: Vm, sid: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let _ = bi_json_quote(mut b, vm.strs, sid)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Checks if `oid` is already in `seen`.
+priv fn bi_core_seen_has(seen: Vec<u32>, oid: u32) -> bool {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i] == oid { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Recursive console value formatter matching Rust's `convert::format_inner`.
+priv fn bi_core_format_inner(mut vm: Vm, s: Slot, mut seen: Vec<u32>) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if val_is_undef(s) { return "undefined" }
-    if val_is_null(s) { return "null" }
+    if val_is_null(s) || val_is_uninit(s) { return "null" }
     if val_is_bool(s) { return if val_as_bool(s) { "true" } else { "false" } }
     if val_is_num(s) {
         let x: f64 = val_as_num(s);
-        if val_is_neg_zero(x) { return "-0" }
+        if x == 0.0 { return "0" }
         return val_f64_to_str(x)
     }
-    if val_is_str(s) { return str_get_utf8(vm.strs, val_as_id(s)) }
+    if val_is_str(s) { return bi_core_quote_str(vm, val_as_id(s)) }
     if val_is_sym(s) { return bi_core_symbol_text(val_as_id(s)) }
     if val_is_big(s) {
         let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone();
         let digits: str = big_to_str(b, 10u32);
         return "${digits}n"
     }
-    if val_is_obj(s) {
-        if ops_is_callable(vm, s) { return bi_core_function_label(vm, s) }
-        let json: Result<str, Diagnostic> = ops_value_to_json(mut vm, s, 8u32);
-        let text: str = match json {
-            .Ok(body) => body,
-            .Err(_) => "<circular>",
-        };
-        return text
+    if !val_is_obj(s) { return "{}" }
+    let oid: u32 = val_as_id(s)
+    if !ops_obj_live(vm, oid) { return "{}" }
+    if seen.len() > 20u64 { return "..." }
+    if bi_core_seen_has(seen, oid) { return "[Circular]" }
+    seen.push(oid)
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    let out: str = ""
+    if kind == KIND_ARRAY {
+        out.push("[")
+        let len: u64 = ops_arr_len(vm, oid)
+        let cap: u64 = if len > 1000u64 && ops_arr_sparse(vm, oid) { 1000u64 } else { len }
+        let i: u64 = 0u64
+        while i < cap {
+            if i > 0u64 { out.push(",") }
+            let has_el: bool = if ops_arr_sparse(vm, oid) {
+                let k: u32 = str_intern(mut vm.strs, bi_core_dec_u64(i))
+                obj_get_own(vm.heap, oid, k, false) is .Some(_)
+            } else {
+                ops_dense_has(vm, oid, i)
+            }
+            if has_el {
+                let el: Option<Slot> = ops_index_read(mut vm, oid, i)
+                if el is .Some(v) { out.push(bi_core_format_inner(mut vm, v, mut seen)) }
+            }
+            i += 1u64
+        }
+        if ops_arr_sparse(vm, oid) { out.push(",…") }
+        out.push("]")
+    } else if kind == KIND_CLOSURE {
+        let cp: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let pid: u64 = if cp < vm.heap.closures.len() { vm.heap.closures[cp].proto_id.to_u64() } else { 0u64 }
+        if pid < vm.program.protos.len() && vm.program.protos[pid].class_kind != CLASS_NONE {
+            let cname: str = ops_fn_name(vm, s)
+            let parent_id: i32 = vm.heap.closures[cp].class_parent
+            if cname.len == 0u64 {
+                if parent_id >= 0i32 {
+                    let pname: str = ops_fn_name(vm, val_obj(parent_id.to_u32()))
+                    if pname.len > 0u64 { out.push("[class (anonymous) extends ${pname}]") }
+                    else { out.push("[class (anonymous)]") }
+                } else {
+                    out.push("[class (anonymous)]")
+                }
+            } else if parent_id >= 0i32 {
+                let pname: str = ops_fn_name(vm, val_obj(parent_id.to_u32()))
+                if pname.len > 0u64 { out.push("[class ${cname} extends ${pname}]") }
+                else { out.push("[class ${cname}]") }
+            } else {
+                out.push("[class ${cname}]")
+            }
+        } else {
+            out.push("[opaque reference]")
+        }
+    } else if kind == KIND_ORDINARY || kind == KIND_ARGUMENTS {
+        if kind == KIND_ORDINARY {
+            let pr_id: i32 = vm.heap.objs[oid.to_u64()].proto
+            if pr_id >= 0i32 && pr_id != vm.protos.object_proto.to_i32() {
+                if obj_get_own(vm.heap, pr_id.to_u32(), ATOM_CONSTRUCTOR, false) is .Some(cp_prop) {
+                    if (cp_prop.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(cp_prop.val) {
+                        let cid_c: u32 = val_as_id(cp_prop.val)
+                        if ops_obj_kind(vm, cid_c) == KIND_CLOSURE {
+                            let cpay: u64 = vm.heap.objs[cid_c.to_u64()].payload.to_u64()
+                            if cpay < vm.heap.closures.len() {
+                                let cpid: u64 = vm.heap.closures[cpay].proto_id.to_u64()
+                                if cpid < vm.program.protos.len() && vm.program.protos[cpid].class_kind != CLASS_NONE {
+                                    let cname: str = ops_fn_name(vm, cp_prop.val)
+                                    if cname.len > 0u64 {
+                                        out.push("${cname} ")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push("{")
+        let keys: Vec<PropKey> = ops_own_keys_full(mut vm, oid, false, false)
+        let first: bool = true
+        for k in keys {
+            if k.is_sym { continue }
+            let prop_opt: Option<Prop> = obj_get_own(vm.heap, oid, k.key, false)
+            if prop_opt is .Some(prop) {
+                if !first { out.push(",") }
+                first = false
+                out.push(bi_core_quote_str(vm, k.key))
+                out.push(":")
+                if (prop.flags & PROP_ACCESSOR) != 0u8 {
+                    let aid: u64 = val_as_id(prop.val).to_u64()
+                    let has_g: bool = aid < vm.heap.accessors.len() && ops_is_callable(vm, vm.heap.accessors[aid].get)
+                    let has_s: bool = aid < vm.heap.accessors.len() && ops_is_callable(vm, vm.heap.accessors[aid].set)
+                    if has_g && has_s { out.push("[Getter/Setter]") }
+                    else if has_g { out.push("[Getter]") }
+                    else { out.push("[Setter]") }
+                } else {
+                    out.push(bi_core_format_inner(mut vm, prop.val, mut seen))
+                }
+            }
+        }
+        out.push("}")
+    } else if kind == KIND_ERROR {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let kn: str = str_get_utf8(vm.strs, vm.heap.errors[p].kind_name)
+        if obj_get_own(vm.heap, oid, ATOM_NAME, false) is .Some(np) {
+            if (np.flags & PROP_ACCESSOR) == 0u8 && val_is_str(np.val) {
+                kn = str_get_utf8(vm.strs, val_as_id(np.val))
+            }
+        }
+        let msg: str = str_get_utf8(vm.strs, vm.heap.errors[p].message)
+        if obj_get_own(vm.heap, oid, ATOM_MESSAGE, false) is .Some(mp) {
+            if (mp.flags & PROP_ACCESSOR) == 0u8 && val_is_str(mp.val) {
+                msg = str_get_utf8(vm.strs, val_as_id(mp.val))
+            }
+        }
+        if msg.len > 0u64 { out.push("${kn}: ${msg}") } else { out.push(kn) }
+    } else if kind == KIND_MAP {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let live: u64 = vm.heap.maps[p].live_count
+        out.push("Map(${bi_core_dec_u64(live)}) [")
+        let n: u64 = vm.heap.maps[p].entries.len()
+        let i: u64 = 0u64
+        let first: bool = true
+        while i < n {
+            if vm.heap.maps[p].entries[i].alive {
+                if !first { out.push(",") }
+                first = false
+                let mk: Slot = vm.heap.maps[p].entries[i].key
+                let mv: Slot = vm.heap.maps[p].entries[i].val
+                out.push("[")
+                out.push(bi_core_format_inner(mut vm, mk, mut seen))
+                out.push(",")
+                out.push(bi_core_format_inner(mut vm, mv, mut seen))
+                out.push("]")
+            }
+            i += 1u64
+        }
+        out.push("]")
+    } else if kind == KIND_SET {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let live: u64 = vm.heap.maps[p].live_count
+        out.push("Set(${bi_core_dec_u64(live)}) [")
+        let n: u64 = vm.heap.maps[p].entries.len()
+        let i: u64 = 0u64
+        let first: bool = true
+        while i < n {
+            if vm.heap.maps[p].entries[i].alive {
+                if !first { out.push(",") }
+                first = false
+                let sv: Slot = vm.heap.maps[p].entries[i].key
+                out.push(bi_core_format_inner(mut vm, sv, mut seen))
+            }
+            i += 1u64
+        }
+        out.push("]")
+    } else if kind == KIND_WEAKMAP {
+        out.push("WeakMap { <items unknown> }")
+    } else if kind == KIND_WEAKSET {
+        out.push("WeakSet { <items unknown> }")
+    } else if kind == KIND_PROMISE {
+        out.push("[Promise (await it to get its value)]")
+    } else if kind == KIND_TYPED_VIEW {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let tv: TypedViewObj = vm.heap.typed_views[p]
+        if vm.heap.objs[oid.to_u64()].proto == vm.protos.buffer_proto.to_i32() {
+            if tv.byte_len == 0u64 {
+                out.push("<Buffer>")
+            } else {
+                out.push("<Buffer")
+                let cap: u64 = if tv.byte_len > 50u64 { 50u64 } else { tv.byte_len }
+                let st: u64 = tv.store_id.to_u64()
+                let hex: str = "0123456789abcdef"
+                let bi: u64 = 0u64
+                while bi < cap {
+                    let b: u8 = vm.heap.storages[st].data[tv.byte_offset + bi]
+                    let hi: u64 = (b >> 4u8).to_u64()
+                    let lo: u64 = (b & 15u8).to_u64()
+                    out.push(" ")
+                    out.push(hex[hi..(hi + 1u64)])
+                    out.push(hex[lo..(lo + 1u64)])
+                    bi += 1u64
+                }
+                if tv.byte_len > 50u64 {
+                    let more: u64 = tv.byte_len - 50u64
+                    out.push(" ... ${bi_core_dec_u64(more)} more bytes")
+                }
+                out.push(">")
+            }
+            seen.truncate(seen.len() - 1u64)
+            return out
+        }
+        let tname: str = ops_kind_tag(vm, kind, oid)
+        out.push("${tname}(${bi_core_dec_u64(tv.elem_len)}) [")
+        let i: u64 = 0u64
+        while i < tv.elem_len {
+            if i > 0u64 { out.push(",") }
+            let ev_opt: Option<Slot> = ops_index_read(mut vm, oid, i)
+            if ev_opt is .Some(ev) { out.push(bi_core_format_inner(mut vm, ev, mut seen)) }
+            i += 1u64
+        }
+        out.push("]")
+    } else if kind == KIND_DATE {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let ms: f64 = vm.heap.dates[p]
+        if std.f64.is_nan(ms) { out.push("Invalid Date") } else { out.push(bi_date_iso_string(ms)) }
+    } else if kind == KIND_REGEXP {
+        out.push(ops_show(mut vm, s))
+    } else if kind == KIND_URL {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.urls.len() { out.push(vm.heap.urls[p].href) }
+    } else if kind == KIND_SEARCH_PARAMS {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.search_params.len() { out.push(bi_web_query_text(vm.heap.search_params[p].entries)) }
+    } else if kind == KIND_HEADERS {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        out.push("Headers {")
+        if p < vm.heap.headers.len() {
+            let n: u64 = vm.heap.headers[p].entries.len()
+            let i: u64 = 0u64
+            let first: bool = true
+            while i < n {
+                let hk: str = vm.heap.headers[p].entries[i].key.clone()
+                // Skip earlier duplicate set-cookie so last wins in object form? No: check if already emitted!
+                let hv: str = vm.heap.headers[p].entries[i].val.clone()
+                let is_dup: bool = false
+                let j: u64 = i + 1u64
+                while j < n {
+                    if vm.heap.headers[p].entries[j].key == hk { is_dup = true; break }
+                    j += 1u64
+                }
+                if !is_dup {
+                    if !first { out.push(",") }
+                    first = false
+                    let ks: u32 = str_intern(mut vm.strs, hk)
+                    let vs: u32 = str_intern(mut vm.strs, hv)
+                    out.push(bi_core_quote_str(vm, ks))
+                    out.push(":")
+                    out.push(bi_core_quote_str(vm, vs))
+                }
+                i += 1u64
+            }
+        }
+        out.push("}")
+    } else {
+        out.push("[opaque reference]")
     }
-    "undefined"
+    seen.truncate(seen.len() - 1u64)
+    out
+}
+
+/// One console argument: top-level strings unquoted, everything else readable.
+priv fn bi_core_format_arg(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_undef(s) || val_is_uninit(s) { return "undefined" }
+    if val_is_str(s) { return str_get_utf8(vm.strs, val_as_id(s)) }
+    let seen: Vec<u32> = Vec.new<u32>()
+    bi_core_format_inner(mut vm, s, mut seen)
 }
 
 /// `[Function: name]` for a callable object.
@@ -3593,23 +4370,201 @@ priv fn bi_core_function_label(vm: Vm, s: Slot) -> str {
     "[Function (anonymous)]"
 }
 
-/// `console.table`: an array of rows as one line each, otherwise the value.
-priv fn bi_core_console_table(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
-    let v: Slot = bi_core_arg(args, 0u64);
-    if val_is_obj(v) && bi_core_is_indexed(vm, val_as_id(v)) {
-        let oid: u32 = val_as_id(v);
-        let n: u64 = bi_core_array_len(vm, oid);
-        let i: u64 = 0u64;
-        while i < n {
-            let cell: Slot = bi_core_array_get(vm, oid, i);
-            let row: str = bi_core_format_arg(mut vm, cell);
-            bi_core_log_line(mut vm, "${bi_core_dec_u64(i)}: ", row);
-            i = i + 1u64
+/// Quiet string conversion for console.table column names (objects become "[object Object]", no user toString).
+priv fn bi_core_table_col_name(vm: Vm, s: Slot) -> str {
+    if val_is_str(s) { return str_get_utf8(vm.strs, val_as_id(s)) }
+    if val_is_undef(s) || val_is_uninit(s) { return "undefined" }
+    if val_is_null(s) { return "null" }
+    if val_is_bool(s) { return if val_as_bool(s) { "true" } else { "false" } }
+    if val_is_num(s) { return val_f64_to_str(val_as_num(s)) }
+    if val_is_big(s) { return big_to_str(vm.heap.bigints[val_as_id(s).to_u64()], 10u32) }
+    if val_is_sym(s) { return ops_sym_name(val_as_id(s)) }
+    "[object Object]"
+}
+
+/// Own enumerable cells of one table row item, or [("Value", item)] for primitives/arrays.
+priv fn bi_core_table_row(mut vm: Vm, item: Slot, has_cols: bool, cols: Vec<str>) -> Vec<(str, Slot)> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let cells: Vec<(str, Slot)> = []
+    if val_is_obj(item) && ops_obj_kind(vm, val_as_id(item)) != KIND_ARRAY {
+        let oid: u32 = val_as_id(item)
+        if has_cols {
+            let ci: u64 = 0u64
+            while ci < cols.len() {
+                let ksid: u32 = str_intern(mut vm.strs, cols[ci])
+                let p_opt: Option<Prop> = obj_get_own(vm.heap, oid, ksid, false)
+                if p_opt is .Some(p) {
+                    if (p.flags & PROP_ACCESSOR) != 0u8 {
+                        let aid: u64 = val_as_id(p.val).to_u64()
+                        let hg: bool = aid < vm.heap.accessors.len() && ops_is_callable(vm, vm.heap.accessors[aid].get)
+                        let hs: bool = aid < vm.heap.accessors.len() && ops_is_callable(vm, vm.heap.accessors[aid].set)
+                        let lbl: str = if hg && hs { "[Getter/Setter]" } else if hg { "[Getter]" } else if hs { "[Setter]" } else { "undefined" }
+                        let lsid: u32 = str_intern(mut vm.strs, lbl)
+                        cells.push((cols[ci].clone(), val_str(lsid)))
+                    } else {
+                        cells.push((cols[ci].clone(), p.val))
+                    }
+                }
+                ci += 1u64
+            }
+            return cells
         }
+        let ks: Vec<PropKey> = ops_own_keys_full(mut vm, oid, false, false)
+        let ki: u64 = 0u64
+        while ki < ks.len() {
+            let pk: PropKey = ks[ki]
+            if !pk.is_sym {
+                let kstr: str = str_get_utf8(vm.strs, pk.key)
+                let p_opt: Option<Prop> = obj_get_own(vm.heap, oid, pk.key, false)
+                if p_opt is .Some(p) {
+                    if (p.flags & PROP_ACCESSOR) != 0u8 {
+                        let aid: u64 = val_as_id(p.val).to_u64()
+                        let hg: bool = aid < vm.heap.accessors.len() && ops_is_callable(vm, vm.heap.accessors[aid].get)
+                        let hs: bool = aid < vm.heap.accessors.len() && ops_is_callable(vm, vm.heap.accessors[aid].set)
+                        let lbl: str = if hg && hs { "[Getter/Setter]" } else if hg { "[Getter]" } else if hs { "[Setter]" } else { "undefined" }
+                        let lsid: u32 = str_intern(mut vm.strs, lbl)
+                        cells.push((kstr, val_str(lsid)))
+                    } else {
+                        cells.push((kstr, p.val))
+                    }
+                }
+            }
+            ki += 1u64
+        }
+        return cells
+    }
+    cells.push(("Value", item))
+    cells
+}
+
+/// `console.table`: tab-separated table with `(index)` header matching Rust `console_table`.
+priv fn bi_core_console_table(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let data: Slot = bi_core_arg(args, 0u64);
+    if val_is_undef(data) {
+        bi_core_log_line(mut vm, "", "undefined");
         return
     }
-    let text: str = bi_core_format_arg(mut vm, v);
-    bi_core_log_line(mut vm, "", text)
+    if val_is_obj(data) {
+        let dk: u8 = ops_obj_kind(vm, val_as_id(data))
+        if dk == KIND_PROMISE || dk == KIND_NAMESPACE || ops_is_callable_kind(dk) {
+            let txt_d: str = bi_core_format_arg(mut vm, data);
+            bi_core_log_line(mut vm, "", txt_d);
+            return
+        }
+    }
+    let has_cols: bool = false
+    let cols: Vec<str> = []
+    let col_arg: Slot = bi_core_arg(args, 1u64)
+    if val_is_obj(col_arg) && ops_obj_kind(vm, val_as_id(col_arg)) == KIND_ARRAY {
+        has_cols = true
+        let cid: u32 = val_as_id(col_arg)
+        let cn: u64 = ops_arr_len(vm, cid)
+        let ci: u64 = 0u64
+        while ci < cn {
+            let cv: Slot = if ops_arr_sparse(vm, cid) {
+                match ops_get_elem(mut vm, col_arg, val_num(ci.to_f64())) { .Some(x) => x, .None => SLOT_UNDEF }
+            } else {
+                let raw: Slot = bi_core_array_get(vm, cid, ci)
+                if val_is_uninit(raw) { SLOT_UNDEF } else { raw }
+            }
+            cols.push(bi_core_table_col_name(vm, cv))
+            ci += 1u64
+        }
+    }
+    let row_idxs: Vec<str> = []
+    let row_cells: Vec<Vec<(str, Slot)>> = []
+    if val_is_obj(data) {
+        let did: u32 = val_as_id(data)
+        if ops_obj_kind(vm, did) == KIND_ARRAY {
+            let rn: u64 = ops_arr_len(vm, did)
+            let ri: u64 = 0u64
+            while ri < rn {
+                let rv: Slot = if ops_arr_sparse(vm, did) {
+                    match ops_get_elem(mut vm, data, val_num(ri.to_f64())) { .Some(x) => x, .None => SLOT_UNDEF }
+                } else {
+                    let raw: Slot = bi_core_array_get(vm, did, ri)
+                    if val_is_uninit(raw) { SLOT_UNDEF } else { raw }
+                }
+                row_idxs.push(bi_core_dec_u64(ri))
+                row_cells.push(bi_core_table_row(mut vm, rv, has_cols, cols))
+                ri += 1u64
+            }
+        } else {
+            let rkeys: Vec<PropKey> = ops_own_keys_full(mut vm, did, false, false)
+            let ri: u64 = 0u64
+            while ri < rkeys.len() {
+                let pk: PropKey = rkeys[ri]
+                if !pk.is_sym {
+                    let kstr: str = str_get_utf8(vm.strs, pk.key)
+                    let rv: Slot = match obj_get_own(vm.heap, did, pk.key, false) {
+                        .Some(p) => if (p.flags & PROP_ACCESSOR) != 0u8 { SLOT_UNDEF } else { p.val },
+                        .None => SLOT_UNDEF,
+                    }
+                    row_idxs.push(kstr)
+                    row_cells.push(bi_core_table_row(mut vm, rv, has_cols, cols))
+                }
+                ri += 1u64
+            }
+        }
+    } else {
+        row_idxs.push("0")
+        let single: Vec<(str, Slot)> = [("Value", data)]
+        row_cells.push(single)
+    }
+    let keys: Vec<str> = []
+    if has_cols {
+        let ci: u64 = 0u64
+        while ci < cols.len() { keys.push(cols[ci].clone()); ci += 1u64 }
+    } else {
+        let ri: u64 = 0u64
+        while ri < row_cells.len() {
+            let ci: u64 = 0u64
+            while ci < row_cells[ri].len() {
+                let ck: str = row_cells[ri][ci].0.clone()
+                let seen_k: bool = false
+                let si: u64 = 0u64
+                while si < keys.len() {
+                    if keys[si] == ck { seen_k = true; break }
+                    si += 1u64
+                }
+                if !seen_k { keys.push(ck) }
+                ci += 1u64
+            }
+            ri += 1u64
+        }
+    }
+    let out: str = std.text.with_capacity(128u64)
+    out.push("(index)")
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        out.push("\t")
+        out.push(keys[ki])
+        ki += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < row_idxs.len() {
+        out.push("\n")
+        out.push(row_idxs[ri])
+        let ci: u64 = 0u64
+        while ci < keys.len() {
+            out.push("\t")
+            let k_want: str = keys[ci].clone()
+            let found_v: Slot = SLOT_UNINIT
+            let fi: u64 = 0u64
+            while fi < row_cells[ri].len() {
+                if row_cells[ri][fi].0 == k_want {
+                    found_v = row_cells[ri][fi].1
+                    break
+                }
+                fi += 1u64
+            }
+            if !val_is_uninit(found_v) && !val_is_undef(found_v) {
+                out.push(bi_core_format_arg(mut vm, found_v))
+            }
+            ci += 1u64
+        }
+        ri += 1u64
+    }
+    bi_core_log_line(mut vm, "", out)
 }
 
 /// `console.assert`: logs only when the first argument is falsy.
@@ -3617,13 +4572,16 @@ priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.
     if ops_truthy(vm, bi_core_arg(args, 0u64)) { return }
     let body: str = std.text.with_capacity(64u64);
     body.push("Assertion failed");
+    if args.len() > 1u64 && val_is_str(args[1u64]) {
+        body.push(":");
+    }
     let i: u64 = 1u64;
     while i < args.len() {
         body.push(" ");
         body.push(bi_core_format_arg(mut vm, args[i]));
         i = i + 1u64
     }
-    bi_core_log_line(mut vm, "", body)
+    bi_core_log_line(mut vm, "[error] ", body)
 }
 
 /// `console.count`: increments and logs one named counter.
@@ -3640,11 +4598,9 @@ priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
 priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let v: Slot = bi_core_arg(args, 0u64);
     if val_is_undef(v) { return fallback.clone() }
+    if val_is_obj(v) { return ops_key_message_inner(mut vm, v, 0u32) }
     let t: Option<str> = bi_core_to_text(mut vm, v);
-    if t is .Some(text) {
-        if text.len == 0u64 { return fallback.clone() }
-        return text
-    }
+    if t is .Some(text) { return text }
     fallback.clone()
 }
 
@@ -3659,41 +4615,67 @@ priv fn bi_core_console_group(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
     }
 }
 
-/// `console.trace`: the message then the current call depth.
+/// `console.trace`: logs `[error] Trace` or `[error] Trace: <args>`.
 priv fn bi_core_console_trace(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 {
+        bi_core_log_line(mut vm, "[error] ", "Trace");
+        return
+    }
     let body: str = std.text.with_capacity(64u64);
-    body.push("Trace");
+    body.push("Trace: ");
     let i: u64 = 0u64;
     while i < args.len() {
-        body.push(" ");
+        if i > 0u64 { body.push(" ") }
         body.push(bi_core_format_arg(mut vm, args[i]));
         i = i + 1u64
     }
-    let depth: str = bi_core_dec_u64(vm.frames.len());
-    bi_core_log_line(mut vm, "", "${body} (depth ${depth})")
+    bi_core_log_line(mut vm, "[error] ", body)
 }
 
-/// `console.time`: records a start timestamp.
+/// `console.time`: records a start timestamp or warns if the label already exists.
 priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if !vm_check_clock(mut vm) { return }
     let label: str = bi_core_console_label(mut vm, args, "default");
+    if vm.console.timers.lookup_str(label) is .Some(_) {
+        bi_core_log_line(mut vm, "[warn] ", "Label '${label}' already exists for console.time()");
+        return
+    }
     let now: i64 = vm_now_ms();
     vm.console.timers.insert(label, now);
     ()
 }
 
-/// `console.timeLog` / `console.timeEnd`: reports elapsed milliseconds.
+/// `console.timeLog` / `console.timeEnd`: reports elapsed duration or warns if missing.
 @overflow(wrap)
 priv fn bi_core_console_time_log(mut vm: Vm, args: Vec<Slot>, end: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if !vm_check_clock(mut vm) { return }
     let label: str = bi_core_console_label(mut vm, args, "default");
-    let start: Option<i64> = vm.console.timers.lookup(label);
-    if start is .Some(t0) {
-        let now: i64 = vm_now_ms();
-        let ms: i64 = now - t0;
-        if end { if vm.console.timers.remove(label.clone()) is .Some(_) { () } };
-        bi_core_log_line(mut vm, "", "${label}: ${bi_core_dec_i64(ms)}ms")
+    let start: Option<i64> = vm.console.timers.lookup_str(label);
+    if start is .None {
+        let mname: str = if end { "timeEnd" } else { "timeLog" };
+        bi_core_log_line(mut vm, "[warn] ", "No such label '${label}' for console.${mname}()");
+        return
     }
+    let t0: i64 = if start is .Some(v) { v } else { 0i64 };
+    let now: i64 = vm_now_ms();
+    let ms: i64 = if now >= t0 { now - t0 } else { 0i64 };
+    if end { if vm.console.timers.remove(label.clone()) is .Some(_) { () } };
+    let dur: str = if ms < 1000i64 {
+        "${bi_core_dec_i64(ms)}.000ms"
+    } else {
+        let secs: f64 = ms.to_f64() / 1000.0;
+        "${bi_core_to_fixed(secs, 3u64)}s"
+    };
+    let line: str = "${label}: ${dur}";
+    if !end && args.len() > 1u64 {
+        let i: u64 = 1u64;
+        while i < args.len() {
+            line.push(" ");
+            line.push(bi_core_format_arg(mut vm, args[i]));
+            i = i + 1u64
+        }
+    }
+    bi_core_log_line(mut vm, "", line)
 }
 
 // ---------------------------------------------------------------------------
@@ -3719,9 +4701,13 @@ priv fn bi_core_global_fn(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { 
         return SLOT_UNDEF
     }
     if op == BI_G_REQUIRE {
-        let t: Option<str> = bi_core_to_text(mut vm, bi_core_arg(args, 0u64));
-        if t is .Some(spec) { return bi_core_require(mut vm, spec) }
-        return SLOT_UNDEF
+        let arg0: Slot = bi_core_arg(args, 0u64);
+        if !val_is_str(arg0) {
+            vm_throw_type(mut vm, "require expects a module name string.");
+            return SLOT_UNDEF
+        }
+        let spec: str = str_get_utf8(vm.strs, val_as_id(arg0));
+        return bi_core_require(mut vm, spec)
     }
     SLOT_UNDEF
 }
@@ -3833,34 +4819,55 @@ priv fn bi_core_is_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
-/// `require(spec)`: a global of that name, a session export, or a thrown `Error`.
-priv fn bi_core_require(mut vm: Vm, spec: str) -> Slot {
-    let id: u32 = str_intern(mut vm.strs, spec);
-    let g: Option<Slot> = vm.globals.lookup(id);
-    if g is .Some(v) { return v }
-    if val_is_obj(vm.session_exports) {
-        let oid: u32 = val_as_id(vm.session_exports);
-        let p: Option<Prop> = obj_get_own(vm.heap, oid, id, false);
-        if p is .Some(pr) { return pr.val }
-    }
-    vm_throw_err(mut vm, "Error", "Module not found: ${spec}");
+/// `require(spec)`: resolves a built-in/host module or throws the reference cannotImport Error.
+priv fn bi_core_require(mut vm: Vm, spec: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
+    let got: Option<Slot> = host_module(mut vm, spec);
+    if got is .Some(v) { return v }
     SLOT_UNDEF
 }
 
-/// `%import(spec, kind, name)`: the module namespace, or one named export of it.
+/// `%import(spec, kind, name)`: the module namespace, default, or named export of it.
 priv fn bi_core_import_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let ts: Option<str> = bi_core_to_text(mut vm, bi_core_arg(args, 0u64));
     if ts is .None { return SLOT_UNDEF }
     let spec: str = if ts is .Some(v) { v } else { "" };
-    let base: Slot = bi_core_require(mut vm, spec);
-    if vm.has_exception { return SLOT_UNDEF }
+    let kind_n: f64 = if args.len() > 1u64 && val_is_num(args[1u64]) { val_as_num(args[1u64]) } else { 0.0 };
+    if kind_n == 4.0 {
+        let pid: u32 = prom_new(mut vm);
+        if pid == PROM_BAD { return SLOT_UNDEF }
+        let ns_opt: Option<Slot> = host_module_namespace(mut vm, spec);
+        if ns_opt is .None {
+            if vm.has_fatal { return SLOT_UNDEF }
+            let err: Slot = vm.exception;
+            vm.has_exception = false;
+            prom_reject(mut vm, pid, err);
+            return val_obj(pid)
+        }
+        let ns: Slot = if ns_opt is .Some(v) { v } else { SLOT_UNDEF };
+        prom_resolve(mut vm, pid, ns);
+        return val_obj(pid)
+    }
+    if kind_n == 1.0 {
+        let ns_opt: Option<Slot> = host_module_namespace(mut vm, spec);
+        if ns_opt is .Some(v) { return v }
+        return SLOT_UNDEF
+    }
+    let base_opt: Option<Slot> = host_module(mut vm, spec);
+    if base_opt is .None { return SLOT_UNDEF }
+    let base: Slot = if base_opt is .Some(v) { v } else { SLOT_UNDEF };
     let tn: Option<str> = bi_core_to_text(mut vm, bi_core_arg(args, 2u64));
     if tn is .None { return SLOT_UNDEF }
     let name: str = if tn is .Some(v) { v } else { "" };
     if name.len == 0u64 { return base }
     let key: u32 = str_intern(mut vm.strs, name);
+    if val_is_obj(base) {
+        let bid: u32 = val_as_id(base);
+        if !ops_has_key(vm, bid, key, false) {
+            vm_throw_syntax(mut vm, "\"${spec}\" has no export named \"${name}\".");
+            return SLOT_UNDEF
+        }
+    }
     let r: Option<Slot> = ops_get_prop(mut vm, base, key, false);
     if r is .Some(v) { return v }
-    vm_throw_err(mut vm, "Error", "Module not found: ${spec}");
     SLOT_UNDEF
 }
