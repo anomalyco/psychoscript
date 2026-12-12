@@ -39,14 +39,16 @@ use crate::vm::Vm;
 
 /// What one object counts toward [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes) in the size model, before
 /// its properties and elements: an embedder can derive [`Limits::max_objects`](crate::Limits::max_objects) from a
-/// byte budget with it (`max_heap_bytes / OBJECT_BYTES`), as no run can hold more objects than that within the budget.
+/// byte budget with it (`max_heap_bytes / OBJECT_BYTES`, plus headroom for base/built-in/boot objects that
+/// `max_heap_bytes` does not charge).
 pub const OBJECT_BYTES: u64 = 64;
 pub(crate) const PROPERTY_BYTES: u64 = 32;
 pub(crate) const ELEMENT_BYTES: u64 = 16;
 pub(crate) const ENTRY_BYTES: u64 = 32;
 /// What one string counts toward [`Limits::max_heap_bytes`](crate::Limits::max_heap_bytes) in the size model, before
 /// its text (two per UTF-16 code unit): an embedder can derive [`Limits::max_strings`](crate::Limits::max_strings)
-/// from a byte budget with it (`max_heap_bytes / STRING_BYTES`).
+/// from a byte budget with it (`max_heap_bytes / STRING_BYTES`, plus headroom for base/built-in/boot strings that
+/// `max_heap_bytes` does not charge).
 pub const STRING_BYTES: u64 = 16;
 pub(crate) const BIGINT_BYTES: u64 = 16;
 /// What a unit of fuel is assumed to allocate, for growth nothing else counts (`push`, a property added).
@@ -333,7 +335,7 @@ impl Vm {
 
     /// Ends the run with the limit's `MemoryLimitExceeded`, as a measurement over it does.
     fn heap_over(&mut self, limit: u64) {
-        let message = match self.limits.names.max_heap_bytes {
+        let message = match self.limits.names.max_heap_bytes() {
             Some(setting) => {
                 format!("Execution exceeded its memory limit of {limit} bytes; raise {setting}.")
             }

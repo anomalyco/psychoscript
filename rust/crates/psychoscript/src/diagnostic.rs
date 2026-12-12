@@ -4,9 +4,9 @@
 use std::fmt;
 
 /// What the embedder calls the settings behind [`Limits`]: a limit stop's message names the setting that raises it.
-/// `None` (the default) names the `Limits` field (`Limits::max_objects`), and `MemoryLimitExceeded` then names none.
-/// Host configuration, like [`Runtime::locale`](crate::Runtime::locale): never saved with a run, so a resumed run or
-/// restored session takes the names of the runtime that resumes it.
+/// `None` (the default, or an empty/whitespace-only string) names the `Limits` field (`Limits::max_objects`), and
+/// `MemoryLimitExceeded` then names none. Host configuration, like [`Runtime::locale`](crate::Runtime::locale): never
+/// saved with a run, so a resumed run or restored session takes the names of the runtime that resumes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LimitNames {
     /// The setting [`Limits::max_objects`] comes from, as in `"raise max_objects"`.
@@ -15,6 +15,20 @@ pub struct LimitNames {
     pub max_strings: Option<&'static str>,
     /// The setting [`Limits::max_heap_bytes`] comes from.
     pub max_heap_bytes: Option<&'static str>,
+}
+
+impl LimitNames {
+    pub(crate) fn max_objects(self) -> Option<&'static str> {
+        self.max_objects.filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn max_strings(self) -> Option<&'static str> {
+        self.max_strings.filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn max_heap_bytes(self) -> Option<&'static str> {
+        self.max_heap_bytes.filter(|s| !s.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

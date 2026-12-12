@@ -1051,7 +1051,6 @@ fn diagnostic_json(d: &Diagnostic) -> String {
     Data::Object(fields).to_json_string()
 }
 
-/// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.
 /// The diagnostic for the run's fatal stop: a limit stop is located at the site it was raised at.
 pub(crate) fn fatal_diagnostic(
     vm: &Vm,
@@ -1072,6 +1071,7 @@ pub(crate) fn fatal_diagnostic(
     d
 }
 
+/// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.
 pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
     Diagnostic {
         kind,
