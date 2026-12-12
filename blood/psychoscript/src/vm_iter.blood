@@ -2133,7 +2133,7 @@ fn iter_gen_can_direct_step(vm: Vm, iter: Slot) -> bool {
 /// anything. The shortcut is skipped for `OP_YIELD_STAR`, which parks on its own instruction with
 /// the same `VM_YIELD_MARK` but resumes by reading the request pair to forward to its delegate.
 @inline
-fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32) -> u8 {
+fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32, iter_slot: u32) -> u8 {
     if !iter_gen_can_direct_step(vm, iter) { return 0u8 }
     let gid: u32 = val_as_id(iter)
     let gi: u64 = vm.heap.objs[gid.to_u64()].payload.to_u64()
@@ -2157,10 +2157,12 @@ fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32) -> u8 {
         while vm.gen_resumer_exit.len() < need {
             vm.gen_resumer_exit.push(0u32)
             vm.gen_resumer_dst.push(0xffff_ffffu32)
+            vm.gen_resumer_iter_slot.push(0xffff_ffffu32)
         }
     }
     vm.gen_resumer_exit[gi] = exit_pc
     vm.gen_resumer_dst[gi] = 0xffff_ffffu32
+    vm.gen_resumer_iter_slot[gi] = iter_slot
 
     let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
     let pc: u32 = vm.heap.generators[gi].saved.pc

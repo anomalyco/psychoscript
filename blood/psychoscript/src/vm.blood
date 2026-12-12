@@ -261,6 +261,8 @@ struct Vm {
     gen_resumer_exit: Vec<u32>
     /// Target local slot in the caller frame for `OP_ITER_STEP_LOCAL`, or `0xFFFF_FFFF` to push on stack.
     gen_resumer_dst: Vec<u32>
+    /// Caller-frame local slot holding the iterator for `FRAME_GEN_ITER`, cleared to `SLOT_UNDEF` on completion/throw.
+    gen_resumer_iter_slot: Vec<u32>
     /// Flattened instruction pool for all prototypes of `vm.program`: removes double indirection
     /// (`protos[at].code[pc]` -> `code_flat[cbase + pc]`) on every bytecode fetch.
     code_flat: Vec<Inst>
@@ -534,6 +536,7 @@ fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.Clock
         gen_stacks: []
         gen_resumer_exit: []
         gen_resumer_dst: []
+        gen_resumer_iter_slot: []
         code_flat: []
         proto_code_off: []
         gen_resumer_is_iter: []
@@ -2737,6 +2740,18 @@ fn vm_unwind_to(mut vm: Vm, floor: u64) {
         // like any other: the throw ends it, so a later `next` answers `{undefined, true}`
         // instead of running on.
         if kind == FRAME_GENERATOR || kind == FRAME_GEN_ITER {
+            if kind == FRAME_GEN_ITER && fi > 0u64 && vm_obj_alive(vm, aux) {
+                let gi: u64 = vm.heap.objs[aux.to_u64()].payload.to_u64()
+                if gi < vm.gen_resumer_iter_slot.len() {
+                    let islot: u32 = vm.gen_resumer_iter_slot[gi]
+                    if islot != 0xffff_ffffu32 {
+                        let cslot: u64 = vm.frames[fi - 1u64].base.to_u64() + islot.to_u64()
+                        if cslot < vm.stack.len() {
+                            vm.stack[cslot] = SLOT_UNDEF
+                        }
+                    }
+                }
+            }
             vm_finish_generator(mut vm, aux)
         }
         if kind == FRAME_ASYNC {
@@ -6416,6 +6431,10 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                 let it_slot: u64 = (a & 0xffffu32).to_u64()
                 let dst_slot: u32 = a >> 16u32
                 let it: Slot = vm.stack[base + it_slot]
+                if val_is_undef(it) {
+                    pc = b.to_u64()
+                    continue
+                }
                 vm.frames[fi].pc = pc.to_u32()
                 if val_is_obj(it) {
                     let gid: u32 = val_as_id(it)
@@ -6444,6 +6463,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                                 vm.gen_fast_exit = b
                             }
                             vm.gen_resumer_dst[gi] = dst_slot
+                            vm.gen_resumer_iter_slot[gi] = it_slot.to_u32()
                             vm.gen_ret_fi = fi
                             vm.gen_ret_at = at
                             vm.gen_ret_cbase = cbase
@@ -6515,6 +6535,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                                         }
                                         if yielded { continue }
                                         vm.heap.iters[ip].done = true
+                                        vm.stack[base + it_slot] = SLOT_UNDEF
                                         pc = b.to_u64()
                                         continue
                                     }
@@ -6523,7 +6544,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                         }
                     }
                 }
-                let fast: u8 = iter_gen_enter_inline(mut vm, it, b)
+                let fast: u8 = iter_gen_enter_inline(mut vm, it, b, it_slot.to_u32())
                 if fast == 1u8 {
                     let pid: u32 = vm.frames[vm.frames.len() - 1u64].proto_id
                     let pat: u64 = pid.to_u64()
@@ -6696,6 +6717,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                     // the exit instruction the step parked on gen_resumer_exit.
                     let gid: u64 = vm.frames[fi].aux_id.to_u64()
                     let exit: u32 = 0u32
+                    let islot: u32 = 0xffff_ffffu32
                     if gid < vm.heap.objs.len() && vm.heap.objs[gid].alive {
                         let gi: u64 = vm.heap.objs[gid].payload.to_u64()
                         if gi < vm.heap.generators.len() {
@@ -6703,6 +6725,9 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                             vm.heap.generators[gi].saved.yield_pc = 0u32
                             if gi < vm.gen_resumer_exit.len() {
                                 exit = vm.gen_resumer_exit[gi]
+                            }
+                            if gi < vm.gen_resumer_iter_slot.len() {
+                                islot = vm.gen_resumer_iter_slot[gi]
                             }
                         }
                     }
@@ -6714,6 +6739,12 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                     vm.frames.truncate(fi)
                     if fi > 0u64 {
                         vm.frames[fi - 1u64].pc = exit
+                        if islot != 0xffff_ffffu32 {
+                            let cslot: u64 = vm.frames[fi - 1u64].base.to_u64() + islot.to_u64()
+                            if cslot < vm.stack.len() {
+                                vm.stack[cslot] = SLOT_UNDEF
+                            }
+                        }
                     }
                     frame_dirty = true
                     continue
@@ -6757,6 +6788,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                 if rkind == FRAME_GEN_ITER {
                     let gid: u64 = vm.frames[fi].aux_id.to_u64()
                     let exit: u32 = 0u32
+                    let islot: u32 = 0xffff_ffffu32
                     if gid < vm.heap.objs.len() && vm.heap.objs[gid].alive {
                         let gi: u64 = vm.heap.objs[gid].payload.to_u64()
                         if gi < vm.heap.generators.len() {
@@ -6764,6 +6796,9 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                             vm.heap.generators[gi].saved.yield_pc = 0u32
                             if gi < vm.gen_resumer_exit.len() {
                                 exit = vm.gen_resumer_exit[gi]
+                            }
+                            if gi < vm.gen_resumer_iter_slot.len() {
+                                islot = vm.gen_resumer_iter_slot[gi]
                             }
                         }
                     }
@@ -6775,6 +6810,12 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                     vm.frames.truncate(fi)
                     if fi > 0u64 {
                         vm.frames[fi - 1u64].pc = exit
+                        if islot != 0xffff_ffffu32 {
+                            let cslot: u64 = vm.frames[fi - 1u64].base.to_u64() + islot.to_u64()
+                            if cslot < vm.stack.len() {
+                                vm.stack[cslot] = SLOT_UNDEF
+                            }
+                        }
                     }
                     frame_dirty = true
                     continue
@@ -7169,6 +7210,10 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
             }
             124u8 => { // OP_ITER_STEP
                 let it: Slot = vm.stack[base + a.to_u64()]
+                if val_is_undef(it) {
+                    pc = b.to_u64()
+                    continue
+                }
                 vm.frames[fi].pc = pc.to_u32()
                 // A bare sync generator this loop has already stepped: its frame goes on top of the
                 // caller's here, with no `next` call, no `{ value, done }` object, no
@@ -7206,6 +7251,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                                 vm.gen_fast_exit = b
                             }
                             vm.gen_resumer_dst[gi] = 0xffff_ffffu32
+                            vm.gen_resumer_iter_slot[gi] = a
                             vm.gen_ret_fi = fi
                             vm.gen_ret_at = at
                             vm.gen_ret_cbase = cbase
@@ -7304,6 +7350,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                                         stack_drop: 0u32
                                     })
                                     vm.gen_resumer_dst[gi] = 0xffff_ffffu32
+                                    vm.gen_resumer_iter_slot[gi] = a
                                     vm.heap.generators[gi].state = GEN_EXECUTING
                                     vm.gen_fast_exit = b
                                     gen_ret_valid = false
@@ -7331,6 +7378,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                             let isub: u8 = vm.heap.iters[ip].sub_kind
                             if (ik == ITER_SET && isub != 2u8) || (ik == ITER_MAP && isub != 2u8) {
                                 if vm.heap.iters[ip].done {
+                                    vm.stack[base + a.to_u64()] = SLOT_UNDEF
                                     pc = b.to_u64()
                                     continue
                                 }
@@ -7359,6 +7407,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                                         }
                                         if yielded { continue }
                                         vm.heap.iters[ip].done = true
+                                        vm.stack[base + a.to_u64()] = SLOT_UNDEF
                                         pc = b.to_u64()
                                         continue
                                     }
@@ -7370,7 +7419,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                 // Everything else, including the first step of any generator: the general entry
                 // proves the object really is a bare sync generator nothing has shadowed, then
                 // parks its frame here.
-                let fast: u8 = iter_gen_enter_inline(mut vm, it, b)
+                let fast: u8 = iter_gen_enter_inline(mut vm, it, b, a)
                 if fast == 1u8 {
                     let pid: u32 = vm.frames[vm.frames.len() - 1u64].proto_id
                     let pat: u64 = pid.to_u64()
@@ -9344,12 +9393,23 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         if slot < vm.stack.len() {
             it = vm.stack[slot]
         }
+        if val_is_undef(it) {
+            vm.stack.push(SLOT_UNDEF)
+            return 0u8
+        }
         let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
         if stepped is .Some(pair) {
             if pair.1 {
+                if slot < vm.stack.len() {
+                    vm.stack[slot] = SLOT_UNDEF
+                }
                 vm.stack.push(SLOT_UNDEF)
             } else {
                 vm.stack.push(pair.0)
+            }
+        } else {
+            if slot < vm.stack.len() {
+                vm.stack[slot] = SLOT_UNDEF
             }
         }
     } else if op == OP_ITER_REST {
@@ -9357,6 +9417,11 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         let it: Slot = SLOT_UNDEF
         if slot < vm.stack.len() {
             it = vm.stack[slot]
+        }
+        if val_is_undef(it) {
+            let empty_arr: Slot = vm_args_array(mut vm, [], 0u64)
+            vm.stack.push(empty_arr)
+            return 0u8
         }
         if iter_known_array_len(vm, it) is .Some(rem) {
             if rem > vm.limits.max_array_length {
@@ -9375,6 +9440,9 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
             if stepped is .Some(pair) {
                 if pair.1 {
+                    if slot < vm.stack.len() {
+                        vm.stack[slot] = SLOT_UNDEF
+                    }
                     going = false
                 } else {
                     if rest.len() >= vm.limits.max_array_length {
@@ -9384,8 +9452,14 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
                     rest.push(pair.0)
                 }
             } else {
+                if slot < vm.stack.len() {
+                    vm.stack[slot] = SLOT_UNDEF
+                }
                 going = false
             }
+        }
+        if vm.has_exception || vm.has_fatal {
+            return 0u8
         }
         let arr: Slot = vm_args_array(mut vm, rest, 0u64)
         vm.stack.push(arr)

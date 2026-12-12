@@ -1837,3 +1837,272 @@ return {
         }
     }
 }
+
+test "thermite PR386: array destructuring iterator exhaustion in plan, world, and labels modes" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let script_code: str = """
+// 1. Exact Dax repro: empty array destructuring into 2+ bindings
+function handle(req, state) {
+  const [x, y] = [];
+  return { status: 200, body: [x, y], state };
+}
+const h = handle({}, { ok: true });
+
+// 2. Assignment destructuring, rest, defaults, holes, nested patterns
+let ax = 1, ay = 2;
+[ax, ay] = [];
+const [r1, r2, ...restEmpty] = [];
+const [d1, d2, d3 = 7] = [1];
+const [[n1], n2] = [[], 2];
+const [, , holeDef = 9, ...holeRest] = [];
+
+// 3. Generators & Set/Map iterators
+function* emptyGen() {}
+function* oneGen() { yield 11; }
+const [eg1, eg2, ...egRest] = emptyGen();
+const [og1, og2, og3 = 33, ...ogRest] = oneGen();
+const [s1, s2] = new Set();
+const [m1, m2] = new Map();
+
+// 4. Custom iterators: verify ECMA-262 IteratorStep/IteratorClose call counts
+function makeCustom(items, throwAt) {
+  const log = { next: 0, ret: 0 };
+  const iterable = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          log.next += 1;
+          if (throwAt === log.next) throw new Error("step-boom");
+          if (i < items.length) return { value: items[i++], done: false };
+          return { value: undefined, done: true };
+        },
+        return() {
+          log.ret += 1;
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+  return { iterable, log };
+}
+
+// 4a. Immediately done custom iterator: next() called ONCE, return() called ZERO times
+const cEmpty = makeCustom([], -1);
+const [cx, cy, cz] = cEmpty.iterable;
+
+// 4b. Immediately done with hole + default + rest: next() ONCE, return() ZERO times
+const cHoleRest = makeCustom([], -1);
+const [ch1, , ch3 = 42, ...chRest] = cHoleRest.iterable;
+
+// 4c. 1-item custom iterator exhausted by ...rest: next() TWICE, return() ZERO times
+const cRestExhaust = makeCustom([10], -1);
+const [cr1, ...crRest] = cRestExhaust.iterable;
+
+// 4d. 2-item custom iterator NOT exhausted (early exit): next() ONCE, return() ONCE
+const cEarly = makeCustom([10, 20], -1);
+const [ce1] = cEarly.iterable;
+
+// 4e. Custom iterator whose next() throws: return() MUST NOT be called
+const cThrow = makeCustom([10, 20], 1);
+let threwMsg = "";
+try {
+  const [ct1, ct2] = cThrow.iterable;
+} catch (e) {
+  threwMsg = e.message;
+}
+
+// 4f. Custom iterator whose next() throws inside ...rest: return() MUST NOT be called
+const cRestThrow = makeCustom([10, 20], 2);
+let restThrewMsg = "";
+try {
+  const [crt1, ...crtRest] = cRestThrow.iterable;
+} catch (e) {
+  restThrewMsg = e.message;
+}
+
+return {
+  hOk: h.status === 200 && h.body.length === 2 && h.body[0] === undefined && h.body[1] === undefined && h.state.ok === true,
+  hJson: JSON.stringify(h.body),
+  assignOk: ax === undefined && ay === undefined,
+  restEmptyOk: r1 === undefined && r2 === undefined && Array.isArray(restEmpty) && restEmpty.length === 0,
+  defOk: d1 === 1 && d2 === undefined && d3 === 7,
+  nestedOk: n1 === undefined && n2 === 2,
+  holeOk: holeDef === 9 && Array.isArray(holeRest) && holeRest.length === 0,
+  genOk: eg1 === undefined && eg2 === undefined && egRest.length === 0 && og1 === 11 && og2 === undefined && og3 === 33 && ogRest.length === 0,
+  setMapOk: s1 === undefined && s2 === undefined && m1 === undefined && m2 === undefined,
+  cEmptyOk: cx === undefined && cy === undefined && cz === undefined && cEmpty.log.next === 1 && cEmpty.log.ret === 0,
+  cHoleRestOk: ch1 === undefined && ch3 === 42 && chRest.length === 0 && cHoleRest.log.next === 1 && cHoleRest.log.ret === 0,
+  cRestExhaustOk: cr1 === 10 && crRest.length === 0 && cRestExhaust.log.next === 2 && cRestExhaust.log.ret === 0,
+  cEarlyOk: ce1 === 10 && cEarly.log.next === 1 && cEarly.log.ret === 1,
+  cThrowOk: threwMsg === "step-boom" && cThrow.log.next === 1 && cThrow.log.ret === 0,
+  cRestThrowOk: restThrewMsg === "step-boom" && cRestThrow.log.next === 2 && cRestThrow.log.ret === 0,
+};
+"""
+
+        let destr_script: ps.Script = ps.Script { name: "destr.js", code: script_code }
+        // Run in: (0) Plan mode labels OFF, (1) World mode labels OFF, (2) Plan mode labels ON
+        let plan_off: ps.RunSpec = ps.run_spec_default()
+        plan_off.purpose = ps.Purpose.Plan
+        plan_off.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+
+        let world_off: ps.RunSpec = ps.run_spec_default()
+
+        let plan_on: ps.RunSpec = ps.run_spec_default()
+        plan_on.purpose = ps.Purpose.Plan
+        plan_on.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        plan_on.labels = true
+
+        let outs: Vec<ps.Outcome> = [
+            ps.run_pure(plan_off, destr_script),
+            ps.run_pure(world_off, destr_script),
+            ps.run_pure(plan_on, destr_script),
+        ]
+        for idx in 0..outs.len() {
+            match outs[idx].result {
+                ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                    match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                    assert (ps.Value.text(values[1u64]) ?? "") == "[null,null]"
+                    for k in 2u64..values.len() {
+                        match values[k] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                    }
+                }
+                _ => assert false,
+            }
+        }
+
+        // Also check labeled empty & 1-element arrays with labels ON
+        let lbl_spec: ps.RunSpec = ps.run_spec_default()
+        lbl_spec.purpose = ps.Purpose.Plan
+        lbl_spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        lbl_spec.labels = true
+        let lbl_out: ps.Outcome = ps.run_pure(lbl_spec, ps.Script {
+            name: "destr_lbl.js",
+            code: """
+const emptyL = __ps_label([], "pending:empty");
+const [lx, ly, ...lrest] = emptyL;
+const oneL = __ps_label([99], "pending:one");
+const [a1, a2, a3 = 5, ...arest] = oneL;
+return {
+  emptyOk: lx === undefined && ly === undefined && Array.isArray(lrest) && lrest.length === 0,
+  oneOk: a1 === 99 && a2 === undefined && a3 === 5 && Array.isArray(arest) && arest.length === 0,
+};
+""",
+        })
+        match lbl_out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // Also test Dax's exact handle(req, state) repro via session API in plan mode
+        provide { ps.NoOs, ps.NoCodeStore } {
+            let rt: PsRuntime = rt_new()
+            rt.plan_mode = true
+            let s0: OutcomeData = rt_session_start(mut rt, "function handle(req, state) { const [x, y] = []; return { status: 200, body: [x, y], state } } return { handle }")
+            assert s0.ok
+            let s1: OutcomeData = rt_session_call(mut rt, "handle", "[{},{\"n\":1}]")
+            assert s1.ok
+            assert s1.value_json == "{\"status\":200,\"body\":[null,null],\"state\":{\"n\":1}}"
+        }
+    }
+}
+
+test "thermite PR386: StdSysOs fs.write honors explicit mode atomically and fs.stat masks 0o7777" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let pid: u32 = std.sys.Process.pid()
+        let dir: str = "/tmp/ps-mode-test-${pid}"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "fs_mode.js",
+            code: """
+const p644 = __dir + "/f644.txt";
+const p755 = __dir + "/f755.sh";
+const p600 = __dir + "/f600.key";
+const p400 = __dir + "/f400.ro";
+const pdef = __dir + "/fdef.txt";
+
+await fs.write(p644, "hello 644", { mode: 0o644 });
+await fs.write(p755, "#!/bin/sh\\necho ok\\n", { mode: 0o755 });
+await fs.write(p600, "top-secret", { mode: 0o600 });
+await fs.write(p400, "readonly-data", { mode: 0o400 });
+await fs.write(pdef, "default-mode");
+
+const s644 = await fs.stat(p644);
+const s755 = await fs.stat(p755);
+const s600 = await fs.stat(p600);
+const s400 = await fs.stat(p400);
+const sdef = await fs.stat(pdef);
+const roText = await fs.read(p400, "utf8");
+
+// Overwriting existing 0o600 file with explicit 0o644 updates mode atomically
+await fs.write(p600, "now-public", { mode: 0o644 });
+const s600After = await fs.stat(p600);
+const txtAfter = await fs.read(p600, "utf8");
+
+await fs.remove(__dir, { recursive: true });
+
+return {
+  m644: s644.mode,
+  m755: s755.mode,
+  m600: s600.mode,
+  m400: s400.mode,
+  mdef: sdef.mode,
+  roText,
+  m600After: s600After.mode,
+  txtAfter,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
+                match values[1u64] { ps.Value.Number { value: n } => assert n == 493.0f64, _ => assert false } // 0o755
+                match values[2u64] { ps.Value.Number { value: n } => assert n == 384.0f64, _ => assert false } // 0o600
+                match values[3u64] { ps.Value.Number { value: n } => assert n == 256.0f64, _ => assert false } // 0o400
+                match values[4u64] {
+                    ps.Value.Number { value: n } => {
+                        let m: u64 = n.to_u64()
+                        // Must be masked to 0o7777 (no S_IFREG bits) and owner rw (0o600) set
+                        assert m <= 4095u64 && (m & 384u64) == 384u64
+                    }
+                    _ => assert false,
+                }
+                assert (ps.Value.text(values[5u64]) ?? "") == "readonly-data"
+                match values[6u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
+                assert (ps.Value.text(values[7u64]) ?? "") == "now-public"
+            }
+            ps.RunResult.Failed { error } => {
+                assert error.message == "UNEXPECTED_OK"
+            }
+            _ => assert false,
+        }
+
+        // Verify restricted fs_roots masks setuid/setgid/sticky bits (0o4755 -> 0o755) via StdSysOs
+        let rdir: str = "/tmp/ps-mode-restricted-${pid}"
+        let _ = try std.sys.Fs.make_dir_all(rdir)
+        provide { ps.StdSysOs, ps.NoCodeStore } {
+            let rt: PsRuntime = rt_new()
+            let cfg: StdConfig = std_config_default()
+            cfg.enabled = true
+            cfg.cwd = rdir.clone()
+            cfg.fs_restricted = true
+            cfg.fs_roots = [rdir.clone()]
+            rt.std_cfg = cfg
+            let rout: OutcomeData = rt_eval(mut rt, """
+await fs.write("suid.bin", "payload", { mode: 0o4755 });
+const st = await fs.stat("suid.bin");
+await fs.remove("suid.bin");
+return st.mode;
+""")
+            let _ = try std.sys.Fs.remove_tree(rdir)
+            assert rout.ok
+            assert rout.value_json == "493" // 0o755
+        }
+    }
+}

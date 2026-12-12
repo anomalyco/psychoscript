@@ -1046,8 +1046,9 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     if args.len() >= 3u64 && val_is_obj(args[2u64]) {
         let ms: Slot = std_opt_field(mut vm, args[2u64], "mode")
         if val_is_num(ms) {
-            let mv: i32 = val_as_num(ms).to_i32()
-            mode = if vm.std_state.cfg.fs_restricted { mv & 511i32 } else { mv }
+            let mv_f: f64 = val_as_num(ms)
+            let mv: i32 = if mv_f >= 0.0f64 { mv_f.to_i32() } else { 0i32 }
+            mode = if vm.std_state.cfg.fs_restricted { mv & 511i32 } else { mv & 4095i32 }
         }
     }
     let pb: [u8] = resolved
