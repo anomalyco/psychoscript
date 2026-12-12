@@ -398,6 +398,9 @@ struct Comp {
     has_err: bool
     err_msg: str
     err_pos: u32
+    /// When true, avoid fusing comparisons into statement jumps so derivation hooks report the
+    /// comparison expression's own start while Branch hooks report the statement's start.
+    labels_enabled: bool
 }
 
 // ---------------------------------------------------------------------------
@@ -2410,7 +2413,7 @@ priv fn comp_patch_jump(mut c: Comp, handle: u32, target: u32) {
 /// handle. A plain local compared with a small constant, or two plain locals compared
 /// with `<`/`<=`, becomes one fused jump instead of a read, a push, a compare and a jump.
 priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32) -> u32 {
-    if cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
+    if !c.labels_enabled && cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
         let op: u8 = a.exprs[cond].op
         if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE {
             let l: u32 = a.exprs[cond].a
@@ -4714,7 +4717,7 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
             comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
         }
     }
-    let fast: u32 = comp_fast_loop_slot(mut c, a, mut strs, sid)
+    let fast: u32 = if c.labels_enabled { COMP_NONE } else { comp_fast_loop_slot(mut c, a, mut strs, sid) }
     if fast != COMP_NONE {
         // The header's increment, comparison and jump become the loop's footer, so the
         // test runs once on entry and once per iteration from the back edge. The footer
@@ -5454,6 +5457,10 @@ priv fn comp_program_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u
 
 /// Compiles an already parsed program body into a fresh program image.
 fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, mut strs: StrTable) -> CompileResult {
+    comp_compile_ast_with(arena, body_start, body_len, src, module_name, false, mut strs)
+}
+
+fn comp_compile_ast_with(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
     let program: ProgramData = bc_program_new(src, module_name)
     // A program may emit 64 instructions per source byte plus a base, never more than
     // the absolute ceiling: nested `try/finally` multiplies bytecode per source byte.
@@ -5478,6 +5485,7 @@ fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, m
         has_err: false
         err_msg: ""
         err_pos: 0u32
+        labels_enabled: labels_enabled
     }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     if c.has_err {
@@ -5501,6 +5509,11 @@ fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, m
 
 /// Parses and compiles a program.
 fn comp_compile(src: str, module_name: str, max_source_bytes: u64, mut strs: StrTable) -> CompileResult {
+    comp_compile_with(src, module_name, max_source_bytes, false, mut strs)
+}
+
+/// Parses and compiles a program, optionally preserving separate comparison/branch positions for labels.
+fn comp_compile_with(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
     let parsed: ParseResult = ps_parse_program(src, max_source_bytes)
     if parsed.ok == false {
         let program: ProgramData = bc_program_new(src, module_name)
@@ -5510,5 +5523,5 @@ fn comp_compile(src: str, module_name: str, max_source_bytes: u64, mut strs: Str
     let bs: u32 = parsed.body_start
     let bl: u32 = parsed.body_len
     let arena: AstArena = parsed.arena
-    comp_compile_ast(arena, bs, bl, src, module_name, mut strs)
+    comp_compile_ast_with(arena, bs, bl, src, module_name, labels_enabled, mut strs)
 }

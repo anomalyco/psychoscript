@@ -644,7 +644,8 @@ fn pe_parse_assign(mut p: Parser) -> u32 {
     let target: u32 = pe_expr_to_pat(mut p, left)
     let value: u32 = pe_parse_assign(mut p)
     pe_leave(mut p)
-    let n: ExprNode = pe_expr_shell(EXPR_ASSIGN, pos)
+    let apos: u32 = if left != AST_NONE { p.arena.exprs[left].pos } else { pos }
+    let n: ExprNode = pe_expr_shell(EXPR_ASSIGN, apos)
     n.op = k
     n.a = target
     n.b = value
@@ -715,7 +716,8 @@ fn pe_parse_cond(mut p: Parser) -> u32 {
     let _ = pe_expect(mut p, TOK_COLON)
     let alternate: u32 = pe_parse_assign(mut p)
     pe_leave(mut p)
-    let n: ExprNode = pe_expr_shell(EXPR_COND, pos)
+    let cpos: u32 = if test_expr != AST_NONE { p.arena.exprs[test_expr].pos } else { pos }
+    let n: ExprNode = pe_expr_shell(EXPR_COND, cpos)
     n.a = test_expr
     n.b = consequent
     n.c = alternate
@@ -878,7 +880,8 @@ fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
                 pe_error(mut p, "cannot mix '??' with '&&' or '||' without parentheses", pos)
                 break
             }
-            let n: ExprNode = pe_expr_shell(EXPR_LOGICAL, pos)
+            let lpos: u32 = if left != AST_NONE { p.arena.exprs[left].pos } else { pos }
+            let n: ExprNode = pe_expr_shell(EXPR_LOGICAL, lpos)
             n.op = k
             n.a = left
             n.b = right
@@ -897,7 +900,8 @@ fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
             }
             let right: u32 = pe_parse_binary(mut p, next_min)
             if entered { pe_leave(mut p) }
-            let n: ExprNode = pe_expr_shell(EXPR_BINARY, pos)
+            let bpos: u32 = if left != AST_NONE { p.arena.exprs[left].pos } else { pos }
+            let n: ExprNode = pe_expr_shell(EXPR_BINARY, bpos)
             n.op = k
             n.a = left
             n.b = right
@@ -977,7 +981,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
         if p.has_err { break }
         let k: u8 = p.lex.cur.kind
         if k == TOK_DOT {
-            let dot_pos: u32 = p.lex.cur.start
+            let dot_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let name: str = pe_parse_prop_name(mut p)
             let n: ExprNode = pe_expr_shell(EXPR_MEMBER, dot_pos)
@@ -986,7 +990,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
             n.end_pos = p.lex.cur.start
             expr = ast_push_expr(mut p.arena, move n)
         } else if k == TOK_LBRACKET {
-            let br_pos: u32 = p.lex.cur.start
+            let br_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let prop: u32 = pe_parse_expr(mut p)
             let _ = pe_expect(mut p, TOK_RBRACKET)
@@ -998,7 +1002,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
             n.end_pos = p.lex.cur.start
             expr = ast_push_expr(mut p.arena, move n)
         } else if k == TOK_QDOT {
-            let q_pos: u32 = p.lex.cur.start
+            let q_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let nk: u8 = p.lex.cur.kind
             if nk == TOK_LPAREN {
@@ -1029,7 +1033,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
                 expr = ast_push_expr(mut p.arena, move n)
             }
         } else if k == TOK_LPAREN {
-            let call_pos: u32 = p.lex.cur.start
+            let call_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let args: (u32, u32) = pe_parse_args(mut p)
             let n: ExprNode = pe_expr_shell(EXPR_CALL, call_pos)
             n.a = expr
@@ -1040,7 +1044,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
         } else if k == TOK_NO_SUB_TMPL || k == TOK_TMPL_HEAD {
             expr = pe_parse_tagged(mut p, expr)
         } else if (k == TOK_PLUSPLUS || k == TOK_MINUSMINUS) && !p.lex.cur.had_newline {
-            let up_pos: u32 = p.lex.cur.start
+            let up_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let n: ExprNode = pe_expr_shell(EXPR_UPDATE, up_pos)
             n.op = k
@@ -1586,20 +1590,20 @@ fn pe_parse_member_no_call(mut p: Parser) -> u32 {
         if p.has_err { break }
         let k: u8 = p.lex.cur.kind
         if k == TOK_DOT {
-            let pos: u32 = p.lex.cur.start
+            let mpos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let name: str = pe_parse_prop_name(mut p)
-            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, pos)
+            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, mpos)
             n.a = expr
             n.str_val = name
             n.end_pos = p.lex.cur.start
             expr = ast_push_expr(mut p.arena, move n)
         } else if k == TOK_LBRACKET {
-            let pos: u32 = p.lex.cur.start
+            let mpos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
             let _ = pe_take(mut p)
             let prop: u32 = pe_parse_expr(mut p)
             let _ = pe_expect(mut p, TOK_RBRACKET)
-            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, pos)
+            let n: ExprNode = pe_expr_shell(EXPR_MEMBER, mpos)
             n.a = expr
             n.b = prop
             n.flag_a = true

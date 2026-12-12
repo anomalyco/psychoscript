@@ -447,7 +447,7 @@ layer TthMockSecrets: ps.Secrets needs { TthSecretsCtrl } {
 // ---------------------------------------------------------------------------
 
 test "thermite: ps.run structured Values, >128KiB host reply, labels, decide/derive hooks, and uncatchable Interrupt" {
-    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
         // 1. Exact IEEE-754 bits (-0.0 & pending placeholder 4.2000000000007e-300), holes, Bytes, >128KiB single-call reply
         TthMockCtrl.reset()
         let spec: ps.RunSpec = ps.run_spec_default()
@@ -589,7 +589,11 @@ try {
         })
         assert out_int.logs.len() == 0u64
         match out_int.result {
-            ps.RunResult.Failed { error } => assert error.kind == "Interrupted",
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ExecutionFailure"
+                assert error.message == "The run was interrupted."
+                assert !error.located
+            }
             _ => assert false,
         }
 
@@ -615,7 +619,7 @@ try {
 // ---------------------------------------------------------------------------
 
 test "thermite: namespaces Bind { global, member, leading } preserves identity & labels and caches resolve" {
-    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
         TthMockCtrl.reset()
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = true
@@ -676,7 +680,7 @@ return { isFn, r1, r2, r3, lastIdentityOk, lastLabelInfo, missingErr };
 // ---------------------------------------------------------------------------
 
 test "thermite: __ps_module caching/frames, __ps_items read-site location, and __ps_label in-place identity" {
-    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
         TthMockCtrl.reset()
         TthMockCtrl.set_decide_mode(5u8) // Abort Branch decisions outside thermite:prelude!
         let spec: ps.RunSpec = ps.run_spec_default()
@@ -766,7 +770,7 @@ return { sameCache, loads, sum, fromPrelude, preludeStack, missingMod, sameId, w
 // ---------------------------------------------------------------------------
 
 test "thermite: plan mode matches thermite planmode.rs UTC dates and located clock/random refusals" {
-    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
         let no_clock: str = "there is no clock here: this code runs many times per plan, and it has to give the same answer every time"
         let no_random: str = "there are no random numbers here: this code runs many times per plan, and it has to give the same answer every time"
         let spec: ps.RunSpec = ps.run_spec_default()
@@ -794,34 +798,36 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
             _ => assert false,
         }
 
-        // 2. Every clock read throws located Error(no_clock)
+        // 2. Every clock read throws located Error(no_clock) at exact planmode.rs line:col
         let clock_cases: Vec<str> = [
             "const clock = Date\nreturn clock.now()",
             "const clock = Date\nconst at = new clock()",
             "const clock = Date\n  clock()",
             "const { time } = console\n\n    time(\"plan\")",
         ]
+        let clock_ats: Vec<str> = ["<program>:2:8", "<program>:2:12", "<program>:2:3", "<program>:3:5"]
         for i in 0..clock_cases.len() {
             let o: ps.Outcome = ps.run(spec.clone(), ps.Script { name: "<program>", code: clock_cases[i].clone() })
             match o.result {
                 ps.RunResult.Failed { error } => {
-                    assert error.message.starts_with("Error: ${no_clock}\n    at <program>:")
+                    assert error.message == "Error: ${no_clock}\n    at ${clock_ats[i]}"
                 }
                 _ => assert false,
             }
         }
 
-        // 3. Every random draw throws located Error(no_random)
+        // 3. Every random draw throws located Error(no_random) at exact planmode.rs line:col
         let rand_cases: Vec<str> = [
             "const { random } = Math\nreturn random()",
             "const source = crypto\nconst id = source.randomUUID()",
             "const source = crypto\n  source.getRandomValues(new Uint8Array(4))",
         ]
+        let rand_ats: Vec<str> = ["<program>:2:8", "<program>:2:12", "<program>:2:3"]
         for i in 0..rand_cases.len() {
             let o: ps.Outcome = ps.run(spec.clone(), ps.Script { name: "<program>", code: rand_cases[i].clone() })
             match o.result {
                 ps.RunResult.Failed { error } => {
-                    assert error.message.starts_with("Error: ${no_random}\n    at <program>:")
+                    assert error.message == "Error: ${no_random}\n    at ${rand_ats[i]}"
                 }
                 _ => assert false,
             }
@@ -853,7 +859,7 @@ return caught
 // ---------------------------------------------------------------------------
 
 test "thermite: Limits.max_array_length (default 10M, raised to 2^30) and exact TimeoutExceeded" {
-    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
         // Default rejects 20_000_000
         let def_out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
             name: "<program>",
@@ -900,7 +906,7 @@ return [a.length, tooBig];
 // ---------------------------------------------------------------------------
 
 test "thermite: host-owned ps.Secrets (split with json layers + seal) and HTTPS via ps.Host.fetch" {
-    provide { TthMockCtrlMem, TthMockHost, TthSecretsCtrlMem, TthMockSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { TthMockCtrlMem, TthMockHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
         TthMockCtrl.reset()
         TthSecretsCtrl.reset()
         let raw_sec: Vec<u8> = []
@@ -971,11 +977,46 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         let cfg: StdConfig = std_config_default()
         cfg.env_vars.insert("HTTP_PROXY", "http://127.0.0.1:8888")
         cfg.env_vars.insert("NO_PROXY", "bypass.local")
-        assert std_select_http_proxy(cfg, "127.0.0.1") is .None
-        assert std_select_http_proxy(cfg, "bypass.local") is .None
-        match std_select_http_proxy(cfg, "example.com") {
-            .Some(prx) => assert prx.host == "127.0.0.1" && prx.port == 8888u32,
-            .None => assert false,
+        provide { ps.StdSysOs } {
+            assert std_select_http_proxy(cfg, "127.0.0.1") is .None
+            assert std_select_http_proxy(cfg, "bypass.local") is .None
+            match std_select_http_proxy(cfg, "example.com") {
+                .Some(prx) => assert prx.host == "127.0.0.1" && prx.port == 8888u32,
+                .None => assert false,
+            }
+        }
+
+        // Also exercise pure-Blood StdSysOs fs.write/read + process.exec (with stdin & secret redaction) — ZERO PsHostAbi!
+        let drv_spec: ps.RunSpec = ps.run_spec_default()
+        drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
+        drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+        let drv_out: ps.Outcome = ps.run(drv_spec, ps.Script {
+            name: "driver_sys.js",
+            code: """
+await fs.write("/tmp/ps-stdsysos-test.txt", "hello-stdsys:" + __tok);
+const rawBack = await fs.read("/tmp/ps-stdsysos-test.txt", "utf8");
+await fs.remove("/tmp/ps-stdsysos-test.txt");
+const ex1 = await process.exec(["/bin/sh", "-c", "cat"], { stdin: "piped:" + __tok });
+return { rawBack, code: ex1.code, stdout: ex1.stdout };
+""",
+        })
+        match drv_out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                assert (ps.Value.text(values[0u64]) ?? "") == "hello-stdsys:my\"secret\\val"
+                match values[1u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                assert (ps.Value.text(values[2u64]) ?? "") == "piped:[secret]"
+            }
+            _ => assert false,
+        }
+
+        // Verify ps.run_pure works with ONLY { ps.Host, ps.Secrets, Clock, Time } (no Fs/Process/Net/PsHostAbi!)
+        let pure_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "pure.js",
+            code: "return 6 * 7;",
+        })
+        match pure_out.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 42.0f64,
+            _ => assert false,
         }
     }
 }
@@ -985,7 +1026,7 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
 // ---------------------------------------------------------------------------
 
 test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS worker threads" {
-    provide { std.tasks.BlockingTasks, ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { std.tasks.BlockingTasks, ps.NoHost, ps.InternalSecrets, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let sum_a: u64 = 0u64
         let sum_b: u64 = 0u64
         scope {
@@ -1009,6 +1050,97 @@ test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS w
         }
         assert sum_a == 5050u64
         assert sum_b == 42u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7b: Exact Rust 0.8.0 parity for binary/Logical/fused if/while places,
+//          String(p).slice(0, 1) derivation op names, and Interrupt outcome
+// ---------------------------------------------------------------------------
+
+test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, String(p) op names, and Interrupt" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [
+            ps.Global.HostFn { name: "__h_pending_num" },
+            ps.Global.HostFn { name: "__h_pending_str" },
+            ps.Global.HostFn { name: "__h_interrupt" },
+        ]
+
+        // 1. Dax's exact wrap(pend()) repro:
+        //    line 1: function wrap(value) {
+        //    line 2:   if (value === null || typeof value !== "object") return value
+        //            col 3=if, col 7=value, col 25=typeof
+        TthMockCtrl.reset()
+        let out_wrap: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nwrap(__h_pending_num())",
+        })
+        assert out_wrap.result is ps.RunResult.Done { .. }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 3u64
+        // derive === at 2:7
+        assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 7u32
+        // derive typeof at 2:25
+        assert drvs[1u64].op == "typeof" && drvs[1u64].at.line == 2u32 && drvs[1u64].at.column == 25u32
+        // derive !== at 2:25
+        assert drvs[2u64].op == "!==" && drvs[2u64].at.line == 2u32 && drvs[2u64].at.column == 25u32
+        // decide Logical at 2:7, decide Branch at 2:3
+        assert decs.len() >= 2u64
+        assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
+        assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
+
+        // 2. Fused if (p > 2) and while (p < 0): derive >/< at p, decide Branch at if/while!
+        TthMockCtrl.reset()
+        let out_cmp: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const p = __h_pending_num()\n  if (p > 2) {}\n  while (p < 0) {}",
+        })
+        assert out_cmp.result is ps.RunResult.Done { .. }
+        let drvs2: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs2: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs2.len() == 2u64
+        assert drvs2[0u64].op == ">" && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
+        assert drvs2[1u64].op == "<" && drvs2[1u64].at.line == 3u32 && drvs2[1u64].at.column == 10u32
+        assert decs2.len() == 2u64
+        assert (decs2[0u64].kind is ps.DecisionKind.Branch) && decs2[0u64].at.line == 2u32 && decs2[0u64].at.column == 3u32
+        assert (decs2[1u64].kind is ps.DecisionKind.Branch) && decs2[1u64].at.line == 3u32 && decs2[1u64].at.column == 3u32
+
+        // 3. String(p).slice(0, 1) and other constructor/static/prototype derivation op names
+        TthMockCtrl.reset()
+        let out_str: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const p = __h_pending_num(); const s = String(p).slice(0, 1); const b = Boolean(p); const n = Number(s); const a = Array.isArray(p); const c = String.fromCharCode(p); return [s, b, n, a, c];",
+        })
+        assert out_str.result is ps.RunResult.Done { .. }
+        let drvs3: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        assert drvs3.len() == 6u64
+        assert drvs3[0u64].op == "String"
+        assert drvs3[1u64].op == "String.prototype.slice"
+        assert drvs3[2u64].op == "Boolean"
+        assert drvs3[3u64].op == "Number"
+        assert drvs3[4u64].op == "Array.isArray"
+        assert drvs3[5u64].op == "String.fromCharCode"
+
+        // 4. Return.Interrupt exact Rust 0.8.0 outcome (uncatchable, ExecutionFailure, unlocated)
+        TthMockCtrl.reset()
+        let out_int: ps.Outcome = ps.run(spec, ps.Script {
+            name: "<program>",
+            code: "try { __h_interrupt() } catch (e) { console.log('c') } finally { console.log('f') }; return 'after'",
+        })
+        assert out_int.logs.len() == 0u64
+        match out_int.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ExecutionFailure"
+                assert error.message == "The run was interrupted."
+                assert !error.located
+                assert error.line == 0u32 && error.column == 0u32
+            }
+            _ => assert false,
+        }
     }
 }
 
@@ -1061,7 +1193,7 @@ fn tth_gen_hostile_js(seed: u64) -> str {
 
 /// Real `blood fuzz` seeded property test proving `ps.run` never traps on hostile/mutated JS!
 test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
-    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = (seed & 1u64) == 1u64
         if (seed & 2u64) != 0u64 {

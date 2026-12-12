@@ -1793,8 +1793,10 @@ static void test_13_dax_review_c_abi(void) {
     check(nint > 0, "interrupt eval returned envelope");
     if (nint > 0) {
         out[(size_t)(nint < 4095 ? nint : 4095)] = '\0';
-        check(strstr((const char *)out, "\"Interrupted\"") != NULL && strstr((const char *)out, "\"logs\":[]") != NULL,
-              "PS_CB_INTERRUPT aborted uncatchably without running catch/finally");
+        check(strstr((const char *)out, "\"ExecutionFailure\"") != NULL
+              && strstr((const char *)out, "The run was interrupted.") != NULL
+              && strstr((const char *)out, "\"logs\":[]") != NULL,
+              "PS_CB_INTERRUPT aborted uncatchably with ExecutionFailure without running catch/finally");
     }
 
     ps_runtime_free(rt);

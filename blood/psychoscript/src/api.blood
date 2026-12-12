@@ -878,13 +878,19 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
     }
 }
 
-/// Runs `script` under `spec` in-process, calling `ps.Host` for host functions, label hooks,
-/// namespaces, modules, and HTTP/HTTPS fetch, and `ps.Secrets` for secret handles.
-fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
-    api_run_inner(spec, script)
+/// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
+/// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
+fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    provide { ps.StdSysOs } { api_run_inner(spec, script) }
 }
 
-priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+/// Runs `script` under `spec` in-process without OS filesystem/process/network services
+/// (for `Program`, `Plan`, `Fake`, or `Check` runs with `spec.std: .None`).
+fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
+    provide { ps.NoOs } { api_run_inner(spec, script) }
+}
+
+priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let lim: VmLimits = api_vm_limits_from_ps(spec.limits)
     if diag_limits_validate(lim) is .Some(msg) {
         return ps.Outcome {
@@ -971,7 +977,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
         }
     }
 
-    let comp: CompileResult = comp_compile(script.code, script_name, lim.max_source_bytes, mut vm.strs)
+    let comp: CompileResult = comp_compile_with(script.code, script_name, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
     if !comp.ok {
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(comp.error) },
@@ -983,7 +989,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
     api_finish_outcome(mut vm, lim)
 }
 
-priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if vm.labels.has_aborted {
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },

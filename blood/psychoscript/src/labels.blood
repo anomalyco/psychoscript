@@ -1665,7 +1665,7 @@ fn lbl_eval_builtin_verdict(cfg: LabelConfig, kind_name: str, labels: Vec<str>) 
     LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
 }
 
-fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !vm.labels.cfg.enabled || set == 0u32 { return .None }
     let kind_name: str = lbl_decision_kind_name(kind)
     let labels: Vec<str> = lbl_labels_of(vm, set)
@@ -1742,7 +1742,7 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
         }
         let out_b: [u8] = vm.labels.hook_out.slice_mut(0u64, LBL_HOOK_OUT_BYTES)
         let pay_b: [u8] = payload
-        let rc: i64 = PsHostAbi.label_decide(
+        let rc: i64 = OsAbi.label_decide(
             vm.labels.cfg.decide_cb,
             vm.labels.cfg.decide_user_data,
             pay_b,
@@ -1784,11 +1784,11 @@ fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val
     .None
 }
 
-fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi } {
     lbl_decide_on(mut vm, kind, set, detail, false, SLOT_UNDEF)
 }
 
-fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !val_is_lbl(s) { return ops_truthy(vm, s) }
     let pair: (Slot, u32) = lbl_unlabel(vm, s)
     let ans: Option<bool> = lbl_decide_on(mut vm, kind, pair.1, detail, true, s)
@@ -1799,7 +1799,7 @@ fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Hos
     }
 }
 
-fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !val_is_lbl(s) {
         return if undef_only { val_is_undef(s) } else { val_is_nullish(s) }
     }
@@ -1882,7 +1882,7 @@ fn lbl_eval_builtin_derived(cfg: LabelConfig, op: str, labels: Vec<str>) -> Labe
     LabelDerived { tag: DERIVED_ALLOW, give_json: "", failure: lbl_failure_empty() }
 }
 
-fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let labels: Vec<str> = lbl_labels_of(vm, set)
     let site: ReadSite = lbl_read_site(mut vm)
     let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
@@ -1965,7 +1965,7 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
         }
         let out_b: [u8] = vm.labels.hook_out.slice_mut(0u64, LBL_HOOK_OUT_BYTES)
         let pay_b: [u8] = payload
-        let rc: i64 = PsHostAbi.label_derive(
+        let rc: i64 = OsAbi.label_derive(
             vm.labels.cfg.derive_cb,
             vm.labels.cfg.derive_user_data,
             pay_b,
@@ -2012,7 +2012,7 @@ fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u3
     lbl_make_from(mut vm, plain_res, set, op, inputs)
 }
 
-fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if set == 0u32 || !vm.labels.cfg.enabled { return res }
     if !lbl_derives(vm, set) {
         return lbl_relabel(mut vm, res, set)
@@ -2020,7 +2020,7 @@ fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> S
     lbl_ask_derivation(mut vm, op, inputs, res, set, [])
 }
 
-fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if set == 0u32 || !vm.labels.cfg.enabled { return res }
     if !lbl_derives(vm, set) {
         return lbl_make_text(mut vm, res, set, move parts)
@@ -2041,7 +2041,7 @@ fn rt_show_err_msg(vm: Vm, err: Slot) -> str {
     "labeled value not allowed"
 }
 
-fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let set: u32 = vm.labels.crossed
     vm.labels.crossed = 0u32
     if set == 0u32 || !vm.labels.cfg.enabled { return true }
@@ -2073,61 +2073,117 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
     if native_id >= 100u32 && native_id < 200u32 { return (LBL_CLASS_ITERATE, move display) }
     if native_id >= 290u32 && native_id <= 292u32 { return (LBL_CLASS_HOST, move display) }
     if native_id >= 200u32 && native_id < 300u32 {
-        if raw_name == "log" || raw_name == "warn" || raw_name == "error" || raw_name == "info"
-            || raw_name == "debug" || raw_name == "trace" || raw_name == "table" || raw_name == "dir" {
-            return (LBL_CLASS_LOG, "console.${raw_name}")
+        if native_id == BI_CONSOLE { return (LBL_CLASS_LOG, "console.${raw_name}") }
+        if native_id == BI_MATH { return (LBL_CLASS_PURE, "Math.${raw_name}") }
+        if native_id == BI_OBJECT_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_OBJECT_STATIC {
+            if raw_name == "assign" { return (LBL_CLASS_ASSIGN, "Object.assign") }
+            if raw_name == "defineProperty" || raw_name == "defineProperties" || raw_name == "setPrototypeOf"
+                || raw_name == "create" || raw_name == "fromEntries" || raw_name == "groupBy" {
+                return (LBL_CLASS_HOOK, "Object.${raw_name}")
+            }
+            return (LBL_CLASS_PURE, "Object.${raw_name}")
         }
-        if raw_name == "assign" { return (LBL_CLASS_ASSIGN, "Object.assign") }
-        if raw_name == "defineProperty" || raw_name == "defineProperties" || raw_name == "setPrototypeOf" {
-            return (LBL_CLASS_HOOK, "Object.${raw_name}")
+        if native_id == BI_OBJECT_PROTO { return (LBL_CLASS_PURE, "Object.prototype.${raw_name}") }
+        if native_id == BI_FUNCTION_PROTO {
+            if raw_name == "call" || raw_name == "apply" || raw_name == "bind" {
+                return (LBL_CLASS_INVOKE, "Function.prototype.${raw_name}")
+            }
+            return (LBL_CLASS_PURE, "Function.prototype.${raw_name}")
         }
-        if raw_name == "call" || raw_name == "apply" || raw_name == "bind" {
-            return (LBL_CLASS_INVOKE, "Function.prototype.${raw_name}")
-        }
-        if raw_name == "min" || raw_name == "max" || raw_name == "abs" || raw_name == "floor"
-            || raw_name == "ceil" || raw_name == "round" || raw_name == "trunc" || raw_name == "sqrt"
-            || raw_name == "pow" || raw_name == "sign" || raw_name == "log2" || raw_name == "log10"
-            || raw_name == "sin" || raw_name == "cos" || raw_name == "tan" || raw_name == "hypot"
-            || raw_name == "clz32" || raw_name == "imul" || raw_name == "fround" {
-            return (LBL_CLASS_PURE, "Math.${raw_name}")
-        }
+        if native_id == BI_BOOLEAN_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_BOOLEAN_PROTO { return (LBL_CLASS_PURE, "Boolean.prototype.${raw_name}") }
+        if native_id == BI_NUMBER_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_NUMBER_STATIC { return (LBL_CLASS_PURE, "Number.${raw_name}") }
+        if native_id == BI_NUMBER_PROTO { return (LBL_CLASS_PURE, "Number.prototype.${raw_name}") }
+        if native_id == BI_SYMBOL_CTOR { return (LBL_CLASS_HOOK, move display) }
+        if native_id == BI_SYMBOL_PROTO { return (LBL_CLASS_HOOK, "Symbol.prototype.${raw_name}") }
+        if native_id == BI_ERROR_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_ERROR_PROTO { return (LBL_CLASS_PURE, "Error.prototype.${raw_name}") }
+        if native_id == BI_ERROR_STATIC { return (LBL_CLASS_PURE, "Error.${raw_name}") }
+        if native_id == BI_REFLECT { return (LBL_CLASS_HOOK, "Reflect.${raw_name}") }
+        if native_id == BI_GLOBAL_FN { return (LBL_CLASS_PURE, move display) }
         return (LBL_CLASS_PURE, move display)
     }
     if native_id >= 300u32 && native_id < 400u32 {
-        if raw_name == "join" || raw_name == "concat" { return (LBL_CLASS_JOIN, "Array.prototype.${raw_name}") }
-        if raw_name == "sort" || raw_name == "toSorted" { return (LBL_CLASS_SORT, "Array.prototype.${raw_name}") }
-        if raw_name == "map" || raw_name == "filter" || raw_name == "forEach" || raw_name == "some"
-            || raw_name == "every" || raw_name == "find" || raw_name == "findIndex"
-            || raw_name == "findLast" || raw_name == "findLastIndex" || raw_name == "reduce"
-            || raw_name == "reduceRight" || raw_name == "flatMap" || raw_name == "from" {
+        if native_id == BI_ARR_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_ARR_IS_ARRAY { return (LBL_CLASS_PURE, "Array.isArray") }
+        if native_id == BI_ARR_OF { return (LBL_CLASS_STORE, "Array.of") }
+        if native_id == BI_ARR_FROM { return (LBL_CLASS_ITERATE, "Array.from") }
+        if native_id == BI_ARR_FROM_ASYNC { return (LBL_CLASS_ITERATE, "Array.fromAsync") }
+        if native_id == BI_ARR_JOIN { return (LBL_CLASS_JOIN, "Array.prototype.join") }
+        if native_id == BI_ARR_CONCAT { return (LBL_CLASS_JOIN, "Array.prototype.concat") }
+        if native_id == BI_ARR_SORT || native_id == BI_ARR_TO_SORTED {
+            return (LBL_CLASS_SORT, "Array.prototype.${raw_name}")
+        }
+        if native_id == BI_ARR_FOR_EACH || native_id == BI_ARR_MAP || native_id == BI_ARR_FILTER
+            || native_id == BI_ARR_REDUCE || native_id == BI_ARR_REDUCE_RIGHT || native_id == BI_ARR_SOME
+            || native_id == BI_ARR_EVERY || native_id == BI_ARR_FIND || native_id == BI_ARR_FIND_INDEX
+            || native_id == BI_ARR_FIND_LAST || native_id == BI_ARR_FIND_LAST_INDEX || native_id == BI_ARR_FLAT_MAP {
             return (LBL_CLASS_ITERATE, "Array.prototype.${raw_name}")
         }
-        if raw_name == "push" || raw_name == "unshift" || raw_name == "fill" || raw_name == "splice"
-            || raw_name == "copyWithin" || raw_name == "of" {
+        if native_id == BI_ARR_PUSH || native_id == BI_ARR_UNSHIFT || native_id == BI_ARR_FILL
+            || native_id == BI_ARR_SPLICE || native_id == BI_ARR_COPY_WITHIN {
             return (LBL_CLASS_STORE, "Array.prototype.${raw_name}")
         }
         return (LBL_CLASS_PURE, "Array.prototype.${raw_name}")
     }
     if native_id >= 400u32 && native_id < 500u32 {
-        if raw_name == "concat" { return (LBL_CLASS_JOIN, "String.prototype.concat") }
-        if raw_name == "replace" || raw_name == "replaceAll" {
-            return (LBL_CLASS_PURE_NO_CB, "String.prototype.${raw_name}")
+        if native_id == BI_STR_ID_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_STR_ID_FROM_CHAR_CODE || native_id == BI_STR_ID_FROM_CODE_POINT || native_id == BI_STR_ID_RAW {
+            return (LBL_CLASS_PURE, "String.${raw_name}")
         }
-        if raw_name == "parse" || raw_name == "stringify" {
+        if native_id == BI_JSON_ID_PARSE || native_id == BI_JSON_ID_STRINGIFY {
             return (LBL_CLASS_PURE_NO_CB, "JSON.${raw_name}")
+        }
+        if native_id == BI_STR_ID_CONCAT { return (LBL_CLASS_JOIN, "String.prototype.concat") }
+        if native_id == BI_STR_ID_REPLACE || native_id == BI_STR_ID_REPLACE_ALL {
+            return (LBL_CLASS_PURE_NO_CB, "String.prototype.${raw_name}")
         }
         return (LBL_CLASS_PURE, "String.prototype.${raw_name}")
     }
     if native_id >= 500u32 && native_id < 600u32 {
-        if raw_name == "get" || raw_name == "set" || raw_name == "has" || raw_name == "delete" || raw_name == "add" {
-            return (LBL_CLASS_MAP_KEY, move display)
+        if native_id == BI_MAP_CTOR || native_id == BI_SET_CTOR || native_id == BI_WEAKMAP_CTOR || native_id == BI_WEAKSET_CTOR {
+            return (LBL_CLASS_HOOK, move display)
         }
-        if raw_name == "forEach" { return (LBL_CLASS_ITERATE, move display) }
+        if native_id == BI_MAP_STATIC { return (LBL_CLASS_HOOK, "Map.${raw_name}") }
+        if native_id == BI_MAP_PROTO || native_id == BI_MAP_SIZE {
+            if raw_name == "get" || raw_name == "set" || raw_name == "has" || raw_name == "delete" {
+                return (LBL_CLASS_MAP_KEY, "Map.prototype.${raw_name}")
+            }
+            if raw_name == "forEach" { return (LBL_CLASS_ITERATE, "Map.prototype.forEach") }
+            return (LBL_CLASS_PURE, "Map.prototype.${raw_name}")
+        }
+        if native_id == BI_SET_PROTO || native_id == BI_SET_SIZE {
+            if raw_name == "add" || raw_name == "has" || raw_name == "delete" {
+                return (LBL_CLASS_MAP_KEY, "Set.prototype.${raw_name}")
+            }
+            if raw_name == "forEach" { return (LBL_CLASS_ITERATE, "Set.prototype.forEach") }
+            return (LBL_CLASS_PURE, "Set.prototype.${raw_name}")
+        }
+        if native_id == BI_WEAKMAP_PROTO { return (LBL_CLASS_MAP_KEY, "WeakMap.prototype.${raw_name}") }
+        if native_id == BI_WEAKSET_PROTO { return (LBL_CLASS_MAP_KEY, "WeakSet.prototype.${raw_name}") }
+        if native_id == BI_BIGINT_CALL { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_BIGINT_STATIC { return (LBL_CLASS_PURE, "BigInt.${raw_name}") }
+        if native_id == BI_BIGINT_PROTO { return (LBL_CLASS_PURE, "BigInt.prototype.${raw_name}") }
+        if native_id == BI_DATE_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_DATE_STATIC { return (LBL_CLASS_PURE, "Date.${raw_name}") }
+        if native_id == BI_DATE_SETTER { return (LBL_CLASS_STORE, "Date.prototype.${raw_name}") }
+        if native_id == BI_DATE_PROTO || native_id == BI_DATE_GETTER || native_id == BI_DATE_PRIMITIVE {
+            return (LBL_CLASS_PURE, "Date.prototype.${raw_name}")
+        }
         return (LBL_CLASS_PURE, move display)
     }
     if native_id >= 600u32 && native_id < 700u32 { return (LBL_CLASS_PURE, move display) }
     if native_id >= 700u32 && native_id < 800u32 {
-        if raw_name == "exec" || raw_name == "test" { return (LBL_CLASS_REGEXP, "RegExp.prototype.${raw_name}") }
+        if native_id == BI_RE_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_RE_PROTO_EXEC || native_id == BI_RE_PROTO_TEST {
+            return (LBL_CLASS_REGEXP, "RegExp.prototype.${raw_name}")
+        }
+        if native_id == BI_RE_PROTO_STRING || native_id == BI_RE_GETTER || native_id == BI_RE_LAST_INDEX_GET || native_id == BI_RE_FLAG_GET {
+            return (LBL_CLASS_PURE, "RegExp.prototype.${raw_name}")
+        }
+        if native_id == BI_RE_ESCAPE { return (LBL_CLASS_PURE, "RegExp.escape") }
         return (LBL_CLASS_PURE, move display)
     }
     if native_id >= 800u32 && native_id < 900u32 { return (LBL_CLASS_HOST, move display) }
@@ -2150,7 +2206,7 @@ fn lbl_dispatch_native(
     this_val: Slot,
     args: Vec<Slot>,
     is_ctor: bool,
-) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let info: (u8, str) = lbl_native_info(vm, callee_oid, native_id, is_ctor)
     let cls: u8 = info.0
     let op_name: str = info.1

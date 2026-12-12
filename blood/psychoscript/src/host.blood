@@ -172,12 +172,12 @@ const HOST_FAST_WRITE_PROPS: u64 = 16u64
 
 /// Calls host function `host_fn_idx` with `args` and returns what it produced.
 ///
-/// A native bench tool is answered in Blood; every other function crosses [[PsHostAbi.invoke]]
+/// A native bench tool is answered in Blood; every other function crosses [[OsAbi.invoke]]
 /// with its path, a JSON argument array and, for a synchronous call, a lent typed-array view. A
 /// successful answer becomes a value (or a resolved Promise for an async function); a rejection
 /// becomes a thrown error (or a rejected Promise); `PS_CB_SUSPEND` becomes a pending Promise and a
 /// [[PendingHostCall]] the runtime can resume.
-fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if vm.has_fatal { return SLOT_UNDEF }
     if host_fn_idx.to_u64() >= vm.host_fns.len() {
         vm_throw_type(mut vm, "Host function is not registered.")
@@ -330,7 +330,7 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
         text = host_out_message(vm.host_out.view_of())
     }
     if code == PS_CB_TLS_REPLY {
-        let total_i: i64 = PsHostAbi.reply_len()
+        let total_i: i64 = OsAbi.reply_len()
         if used_scratch {
             if vm.host_args.cap() > 4096u64 { vm.host_args = std.bytes.Bytes.with_capacity(0u64) }
             vm.host_args_busy = false
@@ -340,14 +340,14 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
         if total_i < 0i64 || total_i.to_u64() > eff_cap {
             let empty_drop: std.bytes.Bytes = std.bytes.Bytes.new()
             let empty_sl: [u8] = empty_drop.slice_mut(0u64, 0u64)
-            let _ = PsHostAbi.take_reply(mut empty_sl)
+            let _ = OsAbi.take_reply(mut empty_sl)
             let err_r: Slot = host_error_from_code(mut vm, PS_CB_ERR_RANGE, "Host response exceeds maximum allowed buffer size.")
             return host_finish_error(mut vm, err_r, is_async)
         }
         let total: u64 = total_i.to_u64()
         let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
         let big_b: [u8] = big.slice_mut(0u64, total)
-        let got: i64 = PsHostAbi.take_reply(mut big_b)
+        let got: i64 = OsAbi.take_reply(mut big_b)
         let cap: u64 = if got >= 0i64 && got.to_u64() < total { got.to_u64() } else { total }
         let reply_text: str = std.text.from_utf8_lossy(big.view_of()[0u64..cap])
         return host_finish_value(mut vm, reply_text, cap.to_i64(), is_async)
@@ -383,12 +383,12 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
 
 /// Resolves `name` on host namespace `ns_obj_id`. A namespace never answers `then`, so awaiting
 /// one keeps it a plain object; any other name is a registered function or a nested namespace.
-priv fn host_ns_probe_has_keys(keys_cb: u64, user_data: u64, rel: str) -> bool needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn host_ns_probe_has_keys(keys_cb: u64, user_data: u64, rel: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if keys_cb < HOST_MIN_INDIRECT_FP { return false }
     let path_b: [u8] = rel
     let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
     let out_b: [u8] = out.slice_mut(0u64, 4096u64)
-    let rc: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
+    let rc: i64 = OsAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
     if rc <= 2i64 { return false }
     let want: u64 = rc.to_u64()
     if want > 1_048_576u64 { return false }
@@ -397,7 +397,7 @@ priv fn host_ns_probe_has_keys(keys_cb: u64, user_data: u64, rel: str) -> bool n
     } else {
         let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(want)
         let big_b: [u8] = big.slice_mut(0u64, want)
-        let again: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut big_b)
+        let again: i64 = OsAbi.ns_keys(keys_cb, user_data, path_b, mut big_b)
         if again <= 2i64 { return false }
         let got: u64 = if again.to_u64() > want { want } else { again.to_u64() }
         std.text.from_utf8_lossy(big.view_of()[0u64..got]).trim()
@@ -405,7 +405,7 @@ priv fn host_ns_probe_has_keys(keys_cb: u64, user_data: u64, rel: str) -> bool n
     text.len > 2u64 && text.starts_with("[")
 }
 
-fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if name == "then" { return .Some(SLOT_UNDEF) }
     let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
     if payload_opt is .None { return .None }
@@ -454,7 +454,7 @@ fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { ps
 
 /// The member names of host namespace `ns_obj_id`, asked of the host's `ns_keys` callback (or the
 /// native bench tool tree). `.None` means the object is no host namespace, or the host refused.
-fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
     if payload_opt is .None { return .None }
     let payload: u64 = if payload_opt is .Some(x) { x } else { return .None }
@@ -470,7 +470,7 @@ fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host,
     let path_b: [u8] = below
     let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(HOST_OUT_BUF_BYTES)
     let out_b: [u8] = out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
-    let rc: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
+    let rc: i64 = OsAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
     if rc < 0i64 {
         let kind: str = if rc == PS_CB_ERR_NOT_FOUND { "NotFound" } else { "HostFailure" }
         let msg: str = host_out_message(out.view_of())
@@ -487,7 +487,7 @@ fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host,
     } else {
         let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(wrote)
         let big_b: [u8] = big.slice_mut(0u64, wrote)
-        let again: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut big_b)
+        let again: i64 = OsAbi.ns_keys(keys_cb, user_data, path_b, mut big_b)
         if again < 0i64 {
             let kind2: str = if again == PS_CB_ERR_NOT_FOUND { "NotFound" } else { "HostFailure" }
             let msg2: str = host_out_message(big.view_of())
@@ -503,7 +503,7 @@ fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host,
 
 /// Installs the bindings a runtime was given, then every registered host function and namespace.
 /// Host globals are installed last, so a binding of the same name is shadowed as in the reference.
-fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bindings_json: str) -> Option<str> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bindings_json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let bound: Option<str> = host_install_bindings(mut vm, bindings_json)
     if bound is .Some(msg) { return .Some(msg) }
     let n: u64 = fns.len()
@@ -528,7 +528,7 @@ fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bi
 
 /// Settles the durable call `call_id` with a JSON value (or a host failure named `err_kind`),
 /// clears the VM's suspension and drains the microtask queue the settlement produced.
-fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> Option<str> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let at: i64 = host_find_pending(vm, call_id)
     if at < 0i64 { return .Some("No pending host call has that id.") }
     let parsed: Option<Slot> = if is_err || val_json.len == 0u64 { .None } else { bi_json_parse_str(mut vm, val_json) }
@@ -598,22 +598,22 @@ fn host_install_native_bench_tools(mut vm: Vm) {
 // The call itself
 // =========================================================================================
 
-/// One `PsHostAbi.invoke`, lending the typed array's storage when `lend_store` names one. The
+/// One `OsAbi.invoke`, lending the typed array's storage when `lend_store` names one. The
 /// storage and path views borrow the VM only for the duration of the call, so it is usable after.
-fn host_invoke_raw(vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, args_b: [u8], lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32, mut out_b: [u8]) -> i64 needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn host_invoke_raw(vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, args_b: [u8], lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32, mut out_b: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let path_b: [u8] = vm.host_fns[path_at].name
     if lend_store >= 0i64 {
         let sid: u64 = lend_store.to_u64()
         if sid < vm.heap.storages.len() {
             let data: [u8] = vm.heap.storages[sid].data.view_of()
             if lend_to <= data.len {
-                let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
+                let rc: i64 = OsAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
                 return rc
             }
         }
     }
     let none_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
+    let rc: i64 = OsAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
     rc
 }
 
@@ -627,11 +627,11 @@ priv fn host_out_ensure(mut vm: Vm) {
     }
 }
 
-/// One `PsHostAbi.invoke` into the VM's reusable answer buffer, lending the typed array's storage
+/// One `OsAbi.invoke` into the VM's reusable answer buffer, lending the typed array's storage
 /// when `lend_store` names one. The answer buffer, the function table and the storage are disjoint
 /// places of `vm`, so one mutable loan and two read loans live side by side without allocating a
 /// buffer per call - and the path crosses as a view of the name already registered.
-priv fn host_invoke_host_out(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, args_b: [u8], lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32) -> i64 needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn host_invoke_host_out(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, args_b: [u8], lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let out_b: [u8] = vm.host_out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
     let path_b: [u8] = vm.host_fns[path_at].name
     if lend_store >= 0i64 {
@@ -639,18 +639,18 @@ priv fn host_invoke_host_out(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u6
         if sid < vm.heap.storages.len() {
             let data: [u8] = vm.heap.storages[sid].data.view_of()
             if lend_to <= data.len {
-                let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
+                let rc: i64 = OsAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
                 return rc
             }
         }
     }
     let none_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
+    let rc: i64 = OsAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
     rc
 }
 
 /// Same as [[host_invoke_host_out]], borrowing `vm.host_args` directly as a disjoint place of `vm`.
-priv fn host_invoke_host_out_scratch(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32) -> i64 needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn host_invoke_host_out_scratch(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_at: u64, lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let out_b: [u8] = vm.host_out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
     let path_b: [u8] = vm.host_fns[path_at].name
     let args_b: [u8] = vm.host_args.view_of()
@@ -659,12 +659,12 @@ priv fn host_invoke_host_out_scratch(mut vm: Vm, cb_fn: u64, user_data: u64, cal
         if sid < vm.heap.storages.len() {
             let data: [u8] = vm.heap.storages[sid].data.view_of()
             if lend_to <= data.len {
-                return PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
+                return OsAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
             }
         }
     }
     let none_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
+    OsAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
 }
 
 /// The next durable-call id. Ids are never reused, so a resume cannot settle a later call.
@@ -677,7 +677,7 @@ fn host_next_call_id(mut vm: Vm) -> u64 {
 }
 
 /// A successful answer: the JSON value, wrapped in a resolved Promise when the function is async.
-fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let parsed: Option<Slot> = if code == 0i64 { .Some(SLOT_UNDEF) } else { bi_json_parse_str(mut vm, text) }
     if parsed is .None {
         let bad: Slot = vm_make_error(mut vm, "TypeError", "Host function returned invalid JSON.")
@@ -719,7 +719,7 @@ priv fn host_bytes_has_lbl_marker(b: [u8]) -> bool {
     false
 }
 
-priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let slice: [u8] = vm.host_out.view_of()[0u64..nbytes]
     let maybe_lbl: bool = host_bytes_has_lbl_marker(slice)
     if !maybe_lbl {
@@ -955,7 +955,7 @@ fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32)
 }
 
 /// A native bench tool: answered entirely in Blood, as `(value, failed)`.
-fn host_finish_native(mut vm: Vm, tool: u64, at: u64, flags: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_finish_native(mut vm: Vm, tool: u64, at: u64, flags: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let (value, failed): (Slot, bool) = host_native_call(mut vm, tool, at, args)
     if vm.has_fatal { return SLOT_UNDEF }
     let is_async: bool = (flags & HOST_FLAG_ASYNC) != 0u32
@@ -1036,7 +1036,7 @@ priv fn host_arg_may_nest(vm: Vm, s: Slot) -> bool {
 /// the reference throws. Only reached for an argument list [[host_args_need_scan]] flagged, so the
 /// common call never allocates a visited list or a copy of its arguments, and the function's name
 /// (needed by the refusal alone) is read here rather than on the call path.
-priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let await_promises: bool = vm.translate.promises_mode == 1u32
     let n: u64 = args.len()
     let holds_promise: bool = false
@@ -1101,7 +1101,7 @@ priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Cloc
 /// else is truncated off and written by [[ops_value_to_json]], byte for byte what it wrote before,
 /// the run's value depth limit included: a record at or past `vm.limits.max_value_depth` is never
 /// taken by the fast writer, so the serializer reports that limit exactly as it always has.
-priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let max_depth: u32 = vm.limits.max_value_depth
     let n: u64 = args.len()
     if vm.host_args.cap() < 64u64 {
@@ -1129,7 +1129,7 @@ priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>) -> bool needs 
     true
 }
 
-priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, mut out: std.bytes.Bytes) -> bool needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, mut out: std.bytes.Bytes) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let max_depth: u32 = vm.limits.max_value_depth
     let n: u64 = args.len()
     out.push_byte(0x5bu8)
@@ -1160,7 +1160,7 @@ priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, mut out: std.bytes.Byte
     true
 }
 
-fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     if !host_args_json_into(mut vm, args, mut out) { return .None }
     .Some(out)
@@ -1266,7 +1266,7 @@ priv fn host_json_has_to_json(heap: Heap, id: u32) -> bool {
 /// its arguments. A rejected promise throws its reason instead, and a promise that is still
 /// pending (a durable host call inside it) is the un-awaited-Promise TypeError, because a call's
 /// arguments cannot suspend it. A cycle keeps the original slot so the serializer reports it.
-priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if depth > vm.limits.max_value_depth { return .Some(s) }
     if !val_is_obj(s) { return .Some(s) }
     let id: u32 = val_as_id(s)
@@ -1326,7 +1326,7 @@ priv fn host_arg_elem(vm: Vm, id: u32, idx: u64) -> Slot {
 }
 
 /// A promise argument's value: its result once fulfilled, or the reason it was rejected with.
-priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let payload: u64 = prom_payload(vm, val_as_id(s))
     if payload >= vm.heap.promises.len() { return .Some(s) }
     if vm.heap.promises[payload].state == PROM_PENDING {
@@ -1345,7 +1345,7 @@ priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> 
 }
 
 /// The value of the settled promise at payload `at`, or its rejection reason as a throw.
-priv fn host_arg_settle_result(mut vm: Vm, at: u64, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_arg_settle_result(mut vm: Vm, at: u64, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let state: u8 = vm.heap.promises[at].state
     let result: Slot = vm.heap.promises[at].result
     if state == PROM_REJECTED {
@@ -1534,7 +1534,7 @@ fn host_ns_is_blood_obj(vm: Vm, oid: u32) -> bool {
 }
 
 /// Calls a native Blood-host function registered via `ps.Global.HostFn` through `ps.Host.call`.
-priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let name: str = vm.host_fns[at].name.clone()
     let val_args: Vec<ps.Value> = []
     for i in 0..args.len() {
@@ -1571,7 +1571,7 @@ priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { 
 /// Invokes a Blood-host namespace path (e.g. `ns["fake~1a2b"].s3.Bucket(id, props)`) by resolving
 /// the path once per run through `ps.Host.resolve` and either binding `globalThis[global][member]`
 /// with `leading` prepended to the untouched JS arguments or throwing `Resolved.Missing`.
-fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let payload: u64 = vm.heap.objs[ns_oid.to_u64()].payload.to_u64()
     if payload >= vm.heap.namespaces.len() {
         vm_throw_type(mut vm, "Invalid namespace reference.")
@@ -2044,7 +2044,7 @@ fn host_install_ns_entry(mut vm: Vm, entry: HostNsEntry) {
 }
 
 /// Installs a `{...}` bindings object's members as globals, before any host global can shadow one.
-fn host_install_bindings(mut vm: Vm, json: str) -> Option<str> needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn host_install_bindings(mut vm: Vm, json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if json.len == 0u64 { return .None }
     let text: str = std.text.trim(json)
     if text.len == 0u64 { return .None }

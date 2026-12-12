@@ -7,10 +7,10 @@
 namespace ps;
 
 fn main() -> u8 {
-    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemClock, std.sys.SystemTime } { cli_dispatch() }
+    provide { ps.NoHost, ps.InternalSecrets, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
 }
 
-priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     let first: Option<str> = std.sys.Env.arg(0u64)
     match first {
         .None => cli_eval("return 1"),
@@ -18,7 +18,7 @@ priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clo
     }
 }
 
-priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     if mode == "--eval" {
         let source: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
@@ -62,7 +62,7 @@ priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sy
 
 /// Runs `count` randomized/mutated hostile JS programs in-process via `ps.run` to verify 0 traps.
 @overflow(wrap)
-priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
     let ok_done: u64 = 0u64
     let ok_fail: u64 = 0u64
     let i: u64 = 0u64
@@ -78,7 +78,7 @@ priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, PsHo
         spec.limits.max_value_depth = .Some(32u64)
         spec.limits.max_array_length = .Some(4096u64)
         let code: str = tth_gen_hostile_js(seed)
-        let out: ps.Outcome = ps.run(spec, ps.Script { name: "<fuzz>", code: code })
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "<fuzz>", code: code })
         match out.result {
             ps.RunResult.Done { .. } => { ok_done += 1u64 }
             ps.RunResult.Failed { .. } => { ok_fail += 1u64 }
@@ -161,7 +161,7 @@ priv fn cli_fixed3(x: f64) -> str {
 }
 
 /// Runs `source` on a fresh runtime and prints the outcome envelope.
-priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
     let rt: PsRuntime = rt_new()
     let outcome: OutcomeData = rt_eval(mut rt, source)
     cli_write_envelope(rt)
@@ -169,7 +169,7 @@ priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.
 }
 
 /// Runs the program at `path` with the benchmark `tools` installed and prints its outcome.
-priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
@@ -184,7 +184,7 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sy
 /// One untimed warm-up (which also pins the result value), then `iterations` timed runs, reported
 /// as one JSON line. `iterations == 0` measures the warm-up alone, for a peak-RSS reading.
 /// `compiled` compiles the program once up front instead of on every run.
-priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),

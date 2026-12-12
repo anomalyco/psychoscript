@@ -113,12 +113,12 @@ fn std_state_new() -> StdState {
     }
 }
 
-fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if vm.std_state.initialized { return }
     let keep_host_sec: bool = vm.std_state.secrets.use_host_secrets
     let rand_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(24u64)
     let rsl: [u8] = rand_buf.slice_mut(0u64, 24u64)
-    let rc: i64 = PsHostAbi.sys_random(mut rsl)
+    let rc: i64 = OsAbi.sys_random(mut rsl)
     if rc == 0i64 {
         let v: [u8] = rand_buf.view_of()
         vm.std_state.secrets = secret_store_new_with_tag(v[0u64..8u64])
@@ -166,7 +166,7 @@ fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
     val_obj(pid)
 }
 
-fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
     prom_resolve(mut vm, pid, val)
@@ -586,7 +586,7 @@ fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
 // Global installer (`env`, `fs`, `process`, `crypto`, `fetch`, `time`)
 // ---------------------------------------------------------------------------
 
-fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !vm.std_state.cfg.enabled { return }
     std_ensure_init(mut vm)
     let op: i32 = vm.protos.object_proto.to_i32()
@@ -640,7 +640,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, PsHostAbi } {
 // Native dispatch (800..839)
 // ---------------------------------------------------------------------------
 
-fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let _ = data
     let _ = is_ctor
     std_ensure_init(mut vm)
@@ -676,14 +676,14 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
 // ---------------------------------------------------------------------------
 
 /// Reads an environment variable from `cfg.env_vars` or (when `inherit_env`) the OS environment.
-priv fn std_read_env_raw(cfg: StdConfig, name: str) -> Option<str> needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn std_read_env_raw(cfg: StdConfig, name: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let found: Option<str> = cfg.env_vars.lookup_str(name)
     if found is .Some(v) { return .Some(v) }
     if cfg.inherit_env {
         let nb: [u8] = name
         let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
         let bsl: [u8] = buf.slice_mut(0u64, 4096u64)
-        let n: i64 = PsHostAbi.sys_env_get(nb, mut bsl)
+        let n: i64 = OsAbi.sys_env_get(nb, mut bsl)
         if n >= 0i64 {
             let take: u64 = if n.to_u64() < 4096u64 { n.to_u64() } else { 4096u64 }
             return .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..take]))
@@ -748,7 +748,7 @@ fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
 }
 
 /// Picks the configured HTTP proxy URL from `HTTP_PROXY` / `http_proxy` (if not bypassed).
-fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, PsHostAbi } {
+fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, ps.OsAbi } {
     let np: str = std_read_env_raw(cfg, "NO_PROXY") ?? (std_read_env_raw(cfg, "no_proxy") ?? "")
     if std_proxy_bypassed(target_host, np) { return .None }
     let raw: str = std_read_env_raw(cfg, "HTTP_PROXY") ?? (std_read_env_raw(cfg, "http_proxy") ?? "")
@@ -759,7 +759,7 @@ fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUr
     .None
 }
 
-priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) { return SLOT_UNDEF }
     let name: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
     let found: Option<str> = vm.std_state.cfg.env_vars.lookup_str(name)
@@ -767,7 +767,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
         let nb: [u8] = name
         let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
         let bsl: [u8] = buf.slice_mut(0u64, 4096u64)
-        let n: i64 = PsHostAbi.sys_env_get(nb, mut bsl)
+        let n: i64 = OsAbi.sys_env_get(nb, mut bsl)
         if n >= 0i64 {
             let take: u64 = if n.to_u64() < 4096u64 { n.to_u64() } else { 4096u64 }
             found = .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..take]))
@@ -794,7 +794,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
 // fs.read / fs.write / fs.list / fs.stat / fs.remove
 // ---------------------------------------------------------------------------
 
-priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
         return std_reject_promise(mut vm, e)
@@ -879,7 +879,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(init_buf)
     let pb: [u8] = resolved
     let bsl: [u8] = buf.slice_mut(0u64, init_buf)
-    let rc: i64 = PsHostAbi.sys_fs_read_bounded(pb, max_cap, mut bsl)
+    let rc: i64 = OsAbi.sys_fs_read_bounded(pb, max_cap, mut bsl)
     if rc == -2i64 {
         let e: Slot = std_make_coded_error(mut vm, "Error", seal_unseal_message(UNSEAL_TOO_LARGE, resolved), "")
         return std_reject_promise(mut vm, e)
@@ -897,7 +897,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
         }
         buf = std.bytes.Bytes.zeroed(total)
         let bsl2: [u8] = buf.slice_mut(0u64, total)
-        let rc2: i64 = PsHostAbi.sys_fs_read_bounded(pb, max_cap, mut bsl2)
+        let rc2: i64 = OsAbi.sys_fs_read_bounded(pb, max_cap, mut bsl2)
         if rc2 == -2i64 {
             let e: Slot = std_make_coded_error(mut vm, "Error", seal_unseal_message(UNSEAL_TOO_LARGE, resolved), "")
             return std_reject_promise(mut vm, e)
@@ -940,7 +940,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     std_reject_promise(mut vm, e)
 }
 
-priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() < 2u64 || !val_is_str(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
         return std_reject_promise(mut vm, e)
@@ -974,7 +974,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
         }
     }
     let pb: [u8] = resolved
-    let rc: i64 = PsHostAbi.sys_fs_write_atomic(pb, rev.bytes.view_of(), mode)
+    let rc: i64 = OsAbi.sys_fs_write_atomic(pb, rev.bytes.view_of(), mode)
     if rc != 0i64 {
         let e: Slot = std_make_coded_error(mut vm, "Error", "${resolved}: write failed", std_errno_code(rc))
         return std_reject_promise(mut vm, e)
@@ -982,7 +982,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     std_resolve_promise(mut vm, SLOT_UNDEF)
 }
 
-priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
         return std_reject_promise(mut vm, e)
@@ -995,7 +995,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
     let pb: [u8] = resolved
     let bsl: [u8] = buf.slice_mut(0u64, 256u64)
-    let rc: i64 = PsHostAbi.sys_fs_stat(pb, mut bsl)
+    let rc: i64 = OsAbi.sys_fs_stat(pb, mut bsl)
     if rc == -2i64 { return std_resolve_promise(mut vm, SLOT_NULL) }
     if rc < 0i64 {
         let eno: i64 = (-rc) - 1000i64
@@ -1031,7 +1031,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     std_resolve_promise(mut vm, val_obj(oid))
 }
 
-priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
     }
@@ -1043,7 +1043,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(65536u64)
     let pb: [u8] = resolved
     let bsl: [u8] = buf.slice_mut(0u64, 65536u64)
-    let rc: i64 = PsHostAbi.sys_fs_list(pb, mut bsl)
+    let rc: i64 = OsAbi.sys_fs_list(pb, mut bsl)
     if rc < 0i64 {
         let eno: i64 = (-rc) - 1000i64
         return std_reject_coded(mut vm, "Error", "fs.list: failed", std_errno_code(eno))
@@ -1052,7 +1052,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     if total > 65536u64 {
         buf = std.bytes.Bytes.zeroed(total)
         let bsl2: [u8] = buf.slice_mut(0u64, total)
-        let rc2: i64 = PsHostAbi.sys_fs_list(pb, mut bsl2)
+        let rc2: i64 = OsAbi.sys_fs_list(pb, mut bsl2)
         if rc2 < 0i64 { return std_reject_coded(mut vm, "Error", "fs.list: failed", "EIO") }
         total = if rc2.to_u64() < total { rc2.to_u64() } else { total }
     }
@@ -1098,7 +1098,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     std_resolve_promise(mut vm, val_obj(arr_id))
 }
 
-priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
     }
@@ -1113,7 +1113,7 @@ priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
         if val_is_bool(rv) && val_as_bool(rv) { recursive = 1i32 }
     }
     let pb: [u8] = resolved
-    let rc: i64 = PsHostAbi.sys_fs_remove(pb, recursive)
+    let rc: i64 = OsAbi.sys_fs_remove(pb, recursive)
     if rc < 0i64 {
         let eno: i64 = (-rc) - 1000i64
         return std_reject_coded(mut vm, "Error", "fs.remove: failed", std_errno_code(eno))
@@ -1130,7 +1130,7 @@ fn std_bytes_has_nul(b: [u8]) -> bool {
     false
 }
 
-priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || val_is_lbl(args[0u64]) || !val_is_obj(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
     }
@@ -1292,7 +1292,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
     let res_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_cap)
     let rsl: [u8] = res_buf.slice_mut(0u64, out_cap)
     let cwd_b: [u8] = cwd
-    let rc: i64 = PsHostAbi.sys_proc_exec(
+    let rc: i64 = OsAbi.sys_proc_exec(
         argv_b.view_of(), argc.to_u32(),
         env_b.view_of(), env_keys.len().to_u32(),
         cwd_b,
@@ -1408,7 +1408,7 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
     std_make_array_buffer(mut vm, move made)
 }
 
-priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() < 2u64 {
         return std_reject_coded(mut vm, "TypeError", "digest requires an algorithm and data", "")
     }
@@ -1451,7 +1451,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
     std_resolve_promise(mut vm, out)
 }
 
-priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() < 3u64 {
         return std_reject_coded(mut vm, "TypeError", "importKey requires format, keyData, and algorithm", "")
     }
@@ -1506,7 +1506,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
     std_resolve_promise(mut vm, val_obj(oid))
 }
 
-priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() < 3u64 {
         return std_reject_coded(mut vm, "TypeError", "sign requires algorithm, key, and data", "")
     }
@@ -1548,7 +1548,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
     std_resolve_promise(mut vm, out)
 }
 
-priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() < 4u64 {
         return std_reject_coded(mut vm, "TypeError", "verify requires algorithm, key, signature, and data", "")
     }
@@ -1587,7 +1587,7 @@ priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
     std_resolve_promise(mut vm, val_bool(sc_ct_eq(expected.view_of(), sig_rev.bytes.view_of())))
 }
 
-priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     if args.len() == 0u64 || !val_is_obj(args[0u64]) {
         let e: Slot = std_make_coded_error(mut vm, "TypeMismatchError", "getRandomValues fills an integer typed array.", "")
@@ -1614,7 +1614,7 @@ priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(tv.byte_len)
     let bsl: [u8] = buf.slice_mut(0u64, tv.byte_len)
-    let rc: i64 = PsHostAbi.sys_random(mut bsl)
+    let rc: i64 = OsAbi.sys_random(mut bsl)
     if rc != 0i64 {
         let e: Slot = std_make_coded_error(mut vm, "OperationError", "the system has no random bytes to give", "")
         vm_throw(mut vm, e)
@@ -1630,11 +1630,11 @@ priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
     args[0u64]
 }
 
-priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(16u64)
     let bsl: [u8] = buf.slice_mut(0u64, 16u64)
-    let rc: i64 = PsHostAbi.sys_random(mut bsl)
+    let rc: i64 = OsAbi.sys_random(mut bsl)
     if rc != 0i64 {
         let e: Slot = std_make_coded_error(mut vm, "OperationError", "the system has no random bytes to give", "")
         vm_throw(mut vm, e)
@@ -1644,7 +1644,7 @@ priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secret
     val_str(str_alloc(mut vm.strs, u))
 }
 
-priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi } {
+priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi } {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     if args.len() == 0u64 || !val_is_num(args[0u64]) {
         vm_throw_type(mut vm, "randomSecret makes 1 to 4096 characters")
@@ -1671,7 +1671,7 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
     let batch: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
     while out.len() < want {
         let bsl: [u8] = batch.slice_mut(0u64, 64u64)
-        if PsHostAbi.sys_random(mut bsl) != 0i64 {
+        if OsAbi.sys_random(mut bsl) != 0i64 {
             let e: Slot = std_make_coded_error(mut vm, "OperationError", "the system has no random bytes to give", "")
             vm_throw(mut vm, e)
             return SLOT_UNDEF
@@ -1689,7 +1689,7 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
     val_str(str_alloc(mut vm.strs, handle))
 }
 
-priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if !vm_check_random(mut vm) {
         let e: Slot = vm.exception
         vm.has_exception = false
@@ -1724,7 +1724,7 @@ priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
     }
     let eph: std.bytes.Bytes = std.bytes.Bytes.zeroed(32u64)
     let esl: [u8] = eph.slice_mut(0u64, 32u64)
-    if PsHostAbi.sys_random(mut esl) != 0i64 {
+    if OsAbi.sys_random(mut esl) != 0i64 {
         return std_reject_coded(mut vm, "OperationError", "the system has no random bytes to give", "")
     }
     match sc_sealed_box_seal_with_ephemeral(eph.view_of(), pub_key.view_of(), rev.bytes.view_of()) {
@@ -1884,7 +1884,7 @@ priv fn std_make_response_obj(
     val_obj(oid)
 }
 
-priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let txt: str = std.text.from_utf8_lossy(data.view_of())
@@ -1892,7 +1892,7 @@ priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     std_resolve_promise(mut vm, val_str(sid))
 }
 
-priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let txt: str = std.text.from_utf8_lossy(data.view_of())
@@ -1909,21 +1909,21 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     }
 }
 
-priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let u: Slot = std_make_uint8_array(mut vm, move data)
     std_resolve_promise(mut vm, u)
 }
 
-priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
     let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
     let b: Slot = std_make_array_buffer(mut vm, move data)
     std_resolve_promise(mut vm, b)
 }
 
-priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, std.sys.Clock, std.sys.Time } {
     if args.len() == 0u64 || !val_is_str(args[0u64]) {
         return std_reject_coded(mut vm, "TypeError", "fetch needs a URL", "")
     }
@@ -2133,7 +2133,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
             req_j.push_byte(125u8)
             let out_b: std.bytes.Bytes = std.bytes.Bytes.zeroed(262_144u64)
             let osl: [u8] = out_b.slice_mut(0u64, 262_144u64)
-            let rc: i64 = PsHostAbi.fetch_hook(vm.std_state.cfg.fetch_cb, vm.std_state.cfg.fetch_user_data, req_j.view_of(), mut osl)
+            let rc: i64 = OsAbi.fetch_hook(vm.std_state.cfg.fetch_cb, vm.std_state.cfg.fetch_user_data, req_j.view_of(), mut osl)
             if rc < 0i64 {
                 StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: host transport error", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
             } else {
@@ -2158,7 +2158,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                 let dns_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
                 let dsl: [u8] = dns_buf.slice_mut(0u64, 4096u64)
                 let hb: [u8] = conn_host
-                let drc: i64 = PsHostAbi.sys_dns_resolve(hb, mut dsl)
+                let drc: i64 = OsAbi.sys_dns_resolve(hb, mut dsl)
                 if drc <= 0i64 {
                     StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: host not found", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
                 } else {
@@ -2221,7 +2221,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                         let rsl: [u8] = rbuf.slice_mut(0u64, 1_048_576u64)
                         let ipb: [u8] = chosen_ip
                         let is_v6: i32 = if chosen_ip.contains(":") { 1i32 } else { 0i32 }
-                        let hrc: i64 = PsHostAbi.sys_http_exchange(ipb, conn_port, is_v6, wire.view_of(), vm.std_state.cfg.fetch_timeout_ms, max_r, mut rsl)
+                        let hrc: i64 = OsAbi.sys_http_exchange(ipb, conn_port, is_v6, wire.view_of(), vm.std_state.cfg.fetch_timeout_ms, max_r, mut rsl)
                         if hrc == -3i64 {
                             StdHttpResp { ok: false, err_kind: "TimeoutError", err_msg: "the request timed out", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
                         } else if hrc == -2i64 {
