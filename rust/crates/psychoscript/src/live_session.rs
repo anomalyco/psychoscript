@@ -920,7 +920,7 @@ impl LiveSession {
         if let Some((kind, message)) = &vm.fatal {
             return Err(crate::run::fatal_diagnostic(
                 vm,
-                &vm.code,
+                &vm.source.text,
                 kind.clone(),
                 message.clone(),
             ));
@@ -950,7 +950,7 @@ impl LiveSession {
         if let Some((kind, message)) = &vm.fatal {
             return Err(crate::run::fatal_diagnostic(
                 vm,
-                &vm.code,
+                &vm.source.text,
                 kind.clone(),
                 message.clone(),
             ));
@@ -1006,7 +1006,7 @@ impl LiveSession {
         if let Some((kind, message)) = &vm.fatal {
             return Err(crate::run::fatal_diagnostic(
                 vm,
-                &vm.code,
+                &vm.source.text,
                 kind.clone(),
                 message.clone(),
             ));

@@ -40,12 +40,20 @@ struct Anchor {
     to: u32,
 }
 
+/// Whether `offset` falls inside any anchor of a sorted, non-overlapping slice (`start <= offset < end`).
+#[inline]
+fn in_any_anchor(anchors: &[Anchor], offset: u32) -> bool {
+    let i = anchors.partition_point(|b| b.end <= offset);
+    anchors.get(i).is_some_and(|b| b.start <= offset)
+}
+
 impl PositionMap {
     /// The map of `lowered`, made by replacing, for each of `edits`, the written text `original` with what `lowered`
     /// holds at `range`, and by adding, for each of `anchors`, the code at `range` that is reported where `to` is
     /// (both byte offsets into `lowered`). Edits are in source order, don't overlap, and keep the number of newlines
     /// they replace; only those that change a line's length are kept. Anchors are in order and don't overlap, and
-    /// `to` is outside every anchor.
+    /// `to` is outside every anchor. Invalid, out-of-order, overlapping, or out-of-range entries are ignored so the
+    /// resulting map always satisfies the serialization invariants.
     pub fn new<'s>(
         lowered: &str,
         edits: impl IntoIterator<Item = (Range<u32>, &'s str)>,
@@ -59,12 +67,15 @@ impl PositionMap {
         let (mut line, mut scanned) = (1u32, 0usize);
         for (range, original) in edits {
             let (start, end) = (range.start as usize, range.end as usize);
+            if start < scanned || start > end {
+                continue;
+            }
             let (Some(before), Some(replaced)) =
                 (lowered.get(scanned..end), lowered.get(start..end))
             else {
                 continue;
             };
-            line += before.matches('\n').count() as u32;
+            line = line.saturating_add(before.matches('\n').count() as u32);
             scanned = end;
             let delta = tail(replaced) - tail(original);
             if delta != 0 {
@@ -76,13 +87,30 @@ impl PositionMap {
                 });
             }
         }
-        let anchors = anchors
-            .into_iter()
-            .map(|(range, to)| Anchor {
+        let max_offset = u32::try_from(lowered.len()).unwrap_or(u32::MAX);
+        let mut valid_anchors = Vec::new();
+        let mut previous_end = 0u32;
+        for (range, to) in anchors {
+            if range.start >= range.end
+                || range.start < previous_end
+                || range.end > max_offset
+                || to > max_offset
+            {
+                continue;
+            }
+            previous_end = range.end;
+            valid_anchors.push(Anchor {
                 start: range.start,
                 end: range.end,
                 to,
-            })
+            });
+        }
+        // Drop any anchor whose target lands inside an anchor; because the kept anchors are a
+        // subsequence of `valid_anchors`, no surviving anchor can point into another either.
+        let anchors: Box<[Anchor]> = valid_anchors
+            .iter()
+            .copied()
+            .filter(|a| !in_any_anchor(&valid_anchors, a.to))
             .collect();
         Self {
             shifts: shifts.into(),
@@ -95,31 +123,64 @@ impl PositionMap {
         self.shifts.is_empty() && self.anchors.is_empty()
     }
 
+    /// Heap bytes owned by the shift and anchor slices (for `mem_stats`).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.shifts
+            .len()
+            .saturating_mul(std::mem::size_of::<Shift>())
+            .saturating_add(
+                self.anchors
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Anchor>()),
+            )
+    }
+
+    /// Whether every shift and anchor offset fits within a source of `source_len` bytes.
+    pub(crate) fn fits_source(&self, source_len: usize) -> bool {
+        self.shifts.iter().all(|s| s.end as usize <= source_len)
+            && self
+                .anchors
+                .iter()
+                .all(|a| a.end as usize <= source_len && a.to as usize <= source_len)
+    }
+
     /// The 1-based line and UTF-16 column, as written, of byte `offset` of the lowered `code`. A position inside a
     /// replacement is its start's, the start of the text it replaced; one inside added code is its anchor's.
     pub(crate) fn line_col(&self, code: &str, offset: u32) -> (u32, u32) {
         let mut at = offset;
         let anchored = self.anchors.partition_point(|a| a.end <= at);
-        if let Some(a) = self.anchors.get(anchored)
+        let from_anchor = if let Some(a) = self.anchors.get(anchored)
             && a.start <= at
         {
             at = a.to;
-        }
-        let mut before = self.shifts.partition_point(|s| s.end <= at);
+            true
+        } else {
+            false
+        };
+        let before = if from_anchor {
+            // An anchor targeting the start of a zero-length shift (an erased declaration)
+            // reports at that start rather than shifting past the erased span.
+            self.shifts.partition_point(|s| s.end <= at && s.start < at)
+        } else {
+            self.shifts.partition_point(|s| s.end <= at)
+        };
         if let Some(s) = self.shifts.get(before)
             && s.start <= at
         {
             at = s.start;
-            before = self.shifts.partition_point(|s| s.end <= at);
         }
         let (line, column) = crate::run::line_col(code, at);
         let moved: i64 = self.shifts[..before]
             .iter()
             .rev()
             .take_while(|s| s.end_line == line)
-            .map(|s| s.delta as i64)
-            .sum();
-        (line, (column as i64 - moved).max(1) as u32)
+            .fold(0i64, |acc, s| acc.saturating_add(s.delta as i64));
+        (
+            line,
+            (column as i64)
+                .saturating_sub(moved)
+                .clamp(1, u32::MAX as i64) as u32,
+        )
     }
 
     /// The map as plain numbers, for a snapshot or module bytes: `[start, end, end_line, delta]` per replacement and
@@ -150,13 +211,15 @@ impl PositionMap {
         let offset = |n: i64| u32::try_from(n).ok();
         let mut read_shifts = Vec::with_capacity(shifts.len());
         let mut previous_end = 0u32;
+        let mut previous_line = 1u32;
         for &[start, end, end_line, delta] in shifts {
             let (start, end, end_line) = (offset(start)?, offset(end)?, offset(end_line)?);
             let delta = i32::try_from(delta).ok()?;
-            if start > end || start < previous_end || end_line == 0 || delta == 0 {
+            if start > end || start < previous_end || end_line < previous_line || delta == 0 {
                 return None;
             }
             previous_end = end;
+            previous_line = end_line;
             read_shifts.push(Shift {
                 start,
                 end,
@@ -176,7 +239,7 @@ impl PositionMap {
         }
         if read_anchors
             .iter()
-            .any(|a| read_anchors.iter().any(|b| b.start <= a.to && a.to < b.end))
+            .any(|a| in_any_anchor(&read_anchors, a.to))
         {
             return None;
         }
@@ -250,8 +313,109 @@ mod tests {
             None
         );
         assert_eq!(PositionMap::from_parts(&[[0, 4, 0, 1]], &[]), None);
+        // Decreasing end_line across shifts is refused.
+        assert_eq!(
+            PositionMap::from_parts(&[[0, 4, 2, 1], [5, 8, 1, 1]], &[]),
+            None
+        );
         assert_eq!(PositionMap::from_parts(&[], &[[0, 10, 5]]), None);
         assert_eq!(PositionMap::from_parts(&[], &[[4, 4, 11]]), None);
         assert_eq!(PositionMap::from_parts(&[], &[]), None);
+    }
+
+    #[test]
+    fn huge_negative_shift_clamps_to_u32_max_instead_of_wrapping() {
+        // Three shifts summing to -3 * 2^30 - 1 would wrap (column - moved) as u32 past 2^32.
+        let map = PositionMap::from_parts(
+            &[
+                [0, 0, 1, i64::from(i32::MIN)],
+                [0, 0, 1, i64::from(i32::MIN)],
+                [0, 0, 1, -1],
+            ],
+            &[],
+        )
+        .expect("valid shifts");
+        let (line, col) = map.line_col("x", 0);
+        assert_eq!(line, 1);
+        assert_eq!(col, u32::MAX);
+    }
+
+    #[test]
+    fn from_parts_25k_anchors_is_n_log_n() {
+        let n = 25_000i64;
+        let base = n * 2;
+        let anchors: Vec<[i64; 3]> = (0..n).map(|i| [i * 2, i * 2 + 1, base + i]).collect();
+        let start = std::time::Instant::now();
+        let map = PositionMap::from_parts(&[], &anchors).expect("valid 25k anchors");
+        let elapsed = start.elapsed();
+        assert_eq!(map.anchors.len(), n as usize);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "25k anchors took {elapsed:?}, expected O(N log N)"
+        );
+        // And an anchor pointing into another anchor is still rejected.
+        let mut bad = anchors;
+        bad[24_999][2] = 0;
+        assert_eq!(PositionMap::from_parts(&[], &bad), None);
+    }
+
+    #[test]
+    fn new_ignores_invalid_edits_and_anchors_so_round_trip_always_succeeds() {
+        let lowered = "load('m');\nx = (0,ns.a)(1) + null.x";
+        let map = PositionMap::new(
+            lowered,
+            [
+                (15..23, "a"),
+                // Overlapping edit (starts before previous end 23) — ignored.
+                (20..26, "bb"),
+                // Inverted edit — ignored.
+                (Range { start: 26, end: 24 }, "c"),
+                // Out-of-bounds edit — ignored.
+                (25..999, "d"),
+            ],
+            [
+                // Empty anchor — ignored.
+                (0..0, 11),
+                // Valid anchor.
+                (0..10, 11),
+                // Overlapping anchor — ignored.
+                (5..12, 13),
+                // Target out of bounds — ignored.
+                (11..14, 999),
+                // Target inside another anchor — ignored.
+                (11..14, 5),
+            ],
+        );
+        assert!(!map.is_empty());
+        assert!(map.fits_source(lowered.len()));
+        let (shifts, anchors) = map.to_parts();
+        assert_eq!(PositionMap::from_parts(&shifts, &anchors), Some(map));
+    }
+
+    #[test]
+    fn zero_length_shift_anchor_reports_at_start_not_past_erased_span() {
+        // Written line 2: `import 'a';null.x` (`import 'a';` at col 1..12, `null` at col 12).
+        // Lowered: `load('a');\nnull.x` where `import 'a';` was erased to "" at 11..11.
+        let lowered = "load('a');\nnull.x";
+        let map = PositionMap::new(lowered, [(11..11, "import 'a';")], [(0..10, 11)]);
+        // Anchor pointing at the erased declaration's start reports col 1, NOT col 12.
+        assert_eq!(map.line_col(lowered, 5), (2, 1));
+        // Code directly at byte 11 (after the erased declaration) reports col 12 (`null`).
+        assert_eq!(map.line_col(lowered, 11), (2, 12));
+
+        // Also with an earlier replacement on the same line:
+        // Written line 2: `x = a(1); import 'm';null.x`
+        //   `x = a(1); ` is cols 1..11, `import 'm';` starts at col 11, `null` at col 22.
+        // Lowered: `load('m');\nx = (0,ns.a)(1); null.x`
+        //   `a` (1) -> `(0,ns.a)` (8) at 15..23 (+7); `import 'm';` (11) -> "" at 28..28 (-11).
+        let lowered2 = "load('m');\nx = (0,ns.a)(1); null.x";
+        let at_erased = lowered2.find("null").unwrap() as u32;
+        let map2 = PositionMap::new(
+            lowered2,
+            [(15..23, "a"), (at_erased..at_erased, "import 'm';")],
+            [(0..10, at_erased)],
+        );
+        assert_eq!(map2.line_col(lowered2, 5), (2, 11));
+        assert_eq!(map2.line_col(lowered2, at_erased), (2, 22));
     }
 }

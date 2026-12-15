@@ -809,11 +809,11 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         header["source"]["typescript"] = json!(true);
     }
     // Omitted for a source with no wrapper lines, so ordinary snapshots stay byte-for-byte as they were.
-    if vm.line_offset > 0 {
-        header["source"]["lineOffset"] = json!(vm.line_offset);
+    if vm.source.line_offset > 0 {
+        header["source"]["lineOffset"] = json!(vm.source.line_offset);
     }
     // Likewise omitted for a source that wasn't lowered with a position map.
-    if let Some(positions) = &vm.positions {
+    if let Some(positions) = &vm.source.positions {
         header["source"]["positions"] = json!(positions.to_parts());
     }
     if let Some(n) = limits.max_heap_bytes {
@@ -1150,14 +1150,20 @@ impl Enc<'_> {
                 "sources": loaded.sources[boot_sources..]
                     .iter()
                     .map(|s| {
-                        if let Some(positions) = &s.positions {
-                            json!([&*s.name, &*s.code, s.typescript, s.line_offset, positions.to_parts()])
-                        } else if s.line_offset > 0 {
-                            json!([&*s.name, &*s.code, s.typescript, s.line_offset])
+                        if let Some(positions) = &s.source.positions {
+                            json!([
+                                &*s.name,
+                                &*s.source.text,
+                                s.typescript,
+                                s.source.line_offset,
+                                positions.to_parts()
+                            ])
+                        } else if s.source.line_offset > 0 {
+                            json!([&*s.name, &*s.source.text, s.typescript, s.source.line_offset])
                         } else if s.typescript {
-                            json!([&*s.name, &*s.code, true])
+                            json!([&*s.name, &*s.source.text, true])
                         } else {
-                            json!([&*s.name, &*s.code])
+                            json!([&*s.name, &*s.source.text])
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -3543,7 +3549,7 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 }
 
 /// A saved position map: `[shifts, anchors]`, a list of `[start, end, endLine, delta]` and one of `[start, end, to]`.
-fn position_map(v: &J) -> R<Arc<crate::PositionMap>> {
+fn position_map(v: &J, source_len: usize) -> R<Arc<crate::PositionMap>> {
     fn entries<const N: usize>(v: &J) -> Option<Vec<[i64; N]>> {
         v.as_array()?
             .iter()
@@ -3563,6 +3569,7 @@ fn position_map(v: &J) -> R<Arc<crate::PositionMap>> {
         .and_then(|parts| Some((entries::<4>(&parts[0])?, entries::<3>(&parts[1])?)))
         .ok_or_else(|| invalid("a position map is not two lists of integers."))?;
     crate::PositionMap::from_parts(&shifts, &anchors)
+        .filter(|m| m.fits_source(source_len))
         .map(Arc::new)
         .ok_or_else(|| invalid("a position map is out of order or out of range."))
 }
@@ -3622,7 +3629,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         None | Some(J::Null) => 0,
         Some(v) => u32_(v)?,
     };
-    let positions = source.get("positions").map(position_map).transpose()?;
+    let positions = source
+        .get("positions")
+        .map(|v| position_map(v, code.len()))
+        .transpose()?;
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -3774,6 +3784,13 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             let arr = pair
                 .as_array()
                 .ok_or_else(|| invalid("a module source is not a list."))?;
+            if !(2..=5).contains(&arr.len()) {
+                return Err(invalid(
+                    "a module source is not a list of two to five items.",
+                ));
+            }
+            let name = string(at(pair, 0)?)?;
+            let code = string(at(pair, 1)?)?;
             let flag = || {
                 arr[2]
                     .as_bool()
@@ -3786,20 +3803,14 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 5 => (
                     flag()?,
                     u32_(at(pair, 3)?)?,
-                    Some(position_map(at(pair, 4)?)?),
+                    Some(position_map(at(pair, 4)?, code.len())?),
                 ),
-                _ => {
-                    return Err(invalid(
-                        "a module source is not a list of two to five items.",
-                    ));
-                }
+                _ => unreachable!(),
             };
             restored_sources.push(Arc::new(crate::bytecode::ModuleSource {
-                name: Arc::from(string(at(pair, 0)?)?),
-                code: Arc::from(string(at(pair, 1)?)?),
+                name: Arc::from(name),
+                source: crate::bytecode::SourceCode::new(code, line_offset, positions),
                 typescript,
-                line_offset,
-                positions,
                 source_stripped: false,
             }));
         }
@@ -3832,10 +3843,10 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     let src = &restored_sources[idx as usize];
                     let mut mod_atoms = crate::strings::Strings::fresh();
                     let program = crate::run::compile_module_program(
-                        &src.code,
+                        &src.source.text,
                         src.typescript,
                         &mut mod_atoms,
-                        src.code.len(),
+                        src.source.text.len(),
                     )
                     .map_err(|_| {
                         SnapshotError::new(format!(
@@ -4769,5 +4780,71 @@ mod tests {
             "unexpected save refusal message: {}",
             err2.message
         );
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn snapshot_rejects_decreasing_end_line_and_out_of_range_position_maps() {
+        let rt = crate::Runtime::make();
+        let lowered = "\nconst aaaa = 1;\nreturn aaaa;";
+        let at = lowered.find("aaaa").unwrap() as u32;
+        let mapped_mod = rt
+            .compile_module_with(
+                lowered,
+                "m.js",
+                &crate::CompileOptions::new()
+                    .line_offset(1)
+                    .positions(crate::PositionMap::new(
+                        lowered,
+                        [(at..at + 4, "a")],
+                        std::iter::empty(),
+                    )),
+            )
+            .expect("compile");
+        let (mut session, init) = rt.session("return 1;", &crate::ProgramOptions::new());
+        init.json().expect("session init");
+        session.eval_compiled(&mapped_mod).json().expect("eval");
+        let base = session.save().expect("save");
+        assert!(rt.restore_session(&base).is_ok());
+
+        let bad_maps = [
+            // Decreasing shift end_line across shifts.
+            json!([[[0, 2, 2, 1], [3, 5, 1, 1]], []]),
+            // Shift end past code.len().
+            json!([[[0, 999, 1, 1]], []]),
+            // Anchor end past code.len().
+            json!([[], [[0, 999, 0]]]),
+            // Anchor target `to` past code.len().
+            json!([[], [[0, 2, 999]]]),
+        ];
+
+        // 1) Entry header.source.positions rejection.
+        for bad in &bad_maps {
+            let mut tampered = base.clone();
+            tampered.0["header"]["source"]["positions"] = bad.clone();
+            let err = rt
+                .restore_session(&tampered)
+                .err()
+                .unwrap_or_else(|| panic!("header positions {bad} must be rejected"));
+            assert!(
+                err.to_string().contains("position map"),
+                "unexpected header error for {bad}: {err}"
+            );
+        }
+
+        // 2) Loaded module state.modules.sources[*][4] rejection (with recomputed state hash).
+        for bad in &bad_maps {
+            let mut tampered = base.clone();
+            tampered.0["state"]["modules"]["sources"][0][4] = bad.clone();
+            tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+            let err = rt
+                .restore_session(&tampered)
+                .err()
+                .unwrap_or_else(|| panic!("module positions {bad} must be rejected"));
+            assert!(
+                err.to_string().contains("position map"),
+                "unexpected module error for {bad}: {err}"
+            );
+        }
     }
 }

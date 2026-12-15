@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 
-use crate::bytecode::{FuncProto, ModuleSource, Op, PosTable, Program, ProtoMeta};
+use crate::bytecode::{FuncProto, ModuleSource, Op, PosTable, Program, ProtoMeta, SourceCode};
 #[cfg(feature = "compiler")]
 use crate::compiler;
 use crate::convert;
@@ -56,12 +56,10 @@ pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 pub struct Compiled(Arc<CompiledProgram>);
 
 pub(crate) struct CompiledProgram {
-    pub(crate) code: Arc<str>,
+    pub(crate) source: Arc<SourceCode>,
     pub(crate) program: Program,
     pub(crate) atoms: Strings,
     pub(crate) typescript: bool,
-    pub(crate) line_offset: u32,
-    pub(crate) positions: Option<Arc<crate::PositionMap>>,
 }
 
 impl Compiled {
@@ -100,7 +98,7 @@ impl Compiled {
             needs_extra: false,
         };
         Compiled(Arc::new(CompiledProgram {
-            code: Arc::from(";"),
+            source: SourceCode::plain(";"),
             program: Program {
                 protos: vec![Arc::new(proto)],
                 consts: Vec::new(),
@@ -111,14 +109,12 @@ impl Compiled {
             },
             atoms,
             typescript: false,
-            line_offset: 0,
-            positions: None,
         }))
     }
 
     /// The program's source.
     pub fn code(&self) -> &str {
-        &self.0.code
+        &self.0.source.text
     }
 
     /// Whether the program was compiled in erasable TypeScript mode.
@@ -128,7 +124,7 @@ impl Compiled {
 
     /// Number of wrapper lines prepended before the body, subtracted when reporting a position.
     pub fn line_offset(&self) -> u32 {
-        self.0.line_offset
+        self.0.source.line_offset
     }
 
     /// Approximate heap bytes retained by this compiled program (source text, bytecode
@@ -150,7 +146,7 @@ impl Compiled {
 impl std::fmt::Debug for Compiled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Compiled")
-            .field("bytes", &self.0.code.len())
+            .field("bytes", &self.0.source.text.len())
             .finish()
     }
 }
@@ -200,7 +196,7 @@ impl CompiledModule {
 
     /// The module's source text.
     pub fn code(&self) -> &str {
-        &self.0.source.code
+        &self.0.source.source.text
     }
 
     /// Whether the module was compiled in erasable TypeScript mode.
@@ -210,7 +206,7 @@ impl CompiledModule {
 
     /// Number of wrapper lines prepended before the body, subtracted when reporting a position.
     pub fn line_offset(&self) -> u32 {
-        self.0.source.line_offset
+        self.0.source.source.line_offset
     }
 
     /// Whether this module's JavaScript source text was stripped via [`CompiledModule::to_bytes_stripped`].
@@ -291,7 +287,7 @@ impl std::fmt::Debug for CompiledModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledModule")
             .field("name", &self.0.source.name)
-            .field("bytes", &self.0.source.code.len())
+            .field("bytes", &self.0.source.source.text.len())
             .finish()
     }
 }
@@ -317,12 +313,10 @@ pub fn compile_program(
     )
     .map_err(|e| compile_diagnostic(code, None, line_offset, positions.as_deref(), e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
-        code: Arc::from(code),
+        source: SourceCode::new(code, line_offset, positions),
         program,
         atoms,
         typescript,
-        line_offset,
-        positions,
     })))
 }
 
@@ -410,10 +404,8 @@ pub(crate) fn compile_module_with_budget(
         compile_with_budget(code, typescript, &mut atoms, max_source_bytes, budget, true)?;
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
-        code: Arc::from(code),
+        source: SourceCode::new(code, line_offset, positions),
         typescript,
-        line_offset,
-        positions,
         source_stripped: false,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
@@ -673,14 +665,12 @@ pub fn start(
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let (code, mut program, atoms, typescript, line_offset, positions) = match code {
+    let (source, mut program, atoms, typescript) = match code {
         Code::Compiled(c) => (
-            c.0.code.clone(),
+            c.0.source.clone(),
             c.0.program.clone(),
             c.0.atoms.clone(),
             c.0.typescript,
-            c.0.line_offset,
-            c.0.positions.clone(),
         ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
@@ -693,7 +683,7 @@ pub fn start(
                 budget,
                 false,
             ) {
-                Ok(p) => (Arc::from(code), p, atoms, options.typescript, 0, None),
+                Ok(p) => (SourceCode::plain(code), p, atoms, options.typescript),
                 Err(e) => {
                     return Err(Box::new(failed(compile_diagnostic(code, None, 0, None, e))));
                 }
@@ -735,14 +725,14 @@ pub fn start(
             vm.global_map.insert(a, val);
         }
         vm.resolve_global_slots(global_base);
-        vm.line_offset = line_offset;
-        vm.positions = positions.clone();
-        vm.code = code.clone();
-        vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+        vm.program = setup
+            .program_lines
+            .map(|lines| program_range(&source.text, lines));
+        vm.source = source.clone();
         vm.locale = setup.locale.clone();
         return Ok(Box::new(Running::new_with_entry(
             vm,
-            code,
+            source,
             entry_proto,
             typescript,
         )));
@@ -772,13 +762,13 @@ pub fn start(
         let a = vm.atoms.intern(&k.to_run_text());
         vm.global_map.insert(a, val);
     }
-    vm.line_offset = line_offset;
-    vm.positions = positions.clone();
-    vm.code = code.clone();
-    vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.program = setup
+        .program_lines
+        .map(|lines| program_range(&source.text, lines));
+    vm.source = source.clone();
     vm.locale = setup.locale.clone();
     vm.load(program);
-    Ok(Box::new(Running::new(vm, code, typescript)))
+    Ok(Box::new(Running::new(vm, source, typescript)))
 }
 
 /// A fresh run for a saved program: compiled and set up with the saved limits and no bindings, ready to be filled in.
@@ -850,14 +840,14 @@ pub fn start_for_resume(
         vm.rebudget();
         vm.snapshot_base = crate::snapshot::Base::of(&vm);
         vm.start_heap_meter(true, setup.measure_heap);
-        let code: Arc<str> = Arc::from(code);
-        vm.line_offset = line_offset;
-        vm.positions = positions.clone();
-        vm.code = code.clone();
-        vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+        let source = SourceCode::new(code, line_offset, positions);
+        vm.program = setup
+            .program_lines
+            .map(|lines| program_range(&source.text, lines));
+        vm.source = source.clone();
         vm.locale = setup.locale.clone();
         return Ok(Resumed {
-            running: Box::new(Running::new_with_entry(vm, code, entry_proto, typescript)),
+            running: Box::new(Running::new_with_entry(vm, source, entry_proto, typescript)),
             bytecode,
         });
     }
@@ -887,15 +877,15 @@ pub fn start_for_resume(
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);
-    let code: Arc<str> = Arc::from(code);
-    vm.line_offset = line_offset;
-    vm.positions = positions.clone();
-    vm.code = code.clone();
-    vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    let source = SourceCode::new(code, line_offset, positions);
+    vm.program = setup
+        .program_lines
+        .map(|lines| program_range(&source.text, lines));
+    vm.source = source.clone();
     vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
-        running: Box::new(Running::new(vm, code, typescript)),
+        running: Box::new(Running::new(vm, source, typescript)),
         bytecode,
     })
 }
@@ -943,9 +933,9 @@ pub fn call_main(vm: &mut Vm, entry: usize) {
 
 /// The outcome of a run that ended: host work it left running is interrupted, then the result is copied out.
 pub fn finish(r: Running) -> Outcome {
-    let Running { mut vm, code, .. } = r;
+    let Running { mut vm, source, .. } = r;
     vm.host.tasks.clear();
-    outcome(&mut vm, &code)
+    outcome(&mut vm, &source.text)
 }
 
 /// The outcome of the run's program, or of a session's call, copied out of the VM: its result, warnings and logs.
@@ -1110,7 +1100,7 @@ pub(crate) fn fatal_diagnostic(
     let mut d = diagnostic(kind, message);
     d.location = vm.fatal_site.map(|site| {
         let (src_code, line_offset, positions) = if site.source() == 0 {
-            (code, vm.line_offset, vm.positions.as_deref())
+            (code, vm.source.line_offset, vm.source.positions.as_deref())
         } else {
             let (_, src_code, line_offset, positions) = vm.source_info(site.source());
             (src_code, line_offset, positions)
@@ -1170,7 +1160,12 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         let id = *id;
         if let Some(f) = failure.clone() {
             let (file, src_code, line_offset, positions) = if f.source == 0 {
-                ("<program>", code, vm.line_offset, vm.positions.as_deref())
+                (
+                    "<program>",
+                    code,
+                    vm.source.line_offset,
+                    vm.source.positions.as_deref(),
+                )
             } else {
                 vm.source_info(f.source)
             };
@@ -1224,7 +1219,12 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
             Some(location) => (DiagnosticKind::ExecutionFailure, text, location, Vec::new()),
             None => {
                 let (file, src_code, line_offset, positions) = if thrown.source == 0 {
-                    ("<program>", code, vm.line_offset, vm.positions.as_deref())
+                    (
+                        "<program>",
+                        code,
+                        vm.source.line_offset,
+                        vm.source.positions.as_deref(),
+                    )
                 } else {
                     vm.source_info(thrown.source)
                 };
@@ -1258,7 +1258,12 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         text
     };
     let (file, src_code, line_offset, positions) = if thrown.source == 0 {
-        ("<program>", code, vm.line_offset, vm.positions.as_deref())
+        (
+            "<program>",
+            code,
+            vm.source.line_offset,
+            vm.source.positions.as_deref(),
+        )
     } else {
         vm.source_info(thrown.source)
     };

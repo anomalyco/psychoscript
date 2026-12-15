@@ -5370,3 +5370,53 @@ fn a_located_limit_stop_reports_the_written_column() {
     // `{}` is at 3:30 as written; the rewritten `a` before it on the line is 11 characters longer.
     assert_eq!(d.location, Some((3, 30)), "{}", d.message_lossy());
 }
+
+/// UTF-8 multibyte text, astral emoji (2 UTF-16 code units), CRLF line endings, and erasable TypeScript
+/// annotations all report the exact 1-based line and UTF-16 column as written across lowered imports.
+#[test]
+fn utf8_astral_emoji_crlf_and_ts_stripping_report_written_columns() {
+    let dir = TempDir::new("lowered-positions-utf8-crlf-ts");
+    let dep = "export function fn1(v: string): string { return v; }\r\n";
+    let mid = concat!(
+        "import { fn1 } from \"./dep.ts\";\r\n",
+        "type Label = string;\r\n",
+        "export function boom(tag: Label = \"🔥🚀\"): number {\r\n",
+        "  const prefix: string = fn1(\"café 🚀\") + \"🚀\"; return null.x;\r\n",
+        "}\r\n",
+    );
+    let entry = concat!(
+        "import { boom } from \"./mid.ts\";\r\n",
+        "type Flag = boolean;\r\n",
+        "const ok: Flag = true; const s: string = \"café 🚀\"; const r: number = boom(s);\r\n",
+        "return r;\r\n",
+    );
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_ts("dep.ts", dep)
+                .with_ts("mid.ts", mid),
+        ),
+        dir.path(),
+    );
+    let d = bench.failed_ts(entry);
+    let message = d.message_lossy();
+    let mid_line4 = mid.lines().nth(3).unwrap();
+    let expected_mid_col = mid_line4[..mid_line4.find("null").unwrap()]
+        .encode_utf16()
+        .count() as u32
+        + 1;
+    let entry_line3 = entry.lines().nth(2).unwrap();
+    let expected_entry_col = entry_line3[..entry_line3.find("boom").unwrap()]
+        .encode_utf16()
+        .count() as u32
+        + 1;
+    assert_eq!(d.location, Some((4, expected_mid_col)), "{message}");
+    assert!(
+        message.contains(&format!("at boom (mid.ts:4:{expected_mid_col})")),
+        "expected mid.ts:4:{expected_mid_col} in {message}"
+    );
+    assert!(
+        message.contains(&format!("at <program>:3:{expected_entry_col}")),
+        "expected <program>:3:{expected_entry_col} in {message}"
+    );
+}
