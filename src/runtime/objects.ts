@@ -1019,7 +1019,7 @@ export class TypedArrayObj extends Wrapper {
     super(proto)
     // Uint8Arrays, by far the most common, skip the host's tag getter and constructor lookup.
     const bytes = array instanceof Uint8Array
-    this.tag = bytes ? "Uint8Array" : array[Symbol.toStringTag]
+    this.tag = bytes ? "Uint8Array" : typedArrayTag(array)!
     // A host array that is a view (a pooled Buffer, a subarray) would otherwise expose memory the program can't see.
     const exclusive =
       buffer !== undefined ||

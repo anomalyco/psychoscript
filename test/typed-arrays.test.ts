@@ -250,16 +250,81 @@ describe("cross-realm host typed arrays and DataViews", () => {
     expect(result).toEqual([true, false, "3,-4", 4, 4, true, false, "3,-4", 4, 4])
   })
 
-  test("an out-of-bounds view over a shrunk resizable ArrayBuffer is rejected", async () => {
-    const give = Host.fn(() => {
+  test("forged prototypes and proxies over typed arrays or Buffers are refused without running host iterators", async () => {
+    let iterated = 0
+    const fakeU8 = Object.create(Uint8Array.prototype)
+    fakeU8[Symbol.iterator] = function* () {
+      iterated++
+      yield 42
+    }
+    const fakeBuf = Object.create(Buffer.prototype)
+    fakeBuf[Symbol.iterator] = function* () {
+      iterated++
+      yield 7
+    }
+    const fakeArrayLike = Object.create(Uint8Array.prototype, {
+      length: { value: 3 },
+      0: { value: 5 },
+      1: { value: 6 },
+      2: { value: 7 },
+    })
+    const proxyU8 = new Proxy(new Uint8Array([1, 2]), {})
+    const proxyProto = new Proxy({}, { getPrototypeOf: () => Uint8Array.prototype })
+    const forgedDataViewBuf = Object.setPrototypeOf(new DataView(new ArrayBuffer(4)), Buffer.prototype)
+
+    const cases = [fakeU8, fakeBuf, fakeArrayLike, proxyU8, proxyProto, forgedDataViewBuf]
+    for (const candidate of cases) {
+      const outcome = await Runtime.make({
+        globals: () => ({ give: Host.fn(() => candidate) }),
+      }).execute("return give()")
+      if (outcome.ok) throw new Error("expected forged view/proxy to be refused")
+      expect(outcome.error.message).toContain("cannot hold")
+    }
+    expect(iterated).toBe(0)
+  })
+
+  test("an out-of-bounds or detached view is rejected as a program TypeError and stripped from host Error fields", async () => {
+    const makeOob = () => {
       const buf = new ArrayBuffer(8, { maxByteLength: 16 })
       const view = new Int16Array(buf, 4, 2)
       buf.resize(2)
       return view
-    })
-    const outcome = await Runtime.make({ globals: () => ({ give }) }).execute("return give()")
-    if (outcome.ok) throw new Error("expected an out-of-bounds view to fail")
-    expect(outcome.error.message).toContain("TypeError")
+    }
+    const makeDetached = () => {
+      const buf = new ArrayBuffer(8)
+      const view = new Uint8Array(buf)
+      structuredClone(buf, { transfer: [buf] })
+      return view
+    }
+    const makeDetachedBuf = () => {
+      const buf = new ArrayBuffer(8)
+      structuredClone(buf, { transfer: [buf] })
+      return buf
+    }
+    for (const makeView of [makeOob, makeDetached, makeDetachedBuf]) {
+      const direct = await Runtime.make({
+        globals: () => ({ give: Host.fn(makeView) }),
+      }).execute("return give()")
+      if (direct.ok) throw new Error("expected invalid view to fail")
+      expect(direct.error.message).toContain("TypeError")
+
+      const onError = await Runtime.make({
+        globals: () => ({
+          boom: Host.fn(() => {
+            const err = new Error("host failed", { cause: makeView() }) as Error & {
+              extra?: unknown
+              code?: string
+            }
+            err.extra = makeView()
+            err.code = "E_HOST"
+            throw err
+          }),
+        }),
+      }).execute(
+        `try { boom() } catch (e) { return [e.name, e.message, e.code, "extra" in e, "cause" in e] }`,
+      )
+      expect(onError).toMatchObject({ ok: true, value: ["Error", "host failed", "E_HOST", false, false] })
+    }
   })
 
   test("cross-realm typed arrays survive suspend and resume", async () => {
