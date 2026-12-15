@@ -30,7 +30,9 @@ import {
   ArrayBufferObj,
   Bytes,
   type HostTypedArray,
+  hostKind,
   typedArray,
+  typedArrayTag,
   Callable,
   DateObj,
   ErrorObj,
@@ -487,9 +489,11 @@ export const hostGlobals = <R>(
       if (typeof Buffer !== "undefined" && Buffer.isBuffer(value))
         return new BufferObj(builtins.Buffer, new Uint8Array(value))
       if (value instanceof Uint8Array) return new Bytes(builtins.Uint8Array, new Uint8Array(value))
-      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-        const array = value as HostTypedArray
-        return typedArray(builtins[array[Symbol.toStringTag]], array.slice())
+      if (ArrayBuffer.isView(value)) {
+        const tag = typedArrayTag(value)
+        // Construct through this realm's constructor from the typed array's internal slots (ignoring spoofed properties,
+        // rejecting detached/out-of-bounds views, and yielding a current-realm Uint8Array so `typedArray` builds Bytes).
+        if (tag !== undefined) return typedArray(builtins[tag], new (hostKind(tag))(value as HostTypedArray))
       }
       if (value instanceof ArrayBuffer) {
         const view = new Uint8Array(value)
