@@ -16,7 +16,7 @@ export type Limits = {
   readonly maxOutputBytes?: number
   /**
    * The deepest nesting a value may have where it crosses between the program and the host: the result, a host call's
-   * arguments and what it returns. `JSON.stringify` copies to the same depth. 32 by default; from 1 to 256, as the
+   * arguments and what it returns. `JSON.stringify` copies to the same depth. 256 by default; from 1 to 256, as the
    * copies recurse once a level. A value nested deeper fails with a `TypeError` (a `RangeError` for the result and
    * `JSON.stringify`).
    */
@@ -24,8 +24,7 @@ export type Limits = {
 }
 
 /**
- * How a host call's arguments carry program values the host can't hold. Every host function in the runtime gets its
- * arguments this way; the run's result only takes `functions: "mark"`.
+ * How values cross between the program and host functions. The run's result only takes `functions: "mark"`.
  */
 export type Translate = {
   /**
@@ -41,6 +40,8 @@ export type Translate = {
    * to settle and use its value. A rejection fails the call with its reason.
    */
   readonly promises?: "error" | "await" | undefined
+  /** Copy ArrayBuffers in both directions as Uint8Arrays (the default) or preserve their type. */
+  readonly arrayBuffers?: "bytes" | "preserve" | undefined
 }
 
 /** A runtime's global object; see `Options.globalObject`. */
@@ -70,7 +71,7 @@ export type Options<G extends Globals = Globals> = {
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Budgets every run gets; none by default. */
   readonly limits?: Limits | undefined
-  /** How host calls receive program functions and promises inside arguments; both fail the call by default. */
+  /** How functions, promises and ArrayBuffers cross the host boundary. */
   readonly translate?: Translate | undefined
   /**
    * The JavaScript engine running psychoscript: `"jsc"` (Bun, Safari), `"v8"` (Node, Chrome) or `"spidermonkey"`
@@ -94,10 +95,27 @@ export type Options<G extends Globals = Globals> = {
    * of that name takes it as the global object when it holds a plain object, and fails otherwise.
    */
   readonly globalObject?: GlobalObject | undefined
+  /**
+   * Whether programs and sessions default to erasable TypeScript mode (see `CompileOptions.typescript`).
+   * Individual `compile`, `execute`, `program`, `session`, and `session.eval` calls can override this default.
+   * Defaults to `false` (plain JavaScript).
+   */
+  readonly typescript?: boolean | undefined
+}
+
+/** Options for compiling or parsing a source. */
+export type CompileOptions = {
+  /**
+   * Parse the source as TypeScript and erase type-only syntax (annotations, `interface`, `type`, `as`, `satisfies`,
+   * `!`, generics, `import type`/`export type`, `declare`, and class member modifiers). Non-erasable syntax
+   * (`enum`, `namespace` with values, parameter properties, decorators, `import x = require`) fails with
+   * `UnsupportedSyntax`. Defaults to `false` (plain JavaScript).
+   */
+  readonly typescript?: boolean | undefined
 }
 
 /** Options for `Runtime.program`. */
-export type ProgramOptions = {
+export type ProgramOptions = CompileOptions & {
   /** Read-only JSON values bound in the program's outer scope (shadowable by top-level declarations). */
   readonly bindings?: Readonly<Record<string, Json>> | undefined
   /** Names this run's host calls (`<runId>:<callId>`); a random UUID by default. */
@@ -127,9 +145,11 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
     translate: {
       functions: options.translate?.functions ?? "error",
       promises: options.translate?.promises ?? "error",
+      arrayBuffers: options.translate?.arrayBuffers ?? "bytes",
     },
     idle: options.reuse === false ? undefined : idle,
     globalObject: validateGlobalObject(options.globalObject),
+    typescript: options.typescript === true,
   }
   if (options.engine !== undefined) {
     if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)

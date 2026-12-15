@@ -27,7 +27,12 @@ import {
   hidden,
   keys,
   Arr,
+  ArrayBufferObj,
   Bytes,
+  type HostTypedArray,
+  hostKind,
+  typedArray,
+  typedArrayTag,
   Callable,
   DateObj,
   ErrorObj,
@@ -90,7 +95,7 @@ const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === u
 export const hostGlobals = <R>(
   ctx: Interpreter<R>,
   globals: Readonly<Record<string, unknown>>,
-  translate: Required<Translate> = { functions: "error", promises: "error" },
+  translate: Required<Translate> = { functions: "error", promises: "error", arrayBuffers: "bytes" },
   adapt?: (value: unknown, call: Call) => unknown,
   // The runtime's `limits.maxValueDepth`.
   maxDepth = DEFAULT_VALUE_DEPTH,
@@ -157,6 +162,7 @@ export const hostGlobals = <R>(
     if (!(value instanceof Obj) || isOpaque(value)) {
       throw typeError(`${label} contains ${describeValue(value)}, which cannot be passed to the host.`)
     }
+    if (translate.arrayBuffers === "preserve" && value instanceof ArrayBufferObj) return value.data.slice(0)
     seen.add(value)
     const next = (item: Value) => {
       const copied = toHost(item, label, depth + 1, seen, waiting, back)
@@ -480,15 +486,36 @@ export const hostGlobals = <R>(
         return hold(result)
       }
       if (value instanceof RegExp) return new RegExpObj(builtins.RegExp, value.source, value.flags)
-      if (typeof Buffer !== "undefined" && Buffer.isBuffer(value))
-        return new BufferObj(builtins.Buffer, new Uint8Array(value))
-      if (value instanceof Uint8Array) return new Bytes(builtins.Uint8Array, new Uint8Array(value))
+      if (ArrayBuffer.isView(value)) {
+        const tag = typedArrayTag(value)
+        if (tag !== undefined) {
+          let copy: HostTypedArray
+          try {
+            // Construct through this realm's constructor from internal slots so forged prototypes/proxies fall through,
+            // spoofed properties are ignored, and a current-realm copy owns its buffer.
+            copy = new (hostKind(tag))(value as HostTypedArray)
+          } catch (reason) {
+            if (reason instanceof TypeError) throw typeError(reason.message)
+            throw reason
+          }
+          if (tag === "Uint8Array" && typeof Buffer !== "undefined" && Buffer.isBuffer(value))
+            return new BufferObj(builtins.Buffer, copy as Uint8Array)
+          return typedArray(builtins[tag], copy)
+        }
+      }
       if (value instanceof ArrayBuffer) {
-        const view = new Uint8Array(value)
+        let view: Uint8Array
+        try {
+          view = new Uint8Array(value)
+        } catch (reason) {
+          if (reason instanceof TypeError) throw typeError(reason.message)
+          throw reason
+        }
         // Only a real buffer has bytes to view; anything else would be read as array-like and lose them silently.
         if (view.buffer !== value)
           throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
-        return new Bytes(builtins.Uint8Array, new Uint8Array(view))
+        const bytes = new Bytes(builtins.Uint8Array, new Uint8Array(view))
+        return translate.arrayBuffers === "preserve" ? bytes.bufferObj(builtins) : bytes
       }
       if (value instanceof Error) {
         if (seen.has(value)) throw typeError(`${label} produced a circular value.`)

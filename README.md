@@ -208,7 +208,9 @@ template's host tag receives both the cooked strings and their original `raw` st
   promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
   result, so the host sees where they were; it can't call them, and can't pass a marker back. `functions: "source"`
   puts the function's text in its place, the string `fn.toString()` gives (`function name() { [native code] }` for a
-  built-in, bound or host function); the run's result still leaves functions out.
+  built-in, bound or host function); the run's result still leaves functions out. `arrayBuffers: "preserve"` copies
+  `ArrayBuffer`s as `ArrayBuffer`s in both directions, including `StreamingResponse.arrayBuffer()` results. By
+  default (`"bytes"`) they cross as `Uint8Array`s.
 
 ```ts
 import { Host, Runtime } from "psychoscript"
@@ -311,7 +313,7 @@ defects become an `ExecutionFailure`.
 | ---------------- | ------- | -------------------------------------------------------------------------------------------- |
 | `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
 | `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
-| `maxValueDepth`  | 32      | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
+| `maxValueDepth`  | 256     | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
 
 A value nested deeper than `maxValueDepth` fails with a `TypeError` in a host call's arguments or what it returns, and
 a `RangeError` in the result and `JSON.stringify`. The walk a result takes when it holds a promise or a `toJSON` (and
@@ -401,7 +403,7 @@ async generators and `for await`), classes (fields, static members, getters and 
 literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
 globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
 `Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
-`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, `Uint8Array`, Node's `Buffer`, and
+`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, typed arrays, Node's `Buffer`, and
 `console`.
 
 [`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
@@ -437,9 +439,14 @@ Unsupported syntax fails before the program runs, with a hint.
   and host functions marked `constructible` can be constructed).
 - **Symbols:** `Symbol()` (only `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive`, and
   `Symbol.toStringTag` exist).
-- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, resizable or shared
+- **Binary and weak-reference built-ins:** resizable or shared
   buffers, `WeakRef`, and `FinalizationRegistry`.
-- **TypeScript syntax:** programs must be plain JavaScript.
+- **Non-erasable TypeScript syntax:** pass `{ typescript: true }` to `Runtime.make`, `execute`, `program`,
+  `compile`, `parseProgram`, `experimental.session`, or `session.eval` to run erasable TypeScript (type annotations,
+  `interface`, `type`, `as`, `satisfies`, `!`, generics, `import type`/`export type`, `declare`, type-only
+  `namespace`, overload signatures, and class member modifiers are erased at compile time). Syntax with runtime meaning
+  (`enum`, `namespace` with values, parameter properties, decorators, `import x = require`, `export =`, and
+  `<T>expr` assertions) is refused with `UnsupportedSyntax` at its line.
 
 ## Determinism
 
