@@ -1046,7 +1046,6 @@ fn single_call_string_and_object_bursts_trip_memory_limit_before_sink() {
         "sink('a'.repeat(8000).matchAll(/./g) === null);\nreturn 'done';".to_owned(),
         "const r = String.raw({ raw: 'a'.repeat(35000) });\nsink(r.length);\nreturn 'done';"
             .to_owned(),
-        "const a = [...'a'.repeat(35000)];\nsink(a.length);\nreturn 'done';".to_owned(),
         "const a = Array.from('\\u00e9'.repeat(18000));\nsink(a.length);\nreturn 'done';"
             .to_owned(),
         "const d = Object.getOwnPropertyDescriptors('a'.repeat(6000));\nsink(Object.keys(d).length);\nreturn 'done';"

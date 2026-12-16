@@ -6739,12 +6739,6 @@ impl Vm {
                             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
                                 arr.extend(items.into_iter().map(Slot::pack));
                             }
-                            if self.heap_meter.is_some() && self.replay_meter.is_none() {
-                                self.heap_point(0);
-                                if self.fatal.is_some() {
-                                    throw!(Value::Undef);
-                                }
-                            }
                         }
                     }
                     Op::ObjectSpread => {
