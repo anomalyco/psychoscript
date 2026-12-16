@@ -92,6 +92,49 @@ type HeldResponse = { readonly label: string; readonly live: () => boolean }
 
 const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === undefined
 
+// Intrinsic brand checks, captured once: each reads an internal slot, so a forged prototype or Proxy cannot pose as a
+// built-in, and an overridden own property or iterator on the instance is never run.
+const dateGetTime = Date.prototype.getTime
+const regexpSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")!.get!
+const regexpFlagGetters: ReadonlyArray<readonly [string, () => unknown]> = [
+  ["d", Object.getOwnPropertyDescriptor(RegExp.prototype, "hasIndices")!.get!],
+  ["g", Object.getOwnPropertyDescriptor(RegExp.prototype, "global")!.get!],
+  ["i", Object.getOwnPropertyDescriptor(RegExp.prototype, "ignoreCase")!.get!],
+  ["m", Object.getOwnPropertyDescriptor(RegExp.prototype, "multiline")!.get!],
+  ["s", Object.getOwnPropertyDescriptor(RegExp.prototype, "dotAll")!.get!],
+  ["u", Object.getOwnPropertyDescriptor(RegExp.prototype, "unicode")!.get!],
+  ["v", Object.getOwnPropertyDescriptor(RegExp.prototype, "unicodeSets")!.get!],
+  ["y", Object.getOwnPropertyDescriptor(RegExp.prototype, "sticky")!.get!],
+]
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!
+const urlHref = Object.getOwnPropertyDescriptor(URL.prototype, "href")!.get!
+const urlSearchParamsEntries = URLSearchParams.prototype.entries
+const headersEntries = Headers.prototype.entries
+const mapEntries = Map.prototype.entries
+const setValues = Set.prototype.values
+
+const builtinPrototypes: ReadonlySet<object> = new Set([
+  Date.prototype,
+  StreamingResponse.prototype,
+  RegExp.prototype,
+  ArrayBuffer.prototype,
+  Error.prototype,
+  URL.prototype,
+  URLSearchParams.prototype,
+  Headers.prototype,
+  Map.prototype,
+  Set.prototype,
+])
+
+const tryBrand = <T>(read: () => T): T | undefined => {
+  try {
+    return read()
+  } catch (reason) {
+    if (reason instanceof TypeError) return undefined
+    throw reason
+  }
+}
+
 export const hostGlobals = <R>(
   ctx: Interpreter<R>,
   globals: Readonly<Record<string, unknown>>,
@@ -252,6 +295,9 @@ export const hostGlobals = <R>(
   const fromHost = (value: unknown, label: string, depth = 0, seen = new Set<object>(), place: Place = {}): Value => {
     if (depth > maxDepth) throw typeError(`${label} exceeds the maximum value depth of ${maxDepth}.`)
     if (isPrimitive(value)) return value
+    // Built-in prototypes have Object.prototype as their prototype, so copyPlain would otherwise read their getters or wrap their methods.
+    if (typeof value === "object" && value !== null && builtinPrototypes.has(value))
+      throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
     const next = (item: unknown, path: string, key?: string | number) =>
       fromHost(item, path, depth + 1, seen, {
         global: place.global !== undefined && typeof key === "string" ? [...place.global, key] : undefined,
@@ -336,8 +382,11 @@ export const hostGlobals = <R>(
     if (value !== null && typeof value === "object") {
       // Nothing a host value hands back is kept: results are read as primitives or copied. Where the value's own
       // method could hand back host storage or an object (`getTime`, `slice`, `map`), its internal data is read.
-      if (value instanceof Date) return new DateObj(builtins.Date, Date.prototype.getTime.call(value))
-      if (value instanceof StreamingResponse) {
+      if (value instanceof Date) {
+        const time = tryBrand(() => dateGetTime.call(value))
+        if (time !== undefined) return new DateObj(builtins.Date, time)
+      }
+      if (StreamingResponse.is(value)) {
         const response = value.response
         const body = response.body
         // Set once the program saw the body end: a body method settled after it could read the body (which some Bun
@@ -485,7 +534,15 @@ export const hostGlobals = <R>(
         hold(stream)
         return hold(result)
       }
-      if (value instanceof RegExp) return new RegExpObj(builtins.RegExp, value.source, value.flags)
+      if (value instanceof RegExp) {
+        const source: unknown = tryBrand(() => regexpSource.call(value))
+        if (typeof source === "string") {
+          const flags = tryBrand(() =>
+            regexpFlagGetters.map(([flag, getter]) => (getter.call(value) === true ? flag : "")).join(""),
+          )
+          if (flags !== undefined) return new RegExpObj(builtins.RegExp, source, flags)
+        }
+      }
       if (ArrayBuffer.isView(value)) {
         const tag = typedArrayTag(value)
         if (tag !== undefined) {
@@ -504,18 +561,17 @@ export const hostGlobals = <R>(
         }
       }
       if (value instanceof ArrayBuffer) {
-        let view: Uint8Array
-        try {
-          view = new Uint8Array(value)
-        } catch (reason) {
-          if (reason instanceof TypeError) throw typeError(reason.message)
-          throw reason
+        if (tryBrand(() => arrayBufferByteLength.call(value)) !== undefined) {
+          let view: Uint8Array
+          try {
+            view = new Uint8Array(value)
+          } catch (reason) {
+            if (reason instanceof TypeError) throw typeError(reason.message)
+            throw reason
+          }
+          const bytes = new Bytes(builtins.Uint8Array, new Uint8Array(view))
+          return translate.arrayBuffers === "preserve" ? bytes.bufferObj(builtins) : bytes
         }
-        // Only a real buffer has bytes to view; anything else would be read as array-like and lose them silently.
-        if (view.buffer !== value)
-          throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
-        const bytes = new Bytes(builtins.Uint8Array, new Uint8Array(view))
-        return translate.arrayBuffers === "preserve" ? bytes.bufferObj(builtins) : bytes
       }
       if (value instanceof Error) {
         if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
@@ -534,20 +590,43 @@ export const hostGlobals = <R>(
         seen.delete(value)
         return copied
       }
-      if (value instanceof URL) return new URLObj(builtins.URL, builtins.URLSearchParams, new URL(value.href))
-      if (value instanceof URLSearchParams) {
-        return new URLSearchParamsObj(builtins.URLSearchParams, new URLSearchParams(value))
+      if (value instanceof URL) {
+        const href: unknown = tryBrand(() => urlHref.call(value))
+        if (typeof href === "string") return new URLObj(builtins.URL, builtins.URLSearchParams, new URL(href))
       }
-      if (value instanceof Headers) return new HeadersObj(builtins.Headers, new Headers(value))
+      if (value instanceof URLSearchParams) {
+        // Drain inside tryBrand: iterator brand checks may be lazy until the first step (e.g. Node WebIDL iterators).
+        const entries = tryBrand(() => Array.from(urlSearchParamsEntries.call(value)))
+        if (entries !== undefined) {
+          const copy = new URLSearchParams()
+          for (const [key, item] of entries) copy.append(key, item)
+          return new URLSearchParamsObj(builtins.URLSearchParams, copy)
+        }
+      }
+      if (value instanceof Headers) {
+        // Drain inside tryBrand: Node's Headers.prototype.entries() checks its brand lazily on the first next().
+        const entries = tryBrand(() => Array.from(headersEntries.call(value)))
+        if (entries !== undefined) {
+          const copy = new Headers()
+          for (const [key, item] of entries) copy.append(key, item)
+          return new HeadersObj(builtins.Headers, copy)
+        }
+      }
       if (value instanceof Map) {
-        const wrapped = new MapObj(builtins.Map)
-        for (const [key, item] of value) wrapped.map.set(next(key, label), next(item, label))
-        return wrapped
+        const entries = tryBrand(() => mapEntries.call(value))
+        if (entries !== undefined) {
+          const wrapped = new MapObj(builtins.Map)
+          for (const [key, item] of entries) wrapped.map.set(next(key, label), next(item, label))
+          return wrapped
+        }
       }
       if (value instanceof Set) {
-        const wrapped = new SetObj(builtins.Set)
-        for (const item of value) wrapped.set.add(next(item, label))
-        return wrapped
+        const values = tryBrand(() => setValues.call(value))
+        if (values !== undefined) {
+          const wrapped = new SetObj(builtins.Set)
+          for (const item of values) wrapped.set.add(next(item, label))
+          return wrapped
+        }
       }
       if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
       seen.add(value)
