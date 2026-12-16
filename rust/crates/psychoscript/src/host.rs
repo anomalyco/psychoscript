@@ -2457,10 +2457,10 @@ fn object_from_host(
     for (k, item) in fields {
         let path = format!("{label}.{}", k.to_string_lossy());
         match from_host(vm, item, &path, &place.child(Some(k)), depth + 1) {
-            Ok(val) => {
-                let key = vm.intern_key(&k.to_run_text())?;
-                vm.define(id, key, val);
-            }
+            Ok(val) => match vm.intern_key(&k.to_run_text()) {
+                Ok(key) => vm.define(id, key, val),
+                Err(e) => return Err(e),
+            },
             Err(e) => return Err(e),
         }
     }

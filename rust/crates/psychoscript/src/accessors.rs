@@ -364,10 +364,7 @@ impl Vm {
 
     /// Own enumerable string entries for display, which runs no program code: a program accessor shows as its label
     /// (the reference's `shownEntries`), `Err` here.
-    pub(crate) fn shown_entries(
-        &mut self,
-        id: Id,
-    ) -> Result<Vec<ShownEntry>, Value> {
+    pub(crate) fn shown_entries(&mut self, id: Id) -> Result<Vec<ShownEntry>, Value> {
         let has_accessors = self.heap[id as usize].flags & ACCESSORS != 0;
         if !has_accessors {
             return Ok(self
