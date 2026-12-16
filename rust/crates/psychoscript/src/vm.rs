@@ -128,7 +128,7 @@ pub struct Frame {
 pub const NO_YIELD: u32 = u32::MAX;
 
 /// A `SavedFrame::splits` entry first: the parked frames start with an async generator's, run on its own stack.
-const GENERATOR_FIRST: u32 = u32::MAX;
+pub(crate) const GENERATOR_FIRST: u32 = u32::MAX;
 
 /// Generator request kinds, as `DelegateCall` and async generator queues number them.
 pub const REQ_NEXT: u8 = 0;

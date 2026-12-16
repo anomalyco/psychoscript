@@ -10,7 +10,8 @@
 //! - **Host calls in flight** are saved by kind: an idempotent call as queued, to run again with the same key; a
 //!   started durable call with its data, to wait on again. Any other one in flight refuses the suspend.
 //! - **The state is hashed.** The header keeps a hash of the state's JSON, so a state damaged or edited since it was
-//!   saved is refused whole; restoring checks what it reads, but trusts the frames and stack to fit the bytecode.
+//!   saved is refused whole; restoring checks table bounds and frame, stack and handler ranges, but still trusts each
+//!   frame's pc and operand stack to fit its bytecode.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -20,12 +21,14 @@ use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
 use serde_json::{Value as J, json};
 
+use crate::bytecode::Op;
 use crate::host::{self, CallKind, Callee, FnEntry, ResultRoot, Settled, Settlement};
 use crate::host_function::{HostError, HostFunction, HostValue};
 use crate::object::*;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{
-    Coroutine, Frame, FrameKind, Handler, Job, NativeFn, Reaction, Resume, SavedFrame, Vm,
+    Coroutine, Frame, FrameKind, GENERATOR_FIRST, Handler, Job, NO_YIELD, NativeFn, Reaction,
+    Resume, SavedFrame, Vm,
 };
 use crate::{DiagnosticKind, Json, Limits};
 
@@ -2678,6 +2681,9 @@ struct Dec<'p> {
     natives: &'static Natives,
     heap_len: usize,
     bufs_len: usize,
+    atoms_len: usize,
+    cells_len: usize,
+    coros_len: usize,
     protos: usize,
     sources: Vec<Arc<crate::bytecode::ModuleSource>>,
     /// The objects that are labeled values: only `"l"` refers to one, and `"l"` to nothing else.
@@ -2687,6 +2693,30 @@ struct Dec<'p> {
 }
 
 impl Dec<'_> {
+    fn atom_id(&self, j: &J) -> R<u32> {
+        let atom = u32_(j)?;
+        if atom as usize >= self.atoms_len {
+            return Err(invalid("an atom id is out of range."));
+        }
+        Ok(atom)
+    }
+
+    fn cell_id(&self, j: &J) -> R<u32> {
+        let cell = u32_(j)?;
+        if cell as usize >= self.cells_len {
+            return Err(invalid("a cell id is out of range."));
+        }
+        Ok(cell)
+    }
+
+    fn coro_id(&self, j: &J) -> R<u32> {
+        let coro = u32_(j)?;
+        if coro as usize >= self.coros_len {
+            return Err(invalid("a coroutine is out of range."));
+        }
+        Ok(coro)
+    }
+
     fn source_id(&self, j: Option<&J>) -> R<u32> {
         let Some(j) = j else {
             return Ok(0);
@@ -2849,7 +2879,7 @@ impl Dec<'_> {
                 on_rej: Slot::pack(self.val(at(j, 2)?)?),
                 derived: self.id(at(j, 3)?)?,
             },
-            "await" => Reaction::Await(u32_(at(j, 1)?)?),
+            "await" => Reaction::Await(self.coro_id(at(j, 1)?)?),
             "resolve" => Reaction::Resolve(self.id(at(j, 1)?)?),
             "comb" => Reaction::Comb {
                 comb: self.id(at(j, 1)?)?,
@@ -2928,7 +2958,7 @@ impl Dec<'_> {
                 };
                 FrameKind::Native(op, sub)
             }
-            Some("a") => FrameKind::Async(u32_(at(kind, 1)?)?),
+            Some("a") => FrameKind::Async(self.coro_id(at(kind, 1)?)?),
             Some("g") => {
                 let g = self.id(at(kind, 1)?)?;
                 let r = at(kind, 2)?;
@@ -2948,13 +2978,26 @@ impl Dec<'_> {
             .as_array()
             .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
             .iter()
-            .map(u32_)
+            .map(|v| self.cell_id(v))
             .collect::<R<_>>()?;
+        if upvals.len() != func.meta.captures.len() {
+            return Err(invalid("a frame's upvalues do not match its captures."));
+        }
         let upvals = if upvals.is_empty() {
             vm.no_upvals.clone()
         } else {
             upvals.into()
         };
+        let yield_pc = u32_(at(j, 9)?)?;
+        if yield_pc != NO_YIELD
+            && !(yield_pc as usize + 1 < func.code.len()
+                && matches!(
+                    func.code.get(yield_pc as usize),
+                    Some(Op::Yield(_) | Op::YieldDrop(_) | Op::YieldStar(_))
+                ))
+        {
+            return Err(invalid("a frame's yield point is out of range."));
+        }
         Ok(Box::new(Frame {
             func,
             pc,
@@ -2965,7 +3008,7 @@ impl Dec<'_> {
             argc: u32_(at(j, 6)?)?,
             kind,
             is_base: boolean(at(j, 8)?)?,
-            yield_pc: u32_(at(j, 9)?)?,
+            yield_pc,
             depth: 0,
         }))
     }
@@ -3002,8 +3045,16 @@ impl Dec<'_> {
     fn gen_state(&self, vm: &Vm, j: &J) -> R<GenState> {
         Ok(match at(j, 0)?.as_str() {
             Some("done") => GenState::Done,
-            Some("susp") => GenState::Suspended(self.saved(vm, at(j, 1)?)?),
-            Some("run") => GenState::Running(self.saved(vm, at(j, 1)?)?),
+            Some("susp") => {
+                let saved = self.saved(vm, at(j, 1)?)?;
+                validate_suspended_generator(&saved)?;
+                GenState::Suspended(saved)
+            }
+            Some("run") => {
+                let saved = self.saved(vm, at(j, 1)?)?;
+                validate_saved_coroutine(&saved)?;
+                GenState::Running(saved)
+            }
             _ => return Err(invalid("a generator's state is unknown.")),
         })
     }
@@ -3083,7 +3134,7 @@ impl Dec<'_> {
             .ok_or_else(|| invalid("properties are not a list."))?
         {
             items.push(Prop::new(
-                u32_(at(p, 0)?)?,
+                self.atom_id(at(p, 0)?)?,
                 self.val(at(p, 1)?)?,
                 u32_(at(p, 2)?)? as u8,
             ));
@@ -3167,7 +3218,7 @@ impl Dec<'_> {
                     .as_array()
                     .ok_or_else(|| invalid("a closure's cells are not a list."))?
                     .iter()
-                    .map(u32_)
+                    .map(|v| self.cell_id(v))
                     .collect::<R<_>>()?;
                 let p = vm.protos[proto].clone();
                 if upvals.len() != p.meta.captures.len() {
@@ -3194,7 +3245,7 @@ impl Dec<'_> {
                 Kind::Native {
                     f: *native,
                     data: self.slot(f(2)?)?,
-                    name: u32_(f(3)?)?,
+                    name: self.atom_id(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
                     fast: crate::builtins::fast_math_of(*native),
@@ -3312,7 +3363,7 @@ impl Dec<'_> {
                     J::Null => NsPath::ROOT,
                     p => self.id(p)?,
                 },
-                name: u32_(f(2)?)?,
+                name: self.atom_id(f(2)?)?,
             }),
             "r" => Kind::Resolvers {
                 promise: self.id(f(1)?)?,
@@ -3538,6 +3589,212 @@ impl Dec<'_> {
             _ => return Err(invalid("a job is unknown.")),
         })
     }
+}
+
+fn frame_slots(frame: &Frame) -> usize {
+    match frame.kind {
+        FrameKind::Native(..) => 0,
+        _ => frame.func.nlocals as usize,
+    }
+}
+
+/// Checks a frame's `base` fits `stack_len` slots, with at least the callee and receiver below it and its locals
+/// within the stack.
+fn validate_frame_base(frame: &Frame, base: usize, stack_len: usize) -> R<()> {
+    let fits = match frame.kind {
+        FrameKind::Native(..) => base <= stack_len,
+        _ => base
+            .checked_add(frame.func.nlocals as usize)
+            .is_some_and(|end| end <= stack_len),
+    };
+    if base < 2 || !fits {
+        return Err(invalid("a frame's stack slot is out of range."));
+    }
+    Ok(())
+}
+
+fn validate_handlers(
+    handlers: &[Handler],
+    range: std::ops::Range<usize>,
+    frame: &Frame,
+    base: usize,
+    stack_len: usize,
+) -> R<()> {
+    for h in &handlers[range] {
+        if h.pc as usize >= frame.func.code.len()
+            || (!matches!(frame.kind, FrameKind::Native(..))
+                && (h.sp as usize) < frame.func.nlocals as usize)
+            || base
+                .checked_add(h.sp as usize)
+                .is_none_or(|end| end > stack_len)
+        {
+            return Err(invalid("a handler is out of range."));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a saved frame's stack segment, its parked frames and its handlers fit the slots they carry, with the
+/// first frame's base at `first_base` slots into the segment.
+fn validate_saved_at(saved: &SavedFrame, first_base: usize) -> R<()> {
+    let Some(first) = saved.frame.as_deref() else {
+        return Ok(());
+    };
+    let stack_len = saved.stack.len();
+    let mut split = saved.splits.as_slice();
+    if let Some(s) = split.first()
+        && s.0 == GENERATOR_FIRST
+    {
+        if s.1 != 0 {
+            return Err(invalid("a generator's split is out of range."));
+        }
+        split = &split[1..];
+    }
+    let mut prev_j: Option<usize> = None;
+    let mut prev_start = 0usize;
+    for (j, start) in split {
+        let (j, start) = (*j as usize, *start as usize);
+        if j >= saved.above.len()
+            || prev_j.is_some_and(|prev| j <= prev)
+            || start < prev_start
+            || start > stack_len
+        {
+            return Err(invalid("a generator's split is out of range."));
+        }
+        if !matches!(saved.above[j].kind, FrameKind::Generator(..)) {
+            return Err(invalid("a generator's split names another frame."));
+        }
+        prev_j = Some(j);
+        prev_start = start;
+    }
+
+    let mut layout: Vec<(&Frame, usize, usize)> = Vec::with_capacity(saved.above.len() + 1);
+    let mut region_len = split.first().map_or(stack_len, |s| s.1 as usize);
+    validate_frame_base(first, first_base, region_len)?;
+    layout.push((first, first_base, region_len));
+    let mut region = 0usize;
+    let mut region_start = 0usize;
+    let mut prev: Option<(usize, usize)> = Some((first_base, frame_slots(first)));
+    for (i, frame) in saved.above.iter().enumerate() {
+        if region < split.len() && split[region].0 as usize == i {
+            region += 1;
+            region_start = split[region - 1].1 as usize;
+            let end = split.get(region).map_or(stack_len, |s| s.1 as usize);
+            region_len = end - region_start;
+            prev = None;
+        }
+        let stored = frame.base;
+        let base_off = if region == 0 {
+            stored.checked_add(first_base)
+        } else {
+            stored
+                .checked_add(2)
+                .and_then(|v| v.checked_sub(region_start))
+        }
+        .ok_or_else(|| invalid("a frame's stack slot is out of range."))?;
+        validate_frame_base(frame, base_off, region_len)?;
+        if let Some((prev_base, prev_slots)) = prev
+            && base_off < prev_base.saturating_add(prev_slots).saturating_add(2)
+        {
+            return Err(invalid("a frame's stack slot is out of range."));
+        }
+        prev = Some((base_off, frame_slots(frame)));
+        layout.push((frame, base_off, region_len));
+    }
+
+    let handlers = &saved.handlers;
+    let mut hbases = Vec::with_capacity(saved.above.len());
+    for frame in &saved.above {
+        let hbase = frame.hbase as usize;
+        if hbase > handlers.len() || hbases.last().is_some_and(|&prev| hbase < prev) {
+            return Err(invalid("a frame's handler base is out of range."));
+        }
+        hbases.push(hbase);
+    }
+    for (i, (frame, base_off, stack_len)) in layout.iter().enumerate() {
+        let start = if i == 0 { 0 } else { hbases[i - 1] };
+        let end = hbases.get(i).copied().unwrap_or(handlers.len());
+        validate_handlers(handlers, start..end, frame, *base_off, *stack_len)?;
+    }
+    Ok(())
+}
+
+/// Checks a coroutine's saved frame: restoring rewrites its base to just above the resumer's stack.
+fn validate_saved_coroutine(saved: &SavedFrame) -> R<()> {
+    validate_saved_at(saved, 2)
+}
+
+/// Checks a suspended generator's saved frame: resuming keeps its stored base in its own stack.
+fn validate_suspended_generator(saved: &SavedFrame) -> R<()> {
+    let first_base = saved.frame.as_deref().map_or(2, |frame| frame.base);
+    validate_saved_at(saved, first_base)
+}
+
+fn running_stack_len(vm: &Vm, g: Id) -> Option<usize> {
+    if g as usize >= vm.heap.len() {
+        return None;
+    }
+    match &vm.heap[g as usize].kind {
+        Kind::Generator(GenState::Running(s)) => Some(s.stack.len()),
+        Kind::AsyncGenerator(a) => match &a.state {
+            GenState::Running(s) => Some(s.stack.len()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Checks the active frames' bases, handlers and parked stacks fit the slots each stack holds.
+fn validate_active_frames(vm: &Vm) -> R<()> {
+    let frames = &vm.frames;
+    let handlers = vm.handlers_ref();
+    let mut prev_hbase = 0usize;
+    for (i, frame) in frames.iter().enumerate() {
+        let hbase = frame.hbase as usize;
+        if hbase > handlers.len() || (i > 0 && hbase < prev_hbase) {
+            return Err(invalid("a frame's handler base is out of range."));
+        }
+        prev_hbase = hbase;
+    }
+    let mut segment_lens = vec![0usize; frames.len()];
+    let mut end = frames.len();
+    let mut seg_len = vm.stack.len();
+    while end > 0 {
+        let start = frames[..end]
+            .iter()
+            .rposition(|frame| matches!(frame.kind, FrameKind::Generator(..)))
+            .unwrap_or(0);
+        let mut prev: Option<(usize, usize)> = None;
+        for (offset, frame) in frames[start..end].iter().enumerate() {
+            validate_frame_base(frame, frame.base, seg_len)?;
+            if let Some((prev_base, prev_slots)) = prev
+                && frame.base < prev_base.saturating_add(prev_slots).saturating_add(2)
+            {
+                return Err(invalid("a frame's stack slot is out of range."));
+            }
+            prev = Some((frame.base, frame_slots(frame)));
+            segment_lens[start + offset] = seg_len;
+        }
+        if start == 0 {
+            break;
+        }
+        let FrameKind::Generator(g, _) = frames[start].kind else {
+            unreachable!();
+        };
+        seg_len = running_stack_len(vm, g)
+            .ok_or_else(|| invalid("a generator frame's stack is out of range."))?;
+        end = start;
+    }
+    for (i, frame) in frames.iter().enumerate() {
+        let start = frame.hbase as usize;
+        let end = if i + 1 < frames.len() {
+            frames[i + 1].hbase as usize
+        } else {
+            handlers.len()
+        };
+        validate_handlers(handlers, start..end, frame, frame.base, segment_lens[i])?;
+    }
+    Ok(())
 }
 
 fn pairs(j: &J) -> R<Vec<(String, String)>> {
@@ -3891,10 +4148,14 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         }
         labeled
     };
+    let (bufs_len, atoms_len) = vm.atoms.counts();
     let dec = Dec {
         natives: natives(),
         heap_len: base.heap + rest.len(),
-        bufs_len: vm.atoms.counts().0,
+        bufs_len,
+        atoms_len,
+        cells_len: base.cells + field_list(st, "cells")?.len(),
+        coros_len: field_list(st, "coroutines")?.len(),
         protos: vm.protos.len(),
         sources: restored_sources,
         #[cfg(feature = "labels")]
@@ -3989,13 +4250,15 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .collect::<R<_>>()?;
     vm.recount_frames();
     *vm.handlers_mut() = dec.handlers(field(st, "handlers")?)?;
+    validate_active_frames(vm)?;
     vm.globals = dec.vals(field(st, "globals")?)?;
     if vm.globals.len() != vm.global_names.len() {
         return Err(invalid("the program's globals do not match."));
     }
     vm.global_map.clear();
     for g in field_list(st, "globalMap")? {
-        vm.global_map.insert(u32_(at(g, 0)?)?, dec.val(at(g, 1)?)?);
+        vm.global_map
+            .insert(dec.atom_id(at(g, 0)?)?, dec.val(at(g, 1)?)?);
     }
     let templates: Vec<Option<Id>> = field_list(st, "templates")?
         .iter()
@@ -4015,7 +4278,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             Ok(Coroutine {
                 saved: match at(c, 0)? {
                     J::Null => None,
-                    sv => Some(dec.saved(vm, sv)?),
+                    sv => {
+                        let saved = dec.saved(vm, sv)?;
+                        validate_saved_coroutine(&saved)?;
+                        Some(saved)
+                    }
                 },
                 promise: dec.opt_id(at(c, 1)?)?,
             })
@@ -4209,21 +4476,29 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     vm.arrays_walked = field(st, "arraysWalked")?
         .as_bool()
         .ok_or_else(|| invalid("the array-iteration protector is malformed."))?;
+    let heap_len = vm.heap.len();
     vm.lazy_builtins = match st.get("lazyBuiltins") {
         Some(ids) => ids
             .as_array()
             .ok_or_else(|| invalid("the lazy built-ins are malformed."))?
             .iter()
-            .map(u32_)
+            .map(|id| dec.id(id))
             .collect::<R<_>>()?,
         None => Vec::new(),
     };
     let std = field_list(st, "std")?;
-    let id = |i: usize| -> R<Id> {
+    let raw = |i: usize| -> R<u32> {
         u32_(
             std.get(i)
                 .ok_or_else(|| invalid("built-in prototypes are missing."))?,
         )
+    };
+    let id = |i: usize| -> R<Id> {
+        let id = raw(i)?;
+        if id as usize >= heap_len {
+            return Err(invalid("a built-in prototype is out of range."));
+        }
+        Ok(id)
     };
     let realm = &mut vm.realm.std;
     realm.regexp = id(0)?;
@@ -4239,14 +4514,22 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     realm.url = id(10)?;
     realm.params = id(11)?;
     realm.headers = id(12)?;
-    realm.loaded = id(13)? as u16;
+    realm.loaded =
+        u16::try_from(raw(13)?).map_err(|_| invalid("the built-in groups are malformed."))?;
     realm.array_buffer = id(14)?;
     let typed = std
         .get(15)
         .and_then(J::as_array)
         .ok_or_else(|| invalid("built-in prototypes are missing."))?;
-    for (i, t) in typed.iter().enumerate().take(realm.typed.len()) {
-        realm.typed[i] = u32_(t)?;
+    if typed.len() != realm.typed.len() {
+        return Err(invalid("built-in prototypes are missing."));
+    }
+    for (i, t) in typed.iter().enumerate() {
+        let id = u32_(t)?;
+        if id as usize >= heap_len {
+            return Err(invalid("a built-in prototype is out of range."));
+        }
+        realm.typed[i] = id;
     }
     realm.bigint = id(16)?;
     realm.data_view = id(17)?;
@@ -4846,5 +5129,417 @@ mod tests {
                 "unexpected module error for {bad}: {err}"
             );
         }
+    }
+
+    /// A suspended state whose active frames include a closure with a captured cell, and whose heap holds that
+    /// closure; the program loops in the closure until the test suspends it.
+    #[cfg(feature = "compiler")]
+    fn suspended_closure_state() -> (crate::Runtime, Snapshot) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            let sent = sent.clone();
+            [(
+                "tick",
+                HostFunction::new(move |_, _| {
+                    if !sent.swap(true, Ordering::Relaxed) {
+                        let _ = tx.send(());
+                    }
+                    HostValue::Undefined
+                }),
+            )]
+        });
+        let code = r#"
+            let x = 1;
+            const f = () => {
+                let s = 0;
+                while (true) {
+                    x++;
+                    s = (s + 1) % 7;
+                    tick();
+                }
+            };
+            f();
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        (rt, state)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn tamper_state(state: &Snapshot, edit: impl FnOnce(&mut J)) -> Snapshot {
+        let mut tampered = state.clone();
+        edit(&mut tampered.0["state"]);
+        tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+        tampered
+    }
+
+    #[cfg(feature = "compiler")]
+    fn expect_restore_rejected(rt: &crate::Runtime, tampered: Snapshot, needle: &str) {
+        match rt.resume(&tampered) {
+            Ok(_) => {
+                panic!("forged snapshot was accepted; expected an error containing {needle:?}");
+            }
+            Err(e) => assert!(
+                e.message.contains(needle),
+                "unexpected refusal message: {}",
+                e.message
+            ),
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_base_out_of_range_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let stack_len = state.0["state"]["stack"].as_array().unwrap().len();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        for base in [stack_len + 1, stack_len] {
+            let tampered = tamper_state(&state, |st| {
+                st["frames"][frame][2] = json!(base);
+            });
+            expect_restore_rejected(&rt, tampered, "stack slot is out of range");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_upvalue_count_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][3] = json!([]);
+        });
+        expect_restore_rejected(&rt, tampered, "upvalues");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_upvalue_cell_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][3][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "cell id is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_async_coroutine_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][7] = json!(["a", 999]);
+        });
+        expect_restore_rejected(&rt, tampered, "coroutine is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_closure_cell_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let heap = state.0["state"]["heap"].as_array().unwrap();
+        let closure = heap
+            .iter()
+            .position(|o| o[3][0].as_str() == Some("c") && !o[3][2].as_array().unwrap().is_empty())
+            .expect("a closure with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][closure][3][2][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "cell id is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_builtin_prototype_ids_are_refused() {
+        let (rt, state) = suspended_closure_state();
+        let tampered = tamper_state(&state, |st| {
+            st["std"][1] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "built-in prototype is out of range");
+        let tampered = tamper_state(&state, |st| {
+            st["std"][15][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "built-in prototype is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    fn suspended_state(code: &str) -> (crate::Runtime, Snapshot) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            let sent = sent.clone();
+            [(
+                "tick",
+                HostFunction::new(move |_, _| {
+                    if !sent.swap(true, Ordering::Relaxed) {
+                        let _ = tx.send(());
+                    }
+                    HostValue::Undefined
+                }),
+            )]
+        });
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        (rt, state)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn saved_generator(state: &mut J) -> &mut J {
+        state["heap"]
+            .as_array_mut()
+            .expect("heap")
+            .iter_mut()
+            .find(|o| {
+                o[3][0].as_str() == Some("gen")
+                    && o[3][1][0].as_str() == Some("susp")
+                    && o[3][1][1][0].is_array()
+            })
+            .map(|o| &mut o[3][1][1])
+            .expect("a suspended generator")
+    }
+
+    #[cfg(feature = "compiler")]
+    fn suspended_generator_proto(state: &Snapshot) -> usize {
+        state.0["state"]["heap"]
+            .as_array()
+            .expect("heap")
+            .iter()
+            .find(|o| {
+                o[3][0].as_str() == Some("gen")
+                    && o[3][1][0].as_str() == Some("susp")
+                    && o[3][1][1][0].is_array()
+            })
+            .and_then(|o| o[3][1][1][0][0].as_u64())
+            .map(|p| p as usize)
+            .expect("a suspended generator's frame")
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_suspended_generator_base_is_refused() {
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        for base in [0, 1_000_000] {
+            let tampered = tamper_state(&state, |st| {
+                saved_generator(st)[0][2] = json!(base);
+            });
+            expect_restore_rejected(&rt, tampered, "stack slot is out of range");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_yield_point_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frame = state.0["state"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|f| f[7][0].as_str() == Some("n"))
+            .expect("a normal frame");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][9] = json!(4_000_000);
+        });
+        expect_restore_rejected(&rt, tampered, "yield point is out of range.");
+
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let proto = suspended_generator_proto(&state);
+        let mut restored = rt.resume(&state).expect("original state restores");
+        let code_len = restored.vm().protos[proto].code.len();
+        assert!(code_len > 0);
+        for yield_pc in [4_000_000u32, (code_len - 1) as u32] {
+            let tampered = tamper_state(&state, |st| {
+                saved_generator(st)[0][9] = json!(yield_pc);
+            });
+            expect_restore_rejected(&rt, tampered, "yield point is out of range.");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_handler_stack_point_is_refused() {
+        let code = r#"
+            function work() {
+                let local = 1;
+                try {
+                    while (true) {
+                        local++;
+                        tick();
+                    }
+                } catch (e) {
+                    return local + e;
+                }
+            }
+            work();
+        "#;
+        let (rt, state) = suspended_state(code);
+        assert!(!state.0["state"]["handlers"].as_array().unwrap().is_empty());
+        for sp in [0, 999] {
+            let tampered = tamper_state(&state, |st| {
+                st["handlers"][0][1] = json!(sp);
+            });
+            expect_restore_rejected(&rt, tampered, "handler is out of range.");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_saved_frame_split_is_refused() {
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_generator(st);
+            let frame = saved[0].clone();
+            let items = saved.as_array_mut().unwrap();
+            items.push(json!([frame]));
+            items.push(json!([[0, 999_999]]));
+        });
+        expect_restore_rejected(&rt, tampered, "split is out of range.");
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_generator(st);
+            let mut frame = saved[0].clone();
+            frame[7] = json!(["n"]);
+            let items = saved.as_array_mut().unwrap();
+            items.push(json!([frame]));
+            items.push(json!([[0, 0]]));
+        });
+        expect_restore_rejected(&rt, tampered, "split names another frame.");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_atom_ids_are_refused() {
+        let code = r#"
+            const holder = { value: 1 };
+            while (true) {
+                holder.value++;
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        assert!(!state.0["state"]["globalMap"].as_array().unwrap().is_empty());
+        let tampered = tamper_state(&state, |st| {
+            st["globalMap"][0][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "atom id is out of range.");
+
+        let object = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| !o[2].as_array().unwrap().is_empty())
+            .expect("a heap object with a property");
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][object][2][0][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "atom id is out of range.");
     }
 }
