@@ -724,7 +724,7 @@ fn arguments_rest_and_for_in_report_exact_limit_location() {
             19u32,
         ),
         (
-            "Math.abs(1);\nconst s = 'x'.repeat(1000);\nconst keep = [];\nfor (let i = 0; i < 200; i++) {\n  for (const k in s) keep.push(k);\n}",
+            "Math.abs(1);\nconst s = 'x'.repeat(100000);\nconst keep = [];\nfor (let i = 0; i < 200; i++) {\n  for (const k in s) keep.push(k);\n}",
             str_cap,
             DiagnosticKind::StringLimitExceeded,
             5u32,
@@ -954,6 +954,142 @@ fn object_keys_failure_stops_at_its_site_without_a_partial_list() {
         calls.load(Ordering::SeqCst),
         0,
         "sink received a partial list"
+    );
+}
+
+/// A runtime whose host `sink` counts how often the program reaches it.
+fn sink_runtime(limits: Limits) -> (Runtime, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let rt = Runtime::make().limits(limits).globals(move |_| {
+        let seen = seen.clone();
+        [(
+            "sink",
+            HostFunction::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                HostValue::Undefined
+            }),
+        )]
+    });
+    (rt, calls)
+}
+
+#[test]
+fn string_object_keys_entries_values_and_for_in_honor_max_strings() {
+    let caps = Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    for code in [
+        "const s = 'a'.repeat(100000);\nsink(Object.keys(s).length);",
+        "const s = 'a'.repeat(100000);\nsink(Object.values(s).length);",
+        "const s = 'a'.repeat(100000);\nsink(Object.entries(s).length);",
+        "const s = 'a'.repeat(100000);\nfor (const k in s) { sink(k); break; }",
+    ] {
+        let (rt, calls) = sink_runtime(caps);
+        let out = rt.execute(code);
+        let e = failed(&out);
+        assert_eq!(
+            e.kind,
+            DiagnosticKind::StringLimitExceeded,
+            "{code}: {}",
+            e.message_lossy()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "sink ran for: {code}");
+    }
+}
+
+#[test]
+fn string_building_builtins_honor_max_strings_before_returning() {
+    let caps = Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    for code in [
+        "const p = '[' + '\"a\",'.repeat(69999) + '\"a\"]';\nsink(JSON.parse(p).length);",
+        "const p = '[' + '\"a\\\\n\",'.repeat(69999) + '\"a\\\\n\"]';\nsink(JSON.parse(p).length);",
+        "const s = 'a,'.repeat(70000);\nsink(s.split(',').length);",
+        "const s = 'a,'.repeat(70000);\nsink(s.split(/,/).length);",
+        "const s = '\\u00e9'.repeat(70000);\nsink(s.split('').length);",
+        "const s = 'a'.repeat(70000);\nsink(s.match(/./g).length);",
+    ] {
+        let (rt, calls) = sink_runtime(caps);
+        let out = rt.execute(code);
+        let e = failed(&out);
+        assert_eq!(
+            e.kind,
+            DiagnosticKind::StringLimitExceeded,
+            "{code}: {}",
+            e.message_lossy()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "sink ran for: {code}");
+    }
+}
+
+#[test]
+fn string_spread_and_array_from_honor_max_strings_before_returning() {
+    let caps = Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    for code in [
+        "sink([...'\\u00e9'.repeat(70000)].length);",
+        "sink(Array.from('\\u00e9'.repeat(70000)).length);",
+    ] {
+        let (rt, calls) = sink_runtime(caps);
+        let out = rt.execute(code);
+        let e = failed(&out);
+        assert_eq!(
+            e.kind,
+            DiagnosticKind::StringLimitExceeded,
+            "{code}: {}",
+            e.message_lossy()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "sink ran for: {code}");
+    }
+}
+
+#[test]
+fn string_from_code_point_honors_max_strings_at_the_cap() {
+    let caps = Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    let (probe, _) = sink_runtime(caps);
+    let program = |n: usize| {
+        format!(
+            "const keep = []; for (let i = 0; i < {n}; i++) keep.push('k' + i);\nsink(String.fromCodePoint(0x1F600));"
+        )
+    };
+    let fits = |n: usize| probe.execute(&program(n)).result.is_ok();
+    let (mut lo, mut hi) = (0usize, 1usize);
+    while fits(hi) {
+        lo = hi;
+        hi *= 2;
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // One more live string than fits leaves the string table at its cap when fromCodePoint runs.
+    let code = program(lo + 1);
+    let (rt, calls) = sink_runtime(caps);
+    let out = rt.execute(&code);
+    let e = failed(&out);
+    assert_eq!(
+        e.kind,
+        DiagnosticKind::StringLimitExceeded,
+        "{}",
+        e.message_lossy()
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "sink ran at the string cap"
     );
 }
 

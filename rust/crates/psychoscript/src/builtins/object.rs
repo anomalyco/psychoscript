@@ -227,11 +227,21 @@ fn entries_of(vm: &mut Vm, label: &str, v: &Value) -> Result<Vec<(Value, Value)>
         }
         Value::Str(s) => {
             let units = vm.atoms.sref(*s).utf16();
-            units
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (vm.string_val(i.to_string()), vm.char_str(*c)))
-                .collect()
+            let mut out = Vec::with_capacity(units.len());
+            for (i, c) in units.iter().enumerate() {
+                crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(*s)));
+                    for &(k, v) in &out {
+                        vm.stack.push(crate::value::Slot::pack(k));
+                        vm.stack.push(crate::value::Slot::pack(v));
+                    }
+                })?;
+                let atom = vm.intern_key(&i.to_string())?;
+                let key = vm.atom_val(atom);
+                let value = vm.char_str_checked(*c)?;
+                out.push((key, value));
+            }
+            out
         }
         _ => Vec::new(),
     })
@@ -299,12 +309,24 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     ) {
         return r;
     }
-    let pairs = entries_of(vm, "Object.entries(...)", &arg(args, 0))?;
-    let items = pairs
-        .into_iter()
-        .map(|(k, v)| vm.new_array(vec![k, v]))
-        .collect();
-    Ok(vm.new_array(items))
+    let source = arg(args, 0);
+    let pairs = entries_of(vm, "Object.entries(...)", &source)?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for i in 0..pairs.len() {
+        crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+            vm.stack.push(crate::value::Slot::pack(source));
+            for &p in &out {
+                vm.stack.push(crate::value::Slot::pack(p));
+            }
+            for &(k, v) in &pairs[i..] {
+                vm.stack.push(crate::value::Slot::pack(k));
+                vm.stack.push(crate::value::Slot::pack(v));
+            }
+        })?;
+        let (k, v) = pairs[i];
+        out.push(vm.new_array(vec![k, v]));
+    }
+    Ok(vm.new_array(out))
 }
 
 fn object_assign(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -630,8 +652,15 @@ fn define_properties(vm: &mut Vm, id: Id, props: &Value) -> Res {
             let n = vm.atoms.sref(s).len16();
             let mut out = Vec::new();
             for i in 0..n {
+                crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                    for &(k, _) in &out {
+                        let s = vm.atoms.atom_str(k);
+                        vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                    }
+                })?;
                 let c = match vm.atoms.sref(s).code_unit(i) {
-                    Some(c) => vm.char_str(c),
+                    Some(c) => vm.char_str_checked(c)?,
                     None => Value::Undef,
                 };
                 let key = vm.intern_key(&i.to_string())?;
@@ -728,6 +757,13 @@ fn primitive_keys(vm: &mut Vm, v: &Value) -> Result<Vec<Atom>, Value> {
     let n = vm.atoms.sref(*s).len16();
     let mut out = Vec::with_capacity(n + 1);
     for i in 0..n {
+        crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+            vm.stack.push(crate::value::Slot::pack(Value::Str(*s)));
+            for &a in &out {
+                let s = vm.atoms.atom_str(a);
+                vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+            }
+        })?;
         out.push(vm.intern_key(&i.to_string())?);
     }
     out.push(vm.names.length);
@@ -753,15 +789,33 @@ fn object_get_own_property_descriptors(vm: &mut Vm, _this: Value, args: &[Value]
         Value::Obj(id) => vm.own_property_keys(id)?,
         _ => primitive_keys(vm, &v)?,
     };
-    for key in keys {
+    for (iter, &key) in keys.iter().enumerate() {
+        crate::builtins::budget_point_rooted(vm, iter, 255, |vm| {
+            vm.stack.push(crate::value::Slot::pack(Value::Obj(result)));
+            vm.stack.push(crate::value::Slot::pack(v));
+            for &k in &keys[iter..] {
+                let s = vm.atoms.atom_str(k);
+                vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+            }
+        })?;
         let slot = match v {
             Value::Obj(id) => vm.own_slot(id, key),
             _ => primitive_slot(vm, &v, key),
         };
         let d = vm.descriptor_object(slot);
         vm.define(result, key, d);
+        if let Some(m) = vm.heap_meter.as_deref_mut() {
+            m.debt += 5 * crate::heap::PROPERTY_BYTES;
+        }
     }
-    Ok(Value::Obj(result))
+    let out = Value::Obj(result);
+    if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(|vm| vm.stack.push(crate::value::Slot::pack(out)));
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok(out)
 }
 
 fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {

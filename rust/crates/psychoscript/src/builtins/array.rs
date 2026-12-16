@@ -284,6 +284,7 @@ impl ForOf for ArrayFromIterable {
         }
         let mapper = fr.slot(vm, FROM_MAPPER);
         if mapper == Slot::UNDEF {
+            vm.charge_heap(crate::heap::ELEMENT_BYTES);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.push(Slot::pack(x));
                 vm.heap.mark_contained(x);
@@ -301,6 +302,7 @@ impl ForOf for ArrayFromIterable {
 
     fn returned(vm: &mut Vm, fr: Frame, r: Slot) -> Result<Flow, Value> {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
+        vm.charge_heap(crate::heap::ELEMENT_BYTES);
         vm.heap.mark_contained_slot(r);
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
             items.push(r);
@@ -310,6 +312,12 @@ impl ForOf for ArrayFromIterable {
 
     fn finish(vm: &mut Vm, fr: Frame) -> Res {
         vm.bytecode_builtin();
+        if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+            vm.heap_point(0);
+            if vm.fatal.is_some() {
+                return Err(Value::Undef);
+            }
+        }
         Ok(fr.get(vm, FROM_OUT))
     }
 }

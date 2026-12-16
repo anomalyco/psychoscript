@@ -379,6 +379,34 @@ fn budget_point_slow(vm: &mut Vm) -> Res {
     Ok(Value::Undef)
 }
 
+/// `budget_point` for a native loop whose partial results live only in Rust locals: when the heap measurement runs,
+/// `push_roots` briefly puts those values on the VM stack so the walk sees them as live.
+#[inline(always)]
+pub(crate) fn budget_point_rooted(
+    vm: &mut Vm,
+    iter: usize,
+    mask: usize,
+    push_roots: impl FnOnce(&mut Vm),
+) -> Res {
+    if (iter & mask) != mask {
+        return Ok(Value::Undef);
+    }
+    budget_point_rooted_slow(vm, push_roots)
+}
+
+#[cold]
+#[inline(never)]
+fn budget_point_rooted_slow(vm: &mut Vm, push_roots: impl FnOnce(&mut Vm)) -> Res {
+    vm.check_time()?;
+    if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(push_roots);
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok(Value::Undef)
+}
+
 impl Vm {
     // Inlined into `method`; see there.
     #[inline(always)]

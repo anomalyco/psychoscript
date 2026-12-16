@@ -75,10 +75,19 @@ fn array_from_data(vm: &mut Vm, items: &[crate::Data], depth: usize) -> Res {
 #[allow(clippy::question_mark)]
 fn object_from_data(vm: &mut Vm, fields: &[(crate::HostString, crate::Data)], depth: usize) -> Res {
     let id = vm.new_object();
-    for (k, v) in fields {
+    for (iter, (k, v)) in fields.iter().enumerate() {
+        match crate::builtins::budget_point_rooted(vm, iter, 255, |vm| {
+            vm.stack.push(Slot::pack(Value::Obj(id)));
+        }) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
         match from_data_at(vm, v, depth + 1) {
             Ok(val) => {
-                let a = vm.atoms.intern(&k.to_run_text());
+                let a = match vm.intern_key(&k.to_run_text()) {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                };
                 vm.define(id, a, val);
             }
             Err(e) => return Err(e),
@@ -101,6 +110,10 @@ fn leaf_from_data(vm: &mut Vm, d: &crate::Data) -> Value {
 }
 
 /// Host data as a fresh program value, its strings exactly as the host gave them.
+///
+/// Host setup for a run (its bindings, before program code executes): it returns a bare `Value` with no error
+/// channel, so its object keys are interned without a limit check. Program-facing boundaries use
+/// `from_data_bounded`, whose `object_from_data` goes through `Vm::intern_key`.
 pub fn from_data(vm: &mut Vm, d: &crate::Data) -> Value {
     use crate::Data;
     match d {
@@ -1874,7 +1887,18 @@ const PREDICT_DEPTH: usize = 32;
 /// Maximum slot count materialized directly by the shape-predicted object fast path (`Inline1` + `Shaped2..=16`).
 const PREDICT_SLOTS: usize = 16;
 
-struct Parser<'s> {
+/// Whether a parsed value needs a temporary root while its container is open and the run meters its heap.
+#[inline]
+fn needs_parse_root(v: Value) -> bool {
+    match v {
+        Value::Obj(_) | Value::Str(_) | Value::Big(_) => true,
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => true,
+        _ => false,
+    }
+}
+
+struct Parser<'s, const METERED: bool, const BUDGET: bool> {
     s: &'s [u8],
     text: &'s str,
     i: usize,
@@ -1884,6 +1908,11 @@ struct Parser<'s> {
     snapshot: Value,
     /// Last non-empty shape (`1..=16` slots) seen at each nesting depth (`depth - 1`), predicted for sibling objects.
     predicted_shapes: [crate::shape::ShapeId; PREDICT_DEPTH],
+    /// Rooted open containers and in-progress array items while the run meters its heap; empty and never pushed
+    /// when not.
+    roots: Vec<Slot>,
+    /// Monotonic count of elements and properties parsed, for the parse's budget points.
+    budget_iter: usize,
 }
 
 pub fn parse(vm: &mut Vm, text: &str) -> Res {
@@ -1908,7 +1937,21 @@ pub fn parse_revivable(vm: &mut Vm, text: &str) -> Result<(Value, Value), Value>
 }
 
 fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value), Value> {
-    let mut p = Parser {
+    if vm.heap_meter.is_some() {
+        parse_with_metered::<true, true>(vm, text, snapshots)
+    } else if vm.limits.timeout_ms.is_some() || vm.limits.slice_ms.is_some() {
+        parse_with_metered::<false, true>(vm, text, snapshots)
+    } else {
+        parse_with_metered::<false, false>(vm, text, snapshots)
+    }
+}
+
+fn parse_with_metered<const METERED: bool, const BUDGET: bool>(
+    vm: &mut Vm,
+    text: &str,
+    snapshots: bool,
+) -> Result<(Value, Value), Value> {
+    let mut p = Parser::<METERED, BUDGET> {
         s: text.as_bytes(),
         text,
         i: 0,
@@ -1916,6 +1959,8 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
         snapshots,
         snapshot: Value::Undef,
         predicted_shapes: [crate::shape::ShapeId::EMPTY; PREDICT_DEPTH],
+        roots: Vec::new(),
+        budget_iter: 0,
     };
     p.ws();
     let v = p.value(vm)?;
@@ -1923,7 +1968,17 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
     if p.i < p.s.len() {
         return Err(p.error(vm));
     }
-    Ok((v, p.snapshot))
+    let snapshot = p.snapshot;
+    if METERED && vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(|vm| {
+            vm.stack.push(Slot::pack(v));
+            vm.stack.push(Slot::pack(snapshot));
+        });
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok((v, snapshot))
 }
 
 /// Scans an unescaped run of JSON string bytes starting at `start`, stopping at `"`, `\`, a control byte `< 0x20`,
@@ -1994,7 +2049,7 @@ fn materialize_shaped(vm: &mut Vm, id: Id, shape: crate::shape::ShapeId, slots: 
     vm.heap[id as usize].props = props;
 }
 
-impl<'s> Parser<'s> {
+impl<'s, const METERED: bool, const BUDGET: bool> Parser<'s, METERED, BUDGET> {
     fn ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
             self.i += 1;
@@ -2008,16 +2063,45 @@ impl<'s> Parser<'s> {
     }
 
     fn value(&mut self, vm: &mut Vm) -> Res {
-        if !self.snapshots {
-            return self.token(vm);
+        if !METERED {
+            if !self.snapshots {
+                return self.token(vm);
+            }
+            let start = self.i;
+            let v = self.token(vm)?;
+            if !matches!(v, Value::Obj(_)) {
+                let source = Value::Str(vm.string_id_checked(self.text[start..self.i].to_owned())?);
+                self.snapshot = vm.new_array(vec![source, v]);
+            }
+            return Ok(v);
         }
         let start = self.i;
         let v = self.token(vm)?;
+        if !self.snapshots {
+            return Ok(v);
+        }
         if !matches!(v, Value::Obj(_)) {
-            let source = vm.string_val(self.text[start..self.i].to_owned());
+            let source = Value::Str(vm.string_id_checked(self.text[start..self.i].to_owned())?);
             self.snapshot = vm.new_array(vec![source, v]);
         }
         Ok(v)
+    }
+
+    /// A safe point inside a parse loop, with the open containers and array items parsed so far rooted for the heap
+    /// measurement.
+    #[inline(always)]
+    fn budget_point(&mut self, vm: &mut Vm) -> Res {
+        if !BUDGET {
+            return Ok(Value::Undef);
+        }
+        let iter = self.budget_iter;
+        self.budget_iter = iter.wrapping_add(1);
+        if !METERED {
+            return crate::builtins::budget_point(vm, iter, 255);
+        }
+        crate::builtins::budget_point_rooted(vm, iter, 255, |vm| {
+            vm.stack.extend_from_slice(&self.roots);
+        })
     }
 
     /// The children's snapshots of an object or array being parsed, when recording them.
@@ -2055,22 +2139,41 @@ impl<'s> Parser<'s> {
         }
         self.i += 1;
         let id = vm.new_object_contained(self.depth > 1);
+        let roots_base = if METERED {
+            let base = self.roots.len();
+            self.roots.push(Slot::pack(Value::Obj(id)));
+            base
+        } else {
+            0
+        };
         let children = self.children(vm);
+        if METERED && let Some(c) = children {
+            self.roots.push(Slot::pack(Value::Obj(c)));
+        }
         self.ws();
         if self.s.get(self.i) == Some(&b'}') {
             self.i += 1;
             self.depth -= 1;
-            return Ok(self.snapshot_of(vm, Value::Obj(id), children));
+            let v = self.snapshot_of(vm, Value::Obj(id), children);
+            if METERED {
+                self.roots.truncate(roots_base);
+            }
+            return Ok(v);
         }
         if !self.snapshots
             && self.depth <= PREDICT_DEPTH
             && !self.predicted_shapes[self.depth - 1].is_empty()
         {
-            return self.object_predicted(vm, id);
+            let r = self.object_predicted(vm, id);
+            if METERED {
+                self.roots.truncate(roots_base);
+            }
+            return r;
         }
         // Its count is not known yet: room for four, which most parsed objects fill without growing again.
         vm.heap[id as usize].props.reserve_exact(4);
         loop {
+            self.budget_point(vm)?;
             self.ws();
             if self.s.get(self.i) != Some(&b'"') {
                 return Err(self.error(vm));
@@ -2084,7 +2187,15 @@ impl<'s> Parser<'s> {
             self.ws();
             let v = self.value(vm)?;
             let a = vm.intern_key(&k)?;
+            let before = if METERED {
+                vm.heap[id as usize].props.len(&vm.shapes)
+            } else {
+                0
+            };
             vm.define_marked(id, a, v);
+            if METERED {
+                vm.charge_props(id, before);
+            }
             if let Some(c) = children {
                 vm.define(c, a, self.snapshot);
             }
@@ -2101,7 +2212,11 @@ impl<'s> Parser<'s> {
                         self.predicted_shapes[self.depth - 1] = shape;
                     }
                     self.depth -= 1;
-                    return Ok(self.snapshot_of(vm, Value::Obj(id), children));
+                    let v = self.snapshot_of(vm, Value::Obj(id), children);
+                    if METERED {
+                        self.roots.truncate(roots_base);
+                    }
+                    return Ok(v);
                 }
                 _ => return Err(self.error(vm)),
             }
@@ -2122,6 +2237,7 @@ impl<'s> Parser<'s> {
         let mut matched = 0usize;
 
         loop {
+            self.budget_point(vm)?;
             if matched > 0 {
                 self.ws();
             }
@@ -2152,6 +2268,9 @@ impl<'s> Parser<'s> {
                         self.ws();
                         let v = self.value(vm)?;
                         slots[matched] = Slot::pack(v);
+                        if METERED && needs_parse_root(v) {
+                            self.roots.push(Slot::pack(v));
+                        }
                         matched += 1;
                         self.ws();
                         match self.s.get(self.i) {
@@ -2162,7 +2281,15 @@ impl<'s> Parser<'s> {
                             Some(b'}') => {
                                 self.i += 1;
                                 let final_shape = shape_prefix(&vm.shapes, pred, pred_len, matched);
+                                let before = if METERED {
+                                    vm.heap[id as usize].props.len(&vm.shapes)
+                                } else {
+                                    0
+                                };
                                 materialize_shaped(vm, id, final_shape, &slots[..matched]);
+                                if METERED {
+                                    vm.charge_props(id, before);
+                                }
                                 self.predicted_shapes[self.depth - 1] = final_shape;
                                 self.depth -= 1;
                                 return Ok(Value::Obj(id));
@@ -2175,7 +2302,15 @@ impl<'s> Parser<'s> {
 
             if matched > 0 {
                 let prefix_shape = shape_prefix(&vm.shapes, pred, pred_len, matched);
+                let before = if METERED {
+                    vm.heap[id as usize].props.len(&vm.shapes)
+                } else {
+                    0
+                };
                 materialize_shaped(vm, id, prefix_shape, &slots[..matched]);
+                if METERED {
+                    vm.charge_props(id, before);
+                }
             } else {
                 vm.heap[id as usize].props.reserve_exact(4);
             }
@@ -2187,6 +2322,7 @@ impl<'s> Parser<'s> {
     #[inline(never)]
     fn object_fallback(&mut self, vm: &mut Vm, id: Id) -> Res {
         loop {
+            self.budget_point(vm)?;
             self.ws();
             if self.s.get(self.i) != Some(&b'"') {
                 return Err(self.error(vm));
@@ -2200,7 +2336,15 @@ impl<'s> Parser<'s> {
             self.ws();
             let v = self.value(vm)?;
             let a = vm.intern_key(&k)?;
+            let before = if METERED {
+                vm.heap[id as usize].props.len(&vm.shapes)
+            } else {
+                0
+            };
             vm.define_marked(id, a, v);
+            if METERED {
+                vm.charge_props(id, before);
+            }
             self.ws();
             match self.s.get(self.i) {
                 Some(b',') => self.i += 1,
@@ -2229,21 +2373,38 @@ impl<'s> Parser<'s> {
         self.i += 1;
         let mut items: Vec<Slot> = Vec::new();
         let children = self.children(vm);
+        let roots_base = if METERED {
+            let base = self.roots.len();
+            if let Some(c) = children {
+                self.roots.push(Slot::pack(Value::Obj(c)));
+            }
+            base
+        } else {
+            0
+        };
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
             self.i += 1;
             let nested = self.depth > 1;
             self.depth -= 1;
             let a = vm.new_array_marked_contained_slots(items, nested);
-            return Ok(self.snapshot_of(vm, a, children));
+            let v = self.snapshot_of(vm, a, children);
+            if METERED {
+                self.roots.truncate(roots_base);
+            }
+            return Ok(v);
         }
         loop {
+            self.budget_point(vm)?;
             self.ws();
             let v = self.value(vm)?;
             if items.len() >= vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
             items.push(Slot::pack(v));
+            if METERED && needs_parse_root(v) {
+                self.roots.push(Slot::pack(v));
+            }
             if let Some(c) = children {
                 let a = vm.intern_key(&(items.len() - 1).to_string())?;
                 vm.define(c, a, self.snapshot);
@@ -2256,7 +2417,11 @@ impl<'s> Parser<'s> {
                     let nested = self.depth > 1;
                     self.depth -= 1;
                     let a = vm.new_array_marked_contained_slots(items, nested);
-                    return Ok(self.snapshot_of(vm, a, children));
+                    let v = self.snapshot_of(vm, a, children);
+                    if METERED {
+                        self.roots.truncate(roots_base);
+                    }
+                    return Ok(v);
                 }
                 _ => return Err(self.error(vm)),
             }
@@ -2268,8 +2433,8 @@ impl<'s> Parser<'s> {
     fn scalar(&mut self, vm: &mut Vm, c: u8) -> Res {
         match c {
             b'"' => Ok(match self.string(vm)? {
-                std::borrow::Cow::Borrowed(s) => vm.string_of_str(s),
-                std::borrow::Cow::Owned(s) => vm.string_val(s),
+                std::borrow::Cow::Borrowed(s) => Value::Str(vm.string_of_str_checked(s)?),
+                std::borrow::Cow::Owned(s) => Value::Str(vm.string_id_checked(s)?),
             }),
             b't' if self.s[self.i..].starts_with(b"true") => {
                 self.i += 4;

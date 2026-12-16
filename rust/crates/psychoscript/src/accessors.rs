@@ -1198,11 +1198,25 @@ impl Vm {
             }
             _ => {}
         }
-        for i in present.into_iter().chain(sparse) {
+        for (iter, i) in present.into_iter().chain(sparse).enumerate() {
+            crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                }
+            })?;
             let a = self.intern_key(&i.to_string())?;
             out.push(a);
         }
-        for i in 0..exotic_len {
+        for (iter, i) in (0..exotic_len).enumerate() {
+            crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                }
+            })?;
             let a = self.intern_key(&i.to_string())?;
             out.push(a);
         }

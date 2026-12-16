@@ -1546,6 +1546,17 @@ impl Vm {
         }
     }
 
+    /// `char_str` for a built-in returning `Res`: an ASCII character comes from the cached table, and any other
+    /// character is checked against `max_strings` and the heap meter, failing when this call raises the limit so the
+    /// built-in stops at once.
+    #[inline]
+    pub(crate) fn char_str_checked(&mut self, c: u16) -> Result<Value, Value> {
+        match self.char_strs.get(c as usize) {
+            Some(s) => Ok(Value::Str(*s)),
+            None => Ok(Value::Str(self.string_id_units_checked(&[c])?)),
+        }
+    }
+
     /// The concatenation of strings, appending in place to the first one's buffer when it can.
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
@@ -1622,7 +1633,7 @@ impl Vm {
         Ok(self.atoms.alloc_units(units))
     }
 
-    /// The max-string and heap-meter check a program string allocation makes before it starts; cold when full.
+    /// The max-string check a program string allocation makes before it starts; cold when full.
     #[inline]
     fn check_string_room(&mut self) -> Result<(), Value> {
         if self.atoms.bufs_len() >= self.gc.max_strings as usize {
@@ -1653,6 +1664,17 @@ impl Vm {
             m.debt += 2 * s.len() as u64;
         }
         Ok(self.atoms.intern(s))
+    }
+
+    /// `string_of_str` for a built-in returning `Res`: checked against `max_strings` and the heap meter, failing
+    /// when this call raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_of_str_checked(&mut self, s: &str) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc_inline_str(s))
     }
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
@@ -6716,6 +6738,12 @@ impl Vm {
                             self.heap.mark_contained_slice(&items);
                             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
                                 arr.extend(items.into_iter().map(Slot::pack));
+                            }
+                            if self.heap_meter.is_some() && self.replay_meter.is_none() {
+                                self.heap_point(0);
+                                if self.fatal.is_some() {
+                                    throw!(Value::Undef);
+                                }
                             }
                         }
                     }

@@ -1834,6 +1834,13 @@ impl Vm {
         }
         if let Some(n) = array_len {
             for i in 0..n {
+                crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                    vm.stack.push(Slot::pack(Value::Obj(id)));
+                    for &a in &out {
+                        let s = vm.atoms.atom_str(a);
+                        vm.stack.push(Slot::pack(Value::Str(s)));
+                    }
+                })?;
                 let present = match &self.heap[id as usize].kind {
                     Kind::Array(items) | Kind::Arguments(items) => {
                         items.get(i).is_some_and(|s| !s.is_uninit())
@@ -1847,6 +1854,13 @@ impl Vm {
             }
         }
         for i in 0..exotic_len {
+            crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                vm.stack.push(Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(Slot::pack(Value::Str(s)));
+                }
+            })?;
             let a = self.intern_key(&i.to_string())?;
             out.push(a);
         }
@@ -2329,10 +2343,15 @@ impl Vm {
             Value::Str(s) => {
                 let units = self.atoms.sref(*s).utf16();
                 for (i, c) in units.iter().enumerate() {
+                    crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                        vm.stack.push(Slot::pack(Value::Obj(target)));
+                        vm.stack.push(Slot::pack(Value::Str(*s)));
+                    })?;
                     let k = self.intern_key(&i.to_string())?;
                     if !excluded.contains(&k) {
-                        let v = self.char_str(*c);
+                        let v = self.char_str_checked(*c)?;
                         self.define(target, k, v);
+                        self.charge_heap(crate::heap::PROPERTY_BYTES);
                     }
                 }
             }
@@ -2367,7 +2386,18 @@ impl Vm {
             }
             Value::Str(s) => {
                 let n = self.atoms.sref(*s).len16();
-                Ok((0..n).map(|i| self.string_val(i.to_string())).collect())
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                        vm.stack.push(Slot::pack(Value::Str(*s)));
+                        for &v in &out {
+                            vm.stack.push(Slot::pack(v));
+                        }
+                    })?;
+                    let atom = self.intern_key(&i.to_string())?;
+                    out.push(self.atom_val(atom));
+                }
+                Ok(out)
             }
             _ => Ok(Vec::new()),
         }
@@ -2927,11 +2957,19 @@ impl Vm {
             let text = self.atoms.get(*s).to_owned();
             let mut out = Vec::new();
             let mut at = 0;
+            let mut iter = 0usize;
             while let Some(cp) = crate::strings::code_point_at(&text, at) {
+                crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                    vm.stack.push(Slot::pack(Value::Str(*s)));
+                    for &v in &out {
+                        vm.stack.push(Slot::pack(v));
+                    }
+                })?;
+                iter += 1;
                 at += cp.len();
                 out.push(match cp.as_bytes() {
-                    [b] if *b < 128 => Value::Str(self.char_strs[*b as usize]),
-                    _ => self.str_val(cp),
+                    [b] if *b < 128 => self.char_str_checked(*b as u16)?,
+                    _ => Value::Str(self.string_id_checked(cp.to_owned())?),
                 });
             }
             return Ok(out);
@@ -3570,12 +3608,12 @@ impl Vm {
                 };
                 let step = cp.len() as u32;
                 let v = match cp.as_bytes() {
-                    [b] if *b < 128 => self.char_str(*b as u16),
-                    _ => {
-                        let cp = cp.to_owned();
-                        self.string_val(cp)
-                    }
+                    [b] if *b < 128 => self.char_str_checked(*b as u16)?,
+                    _ => Value::Str(self.string_id_checked(cp.to_owned())?),
                 };
+                if self.fatal.is_some() {
+                    return Err(Value::Undef);
+                }
                 if let Kind::StrIter { pos, .. } = &mut self.heap[id as usize].kind {
                     *pos += step;
                 }
