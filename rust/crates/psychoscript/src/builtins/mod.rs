@@ -851,7 +851,7 @@ fn arguments_values(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let n = crate::value::to_integer(vm.number_of(&len)?).max(0.0) as usize;
     let mut items = Vec::with_capacity(n.min(1 << 16));
     for i in 0..n {
-        let k = vm.atoms.intern(&i.to_string());
+        let k = vm.intern_key(&i.to_string())?;
         items.push(vm.get_calling(id, k)?);
     }
     let proto = vm.realm.iter_proto;

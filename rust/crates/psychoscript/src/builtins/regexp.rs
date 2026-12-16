@@ -790,16 +790,16 @@ fn has_named_groups(m: &regress::Match) -> bool {
 }
 
 /// A match's `groups`: a null-prototype object, as in JS.
-fn groups_object(vm: &mut Vm, subject: &Subject, m: &regress::Match) -> Value {
+fn groups_object(vm: &mut Vm, subject: &Subject, m: &regress::Match) -> Result<Value, Value> {
     let id = vm.alloc(Obj::new(None, Kind::Ordinary));
     let named: Vec<(String, Option<regress::Range>)> =
         m.named_groups().map(|(n, r)| (n.to_owned(), r)).collect();
     for (name, range) in named {
-        let k = vm.atoms.intern(&name);
+        let k = vm.intern_key(&name)?;
         let v = opt_str(vm, subject, range);
         vm.define(id, k, v);
     }
-    Value::Obj(id)
+    Ok(Value::Obj(id))
 }
 
 /// The array `exec` returns: the match and captures, with `index`, `input`, `groups` and, under `d`, `indices`.
@@ -809,7 +809,7 @@ fn match_array(
     input: StrId,
     m: &regress::Match,
     indices: bool,
-) -> Value {
+) -> Result<Value, Value> {
     let items: Vec<Value> = m
         .groups()
         .collect::<Vec<_>>()
@@ -817,7 +817,9 @@ fn match_array(
         .map(|g| opt_str(vm, subject, g))
         .collect();
     let arr = vm.new_array(items);
-    let Value::Obj(aid) = arr else { return arr };
+    let Value::Obj(aid) = arr else {
+        return Ok(arr);
+    };
     let ik = vm.atoms.intern_static("index");
     vm.define(aid, ik, Value::Num(m.start() as f64));
     let ink = vm.atoms.intern_static("input");
@@ -825,7 +827,7 @@ fn match_array(
     // Like JS, `groups` is always present: undefined without named groups.
     let named = has_named_groups(m);
     let g = match named {
-        true => groups_object(vm, subject, m),
+        true => groups_object(vm, subject, m)?,
         false => Value::Undef,
     };
     let gk = vm.atoms.intern_static("groups");
@@ -845,7 +847,7 @@ fn match_array(
             let named: Vec<(String, Option<regress::Range>)> =
                 m.named_groups().map(|(n, r)| (n.to_owned(), r)).collect();
             for (name, r) in named {
-                let k = vm.atoms.intern(&name);
+                let k = vm.intern_key(&name)?;
                 let v = match r {
                     Some(r) => {
                         vm.new_array(vec![Value::Num(r.start as f64), Value::Num(r.end as f64)])
@@ -865,14 +867,14 @@ fn match_array(
         let k = vm.atoms.intern_static("indices");
         vm.define(aid, k, ind);
     }
-    arr
+    Ok(arr)
 }
 
 fn exec_value(vm: &mut Vm, id: Id, s: StrId) -> Res {
     let subject = Subject::new(vm, s);
     let indices = data(vm, id).has('d');
     match exec_raw(vm, id, &subject)? {
-        Some(m) => Ok(match_array(vm, &subject, s, &m, indices)),
+        Some(m) => match_array(vm, &subject, s, &m, indices),
         None => Ok(Value::Null),
     }
 }
@@ -977,17 +979,30 @@ fn regexp_escape(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(vm.string_val(out))
 }
 
+/// A RegExp method's subject string: an existing string or a primitive static string needs no new allocation;
+/// anything else converts as `builtin_string` does and is checked against the string and heap limits.
+fn subject_str(vm: &mut Vm, v: Value) -> Result<StrId, Value> {
+    match v {
+        Value::Str(s) => Ok(s),
+        Value::Undef | Value::Uninit => Ok(vm.static_id("undefined")),
+        Value::Null => Ok(vm.static_id("null")),
+        Value::Bool(b) => Ok(vm.static_id(if b { "true" } else { "false" })),
+        _ => {
+            let s = super::builtin_string(vm, &v)?;
+            vm.string_id_checked(s)
+        }
+    }
+}
+
 fn re_exec(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_regexp(vm, &this, "exec")?;
-    let s = super::builtin_string(vm, &arg(args, 0))?;
-    let s = vm.atoms.alloc(s);
+    let s = subject_str(vm, arg(args, 0))?;
     exec_value(vm, id, s)
 }
 
 fn re_test(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_regexp(vm, &this, "test")?;
-    let s = super::builtin_string(vm, &arg(args, 0))?;
-    let s = vm.atoms.alloc(s);
+    let s = subject_str(vm, arg(args, 0))?;
     let subject = Subject::new(vm, s);
     Ok(Value::Bool(exec_raw(vm, id, &subject)?.is_some()))
 }
@@ -1093,7 +1108,7 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
         if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
-        out.push(match_array(vm, &subject, s, &m, indices));
+        out.push(match_array(vm, &subject, s, &m, indices)?);
         if m.start() == m.end() {
             let next = subject.advance(m.end(), unicode);
             data_mut(vm, cid).last_index = next as f64;
@@ -1324,7 +1339,7 @@ pub fn string_replace(
             if let Some(groups) = &f.groups {
                 let gid = vm.alloc(Obj::new(None, Kind::Ordinary));
                 for (name, v) in groups {
-                    let k = vm.atoms.intern(name);
+                    let k = vm.intern_key(name)?;
                     let v = match v {
                         Some(v) => vm.str_val(v),
                         None => Value::Undef,

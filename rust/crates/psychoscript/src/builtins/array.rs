@@ -984,7 +984,7 @@ fn push_sparse(vm: &mut Vm, id: Id, args: &[Value]) -> Res {
         }));
     }
     for (k, v) in args.iter().enumerate() {
-        let key = vm.atoms.intern(&(n + k).to_string());
+        let key = vm.intern_key(&(n + k).to_string())?;
         vm.set_obj(id, key, *v)?;
     }
     Ok(Value::Num((n + args.len()) as f64))
@@ -995,7 +995,7 @@ fn a_pop(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     if is_sparse(vm, id) {
         check_mutable(vm, id, Some(-1))?;
         let n = len(vm, id);
-        let last = vm.atoms.intern(&(n - 1).to_string());
+        let last = vm.intern_key(&(n - 1).to_string())?;
         let v = item(vm, id, n - 1);
         let lk = vm.names.length;
         let o = &mut vm.heap[id as usize];
@@ -3041,7 +3041,7 @@ fn a_copy_within(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             if let Some(v) = present_inherited(vm, id, from_i) {
                 vm.set_elem(&Value::Obj(id), &Value::Num(to_i as f64), v)?;
             } else {
-                let key = vm.atoms.intern(&to_i.to_string());
+                let key = vm.intern_key(&to_i.to_string())?;
                 if !vm.delete(&Value::Obj(id), key)? {
                     return Err(vm.type_error(&format!("Cannot delete property '{to_i}'.")));
                 }

@@ -215,7 +215,7 @@ fn to_data_inner(
                         "message".into(),
                         Data::String(HostString::from_run_text(&message)),
                     ));
-                    for (k, val) in vm.own_entries(id) {
+                    for (k, val) in vm.own_entries(id)? {
                         let ks = vm.atoms.text(k).to_owned();
                         if ks == "__proto__" || ks == "name" || ks == "message" {
                             continue;
@@ -228,7 +228,7 @@ fn to_data_inner(
                 }
                 Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     let mut map = Vec::new();
-                    for (k, val) in vm.own_entries(id) {
+                    for (k, val) in vm.own_entries(id)? {
                         if vm.atoms.text(k) == "__proto__" {
                             continue;
                         }
@@ -946,7 +946,7 @@ fn write_fields_slow(
     gap: &str,
     inner: &str,
 ) -> Result<(), Value> {
-    let entries = json_entries(vm, id, opts.allow.as_deref());
+    let entries = json_entries(vm, id, opts.allow.as_deref())?;
     out.push('{');
     let mut first = true;
     for (k, val) in entries {
@@ -1011,7 +1011,7 @@ fn array_item(vm: &Vm, id: Id, i: usize) -> Value {
 
 /// The properties an object serializes, in order: an error's name and message first, then its own entries; only the
 /// listed ones, in the list's order, when there is a property list.
-fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Vec<(Atom, Value)> {
+fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Result<Vec<(Atom, Value)>, Value> {
     let entries: Vec<(Atom, Value)> = match &vm.heap[id as usize].kind {
         Kind::Error(_) => {
             let (name, message) = error_parts(vm, id);
@@ -1019,22 +1019,22 @@ fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Vec<(Atom, Value
             let (name, message) = (vm.string_val(name), vm.string_val(message));
             let mut e = vec![(nk, name), (mk, message)];
             e.extend(
-                vm.own_entries(id)
+                vm.own_entries(id)?
                     .into_iter()
                     .filter(|(k, _)| *k != nk && *k != mk),
             );
             e
         }
-        Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => vm.own_entries(id),
+        Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => vm.own_entries(id)?,
         _ => Vec::new(),
     };
-    match allow {
+    Ok(match allow {
         Some(allow) => allow
             .iter()
             .filter_map(|k| entries.iter().find(|(e, _)| e == k).cloned())
             .collect(),
         None => entries,
-    }
+    })
 }
 
 // ---------- JSON.stringify's internal walk ----------
@@ -1047,12 +1047,15 @@ fn atom_slot(a: Atom) -> Value {
 
 /// Pushes the reference's `$JsonNames` off the host boundary as atoms (an error's name and message first, then the own
 /// keys), or with a property list the listed ones it has, in the list's order: how many.
-fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
+fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> Result<usize, Value> {
     let (nk, mk) = (vm.names.name, vm.names.message);
     let start = vm.stack.len();
     match vm.heap[id as usize].kind {
         Kind::Error(_) => {
-            let rest = vm.own_keys(id).into_iter().filter(|k| *k != nk && *k != mk);
+            let rest = vm
+                .own_keys(id)?
+                .into_iter()
+                .filter(|k| *k != nk && *k != mk);
             let keys: Vec<Atom> = [nk, mk].into_iter().chain(rest).collect();
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
@@ -1103,13 +1106,13 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
             }
             if has_int {
                 vm.stack.truncate(start);
-                let keys = vm.own_keys(id);
+                let keys = vm.own_keys(id)?;
                 vm.stack
                     .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
             }
         }
         Kind::Arguments(_) => {
-            let keys = vm.own_keys(id);
+            let keys = vm.own_keys(id)?;
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
         }
@@ -1123,7 +1126,7 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
                 .extend(listed.iter().copied().filter(|k| own.contains(k)));
         }
     }
-    vm.stack.len() - start
+    Ok(vm.stack.len() - start)
 }
 
 /// A key as the walk's slots keep it: its atom's string, which keeps the atom alive while the walk holds it.
@@ -1650,7 +1653,7 @@ fn emit(
                 (Slot::UNDEF, len)
             } else {
                 let allow = fr.slot(vm, J_ALLOW).obj();
-                let n = push_walk_keys(vm, id, allow);
+                let n = push_walk_keys(vm, id, allow)?;
                 out.push('{');
                 (Slot::index(1), n)
             };
@@ -2080,7 +2083,7 @@ impl<'s> Parser<'s> {
             self.i += 1;
             self.ws();
             let v = self.value(vm)?;
-            let a = vm.atoms.intern(&k);
+            let a = vm.intern_key(&k)?;
             vm.define_marked(id, a, v);
             if let Some(c) = children {
                 vm.define(c, a, self.snapshot);
@@ -2196,7 +2199,7 @@ impl<'s> Parser<'s> {
             self.i += 1;
             self.ws();
             let v = self.value(vm)?;
-            let a = vm.atoms.intern(&k);
+            let a = vm.intern_key(&k)?;
             vm.define_marked(id, a, v);
             self.ws();
             match self.s.get(self.i) {
@@ -2242,7 +2245,7 @@ impl<'s> Parser<'s> {
             }
             items.push(Slot::pack(v));
             if let Some(c) = children {
-                let a = vm.atoms.intern(&(items.len() - 1).to_string());
+                let a = vm.intern_key(&(items.len() - 1).to_string())?;
                 vm.define(c, a, self.snapshot);
             }
             self.ws();
@@ -2441,7 +2444,16 @@ impl<'s> Parser<'s> {
 /// One value as `console.log` shows it, refused with the reference's RangeError past the string limit: shared parts
 /// show in full wherever they recur, so the text can be exponentially longer than the value.
 pub fn format_value_bounded(vm: &mut Vm, v: &Value) -> Result<String, Value> {
-    let text = format_value(vm, v);
+    let text = match v {
+        Value::Undef | Value::Uninit => "undefined".into(),
+        Value::Str(s) => vm.text(*s).to_owned(),
+        _ => {
+            let mut out = String::new();
+            let mut seen = Vec::new();
+            format_inner(vm, &mut out, v, &mut seen)?;
+            out
+        }
+    };
     if text_too_long(&text) {
         return Err(vm.range_error("Invalid string length"));
     }
@@ -2463,15 +2475,15 @@ pub fn format_value(vm: &mut Vm, v: &Value) -> String {
         _ => {
             let mut out = String::new();
             let mut seen = Vec::new();
-            format_inner(vm, &mut out, v, &mut seen);
+            let _ = format_inner(vm, &mut out, v, &mut seen);
             out
         }
     }
 }
 
-fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
+fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) -> Result<(), Value> {
     if out.len() > 3 * crate::ops::MAX_STRING_LEN {
-        return;
+        return Ok(());
     }
     match v {
         // A labeled value shows as its value; `console` asks the hook before it writes the text (`Vm::log_check`).
@@ -2481,7 +2493,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
             if vm.in_label_mode() {
                 vm.label_seen(set);
             }
-            format_inner(vm, out, &inner, seen)
+            return format_inner(vm, out, &inner, seen);
         }
         Value::Undef => out.push_str("undefined"),
         Value::Uninit | Value::Null => out.push_str("null"),
@@ -2498,11 +2510,11 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
             let id = *id;
             if seen.len() > MAX_CONSOLE_DEPTH {
                 out.push_str("...");
-                return;
+                return Ok(());
             }
             if seen.contains(&id) {
                 out.push_str("[Circular]");
-                return;
+                return Ok(());
             }
             seen.push(id);
             match &vm.heap[id as usize].kind {
@@ -2520,7 +2532,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         }
                         // A hole prints as nothing, as in an array literal.
                         if !item.is_uninit() {
-                            format_inner(vm, out, &item.get(), seen);
+                            format_inner(vm, out, &item.get(), seen)?;
                         }
                     }
                     // An array too long to lay out shows the elements it starts with.
@@ -2540,14 +2552,14 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         out.push(' ');
                     }
                     out.push('{');
-                    for (i, (k, val)) in vm.shown_entries(id).into_iter().enumerate() {
+                    for (i, (k, val)) in vm.shown_entries(id)?.into_iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
                         quote_str(vm, out, vm.atoms.atom_str(k));
                         out.push(':');
                         match val {
-                            Ok(val) => format_inner(vm, out, &val, seen),
+                            Ok(val) => format_inner(vm, out, &val, seen)?,
                             // Showing a value never runs program code: a program accessor shows what it is.
                             Err(label) => out.push_str(label),
                         }
@@ -2566,9 +2578,9 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                             out.push(',');
                         }
                         out.push('[');
-                        format_inner(vm, out, k, seen);
+                        format_inner(vm, out, k, seen)?;
                         out.push(',');
-                        format_inner(vm, out, val, seen);
+                        format_inner(vm, out, val, seen)?;
                         out.push(']');
                     }
                     out.push(']');
@@ -2580,7 +2592,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         if i > 0 {
                             out.push(',');
                         }
-                        format_inner(vm, out, k, seen);
+                        format_inner(vm, out, k, seen)?;
                     }
                     out.push(']');
                 }
@@ -2593,6 +2605,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
             seen.pop();
         }
     }
+    Ok(())
 }
 
 /// Whether a value holds what is not data, at any depth: a function, a promise, a namespace, an iterator, or a built-in

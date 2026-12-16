@@ -940,6 +940,22 @@ fn json_stringify_flush_charges_heap_meter_debt() {
 }
 
 #[test]
+fn numeric_and_bigint_keys_are_charged_as_they_are_made() {
+    // The live objects are dropped before the run ends, so only the key strings' debt can make a
+    // safe point measure the live heap while they are still held.
+    let numeric = "let o = {};\nfor (let i = 0; i < 50000; i++) o[i] = 1;\no = null;\nreturn 1;";
+    assert_eq!(
+        kind(&capped(1_000_000), numeric),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    let bigint = "let keep = [];\nconst base = 10n ** 5000n;\nfor (let i = 0; i < 300; i++) {\n  const o = {};\n  o[base + BigInt(i)] = 1;\n  keep.push(o);\n}\nkeep = null;\nreturn 1;";
+    assert_eq!(
+        kind(&capped(1_000_000), bigint),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+}
+
+#[test]
 fn reused_string_slots_trip_memory_limit_without_arena_growth() {
     use psychoscript::ProgramOptions;
 

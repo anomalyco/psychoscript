@@ -261,7 +261,7 @@ fn string_from_char_code(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Re
     for a in args {
         units.push((to_uint32(super::builtin_number(vm, a)?) & 0xffff) as u16);
     }
-    Ok(Value::Str(vm.atoms.alloc_units(&units)))
+    Ok(Value::Str(vm.string_id_units_checked(&units)?))
 }
 
 fn string_raw(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -942,8 +942,8 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 }
                 pieces
                     .iter()
-                    .map(|p| Slot::pack(Value::Str(vm.atoms.alloc_units(p))))
-                    .collect()
+                    .map(|p| Ok(Slot::pack(Value::Str(vm.string_id_units_checked(p)?))))
+                    .collect::<Result<Vec<_>, Value>>()?
             } else {
                 let sep_len = vm.text(sep).len();
                 let sep_byte = vm.text(sep).as_bytes()[0];
@@ -1365,11 +1365,11 @@ fn replace16(
         let mut calls = Vec::with_capacity(positions.len());
         let mut last = 0;
         for pos in positions {
-            gaps.push(Value::Str(vm.atoms.alloc_units(&subject[last..pos])));
+            gaps.push(Value::Str(vm.string_id_units_checked(&subject[last..pos])?));
             calls.push(vec![Value::Str(pat), Value::Num(pos as f64), Value::Str(s)]);
             last = pos + needle.len();
         }
-        let tail = Value::Str(vm.atoms.alloc_units(&subject[last..]));
+        let tail = Value::Str(vm.string_id_units_checked(&subject[last..])?);
         return enter_replace_with(vm, *rep, gaps, calls, tail, false);
     }
     let mut out: Vec<u16> = Vec::with_capacity(subject.len());
@@ -1382,7 +1382,7 @@ fn replace16(
         last = pos + needle.len();
     }
     out.extend_from_slice(&subject[last..]);
-    Ok(Value::Str(vm.atoms.alloc_units(&out)))
+    Ok(Value::Str(vm.string_id_units_checked(&out)?))
 }
 
 /// `expand_replacement` in code units.
