@@ -577,6 +577,24 @@ impl Vm {
         }
     }
 
+    /// The labels a built-in running in label mode has met so far (none outside one).
+    pub(crate) fn label_met(&self) -> u32 {
+        match &self.labels {
+            Some(l) if l.depth.get() > 0 => l.mode.get().acc,
+            _ => 0,
+        }
+    }
+
+    /// The labels of `after` that are not in `before`, interned (0 when none were added).
+    pub(crate) fn label_added(&self, before: u32, after: u32) -> u32 {
+        if after == 0 || after == before {
+            return 0;
+        }
+        let prev = self.labels_of(before);
+        let added = self.labels_of(after).retain(|l| !prev.contains(l.as_str()));
+        self.intern_labels(&added)
+    }
+
     /// The set of `labels`, interned.
     pub(crate) fn intern_labels(&self, labels: &Labels) -> u32 {
         match &self.labels {
