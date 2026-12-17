@@ -867,6 +867,31 @@ impl Vm {
         Ok(self.got(r?, *v))
     }
 
+    /// `get_stepping_value` for a labeled array-like element: a program getter is called with `v` relabeled with
+    /// `set` as its receiver (`this`), so what it reads from `this` carries the labels.
+    #[cfg(feature = "labels")]
+    pub(crate) fn get_stepping_value_relabeled(
+        &mut self,
+        v: &Value,
+        key: Atom,
+        set: u32,
+    ) -> Result<Got, Value> {
+        let outer = self.op_access;
+        self.op_access = true;
+        let r = self.get(v, key);
+        self.op_access = outer;
+        let r = r?;
+        match self.getter_hit.take() {
+            Some(g) => {
+                self.stack.push(Slot::pack(g));
+                let receiver = self.relabel(*v, set);
+                self.stack.push(Slot::pack(receiver));
+                Ok(Got::Call(Step::CallUncounted(0)))
+            }
+            None => Ok(Got::Value(r)),
+        }
+    }
+
     fn got(&mut self, v: Value, receiver: Value) -> Got {
         match self.getter_hit.take() {
             Some(g) => {
