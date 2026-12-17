@@ -176,6 +176,8 @@ const INITIAL_FUEL = 10_000
  */
 const NATIVE_FUEL = 50
 const SLICE_MS = 1
+// On hosts like Cloudflare Workers, performance.now() only advances after I/O. Bound each slice there too.
+const MAX_SLICE_REFILLS = 20
 
 // An unloaded global object's recorded keys (`globalKeys`) as a set, made on the first miss. A new unload records a
 // new array, so an entry never goes stale.
@@ -314,6 +316,7 @@ export class Vm {
   fuel = INITIAL_FUEL
   /** When the current slice began; -1 until the next `run` starts one. Host stops don't end a slice, only a yield does. */
   sliceStart = -1
+  private sliceRefills = 0
   sliced = false
   outcome: Completion | undefined = undefined
   /** Active session cell tag for the job currently executing; undefined for single-run programs or idle state. */
@@ -524,7 +527,10 @@ export class Vm {
    * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
    */
   run(drainJobs = false): Stop {
-    if (this.sliceStart < 0) this.sliceStart = performance.now()
+    if (this.sliceStart < 0) {
+      this.sliceStart = performance.now()
+      this.sliceRefills = 0
+    }
     if (this.tripEvery > 0) this.fuel = this.tripEvery
     const sched = this.scheduler
     const hosts = this.hosts
@@ -546,11 +552,8 @@ export class Vm {
         // Fuel can run out on a call that then stopped for the host (a built-in or sync host call costs fuel too):
         // that's a slice point as well, or a loop of such calls would refill forever without yielding.
         if (this.fuel <= 0) {
-          this.fuel = this.tripEvery || INITIAL_FUEL
-          if (this.tripEvery > 0 || performance.now() - this.sliceStart >= SLICE_MS) {
-            this.sliced = true
-            continue
-          }
+          this.refill()
+          if (this.sliced) continue
         }
         let signal = EXEC_DONE
         try {
@@ -566,12 +569,7 @@ export class Vm {
           this.fault = undefined
           return { kind: "fault", unloaded }
         }
-        if (signal === EXEC_FUEL) {
-          this.fuel = this.tripEvery || INITIAL_FUEL
-          if (this.tripEvery > 0 || performance.now() - this.sliceStart >= SLICE_MS) {
-            this.sliced = true
-          }
-        }
+        if (signal === EXEC_FUEL) this.refill()
         continue
       }
       if (this.cellOutcomes.size > 0) {
@@ -589,12 +587,7 @@ export class Vm {
       const job = sched.dequeue()
       if (job !== undefined) {
         sched.beginJob(job)
-        if (--this.fuel <= 0) {
-          this.fuel = this.tripEvery || INITIAL_FUEL
-          if (this.tripEvery > 0 || performance.now() - this.sliceStart >= SLICE_MS) {
-            this.sliced = true
-          }
-        }
+        if (--this.fuel <= 0) this.refill()
         continue
       }
       if (hosts.deliver()) continue
@@ -602,6 +595,13 @@ export class Vm {
       if (hosts.running.size > 0) return { kind: "host", calls: [] }
       return { kind: "stuck", node: sched.stuckAwait() }
     }
+  }
+
+  private refill(): void {
+    this.fuel = this.tripEvery || INITIAL_FUEL
+    this.sliceRefills++
+    this.sliced =
+      this.tripEvery > 0 || this.sliceRefills >= MAX_SLICE_REFILLS || performance.now() - this.sliceStart >= SLICE_MS
   }
 
   // Continues the job stopped at a blocking call with the call's result, or throws its failure at the call.

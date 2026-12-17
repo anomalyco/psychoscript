@@ -36,6 +36,9 @@
   typed array comes in as one. `crypto.getRandomValues` takes any integer typed array, and `Buffer.copyBytesFrom` any
   typed array. `ArrayBuffer.isView` is true for every kind.
 
+- Fix (TypeScript VM): a long computation yields to the host even when `performance.now()` stays fixed until the
+  next I/O event, as on Cloudflare Workers. Timers and cancellation can now interrupt such a loop.
+
 - Fix (`globalObject`, sessions): looking up a name the global object doesn't have (`typeof missing`, a failed read or
   assignment) no longer counts as a use of its binding. Before, a miss on a resident global object kept `trim()` from
   unloading it, so a host re-saved the whole object every cell, and made a fresh one look used (`lastUsedCell` > 0). A
