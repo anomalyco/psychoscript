@@ -173,6 +173,8 @@ the operands.
 | `!x`, `typeof x` | labeled |
 | `o.k`, `o[i]` with a plain key, `.length` | the member, with the labels of `o` (a member stored labeled keeps its own too) |
 | A method call on a labeled value (`s.toUpperCase()`) | the built-in method runs on the value; its result is labeled. A built-in method found through the value's prototype is not itself labeled; an own member of a labeled object is |
+| `class D extends C` with `C` labeled | `D` carries `C`'s labels: reading its members carries them, `new D()` asks `Callee`, and its static initializer's `this` is labeled too |
+| A constructor's `return` | a labeled object is returned with its labels; a labeled `undefined` or non-object falling back to `this` carries both sets |
 | Writing through a labeled object (`o.k = v`) | the write reaches the object; what is stored keeps its own labels |
 | Storing a labeled value (in an object, an array, a Map or Set, as a key too, a closure) | kept with its labels |
 | `delete o.k` through a labeled object, `delete o[k]` with `k` labeled | labeled boolean |
@@ -206,7 +208,7 @@ itself; refused, the failure is thrown there.
 | `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
 | `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, with `k` labeled | `Key` |
 | `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key | `MapKey` |
-| Calling or `new`-ing a labeled function, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
+| Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |
 | `sort` of labeled values, or with a comparator that returns one | `Sort` |
 | A built-in with no label semantics given a labeled value, `console.*` with one anywhere in what it writes or in a counter's or timer's label, a labeled callback given to `replace`, `replaceAll`, `JSON.stringify` or `JSON.parse` | `Builtin` (`detail` names it) |
