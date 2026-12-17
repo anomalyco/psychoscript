@@ -6,6 +6,8 @@ const getAtToken = (): TokenType => (atToken ??= new (TokenType as unknown as ne
 const ERASED_STATEMENT = "TsErasedStatement"
 /** Marks the FunctionExpression of a body-less class method signature, which parseClassElement then erases. */
 const SIGNATURE = "tsSignature"
+/** Marks an expression unwrapped from a TypeScript wrapper (`as`, `satisfies`, `!`), which is not a directive. */
+const TS_WRAPPED = Symbol("tsWrapped")
 
 /** Thrown inside the TypeScript parser when a valid non-erasable TypeScript construct is encountered. */
 class UnsupportedTsError extends Error {
@@ -545,24 +547,8 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
     }
 
     tsSkipTypeOrPredicate(): void {
-      // `asserts x [is T]` or `asserts this [is T]`
-      if (this.isContextual("asserts") && !this.containsEsc) {
-        const matched = this.tsTryParse(() => {
-          this.next()
-          if (this.tsHasLineBreakBefore()) this.unexpected()
-          if (this.type === tokTypes._this || this.type === tokTypes.name) {
-            this.next()
-            if (this.isContextual("is") && !this.containsEsc) {
-              this.next()
-              this.tsSkipType()
-            }
-            return true
-          }
-          this.unexpected()
-        })
-        if (matched.ok) return
-      }
-      // `x is T` or `this is T`
+      // `x is T` or `this is T` (checked before `asserts x` so a parameter named `asserts` parses as `asserts is T`,
+      // matching tsc).
       if (this.type === tokTypes._this || this.type === tokTypes.name) {
         const isPred = this.tsLookAhead(() => {
           this.next()
@@ -574,6 +560,25 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
           this.tsSkipType()
           return
         }
+      }
+      // `asserts x [is T]` or `asserts this [is T]`
+      if (
+        this.isContextual("asserts") &&
+        !this.containsEsc &&
+        this.tsLookAhead(() => {
+          this.next()
+          return (
+            !this.tsHasLineBreakBefore() && (this.type === tokTypes._this || this.type === tokTypes.name)
+          )
+        })
+      ) {
+        this.next() // asserts
+        this.next() // x / this
+        if (this.isContextual("is") && !this.containsEsc) {
+          this.next()
+          this.tsSkipType()
+        }
+        return
       }
       this.tsSkipType()
     }
@@ -1049,14 +1054,39 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
     tsSkipBalanced(open: TokenType): void {
       if (this.type !== open) this.unexpected()
       const closers: Array<TokenType> = []
+      let afterExprStart = true
       do {
-        const close = CLOSING_BRACKETS.get(this.type)
-        if (close !== undefined) closers.push(close)
-        else if (this.type === tokTypes.eof) this.unexpected()
-        else if (this.type === tokTypes.braceR || this.type === tokTypes.bracketR || this.type === tokTypes.parenR) {
-          if (closers.pop() !== this.type) this.unexpected()
+        const type = this.type
+        // A postfix `!` is unambiguously a non-null assertion: a following `/` divides rather than starting a regexp.
+        if (type === tokTypes.prefix && this.value === "!" && !afterExprStart && !this.tsHasLineBreakBefore()) {
+          this.exprAllowed = false
         }
-        this.next()
+        afterExprStart = this.exprAllowed
+        const close = CLOSING_BRACKETS.get(type)
+        if (close !== undefined) closers.push(close)
+        else if (type === tokTypes.eof) this.unexpected()
+        else if (type === tokTypes.braceR || type === tokTypes.bracketR || type === tokTypes.parenR) {
+          if (closers.pop() !== type) this.unexpected()
+        }
+        // `void` and `>` may end a TS type before division (`a as Box<T> / 2`, `a as void / 2`) or precede a real
+        // regexp (`a > /}/ `, `void /[)]/`). Let Acorn lex normally first so real regexps keep their brackets intact,
+        // and only fall back to division if Acorn throws a SyntaxError (unterminated regexp).
+        const maybeTypeEnd =
+          type === tokTypes._void ||
+          ((type === tokTypes.relational || type === tokTypes.bitShift) && String(this.value).startsWith(">"))
+        if (maybeTypeEnd) {
+          const saved = this.tsSaveState()
+          try {
+            this.next()
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error
+            this.tsRestoreState(saved)
+            this.exprAllowed = false
+            this.next()
+          }
+        } else {
+          this.next()
+        }
       } while (closers.length > 0)
     }
 
@@ -1257,6 +1287,19 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         if (hasUseStrict) return true
       }
       return super.strictDirective(start)
+    }
+
+    override adaptDirectivePrologue(statements: Array<AnyNode>): void {
+      // An expression unwrapped from `as`, `satisfies` or `!` is not a directive, and it ends any directive prologue.
+      const wrapped = statements.findIndex(
+        (s) => s.type === "ExpressionStatement" && s.expression?.[TS_WRAPPED] === true,
+      )
+      if (wrapped >= 0) {
+        for (let i = wrapped; i < statements.length; i++) delete statements[i].directive
+        super.adaptDirectivePrologue(statements.slice(0, wrapped))
+      } else {
+        super.adaptDirectivePrologue(statements)
+      }
     }
 
     override parseTopLevel(node: AnyNode): AnyNode {
@@ -1629,33 +1672,7 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         const stmt = this.parseImport(this.startNode())
         return stmt.type === ERASED_STATEMENT
       }
-      const exported = this.eat(tokTypes._export)
-      // `export { type A, type B as C } [from ...]`
-      if (exported && this.type === tokTypes.braceL) {
-        const onlyTypes = this.tsTryParse(() => {
-          this.expect(tokTypes.braceL)
-          let count = 0
-          while (!this.eat(tokTypes.braceR)) {
-            if (!this.tsIsTypeSpecifier()) this.unexpected()
-            this.next()
-            this.parseModuleExportName()
-            if (this.eatContextual("as")) this.parseModuleExportName()
-            count++
-            if (!this.eat(tokTypes.comma)) {
-              this.expect(tokTypes.braceR)
-              break
-            }
-          }
-          if (count === 0) this.unexpected()
-          if (this.eatContextual("from")) {
-            if (this.type !== tokTypes.string) this.unexpected()
-            this.next()
-          }
-          this.semicolon()
-          return true
-        })
-        return onlyTypes.ok
-      }
+      this.eat(tokTypes._export)
       if (ambient && this.type === tokTypes._const) {
         const isConstEnum = this.tsLookAhead(() => {
           this.next()
@@ -1672,16 +1689,9 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         this.tsSkipInterface()
         return true
       }
-      if (this.value === "type") {
-        if (this.tsIsTypeAliasDeclaration()) {
-          this.tsSkipTypeAlias()
-          return true
-        }
-        // `export type { ... } [from ...]` or `export type * ...`
-        if (exported && this.tsLookAhead(() => (this.next(), this.type === tokTypes.braceL || this.type === tokTypes.star))) {
-          this.tsSkipExportType()
-          return true
-        }
+      if (this.value === "type" && this.tsIsTypeAliasDeclaration()) {
+        this.tsSkipTypeAlias()
+        return true
       }
       if (this.value === "declare" && this.tsIsDeclareStatement()) {
         return this.tsSkipTypeOnlyNamespaceDeclare()
@@ -2506,7 +2516,9 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         const operand = this.eat(tokTypes.starstar)
           ? this.buildBinary(leftStartPos, leftStartLoc, left, this.parseMaybeUnary(null, false, false, forInit), "**", false)
           : left
-        return this.parseExprOp(operand, leftStartPos, leftStartLoc, minPrec, forInit)
+        const result = this.parseExprOp(operand, leftStartPos, leftStartLoc, minPrec, forInit)
+        Object.defineProperty(result, TS_WRAPPED, { value: true, configurable: true })
+        return result
       }
       return super.parseExprOp(left, leftStartPos, leftStartLoc, minPrec, forInit)
     }
@@ -2646,6 +2658,7 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         if (this.type === tokTypes.prefix && this.value === "!" && !this.canInsertSemicolon()) {
           // `a! / 2` divides.
           this.exprAllowed = false
+          Object.defineProperty(base, TS_WRAPPED, { value: true, configurable: true })
           this.next()
           maybeAsyncArrow = false
           continue

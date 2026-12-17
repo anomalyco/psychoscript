@@ -1898,4 +1898,79 @@ describe("erasable TypeScript review fixes", () => {
     expect(await kind("export import type = B.C\nreturn 1")).toBe("UnsupportedSyntax")
     expect(await kind('export import type A = require("m")\nreturn 1')).toBe("UnsupportedSyntax")
   })
+
+  test("skipped bodies and parameter lists reset regexp state after TS terminators", async () => {
+    for (const code of [
+      'declare const g = (a: number): number => { return a! / 2 }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return a as Box<number> / 2 }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return a as void / 2 }\n"use strict"\nreturn 010',
+      'function f(x = a! / 2): void;\n"use strict"\nreturn 010',
+      'function f(a, a) { declare const g = (x: number): number => { return x! / 2 }; "use strict"; return [a, this === undefined] }\nreturn f(1, 2)',
+      'declare class C { m(x = a! / 2): void }\n"use strict"\nreturn 010',
+      'declare namespace N { const g = (x: number) => { return x! / 2 } }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return a > /\\(/.source.length ? 1 : 0 }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return void /[)]/ }\n"use strict"\nreturn 010',
+    ]) {
+      expect(await kind(code), code).toBe("ParseError")
+    }
+    expect(
+      await value(
+        'declare module "m" { const x = a > /}/; const s = "/; const leaked = 42; //"; }\nreturn typeof leaked',
+      ),
+    ).toBe("undefined")
+    expect(
+      await value(
+        'declare namespace N { const x = void /}/; const s = "/; const leaked = 42; //"; }\nreturn typeof leaked',
+      ),
+    ).toBe("undefined")
+    expect(await value("declare class C { m(x = void /[)]/): void }\nreturn 1")).toBe(1)
+  })
+
+  test("asserts predicates need their name and is clause on the same base line", async () => {
+    expect(await kind("interface I { f(x: unknown): asserts x\nis: number }")).toBe("ParseError")
+    expect(await kind("function f(x: unknown): asserts x\nis: number {}")).toBe("ParseError")
+    expect(await kind("function f(x: unknown): asserts x\nis string {}\nf(1)")).toBe("ok")
+    expect(await value("type asserts = number\nfunction f(): asserts { return 1 }\nreturn f()")).toBe(1)
+    expect(await value("function f(asserts: unknown): asserts is string { return typeof asserts === 'string' }\nreturn f('a')")).toBe(true)
+  })
+
+  test("namespace re-export forms are unsupported while type aliases erase", async () => {
+    for (const code of [
+      "namespace X { export type { A } }",
+      'namespace X { export type * from "m" }',
+      "namespace X { export { type A } }",
+      'namespace X { export { type A } from "m" }',
+    ]) {
+      expect(await kind(code), code).toBe("UnsupportedSyntax")
+    }
+    for (const code of [
+      "namespace X { export type T = number }",
+      "namespace X { export interface I { x: number } }",
+      "namespace X { declare const enum E { A } }",
+    ]) {
+      expect(await kind(code), code).toBe("ok")
+    }
+  })
+
+  test("wrapped use strict strings are not directives", async () => {
+    for (const code of [
+      '"use strict" as string\nreturn 010',
+      '"use strict"!\nreturn 010',
+      '"use strict" satisfies string\nreturn 010',
+      'function f() { "use strict" as string; return 010 }\nf()',
+      'function f() { "use strict"!; return 010 }\nf()',
+      'function f() { "use strict" satisfies string; return 010 }\nf()',
+    ]) {
+      expect(await value(code), code).toBe(8)
+    }
+    for (const expr of ["as string", "!", "satisfies string"]) {
+      const parsed = parseProgram(`"use strict" ${expr}\nreturn 1`, { typescript: true })
+      expect(parsed.ok, expr).toBe(true)
+      if (!parsed.ok) continue
+      expect((parsed.program.body[0] as { directive?: string }).directive, expr).toBeUndefined()
+    }
+    const strict = parseProgram('type X = 1\n"use strict"\nreturn 1', { typescript: true })
+    expect(strict.ok).toBe(true)
+    if (strict.ok) expect(strict.program.body[0]).toMatchObject({ directive: "use strict" })
+  })
 })
