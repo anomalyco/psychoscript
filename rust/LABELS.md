@@ -300,8 +300,12 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
   made, one step back.
 - Text keeps where its labeled parts are only through `+`, templates, `join` and `concat`: `JSON.stringify` of an
   object holding labeled text, or any other derivation, gives text without parts, and a host can't give text with them.
-- A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), and `o[k] += 1` reads the
-  member without the key's labels. A getter read through a labeled object gets it as `this`, labeled.
+- A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), and `o[k] += 1` (and
+  `super[k] += 1`, `super[k]++`) reads the member without the key's labels. A getter read through a labeled object gets
+  it as `this`, labeled.
+- `Object.getPrototypeOf(Object.getPrototypeOf(d)).constructor` is unlabeled when `new D()` returns an unlabeled `d`: a
+  base `lab(class {})` labels the constructor C, not what `C.prototype.constructor` holds. A derived
+  `D.prototype.constructor` is labeled.
 - Label sets are interned for the life of a run and never collected. They count toward `Limits::max_heap_bytes`, and a
   run past 16 million of them ends as out of memory.
 - A built-in the hook allowed to keep a labeled value where its labels can't follow (`Builtin`) keeps it without them:

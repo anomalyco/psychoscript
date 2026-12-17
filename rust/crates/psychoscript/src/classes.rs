@@ -25,15 +25,6 @@ fn split_labels(vm: &Vm, v: &Value) -> (Value, u32) {
     vm.unlabel(v)
 }
 
-/// `Vm::relabel` with a receiver's and a key's labels joined, out of line as `split_labels`.
-#[cfg(feature = "labels")]
-#[cold]
-#[inline(never)]
-fn relabel_join(vm: &mut Vm, v: Value, a: u32, b: u32) -> Value {
-    let set = vm.union(a, b);
-    vm.relabel(v, set)
-}
-
 /// Whether the stack slot `back` from the top holds a labeled value; out of line for the same reason.
 #[cfg(feature = "labels")]
 #[cold]
@@ -411,6 +402,7 @@ impl Vm {
             let computed = flags & 2 != 0;
             if labeled_at(&self.stack, 1 + usize::from(computed))
                 || (computed && labeled_at(&self.stack, 1))
+                || labeled_at(&self.stack, 2 + usize::from(computed))
             {
                 return self.get_super_labeled(key, flags);
             }
@@ -487,7 +479,9 @@ impl Vm {
         flags: u8,
     ) -> Result<Option<(Value, Value, Value)>, Value> {
         #[cfg(feature = "labels")]
-        if labeled_at(&self.stack, 2 + usize::from(flags & 2 != 0)) {
+        if labeled_at(&self.stack, 2 + usize::from(flags & 2 != 0))
+            || labeled_at(&self.stack, 3 + usize::from(flags & 2 != 0))
+        {
             return self.put_super_labeled(key, flags);
         }
         let v = self.pop();
@@ -670,6 +664,12 @@ impl Vm {
             .prop(ck, &self.shapes)
             .filter(|p| p.flags & ACCESSOR == 0)
             .map(|p| p.value())?;
+        #[cfg(feature = "labels")]
+        let ctor = if ctor.is_lbl() {
+            self.unlabel(&ctor).0
+        } else {
+            ctor
+        };
         if self.class_of(&ctor) == 0 {
             return None;
         }
@@ -693,16 +693,16 @@ impl Vm {
         };
         let n = self.stack.len();
         let at = if flags & 1 != 0 { n - 2 } else { n - 1 };
-        let home = self.stack[at].get();
-        let home = if home.is_lbl() {
-            split_labels(self, &home).0
+        let home_orig = self.stack[at].get();
+        let home = if home_orig.is_lbl() {
+            split_labels(self, &home_orig).0
         } else {
-            home
+            home_orig
         };
         let home = home.as_obj().unwrap_or(0);
         let Value::Obj(fid) = f else { return Ok(()) };
         if let Kind::Closure(c) = &mut self.heap[fid as usize].kind {
-            c.home = Slot::pack(Value::Obj(home));
+            c.home = Slot::pack(home_orig);
         }
         if key == self.names.prototype && self.class_of(&Value::Obj(home)) != 0 {
             return Err(
@@ -785,15 +785,10 @@ impl Vm {
     fn init_static_labeled(&mut self) -> Result<bool, Value> {
         let f = self.pop();
         let ctor = self.pop();
-        let ctor_home = if ctor.is_lbl() {
-            split_labels(self, &ctor).0
-        } else {
-            ctor
-        };
         if let Value::Obj(fid) = f
             && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
         {
-            c.home = Slot::pack(ctor_home);
+            c.home = Slot::pack(ctor);
         }
         self.push(f);
         self.push(ctor);
@@ -851,18 +846,18 @@ impl Vm {
         }
         let (pk, ck) = (self.names.prototype, self.names.constructor);
         self.define_flags(ctor, pk, Value::Obj(proto), FIXED);
-        self.define_flags(proto, ck, Value::Obj(ctor), HIDDEN);
-        let ctor = if set != 0 {
+        let ctor_val = if set != 0 {
             self.relabel(Value::Obj(ctor), set)
         } else {
             Value::Obj(ctor)
         };
-        self.push(ctor);
+        self.define_flags(proto, ck, ctor_val, HIDDEN);
+        self.push(ctor_val);
         self.push(Value::Obj(proto));
         Ok(())
     }
 
-    /// `Op::GetSuper` when the receiver or computed key is labeled.
+    /// `Op::GetSuper` when the receiver, home or computed key is labeled.
     #[cold]
     #[inline(never)]
     fn get_super_labeled(&mut self, key: Atom, flags: u8) -> Result<Option<(Value, Value)>, Value> {
@@ -881,7 +876,12 @@ impl Vm {
         };
         let this = self.pop();
         let home = self.pop();
-        let proto = self.super_base(home)?;
+        let (home_inner, home_set) = if home.is_lbl() {
+            split_labels(self, &home)
+        } else {
+            (home, 0)
+        };
+        let proto = self.super_base(home_inner)?;
         let (recv_inner, recv_set) = if this.is_lbl() {
             split_labels(self, &this)
         } else {
@@ -894,17 +894,12 @@ impl Vm {
         if let Some(g) = self.getter_hit.take() {
             return Ok(Some((g, this)));
         }
-        let v = if companion {
-            if recv_set != 0 || key_set != 0 {
-                relabel_join(self, v, recv_set, key_set)
-            } else {
-                v
-            }
-        } else if key_set != 0 {
-            self.relabel(v, key_set)
+        let set = if companion {
+            self.union(self.union(recv_set, home_set), key_set)
         } else {
-            v
+            self.union(home_set, key_set)
         };
+        let v = if set != 0 { self.relabel(v, set) } else { v };
         self.push(v);
         if flags & 1 != 0 {
             self.push(this);
@@ -961,6 +956,11 @@ impl Vm {
         };
         let this = self.pop();
         let home = self.pop();
+        let home = if home.is_lbl() {
+            split_labels(self, &home).0
+        } else {
+            home
+        };
         let proto = self.super_base(home)?;
         let this_inner = if this.is_lbl() {
             split_labels(self, &this).0

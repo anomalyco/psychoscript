@@ -169,9 +169,9 @@ fn sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
     (sunk, seen, result)
 }
 
-/// Like `sinks`, with `lab(x)` labeling its argument in place (`from:lab`), so a function or class value can be
+/// Like `runtime`, with `lab(x)` labeling its argument in place (`from:lab`), so a function or class value can be
 /// labeled.
-fn lab_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
+fn lab_runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
     let seen: Seen = Arc::default();
     let sunk: Sunk = Arc::default();
     let (s, k) = (seen.clone(), sunk.clone());
@@ -221,6 +221,11 @@ fn lab_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
                 ),
             ]
         });
+    (rt, seen, sunk)
+}
+
+fn lab_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
+    let (rt, seen, sunk) = lab_runtime(refuse);
     let out = rt.execute(code);
     let result = out
         .json()
@@ -3580,5 +3585,184 @@ fn a_diagnostic_on_a_labeled_value_does_not_poison_a_later_built_in() {
         (json!("Getter must be a function: a number"), vec![])
     );
     assert_eq!(sunk[1], (json!("AFTER"), vec![]));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// A class extending a labeled constructor stores its labeled constructor on its prototype: `D.prototype.constructor`
+/// carries the base's labels, so `new d.constructor()`, `class E extends d.constructor` and reads through them ask
+/// `Callee` and keep the labels.
+#[test]
+fn a_class_extending_a_labeled_constructor_labels_its_prototype_constructor() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const C = lab(class { static secret = "S" });
+        class D extends C {}
+        const d = new D();
+        new d.constructor();
+        class E extends d.constructor {}
+        sink(d.constructor.secret);
+        sink(Object.getPrototypeOf(d.constructor).secret);
+        sink(new E().constructor.secret);
+        sink(E.secret);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+/// An instance of a class extending a labeled constructor still shows its class name in `console.log`.
+#[test]
+fn an_instance_of_a_class_extending_a_labeled_constructor_shows_its_class_name() {
+    let (rt, _, _) = lab_runtime(&[]);
+    let out = rt.execute(
+        r#"
+        const C = lab(class {});
+        class D extends C {}
+        console.log(new D());
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(out.log_lines(), ["D {}"]);
+}
+
+/// `super` in static methods and static initializers of a class extending a labeled constructor keeps the class's
+/// labels: `super.secret`, `super.sm()`, `super.ts()` (labeled `this`) and `super.x = 1` through a labeled home.
+#[test]
+fn a_static_super_of_a_class_extending_a_labeled_constructor_keeps_home_labels() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const C = lab(class {
+          static secret = "S";
+          static sm() { return "METHOD_SECRET" }
+          static ts() { return this.secret }
+          static get g() { return this.secret }
+        });
+        class D extends C {
+          static g = super.secret;
+          static read() { return super.secret }
+          static call() { return super.sm() }
+          static callThis() { return super.ts() }
+          static readG() { return super.g }
+          static write() { super.x = 1; return this.x }
+        }
+        const detached = D.read;
+        sink(C.sm());
+        sink(C.ts());
+        sink(C.g);
+        sink(D.g);
+        sink(D.read());
+        sink(D.call());
+        sink(D.callThis());
+        sink(D.write());
+        sink(D.x);
+        sink(detached());
+        sink(D.readG());
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("METHOD_SECRET"), vec![]));
+    assert_eq!(sunk[1], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[4], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[5], (json!("METHOD_SECRET"), vec![]));
+    assert_eq!(sunk[6], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[7], (json!(1), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[8], (json!(1), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[9], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[10], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+/// `HostCtx::type_of` reads a labeled value as its value and leaves no label fault: a built-in after it goes on as
+/// before.
+#[test]
+fn host_type_of_reads_a_labeled_value_without_poisoning_a_later_built_in() {
+    let rt = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+        .globals(|_| {
+            [
+                (
+                    "known",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let name = args[0].as_str().unwrap_or("").to_owned();
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_default()
+                            .labeled(labels(&[&format!("from:{name}")]))
+                    })),
+                ),
+                (
+                    "typeOf",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        Ok(ctx.string(ctx.type_of(args.get(0))))
+                    })),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        const t = typeOf(known("s", 123))
+        return [t, "after".toUpperCase()]
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(out.json().unwrap(), json!(["number", "AFTER"]));
+}
+
+/// A class's labeled static `name` makes `quiet_string` fail closed without leaving a label signal behind: the thrown
+/// error and the next built-in go on as before.
+#[test]
+fn a_labeled_static_class_name_is_quiet_string_without_a_stale_signal() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        class C {}
+        Object.defineProperty(C, "name", { value: known("n", 5) })
+        try { C() } catch (e) { sink(e.message) }
+        sink("after".toUpperCase())
+        sink(known("m", 2))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (
+            json!("Class constructor  cannot be invoked without 'new'"),
+            vec![]
+        )
+    );
+    assert_eq!(sunk[1], (json!("AFTER"), vec![]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:m".to_owned()]));
     assert!(seen.is_empty(), "{seen:?}");
 }
