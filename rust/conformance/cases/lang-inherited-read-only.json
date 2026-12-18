@@ -1,0 +1,27 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    "defined Cannot assign to read only property 'y'. []",
+    "computed Cannot assign to read only property 'y'. []",
+    "compound Cannot assign to read only property 'y'. []",
+    "increment Cannot assign to read only property 'y'. []",
+    "assign Cannot assign to read only property 'y'. []",
+    "grandchild Cannot assign to read only property 'y'. []",
+    "frozen Cannot assign to read only property 'y'. []",
+    "frozen index Cannot assign to read only property '0'. []",
+    "frozen array Cannot assign to read only property '0'. []",
+    "Math Cannot assign to read only property 'PI'. []",
+    "function name Cannot assign to read only property 'name'. []",
+    "function length Cannot assign to read only property 'length'. []",
+    "constructor Cannot assign to read only property 'y'.",
+    "after a write Cannot assign to read only property 'z'. []",
+    "writable ok [\"y\"]",
+    "own ok []",
+    "define ok [\"y\"]",
+    "setter ok [\"got\"]",
+    "non-extensible Cannot assign to read only property 'y'. []"
+  ],
+  "logs": [],
+  "metadata": null
+}

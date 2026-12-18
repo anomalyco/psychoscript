@@ -1215,7 +1215,7 @@ impl Vm {
                 if let Some(pair) = self.inherited_accessor(id, key) {
                     return self.accessor_write(pair, Value::Obj(id), key, val);
                 }
-                if let Some(e) = self.builtin_accessor_write(id, key) {
+                if let Some(e) = self.inherited_refusal(id, key) {
                     return Err(e);
                 }
                 if flags & NON_EXTENSIBLE != 0 {
@@ -1260,14 +1260,18 @@ impl Vm {
         ))
     }
 
-    /// A write that reaches a built-in accessor (an `Uninit` slot) on the chain above `id` before any other property:
-    /// a URL field's setter refuses a receiver of another kind, and an accessor with no setter refuses the write.
-    fn builtin_accessor_write(&mut self, id: Id, key: Atom) -> Option<Value> {
+    /// The refusal of a write that adds `key` to `id`, from the first property named `key` on the chain above it: a
+    /// read-only data property refuses it, as do a built-in accessor (an `Uninit` slot) with no setter and a URL
+    /// field's setter given a receiver of another kind.
+    fn inherited_refusal(&mut self, id: Id, key: Atom) -> Option<Value> {
         let mut cur = self.heap[id as usize].proto();
         while let Some(c) = cur {
+            let frozen = self.heap[c as usize].flags & FROZEN != 0;
             if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if !matches!(p.value(), Value::Uninit) {
-                    return None;
+                    // An inherited read-only data property refuses the write, as an own one does.
+                    let read_only = p.flags & ACCESSOR == 0 && (frozen || p.flags & WRITABLE == 0);
+                    return read_only.then(|| self.read_only(key));
                 }
                 let text = self.atoms.text(key).to_owned();
                 if c == self.realm.std.url && text != "origin" && text != "searchParams" {
@@ -1280,7 +1284,12 @@ impl Vm {
                 return Some(self.only_getter(&Value::Obj(id), key));
             }
             if self.has_own(c, key) {
-                return None;
+                // A frozen object's elements, and a function's `name` and `length`, are read-only.
+                let fixed = matches!(
+                    self.heap[c as usize].kind,
+                    Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_)
+                ) && (key == self.names.name || key == self.names.length);
+                return (frozen || fixed).then(|| self.read_only(key));
             }
             cur = self.heap[c as usize].proto();
         }
