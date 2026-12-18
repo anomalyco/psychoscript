@@ -567,18 +567,28 @@ export class CellSession<R = never> {
           })
         }
       }
-      // Load any unloaded binding before replacing it so live closures never hold a detached UnloadedCell. The caller
-      // loads them all (`loadGroups`), then prepares the cell again against the bindings as they are then.
-      const unloaded = [
-        ...new Set(
-          [...compiled.declarations].flatMap(([name, kind]) => {
-            const existing = this.bindingsMap.get(name)
-            if (existing === undefined || (isHoistedKind(existing.kind) && isHoistedKind(kind))) return []
-            return existing.cell.v instanceof UnloadedCell ? [existing.cell.v] : []
-          }),
-        ),
-      ]
-      if (unloaded.length > 0) return { unloaded, currentCell: id.counter }
+      // Load any unloaded binding before replacing it so live closures never hold a detached UnloadedCell, and any
+      // unloaded group that refers to a replaced binding by name, so its closures keep the cell they closed over. The
+      // caller loads them all (`loadGroups`), then prepares the cell again against the bindings as they are then.
+      const replaced = new Set<string>()
+      for (const [name, kind] of compiled.declarations) {
+        const existing = this.bindingsMap.get(name)
+        if (existing !== undefined && !(isHoistedKind(existing.kind) && isHoistedKind(kind))) replaced.add(name)
+      }
+      const unloaded = new Set<UnloadedCell>()
+      if (replaced.size > 0) {
+        const checked = new Set<UnloadedCell>()
+        for (const [name, binding] of this.bindingsMap) {
+          const v = binding.cell.v
+          if (!(v instanceof UnloadedCell)) continue
+          if (replaced.has(name)) unloaded.add(v)
+          if (checked.has(v)) continue
+          checked.add(v)
+          if (v.refs === undefined) unloaded.add(v)
+          else for (const name of replaced) if (v.refs.has(name)) unloaded.add(v)
+        }
+      }
+      if (unloaded.size > 0) return { unloaded: [...unloaded], currentCell: id.counter }
       const textHash = hash(code)
       // The last check before the cell changes any binding or starts: after every expensive step of preparing it.
       stop?.()
@@ -1045,12 +1055,14 @@ export class CellSession<R = never> {
     island: ReadonlyArray<string>,
     index: IslandIndex,
   ): Promise<{ readonly key: string; readonly bytes: number } | undefined> {
+    const refs = new Set<string>()
     const bytes = captureIsland(this.ctx.vm, {
       island,
       bindings: this.bindingsMap,
       orphans: this.orphans,
       sources: this.sources,
       index,
+      refs,
     })
     if (bytes === undefined) return undefined
     const putResult = this.store!.put(bytes)
@@ -1058,7 +1070,7 @@ export class CellSession<R = never> {
     if (typeof key !== "string" || key.length === 0) {
       throw new SuspendError({ message: "SessionStore.put() must return a non-empty string key.", running: [] })
     }
-    const token = new UnloadedCell(key, [...island])
+    const token = new UnloadedCell(key, [...island], refs)
     for (const name of island) {
       const entry = this.bindingsMap.get(name)!
       entry.summary = summarize(entry.cell.v as Value)

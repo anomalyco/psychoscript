@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fix (sessions): a closure that `unload()` or `trim()` paged out keeps the binding it closed over when a later cell
+  redeclares that name with `let`, `const` or `class`, as it does when nothing is unloaded. Before, it loaded against
+  the new binding, so `let a = 1; const f = () => ++a`, an unload, then `let a = 10` gave `[f(), a]` as `[11, 11]`
+  instead of `[2, 10]`. A cell that replaces a binding now also loads the unloaded groups that refer to it, and a
+  session snapshot records which names each unloaded group refers to. Snapshot format 6: saved runs, sessions and
+  unloaded groups from earlier builds don't restore.
+
 - Rust (std modules): every error location and `stack` line in a module or entry that imports is a line and column of
   the source as written. The lowering rewrites references to imports (`b()` to `(0,ns.b)()`, a read to `ns.b`,
   `import()` to a call on the module runtime, declarations blanked or erased), and every column after such a rewrite
