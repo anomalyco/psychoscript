@@ -62,6 +62,7 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       holds a promise or a program `toJSON` (and `JSON.stringify` with a replacer) allows the larger of the limit and
       100. A saved run keeps its depth, and the host's data at any depth (metadata, durable data, a result the program
       has yet to take, which meets the limit when it does).
+- [x] A long computation yields to the host even when `performance.now()` stays fixed until the next I/O event.
 - [x] The timeout fires between interpreter steps, so one built-in is bounded in what it may build: strings up to
       2^24 characters (`repeat`, `pad*`, `concat`, `join`, `+`, template literals, `JSON.stringify`, an array's text,
       `console` messages), arrays up to

@@ -101,7 +101,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "globalObject", "globalCell", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "sliceRefills", "tripEvery", "redo", "valueDepth", "markFunctions", "globalObject", "globalCell", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
       reset: restoreStack,
     },
     {

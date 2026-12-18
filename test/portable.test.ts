@@ -22,6 +22,18 @@ describe("portable", () => {
     }
   })
 
+  test("a timeout can interrupt a computation when performance.now only advances on I/O", async () => {
+    const now = performance.now
+    try {
+      performance.now = () => 0
+      // Keep the loop finite so a missed yield fails the assertion instead of hanging the test process.
+      const result = await Runtime.make({ limits: { timeoutMs: 1 } }).execute("let s = 0; for (let i = 0; i < 1e6; i++) s += i; return s")
+      expect(result).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+    } finally {
+      performance.now = now
+    }
+  })
+
   test("a long loop completes without setImmediate, MessageChannel, setTimeout, or clearTimeout", async () => {
     const host = globalThis as {
       setImmediate?: unknown

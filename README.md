@@ -321,6 +321,9 @@ a `RangeError` in the result and `JSON.stringify`. The walk a result takes when 
 any depth: the run's metadata, a durable call's data, and a call's result the program has yet to take, which meets the
 limit when it does.
 
+Long computations yield to the host so timers and cancellation can run. This also works on hosts where
+`performance.now()` stays fixed during synchronous work, such as Cloudflare Workers.
+
 Fixed caps: a string at most 2^24 characters, a BigInt at most 2^20 − 64 bits, an array at most 10,000,000 elements,
 and at most 10,000 pending promises. Exceeding one throws a `RangeError` in the
 program. There is no separate memory or step-count limit: bound runs with `timeoutMs`.
