@@ -222,6 +222,11 @@ impl Vm {
 
     #[inline(never)]
     pub fn get_obj(&mut self, id: Id, key: Atom) -> Value {
+        self.get_obj_with_receiver(id, key, Value::Obj(id))
+    }
+
+    #[inline(never)]
+    pub(crate) fn get_obj_with_receiver(&mut self, id: Id, key: Atom, receiver: Value) -> Value {
         let mut cur = id;
         loop {
             let o = &self.heap[cur as usize];
@@ -295,7 +300,12 @@ impl Vm {
                     return p.value();
                 }
                 let pair = p.value();
-                return self.accessor_read(pair, Value::Obj(id), key);
+                let recv = if self.is_program_accessor(pair) {
+                    receiver
+                } else {
+                    Value::Obj(id)
+                };
+                return self.accessor_read(pair, recv, key);
             }
             match o.proto() {
                 Some(p) => cur = p,
@@ -3142,7 +3152,7 @@ impl Vm {
 
     /// Calls an iterator method that is present, which must be a function returning an object with a `next`
     /// method.
-    fn open_with(&mut self, f: &Value, v: &Value) -> Res {
+    pub(crate) fn open_with(&mut self, f: &Value, v: &Value) -> Res {
         if !self.callable_through(f) {
             return Err(self.type_error("Iterator method must be a function."));
         }
@@ -3963,6 +3973,7 @@ impl Vm {
         };
         match &self.heap[id as usize].kind {
             Kind::Generator(GenState::Suspended(_)) => {
+                self.decide(crate::labels::DecisionKind::Callee, self.set_of(it), None)?;
                 self.resume_generator(id, 1, Value::Undef)?;
                 Ok(())
             }

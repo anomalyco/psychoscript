@@ -727,7 +727,17 @@ fn opened(vm: &mut Vm, fr: Frame, iterator: Value, name: &str) -> Result<Option<
     // An array from `keys()` is read like its values iterator.
     let array = matches!(vm.heap[iid as usize].kind, Kind::Array(_));
     let it = if array {
-        vm.get_iterator(&iterator)?
+        #[cfg(feature = "labels")]
+        let inner = vm.see_through(iterator);
+        #[cfg(not(feature = "labels"))]
+        let inner = iterator;
+        let it = if vm.walks(&inner) {
+            vm.get_iterator(&inner)?
+        } else {
+            let f = vm.get_calling_with(iid, crate::strings::SYM_ITERATOR, iterator)?;
+            vm.open_with(&f, &iterator)?
+        };
+        vm.relabel_from(&iterator, it)
     } else {
         iterator
     };
@@ -809,6 +819,10 @@ fn close_keys(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     };
     match &vm.heap[id as usize].kind {
         Kind::Generator(GenState::Suspended(_)) => {
+            #[cfg(feature = "labels")]
+            if it.is_lbl() {
+                vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)?;
+            }
             fr.set_index(vm, SM_PHASE, CLOSING_GEN);
             match super::collections::resume_catching(vm, fr, id, 1, Value::Undef)? {
                 None => Ok(Step::Pushed),

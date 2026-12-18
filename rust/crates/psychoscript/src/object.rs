@@ -1595,9 +1595,13 @@ impl OrderedMap {
         Some(map)
     }
 
-    /// Puts back a restored map's key index once every heap object, labeled wrappers included, is decoded.
-    pub(crate) fn restore_keys(&mut self, keys: Vec<MapKey>) {
+    /// Puts back a restored map's key index and canonical entry keys once every heap object, labeled wrappers
+    /// included, is decoded.
+    pub(crate) fn restore_keys(&mut self, keys: Vec<MapKey>, entry_keys: Vec<Value>) {
         self.index = keys.into_iter().zip(0..).collect();
+        for (slot, key) in self.entries.iter_mut().zip(entry_keys) {
+            slot.0 = Slot::pack(key);
+        }
     }
 
     /// The storage, deleted entries included, for tracing it a range at a time. A delete may compact it; the collector
@@ -1921,9 +1925,13 @@ impl OrderedSet {
         Some(set)
     }
 
-    /// Puts back a restored set's key index once every heap object, labeled wrappers included, is decoded.
-    pub(crate) fn restore_keys(&mut self, keys: Vec<MapKey>) {
+    /// Puts back a restored set's key index and canonical entry keys once every heap object, labeled wrappers
+    /// included, is decoded.
+    pub(crate) fn restore_keys(&mut self, keys: Vec<MapKey>, entry_keys: Vec<Value>) {
         self.index = keys.into_iter().zip(0..).collect();
+        for (slot, key) in self.entries.iter_mut().zip(entry_keys) {
+            *slot = Slot::pack(key);
+        }
     }
 
     /// The storage, deleted entries included, for tracing it a range at a time.

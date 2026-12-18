@@ -793,20 +793,24 @@ impl Vm {
     /// program getter reaches (the results of a native `next`). Native frames read with `get_stepping`, and built-ins
     /// called from frames read ahead (`Vm::reading`).
     pub(crate) fn get_calling(&mut self, id: Id, key: Atom) -> Res {
+        self.get_calling_with(id, key, Value::Obj(id))
+    }
+
+    pub(crate) fn get_calling_with(&mut self, id: Id, key: Atom, receiver: Value) -> Res {
         // Restored after, for the instruction whose read this is part of (a key's conversion).
         let outer = self.op_access;
         self.op_access = true;
-        let v = self.get_obj(id, key);
+        let v = self.get_obj_with_receiver(id, key, receiver);
         self.op_access = false;
         let r = match self.getter_hit.take() {
             Some(g) => {
                 #[cfg(feature = "labels")]
                 {
-                    self.call_through(&g, Value::Obj(id), &[])
+                    self.call_through(&g, receiver, &[])
                 }
                 #[cfg(not(feature = "labels"))]
                 {
-                    self.call(&g, Value::Obj(id), &[])
+                    self.call(&g, receiver, &[])
                 }
             }
             None => Ok(v),
@@ -1330,7 +1334,11 @@ impl Vm {
 
     /// ToPropertyDescriptor, under `with_reads`: each field through the chain, in the spec's order.
     pub(crate) fn property_descriptor(&mut self, v: &Value) -> Result<Descriptor, Value> {
-        let Value::Obj(id) = *v else {
+        #[cfg(not(feature = "labels"))]
+        let inner = *v;
+        #[cfg(feature = "labels")]
+        let inner = self.see_through(*v);
+        let Value::Obj(id) = inner else {
             let d = crate::builtins::describe_value(self, v);
             return Err(self.type_error(&format!("Property description must be an object: {d}")));
         };
@@ -1352,11 +1360,17 @@ impl Vm {
             if !self.has_key(id, key) {
                 continue;
             }
-            let x = self.get_obj(id, key);
+            let x = self.get_obj_with_receiver(id, key, *v);
             let x = if let Value::Uninit = x {
                 crate::builtins::accessor_read(self, id, key)?
             } else {
                 x
+            };
+            #[cfg(feature = "labels")]
+            let x = if self.reads_pending() {
+                x
+            } else {
+                self.relabel_from(v, x)
             };
             match i {
                 0 => desc.enumerable = Some(self.truthy_kept(&x)?),
@@ -1524,8 +1538,10 @@ impl Vm {
     }
 
     /// The property `desc` makes: a new one from what it gives (false or undefined for what it leaves out), or an
-    /// existing one with its fields applied, where a change of kind keeps only the attributes.
-    fn applied(&self, current: Option<&OwnSlot>, desc: &Descriptor) -> OwnSlot {
+    /// existing one with its fields applied, where a change of kind keeps only the attributes. A non-configurable
+    /// slot keeps the union of its existing labels and the new value's when the underlying value is unchanged, so
+    /// redefining a property with the same value never strips its labels.
+    fn applied(&mut self, current: Option<&OwnSlot>, desc: &Descriptor) -> OwnSlot {
         let created = |desc: &Descriptor, enumerable: bool, configurable: bool| {
             if desc.is_accessor() {
                 OwnSlot {
@@ -1558,19 +1574,52 @@ impl Vm {
         match c.value {
             SlotValue::Data(_) if desc.is_accessor() => created(desc, enumerable, configurable),
             SlotValue::Accessor(..) if desc.is_data() => created(desc, enumerable, configurable),
-            SlotValue::Data(v) => OwnSlot {
-                value: SlotValue::Data(desc.value.unwrap_or(v)),
-                writable: desc.writable.unwrap_or(c.writable),
-                enumerable,
-                configurable,
-            },
-            SlotValue::Accessor(g, s) => OwnSlot {
-                value: SlotValue::Accessor(desc.get.unwrap_or(g), desc.set.unwrap_or(s)),
-                writable: false,
-                enumerable,
-                configurable,
-            },
+            SlotValue::Data(v) => {
+                let value = match desc.value {
+                    Some(x) => {
+                        let same = !c.configurable && !c.writable && self.same_value(&x, &v);
+                        if same { self.keep_labels(v, x) } else { x }
+                    }
+                    None => v,
+                };
+                OwnSlot {
+                    value: SlotValue::Data(value),
+                    writable: desc.writable.unwrap_or(c.writable),
+                    enumerable,
+                    configurable,
+                }
+            }
+            SlotValue::Accessor(g, s) => {
+                let get = match desc.get {
+                    Some(x) if !c.configurable && self.strict_eq(&x, &g) => self.keep_labels(g, x),
+                    Some(x) => x,
+                    None => g,
+                };
+                let set = match desc.set {
+                    Some(x) if !c.configurable && self.strict_eq(&x, &s) => self.keep_labels(s, x),
+                    Some(x) => x,
+                    None => s,
+                };
+                OwnSlot {
+                    value: SlotValue::Accessor(get, set),
+                    writable: false,
+                    enumerable,
+                    configurable,
+                }
+            }
         }
+    }
+
+    /// `new` with the labels of `old` and `new` united, so a no-op redefinition never strips a label.
+    #[cfg(feature = "labels")]
+    fn keep_labels(&mut self, old: Value, new: Value) -> Value {
+        let set = self.union(self.set_of(&old), self.set_of(&new));
+        self.relabel(new, set)
+    }
+
+    #[cfg(not(feature = "labels"))]
+    fn keep_labels(&mut self, _old: Value, new: Value) -> Value {
+        new
     }
 
     /// Stores a property as an ordinary one.
@@ -1632,7 +1681,14 @@ impl Vm {
         }
         if current.is_none() || desc.value.is_some() {
             let key = self.intern_key(&i.to_string())?;
-            self.define(id, key, desc.value.unwrap_or_default());
+            let val = match (current, desc.value) {
+                (Some(c), Some(x)) if !c.configurable && !c.writable => match c.value {
+                    SlotValue::Data(old) if self.same_value(&x, &old) => self.keep_labels(old, x),
+                    _ => x,
+                },
+                (_, v) => v.unwrap_or_default(),
+            };
+            self.define(id, key, val);
         }
         Ok(true)
     }

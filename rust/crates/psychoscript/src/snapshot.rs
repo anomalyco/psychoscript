@@ -4336,18 +4336,43 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
 }
 
 /// The keys of a restored collection, read-only (never `label_seen`), rejecting duplicate keys after labels
-/// are read through, for strong and weak collections alike.
-fn restore_collection_keys(vm: &mut Vm, keys: Vec<Value>) -> R<Vec<MapKey>> {
+/// are read through, for strong and weak collections alike. Also gives each entry's canonical stored key, so a
+/// string entry always holds its atom's own string and keeps that string alive across GC.
+fn restore_collection_keys(vm: &mut Vm, keys: Vec<Value>) -> R<(Vec<MapKey>, Vec<Value>)> {
     let mut out = Vec::with_capacity(keys.len());
+    let mut entry_keys = Vec::with_capacity(keys.len());
     let mut seen = rustc_hash::FxHashSet::default();
-    for k in &keys {
-        let mk = restore_map_key(vm, k);
+    for k in keys {
+        let mk = restore_map_key(vm, &k);
         if !seen.insert(mk) {
             return Err(invalid("a collection contains a duplicate key."));
         }
         out.push(mk);
+        entry_keys.push(canonical_entry_key(vm, mk, k));
     }
-    Ok(out)
+    Ok((out, entry_keys))
+}
+
+/// A restored collection entry's stored key: a string as its atom's own string, keeping the key's labels when it
+/// had them, as `Vm::map_entry_key` stores a key.
+fn canonical_entry_key(vm: &mut Vm, key: MapKey, k: Value) -> Value {
+    match key {
+        MapKey::Str(a) => {
+            let canon = vm.atom_val(a);
+            #[cfg(feature = "labels")]
+            if k.is_lbl() {
+                if matches!(
+                    (vm.see_through(k), canon),
+                    (Value::Str(s1), Value::Str(s2)) if s1 == s2
+                ) {
+                    return k;
+                }
+                return vm.relabel(canon, vm.set_of(&k));
+            }
+            canon
+        }
+        _ => k,
+    }
 }
 
 /// A key of a restored Map or Set: a labeled key's value, read without touching the label state.
@@ -4567,7 +4592,6 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for _ in 0..rest.len() {
         vm.heap.push(Obj::new(None, Kind::Ordinary));
     }
-    #[cfg(feature = "labels")]
     let mut decoded = rustc_hash::FxHashSet::default();
     for c in changed {
         let id = usize_(at(c, 0)?)?;
@@ -4575,7 +4599,6 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             return Err(invalid("a changed built-in is out of range."));
         }
         // Each once: a second one would replace what the first said, a labeled value included.
-        #[cfg(feature = "labels")]
         if !decoded.insert(id) {
             return Err(invalid("a changed built-in is saved twice."));
         }
@@ -4600,16 +4623,16 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for pending in dec.pending_keys.borrow_mut().drain(..) {
         match pending {
             PendingKeys::Map { id, keys } => {
-                let keys = restore_collection_keys(vm, keys)?;
+                let (keys, entry_keys) = restore_collection_keys(vm, keys)?;
                 match &mut vm.heap[id as usize].kind {
-                    Kind::Map(m) | Kind::WeakMap(m) => m.restore_keys(keys),
+                    Kind::Map(m) | Kind::WeakMap(m) => m.restore_keys(keys, entry_keys),
                     _ => return Err(invalid("a restored map is not a map.")),
                 }
             }
             PendingKeys::Set { id, keys } => {
-                let keys = restore_collection_keys(vm, keys)?;
+                let (keys, entry_keys) = restore_collection_keys(vm, keys)?;
                 match &mut vm.heap[id as usize].kind {
-                    Kind::Set(s) | Kind::WeakSet(s) => s.restore_keys(keys),
+                    Kind::Set(s) | Kind::WeakSet(s) => s.restore_keys(keys, entry_keys),
                     _ => return Err(invalid("a restored set is not a set.")),
                 }
             }
@@ -4906,7 +4929,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     vm.arrays_walked = field(st, "arraysWalked")?
         .as_bool()
         .ok_or_else(|| invalid("the array-iteration protector is malformed."))?;
-    let heap_len = vm.heap.len();
+    let heap_len = dec.heap_len;
     vm.lazy_builtins = match st.get("lazyBuiltins") {
         Some(ids) => ids
             .as_array()

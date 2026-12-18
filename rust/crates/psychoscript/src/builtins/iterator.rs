@@ -679,7 +679,11 @@ fn helper_input(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                     Ok(got) => outer_item(vm, fr, got),
                 }
             }
-            OUTER_GEN => after_item(vm, fr, r.get()),
+            OUTER_GEN => {
+                let it = helper_mut(vm, helper_of(vm, fr)).iter;
+                let v = vm.relabel_from(&it, r.get());
+                after_item(vm, fr, v)
+            }
             INNER_CALL => {
                 let it = match &helper_mut(vm, helper_of(vm, fr)).op {
                     HelperOp::FlatMap(_, Some((inner, _))) => *inner,
@@ -695,7 +699,14 @@ fn helper_input(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                     Err(e) => close_throw(vm, fr, e),
                 }
             }
-            INNER_GEN => out(vm, fr, Some(r.get())),
+            INNER_GEN => {
+                let it = match &helper_mut(vm, helper_of(vm, fr)).op {
+                    HelperOp::FlatMap(_, Some((inner, _))) => *inner,
+                    _ => Value::Undef,
+                };
+                let v = vm.relabel_from(&it, r.get());
+                out(vm, fr, Some(v))
+            }
             CALLBACK => callback_returned(vm, fr, r.get()),
             FLAT_OPEN => flat_open(vm, fr, r.get()),
             _ => {
@@ -1111,17 +1122,28 @@ fn step_labeled(
     phase: usize,
 ) -> Result<Stepped, Value> {
     let (inner, set) = vm.unlabel(&iter);
+    let next_set = if next.is_lbl() { vm.set_of(&next) } else { 0 };
+    let next_own = match inner {
+        Value::Obj(id) => vm.has_own(id, vm.names.next),
+        _ => false,
+    };
+    // A labeled own `next`, or one carrying labels beyond the iterator's own, is a call the hook decides.
+    let next_asks = next.is_lbl() && (next_own || vm.union(set, next_set) != set);
     if let Value::Obj(id) = inner {
         match &vm.heap[id as usize].kind {
             Kind::Generator(_) => {
                 let raw = vm.see_through(next);
                 if next.is_nullish() || raw.as_obj() == Some(vm.realm.generator_next) {
-                    vm.decide(crate::labels::DecisionKind::Callee, set, None)?;
+                    vm.decide(
+                        crate::labels::DecisionKind::Callee,
+                        vm.union(set, next_set),
+                        None,
+                    )?;
                     fr.set_index(vm, PHASE, phase + 1);
                     return Ok(match resume(vm, fr, id, 0)? {
                         None => Stepped::Pending(Step::Pushed),
                         Some((_, true)) => Stepped::Value(None),
-                        Some((v, false)) => Stepped::Value(Some(v)),
+                        Some((v, false)) => Stepped::Value(Some(vm.labeled_item(&inner, v, set)?)),
                     });
                 }
             }
@@ -1132,15 +1154,38 @@ fn step_labeled(
             | Kind::ExoticIter { .. } => {
                 let raw = vm.see_through(next);
                 if next.is_nullish() {
-                    let r = if matches!(vm.heap[id as usize].kind, Kind::ExoticIter { .. }) {
-                        Ok(exotic_step(vm, id))
+                    if next_asks {
+                        vm.decide(crate::labels::DecisionKind::Callee, next_set, None)?;
+                    }
+                    let item = if matches!(vm.heap[id as usize].kind, Kind::ExoticIter { .. }) {
+                        exotic_step(vm, id)
                     } else {
-                        vm.iter_step(&inner)
+                        vm.iter_step(&inner)?
                     };
-                    return r.map(Stepped::Value);
+                    return Ok(Stepped::Value(match item {
+                        Some(v) => Some(vm.labeled_item(&inner, v, set)?),
+                        None => None,
+                    }));
                 }
-                if let Some(r) = step_builtin(vm, inner, raw) {
-                    return r.map(Stepped::Value);
+                let shared_next = matches!(
+                    raw,
+                    Value::Obj(n) if matches!(
+                        vm.heap[n as usize].kind,
+                        Kind::Native { f, .. }
+                            if std::ptr::fn_addr_eq(f, iter_next as crate::vm::NativeFn)
+                    )
+                );
+                if shared_next {
+                    if next_asks {
+                        vm.decide(crate::labels::DecisionKind::Callee, next_set, None)?;
+                    }
+                    if let Some(r) = step_builtin(vm, inner, raw) {
+                        let item = r?;
+                        return Ok(Stepped::Value(match item {
+                            Some(v) => Some(vm.labeled_item(&inner, v, set)?),
+                            None => None,
+                        }));
+                    }
                 }
             }
             _ => {}
@@ -1304,11 +1349,19 @@ fn close(vm: &mut Vm, fr: Frame, it: Value) -> Result<Step, Value> {
         return closed(vm, fr, Ok(()));
     };
     match &vm.heap[id as usize].kind {
-        Kind::Generator(GenState::Suspended(_)) => match resume(vm, fr, id, 1) {
-            Ok(None) => Ok(Step::Pushed),
-            Ok(Some(_)) => closed(vm, fr, Ok(())),
-            Err(e) => closed(vm, fr, Err(e)),
-        },
+        Kind::Generator(GenState::Suspended(_)) => {
+            #[cfg(feature = "labels")]
+            if it.is_lbl()
+                && let Err(e) = vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)
+            {
+                return closed(vm, fr, Err(e));
+            }
+            match resume(vm, fr, id, 1) {
+                Ok(None) => Ok(Step::Pushed),
+                Ok(Some(_)) => closed(vm, fr, Ok(())),
+                Err(e) => closed(vm, fr, Err(e)),
+            }
+        }
         Kind::Generator(_)
         | Kind::ArrayIter { .. }
         | Kind::MapIter { .. }

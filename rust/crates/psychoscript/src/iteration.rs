@@ -1192,6 +1192,17 @@ fn close_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                 return Ok(Step::DoneEmpty);
             };
             if matches!(vm.heap[id as usize].kind, Kind::Generator(_)) {
+                #[cfg(feature = "labels")]
+                if it.is_lbl()
+                    && matches!(
+                        vm.heap[id as usize].kind,
+                        Kind::Generator(GenState::Suspended(_))
+                    )
+                    && let Err(e) =
+                        vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)
+                {
+                    return close_done(vm, fr, Err(e), quiet);
+                }
                 let sp = (vm.stack.len() - fr.base()) as u32;
                 vm.handlers_mut().push(crate::vm::Handler {
                     pc: crate::native::THREW as u32,

@@ -1162,6 +1162,16 @@ fn close<C: ForOf>(vm: &mut Vm, fr: Frame, outcome: Result<Value, Value>) -> Res
     use crate::object::{GenState, Kind};
     match &vm.heap[id as usize].kind {
         Kind::Generator(GenState::Suspended(_)) => {
+            #[cfg(feature = "labels")]
+            if it.is_lbl()
+                && let Err(e) = vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)
+            {
+                return if throwing {
+                    close_done::<C>(vm, fr, None)
+                } else {
+                    Err(e)
+                };
+            }
             // What closing throws comes back to the frame (see `Vm::native_resume`).
             let sp = (vm.stack.len() - fr.0) as u32;
             vm.handlers_mut().push(crate::vm::Handler {

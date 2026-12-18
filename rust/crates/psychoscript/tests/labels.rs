@@ -253,6 +253,84 @@ fn lab_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
     (sunk, seen, result)
 }
 
+/// Like `lab_sinks`, with `tag(name, value)` labeling any value (functions and generators included) `from:name`.
+fn tag_runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
+    let seen: Seen = Arc::default();
+    let sunk: Sunk = Arc::default();
+    let (s, k) = (seen.clone(), sunk.clone());
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names.clone(), d.location));
+            if names
+                .iter()
+                .any(|n| refuse.iter().any(|r| n.starts_with(r)))
+            {
+                return Err(Failure::new(
+                    "LabelCut",
+                    format!("{:?} on {}", d.kind, names.join(",")),
+                ));
+            }
+            Ok(Verdict::Allow)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "tag",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let name = ctx
+                            .text(args.get(0))
+                            .map(|t| t.into_owned())
+                            .unwrap_or_default();
+                        let text = format!("from:{name}");
+                        let v = args.get(1);
+                        Ok(ctx.label(v, &labels(&[text.as_str()])))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+    (rt, seen, sunk)
+}
+
+fn tag_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
+    let (rt, seen, sunk) = tag_runtime(refuse);
+    let out = rt.execute(code);
+    let result = out
+        .json()
+        .map_err(|d| format!("{:?}: {}", d.kind, d.message));
+    let sunk = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let labels = v
+                .all_labels()
+                .iter()
+                .map(|l| l.as_str().to_owned())
+                .collect();
+            let plain = v.clone().declassify(|_| true);
+            (plain.to_json().unwrap_or(serde_json::Value::Null), labels)
+        })
+        .collect();
+    let seen = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, l, _)| (*k, l.clone()))
+        .collect();
+    (sunk, seen, result)
+}
+
 fn lab_callees(seen: &[(DecisionKind, Vec<String>)]) -> usize {
     seen.iter()
         .filter(|(k, l)| *k == DecisionKind::Callee && l.len() == 1 && l[0] == "from:lab")
@@ -5081,4 +5159,554 @@ fn suspending_inside_a_labeled_iterator_or_result_getter_resumes() {
         assert_eq!(result, json!(1), "{name}");
         assert_eq!(sunk[0], (want, from_lab.clone()), "{name}: {sunk:?}");
     }
+}
+
+/// Closing a labeled suspended generator asks Callee before resuming it for the close, so a refusal runs no
+/// `finally` across Iterator helpers, for-of, destructuring, new Map and Set composition methods.
+#[test]
+fn closing_labeled_suspended_generators_asks_callee_and_runs_no_finally() {
+    let run = |allow: usize, code: &str| {
+        let seen: Seen = Arc::default();
+        let sunk: Sunk = Arc::default();
+        let (s, k) = (seen.clone(), sunk.clone());
+        let allowed = Arc::new(Mutex::new(0usize));
+        let a = allowed.clone();
+        let rt = Runtime::make()
+            .labels(move |d: &Decision<'_>| {
+                let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+                s.lock().unwrap().push((d.kind, names.clone(), d.location));
+                if d.kind == DecisionKind::Callee && names.iter().any(|n| n == "from:g") {
+                    let mut n = a.lock().unwrap();
+                    *n += 1;
+                    if *n > allow {
+                        return Err(Failure::new(
+                            "LabelCut",
+                            format!("{:?} on {}", d.kind, names.join(",")),
+                        ));
+                    }
+                }
+                Ok(Verdict::Allow)
+            })
+            .globals(move |_| {
+                let k = k.clone();
+                [
+                    (
+                        "tag",
+                        HostValue::from(HostFunction::direct(|ctx, args| {
+                            let name = ctx
+                                .text(args.get(0))
+                                .map(|t| t.into_owned())
+                                .unwrap_or_default();
+                            let text = format!("from:{name}");
+                            let v = args.get(1);
+                            Ok(ctx.label(v, &labels(&[text.as_str()])))
+                        })),
+                    ),
+                    (
+                        "sink",
+                        HostValue::from(HostFunction::new(move |args, _| {
+                            k.lock()
+                                .unwrap()
+                                .push(args.into_iter().next().unwrap_or_default());
+                            HostValue::Undefined
+                        })),
+                    ),
+                ]
+            });
+        let out = rt.execute(code);
+        assert!(out.result.is_ok(), "{:?}", out.result);
+        let sunk: Vec<serde_json::Value> = sunk
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.clone()
+                    .declassify(|_| true)
+                    .to_json()
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        let callees = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, l, _)| *k == DecisionKind::Callee && l.iter().any(|n| n == "from:g"))
+            .count();
+        (sunk, callees)
+    };
+    let cases: [(&str, usize, &str); 5] = [
+        (
+            "Iterator.from take(0)",
+            0,
+            r#"
+            const raw = (function* () { try { yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              Iterator.from({ [Symbol.iterator]() { return g; } }).take(0).toArray();
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "for-of break",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              for (const x of { [Symbol.iterator]() { return g; } }) { sink("body"); break; }
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "destructuring",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              const [a] = { [Symbol.iterator]() { return g; } };
+              sink(a);
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "new Map throw-close",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield "bad"; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              new Map({ [Symbol.iterator]() { return g; } });
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "Set.prototype.isDisjointFrom",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            const other = { size: 1, has() { return false }, keys() { return g; } };
+            try {
+              sink(new Set([1, 2]).isDisjointFrom(other));
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+    ];
+    for (name, allow, code) in cases {
+        let (sunk, callees) = run(allow, code);
+        assert!(
+            !sunk.iter().any(|v| v == "BYPASSED_FINALLY"),
+            "{name}: finally ran: {sunk:?}"
+        );
+        assert!(sunk.iter().any(|v| v == "caught"), "{name}: {sunk:?}");
+        assert_eq!(callees, allow + 1, "{name}: {sunk:?}");
+    }
+}
+
+/// An Iterator helper over a labeled built-in iterator carries its labels on every value it gives.
+#[test]
+fn labeled_iterator_helpers_carry_labels_and_ask_callee_for_labeled_next() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        function* g() { yield 30; yield 40; }
+        const a = Iterator.from({ [Symbol.iterator]() { return lab([10, 20].values()); } }).toArray();
+        sink(a[0]);
+        sink(a[1]);
+        const b = Iterator.from({ [Symbol.iterator]() { return lab(g()); } }).toArray();
+        sink(b[0]);
+        sink(b[1]);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(10), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[1], (json!(20), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[2], (json!(30), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[3], (json!(40), from_lab.clone()), "{sunk:?}");
+    assert!(lab_decisions(&seen, DecisionKind::Callee) >= 2, "{seen:?}");
+
+    let (sunk, seen, result) = tag_sinks(
+        &["from:nx"],
+        r#"
+        function tryIt(makeIt) {
+          try {
+            const a = makeIt().toArray();
+            sink(a[0]);
+          } catch (e) { sink(String(e.message)); }
+        }
+        function arr() {
+          const it = [10, 20].values();
+          it.next = tag("nx", it.next);
+          return Iterator.from({ [Symbol.iterator]() { return tag("it", it); } });
+        }
+        tryIt(arr);
+        function gen() {
+          function* g() { yield 30; yield 40; }
+          const it = g();
+          it.next = tag("nx", it.next);
+          return Iterator.from({ [Symbol.iterator]() { return tag("it", it); } });
+        }
+        tryIt(gen);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk.len(), 2, "{sunk:?}");
+    for (value, _) in &sunk {
+        assert!(
+            value
+                .as_str()
+                .is_some_and(|s| s.starts_with("Callee on from:")),
+            "{sunk:?}"
+        );
+    }
+    assert_eq!(
+        seen.iter()
+            .filter(|(k, l)| *k == DecisionKind::Callee && l.contains(&"from:nx".to_owned()))
+            .count(),
+        2,
+        "{seen:?}"
+    );
+}
+
+/// A Set-like object's keys() may return a labeled Array: it is opened as its values iterator with its labels kept.
+#[test]
+fn set_like_keys_returning_a_labeled_array_is_iterated() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const other = { size: 1, has() { return false }, keys() { return lab([1]); } };
+        sink(new Set([1, 2]).isDisjointFrom(other));
+        const other2 = { size: 1, has() { return false }, keys() { return lab([3]); } };
+        sink(new Set([1, 2]).isDisjointFrom(other2));
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(false));
+    assert_eq!(sunk[1].0, json!(true));
+}
+
+/// Redefining a non-configurable slot with its same value keeps the union of the old and new labels.
+#[test]
+fn redefining_non_configurable_slots_keeps_labels() {
+    let (sunk, seen, result) = tag_sinks(
+        &[],
+        r#"
+        const fn = () => 999;
+        const o = {};
+        Object.defineProperty(o, "g", { get: tag("secret", fn), configurable: false });
+        Object.defineProperty(o, "g", { get: fn });
+        sink(o.g);
+
+        const sf = function (v) { sink(v); };
+        const u = {};
+        Object.defineProperty(u, "s", { set: tag("secret", sf), configurable: false });
+        Object.defineProperty(u, "s", { set: sf });
+        u.s = 5;
+
+        const o2 = {};
+        Object.defineProperty(o2, "d", { value: tag("secret", 12), writable: false, configurable: false });
+        Object.defineProperty(o2, "d", { value: 12 });
+        sink(o2.d);
+
+        const o3 = {};
+        Object.defineProperty(o3, "d", { value: tag("secret", 3), writable: false, configurable: false });
+        Object.defineProperty(o3, "d", { value: tag("extra", 3) });
+        sink(o3.d);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [
+            (json!(999), vec![]),
+            (json!(5), vec![]),
+            (json!(12), vec!["from:secret".to_owned()]),
+            (
+                json!(3),
+                vec!["from:extra".to_owned(), "from:secret".to_owned()]
+            ),
+            (json!("done"), vec![]),
+        ]
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:secret".to_owned()]),
+            (DecisionKind::Callee, vec!["from:secret".to_owned()]),
+        ]
+    );
+
+    let (sunk, seen, result) = tag_sinks(
+        &["from:secret"],
+        r#"
+        const fn = () => 999;
+        const o = {};
+        Object.defineProperty(o, "g", { get: tag("secret", fn), configurable: false });
+        Object.defineProperty(o, "g", { get: fn });
+        try { sink(o.g) } catch (e) { sink(String(e.message)) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Callee on from:secret"), vec![]));
+    assert_eq!(
+        seen,
+        [(DecisionKind::Callee, vec!["from:secret".to_owned()])]
+    );
+}
+
+/// A labeled descriptor object works in Object.defineProperties, Object.create and Object.defineProperty, its
+/// values and accessors carrying its labels.
+#[test]
+fn labeled_descriptor_objects_work_in_define_and_create() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const p = {};
+        Object.defineProperties(p, { a: lab({ value: 1 }) });
+        sink(p.a);
+        const c = Object.create(null, {
+          a: lab({ value: 2 }),
+          b: lab({ get: function () { return 3 } }),
+        });
+        sink(c.a);
+        sink(c.b);
+        const d = {};
+        Object.defineProperty(d, "a", lab({ value: 4 }));
+        sink(d.a);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(1), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[1], (json!(2), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[2], (json!(3), vec![]), "{sunk:?}");
+    assert_eq!(sunk[3], (json!(4), vec![]), "{sunk:?}");
+    assert_eq!(sunk[4], (json!("done"), vec![]), "{sunk:?}");
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, from_lab.clone()),
+            (DecisionKind::Builtin, from_lab),
+        ],
+        "{seen:?}"
+    );
+}
+
+/// A restored Map whose tampered entry key has a duplicate StrId for the same text keeps its atom's own string
+/// alive across GC, so neither the text nor a later key can take over its entry.
+#[test]
+fn restored_string_map_keys_survive_gc_stress() {
+    let code = r#"
+        function makeMap() {
+          const key = ["dyn", "key", "xyz"].join("_");
+          return new Map([[key, 12345]]);
+        }
+        const m = makeMap();
+        await tick();
+        const junk = [];
+        for (let i = 0; i < 4000; i++) junk.push(["hijack", String(i)].join("_"));
+        const h = ["hijack", "2"].join("_");
+        sink(m.get(h));
+        const k = ["dyn", "key", "xyz"].join("_");
+        sink(m.get(k));
+        sink(m.get(h));
+        return 1;
+    "#;
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let program = rt.program(code, &psychoscript::ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let t = tick.clone();
+        let h = scope.spawn(move || {
+            while t.calls() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    let mut state = s.state.clone();
+    let base_bufs = state.0["header"]["base"][1].as_u64().unwrap();
+    let heap = state.0["state"]["heap"].as_array().unwrap();
+    let map_index = heap
+        .iter()
+        .position(|o| {
+            o[3][0].as_str() == Some("m")
+                && o[3][1][1]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|e| e[2].as_f64() == Some(12345.0)))
+        })
+        .expect("the Map in the snapshot");
+    let key_ref = heap[map_index][3][1][1][0][1]
+        .as_str()
+        .expect("a string key")
+        .to_owned();
+    let orig_id: u64 = key_ref[1..].parse().unwrap();
+    assert!(orig_id >= base_bufs, "{key_ref} {base_bufs}");
+    let strings = state.0["state"]["strings"].as_array_mut().unwrap();
+    let orig_entry = strings[(orig_id - base_bufs) as usize].clone();
+    assert_eq!(orig_entry[0].as_str(), Some("dyn_key_xyz"));
+    let new_id = base_bufs + strings.len() as u64;
+    strings.push(orig_entry);
+    let heap = state.0["state"]["heap"].as_array_mut().unwrap();
+    heap[map_index][3][1][1][0][1] = json!(format!("s{new_id}"));
+    state.0["header"]["state"] = json!(state_hash(&state.0["state"]));
+    tick.open();
+    let fresh = suspending_runtime(&tick, &sunk, &seen);
+    let out = match fresh
+        .resume_bytes(&psychoscript::to_bytes(&state))
+        .unwrap()
+        .run_resumable()
+        .unwrap()
+    {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    let values: Vec<serde_json::Value> = sunk
+        .iter()
+        .map(|v| {
+            v.clone()
+                .declassify(|_| true)
+                .to_json()
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            serde_json::Value::Null,
+            json!(12345),
+            serde_json::Value::Null
+        ]
+    );
+}
+
+#[test]
+fn labeled_descriptor_getter_receives_labeled_this() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        let captured;
+        Object.defineProperty(Object.prototype, "value", {
+          configurable: true,
+          get() { captured = this; return 1; },
+        });
+        try {
+          Object.defineProperties({}, { a: lab({ secret: "x" }) });
+        } finally {
+          delete Object.prototype.value;
+        }
+        sink(captured.secret);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("x"), vec!["from:lab".to_owned()]));
+}
+
+#[test]
+fn set_like_keys_labeled_array_passes_labeled_this_to_patched_symbol_iterator() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const orig = Array.prototype[Symbol.iterator];
+        let captured;
+        Array.prototype[Symbol.iterator] = function () {
+          captured = this;
+          return orig.call(this);
+        };
+        try {
+          const other = { size: 2, has() { return false }, keys() { return lab([7, 8]); } };
+          sink([...new Set([1]).union(other)]);
+        } finally {
+          Array.prototype[Symbol.iterator] = orig;
+        }
+        sink(captured[0]);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[1], (json!(7), vec!["from:lab".to_owned()]));
+}
+
+#[test]
+fn frozen_array_same_value_redefine_keeps_labels_and_null_next_throws() {
+    let (sunk, _, result) = tag_sinks(
+        &[],
+        r#"
+        const a = [tag("a", 1)];
+        Object.freeze(a);
+        Object.defineProperty(a, 0, { value: 1 });
+        sink(a[0]);
+
+        const it = [10, 20].values();
+        it.next = tag("n", undefined);
+        let msg = "";
+        try {
+          Iterator.from({ [Symbol.iterator]() { return tag("it", it); } }).toArray();
+        } catch (e) { msg = e.name; }
+        sink(msg);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(1), vec!["from:a".to_owned()]));
+    assert_eq!(sunk[1], (json!("TypeError"), vec![]));
+}
+
+#[test]
+fn repeated_save_restore_of_labeled_map_keys_does_not_grow_snapshot() {
+    let (rt, _, _) = tag_runtime(&[]);
+    let (session, init) = rt.session(
+        r#"
+        const m = new Map();
+        const s = new Set();
+        for (let i = 0; i < 20; i++) {
+          const k = tag("k", "key_" + i);
+          m.set(k, i);
+          s.add(k);
+        }
+        "#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    assert!(init.result.is_ok(), "{:?}", init.result);
+    let first = session.save().unwrap();
+    let first_bytes = psychoscript::to_bytes(&first).len();
+    let mut cur = first;
+    for _ in 0..4 {
+        let restored = rt.restore_session(&cur).unwrap();
+        cur = restored.save().unwrap();
+    }
+    let final_bytes = psychoscript::to_bytes(&cur).len();
+    assert_eq!(
+        final_bytes, first_bytes,
+        "snapshot size must not grow across restores"
+    );
 }
