@@ -1,0 +1,33 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    "frozen shrink Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "frozen clear Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "frozen same Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "frozen grow Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "frozen decrement Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "frozen computed Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "frozen define Cannot redefine property: length 3 [1,2,3]",
+    "frozen assign Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "sealed shrink Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "sealed clear Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "sealed same ok 3 [1,2,3]",
+    "sealed grow ok 5 [1,2,3,null,null]",
+    "sealed decrement Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "sealed computed Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "sealed define Cannot redefine property: length 3 [1,2,3]",
+    "sealed assign Cannot assign to read only property 'length'. 3 [1,2,3]",
+    "nonext shrink ok 1 [1]",
+    "nonext clear ok 0 []",
+    "nonext same ok 3 [1,2,3]",
+    "nonext grow ok 5 [1,2,3,null,null]",
+    "nonext decrement ok 2 [1,2]",
+    "nonext computed ok 0 []",
+    "nonext define ok 1 [1]",
+    "nonext assign ok 1 [1]",
+    "sparse Cannot assign to read only property 'length'. 20000001"
+  ],
+  "logs": [],
+  "metadata": null
+}

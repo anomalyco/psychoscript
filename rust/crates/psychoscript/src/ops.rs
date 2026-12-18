@@ -1129,6 +1129,10 @@ impl Vm {
                         return Err(self.range_error("Invalid array length"));
                     }
                     let new_len = n as usize;
+                    // Shrinking deletes elements, which a sealed array forbids.
+                    if flags & SEALED != 0 && new_len < self.array_len(id) {
+                        return Err(self.read_only(key));
+                    }
                     if flags & SPARSE != 0 {
                         self.unsparse(id, new_len)?;
                     } else {
