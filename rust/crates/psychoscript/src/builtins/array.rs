@@ -552,7 +552,8 @@ fn from_async_array_like_length(
     }
     let prim = if matches!(lv_inner, Value::Obj(_)) && !vm.is_opaque_operand(&lv_inner) {
         let outer = std::mem::replace(&mut vm.convert_ok, false);
-        let res = vm.primitive_of_with(&lv_inner, lv, crate::ops::Hint::Number);
+        let lv_recv = vm.relabel(lv, *source_set);
+        let res = vm.primitive_of_with(&lv_inner, lv_recv, crate::ops::Hint::Number);
         vm.convert_ok = outer;
         let p = res?;
         let (p_inner, p_set) = vm.unlabel(&p);

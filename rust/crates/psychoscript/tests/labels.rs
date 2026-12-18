@@ -8471,7 +8471,10 @@ fn array_from_async_labeled_length_value_of_receives_labeled_this() {
         "#,
     );
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(sunk[0], (json!(33), vec!["from:len".to_owned()]));
+    assert_eq!(
+        sunk[0],
+        (json!(33), vec!["from:len".to_owned(), "from:s".to_owned()])
+    );
     assert_eq!(
         sunk[1],
         (
@@ -8488,6 +8491,22 @@ fn array_from_async_labeled_length_value_of_receives_labeled_this() {
             .any(|(k, l)| *k == DecisionKind::Iterate && l == &["from:v".to_owned()]),
         "{seen:?}"
     );
+}
+
+#[test]
+fn array_from_async_source_length_value_of_receives_labeled_source_this() {
+    let (sunk, _seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(await Array.fromAsync(tag("src", {
+            length: { secret: 99, valueOf() { sink(this.secret); return 1 } },
+            0: "a",
+        })))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(99), vec!["from:src".to_owned()]));
+    assert_eq!(sunk[1], (json!(["a"]), vec!["from:src".to_owned()]));
 }
 
 #[test]
