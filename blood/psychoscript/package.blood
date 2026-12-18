@@ -8,6 +8,7 @@ Package {
     test_caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
     ffi: .Some { value: Ffi {
         symbols: ["ps_*"]
-        common: Link { c_sources: ["c/host_trampoline.c"] }
+        linux: Link { c_sources: ["c/host_trampoline.c"] }
+        macos: Link { c_sources: ["c/host_trampoline.c"] }
     } }
 }
