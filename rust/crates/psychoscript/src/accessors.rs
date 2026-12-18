@@ -107,7 +107,8 @@ impl Vm {
         )))
     }
 
-    /// Whether `v` is the companion of a built-in's accessor half.
+    /// Whether `v` is the companion of a built-in's accessor half. A labeled half is never a companion: it is
+    /// called as a program half, through `Callee`.
     pub(crate) fn is_companion(&self, v: &Value) -> bool {
         matches!(v, Value::Obj(id) if matches!(&self.heap[*id as usize].kind,
             Kind::Native { f, .. } if std::ptr::fn_addr_eq(*f, companion_get as crate::vm::NativeFn)
@@ -117,14 +118,36 @@ impl Vm {
 
     /// Whether `v` is a half of `Function.prototype`'s `caller` or `arguments`, which always throws.
     pub(crate) fn is_restricted(&self, v: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.is_restricted_labeled(v);
+        }
         matches!(v, Value::Obj(id) if matches!(&self.heap[*id as usize].kind,
             Kind::Native { f, .. } if std::ptr::fn_addr_eq(*f, crate::builtins::object::restricted as crate::vm::NativeFn)))
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn is_restricted_labeled(&self, v: &Value) -> bool {
+        self.is_restricted(&self.see_through(*v))
     }
 
     /// Whether an accessor half is a program function, which only program code may call.
     #[inline]
     pub(crate) fn is_program_half(&self, v: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.is_program_half_labeled(v);
+        }
         matches!(v, Value::Obj(_)) && !self.is_companion(v)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn is_program_half_labeled(&self, v: &Value) -> bool {
+        matches!(self.see_through(*v), Value::Obj(_))
     }
 
     /// Whether an accessor property's value has a program half.
@@ -776,7 +799,16 @@ impl Vm {
         let v = self.get_obj(id, key);
         self.op_access = false;
         let r = match self.getter_hit.take() {
-            Some(g) => self.call(&g, Value::Obj(id), &[]),
+            Some(g) => {
+                #[cfg(feature = "labels")]
+                {
+                    self.call_through(&g, Value::Obj(id), &[])
+                }
+                #[cfg(not(feature = "labels"))]
+                {
+                    self.call(&g, Value::Obj(id), &[])
+                }
+            }
             None => Ok(v),
         };
         self.op_access = outer;
@@ -784,6 +816,7 @@ impl Vm {
     }
 
     /// `get_calling` for any value: a primitive's read through its prototype, an object's own.
+    #[inline(never)]
     pub(crate) fn get_calling_value(&mut self, v: &Value, key: Atom) -> Res {
         let outer = self.op_access;
         self.op_access = true;
@@ -792,7 +825,16 @@ impl Vm {
         let r = match r {
             Err(e) => Err(e),
             Ok(x) => match self.getter_hit.take() {
-                Some(g) => self.call(&g, *v, &[]),
+                Some(g) => {
+                    #[cfg(feature = "labels")]
+                    {
+                        self.call_through(&g, *v, &[])
+                    }
+                    #[cfg(not(feature = "labels"))]
+                    {
+                        self.call(&g, *v, &[])
+                    }
+                }
                 None => Ok(x),
             },
         };
@@ -1322,7 +1364,26 @@ impl Vm {
                 2 => desc.value = Some(x),
                 3 => desc.writable = Some(self.truthy_kept(&x)?),
                 _ => {
-                    let callable = matches!(x, Value::Obj(f) if self.heap[f as usize].is_callable() && !self.is_namespace(f));
+                    // A labeled undefined is the descriptor field's undefined, kept as plain undefined.
+                    let x = lbl!(x.is_lbl() => {
+                        match self.see_through(x) {
+                            Value::Undef => Value::Undef,
+                            _ => x,
+                        }
+                    } else { x });
+                    let callable = match x {
+                        Value::Obj(f) => {
+                            self.heap[f as usize].is_callable() && !self.is_namespace(f)
+                        }
+                        #[cfg(feature = "labels")]
+                        Value::Lbl(_) => match self.see_through(x) {
+                            Value::Obj(f) => {
+                                self.heap[f as usize].is_callable() && !self.is_namespace(f)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
                     if !matches!(x, Value::Undef) && !callable {
                         let d = crate::builtins::describe_value(self, &x);
                         let what = if i == 4 { "Getter" } else { "Setter" };
