@@ -3065,9 +3065,20 @@ impl Vm {
                 (set, false)
             }
             FastMath::LabelSort => {
+                // A labeled `undefined` comparator is no comparator: default sort, carrying its labels.
+                let mut undef_cmp = 0;
+                if let Some(cb) = vals.get(1).copied()
+                    && cb.is_lbl()
+                    && matches!(self.see_through(cb), Value::Undef)
+                {
+                    let (inner, s) = self.unlabel(&cb);
+                    undef_cmp = s;
+                    vals[1] = inner;
+                }
                 self.labeled_callback(vals)?;
                 let (inner, set) = self.unlabel(&vals[0]);
-                let mut all = set;
+                let carry = self.union(set, undef_cmp);
+                let mut all = carry;
                 if let Value::Obj(a) = inner
                     && let Kind::Array(items) = &self.heap[a as usize].kind
                 {
@@ -3078,7 +3089,7 @@ impl Vm {
                 }
                 self.decide(DecisionKind::Sort, all, None)?;
                 vals[0] = inner;
-                (set, false)
+                (carry, false)
             }
             // `console`: what it writes is checked as it is formatted (`Vm::log_check`). Whether `assert` writes at all
             // is a branch on its condition.

@@ -2393,7 +2393,14 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
         let mut texts = Vec::with_capacity(objects.len());
         for v in objects {
             let inner = sort_value(vm, &v);
-            texts.push(Value::Str(vm.string_of(&inner)?));
+            let met_before = vm.label_met();
+            let text = vm.string_of(&inner)?;
+            let added = vm.label_added(met_before, vm.label_met());
+            if added != 0 {
+                vm.decide(crate::labels::DecisionKind::Sort, added, None)?;
+                vm.label_seen(added);
+            }
+            texts.push(Value::Str(text));
         }
         texts.into_iter()
     } else {
@@ -2528,9 +2535,9 @@ fn sort_default_fuel(vm: &mut Vm, c: &fuel::Conversions, n: usize) {
 }
 
 /// Where a sort with a comparator puts its result (see `sort_with`).
-pub(super) const SORT_IN_PLACE: usize = 0;
-pub(super) const SORT_COPY: usize = 1;
-pub(super) const SORT_BYTES: usize = 2;
+pub(crate) const SORT_IN_PLACE: usize = 0;
+pub(crate) const SORT_COPY: usize = 1;
+pub(crate) const SORT_BYTES: usize = 2;
 
 // The slots of a sort frame. The values being sorted, the merge buffer and the plan follow them on the frame's stack,
 // already packed: a comparison reads and writes only the frame's own slots.
@@ -2546,9 +2553,9 @@ pub(crate) const SORT_LEFT: usize = 6;
 pub(crate) const SORT_RIGHT: usize = 7;
 pub(crate) const SORT_UNDEFS: usize = 8;
 pub(crate) const SORT_HOLES: usize = 9;
-const SORT_TARGET: usize = 10;
+pub(crate) const SORT_TARGET: usize = 10;
 /// Set while the comparator's result is converted by a call (see `Frame::convert`).
-const SORT_CONV: usize = 11;
+pub(crate) const SORT_CONV: usize = 11;
 /// The values, at `SORT_WORK + i`; the buffer a merge fills, at the same indexes past `SORT_WORK + n`; then the
 /// merges to make, in order, as `low, middle, high` triples.
 pub(crate) const SORT_WORK: usize = 12;
@@ -2670,13 +2677,39 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
                         if v.is_lbl() {
                             let set = vm.set_of(&v);
                             vm.decide(crate::labels::DecisionKind::Sort, set, None)?;
+                            vm.label_seen(set);
                         }
                     }
-                    if !converted && vm.converts_by_call(&v, Hint::Number) {
+                    let converts = {
+                        #[cfg(feature = "labels")]
+                        {
+                            let inner = vm.see_through(v);
+                            vm.converts_by_call(&inner, Hint::Number)
+                        }
+                        #[cfg(not(feature = "labels"))]
+                        {
+                            vm.converts_by_call(&v, Hint::Number)
+                        }
+                    };
+                    if !converted && converts {
                         fr.set_index(vm, SORT_CONV, 1);
                         return fr.convert(vm, v, Hint::Number);
                     }
-                    vm.number_of(&v)?
+                    #[cfg(feature = "labels")]
+                    {
+                        let met_before = vm.label_met();
+                        let order = vm.number_of(&v)?;
+                        let added = vm.label_added(met_before, vm.label_met());
+                        if added != 0 {
+                            vm.decide(crate::labels::DecisionKind::Sort, added, None)?;
+                            vm.label_seen(added);
+                        }
+                        order
+                    }
+                    #[cfg(not(feature = "labels"))]
+                    {
+                        vm.number_of(&v)?
+                    }
                 }
             };
             // Merged values fill the merge's range in order: as many as each half has given.
