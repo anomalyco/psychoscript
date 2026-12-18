@@ -37,9 +37,10 @@ pub const FORMAT: u64 = 4;
 
 /// The format of a state saved by a run with labels on (`label_vm.rs`): only a build with the `labels` feature reads it.
 /// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are, 7
-/// since a derived value keeps what made it (`lf`).
+/// since a derived value keeps what made it (`lf`), 8 since the labeled classes, `["arraylike", set]` helpers and
+/// `Array.fromAsync` frames.
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 7;
+pub const LABELED_FORMAT: u64 = 8;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your

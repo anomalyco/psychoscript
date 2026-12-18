@@ -2106,7 +2106,28 @@ impl Vm {
     /// An iterator of `inner`'s values, each with the labels of `set` (`HelperOp::Label`).
     pub(crate) fn label_iterator(&mut self, inner: &Value, set: u32) -> Result<Value, Value> {
         use crate::bytecode::ITER_FOR_OF;
-        let (it, next) = self.open_record(inner, ITER_FOR_OF)?;
+        let (it, next) = self.open_record_labeled(inner, ITER_FOR_OF, set)?;
+        self.label_helper_from_record(it, next, set)
+    }
+
+    /// `label_iterator` when `[Symbol.iterator]` was already read as `method` with the labeled receiver.
+    pub(crate) fn label_iterator_from_method(
+        &mut self,
+        inner: &Value,
+        method: Value,
+        set: u32,
+    ) -> Result<Value, Value> {
+        use crate::bytecode::ITER_FOR_OF;
+        let (it, next) = self.open_record_with_method(inner, ITER_FOR_OF, &method)?;
+        self.label_helper_from_record(it, next, set)
+    }
+
+    fn label_helper_from_record(
+        &mut self,
+        it: Value,
+        next: Value,
+        set: u32,
+    ) -> Result<Value, Value> {
         // A built-in iterator's record keeps no `next` (`Vm::record_next`): the helper calls the one it has.
         let next = match next {
             Value::Undef => {
@@ -2130,11 +2151,15 @@ impl Vm {
             return Err(self.type_error("An iterator must be an object."));
         };
         let nk = self.names.next;
+        let receiver = self.relabel(*inner, set);
         let next = if self.convert_ok {
-            self.reading(|vm| Ok(vm.get_obj(id, nk)))?
+            self.reading(|vm| Ok(vm.get_obj_with_receiver(id, nk, receiver)))?
         } else {
-            self.get_calling(id, nk)?
+            self.get_calling_with(id, nk, receiver)?
         };
+        let next_set = self.set_of(&next);
+        let next = self.labeled_callable(next)?;
+        let set = self.union(set, next_set);
         crate::builtins::fuel::native(self);
         Ok(crate::builtins::iterator::label_helper(
             self, *inner, next, set,
@@ -2646,7 +2671,7 @@ enum Holder {
     SetProto,
     MapCtor,
     IteratorProto,
-    IteratorCtor,
+    IteratorHelper,
     TypedArrayProto,
     TypedArrayCtor,
     GeneratorProto,
@@ -2771,6 +2796,7 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
         (IteratorProto, "map" | "filter" | "flatMap") => LabelIterateLazy,
         (IteratorProto, "toArray") => LabelIterateReceiver,
         (IteratorProto, "forEach" | "reduce" | "some" | "every" | "find") => LabelIterate,
+        (IteratorProto, "next") | (IteratorHelper, "next" | "return") => LabelStore,
         (TypedArrayCtor, "from") => LabelIterateArgs,
         (
             TypedArrayProto,
@@ -2826,6 +2852,11 @@ impl Vm {
                 "Generator.prototype",
             ),
             (r.iter_proto, Holder::IteratorProto, "Iterator.prototype"),
+            (
+                r.std.iterator_helper,
+                Holder::IteratorHelper,
+                "Iterator helper",
+            ),
             (r.std.uint8, Holder::TypedArrayProto, "Uint8Array.prototype"),
             (
                 r.std.typed[0],
@@ -2895,7 +2926,6 @@ impl Vm {
             ("Object", Holder::ObjectCtor),
             ("Promise", Holder::PromiseCtor),
             ("Map", Holder::MapCtor),
-            ("Iterator", Holder::IteratorCtor),
             ("Uint8Array", Holder::TypedArrayCtor),
             ("Uint16Array", Holder::TypedArrayCtor),
             ("Uint32Array", Holder::TypedArrayCtor),

@@ -934,8 +934,7 @@ fn next_loop(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
             if index >= length {
                 return out(vm, fr, None);
             }
-            let i = index as usize;
-            let key = vm.intern_key(&i.to_string())?;
+            let key = vm.intern_key(&(index as u64).to_string())?;
             helper_mut(vm, id).counter = index + 1.0;
             return match vm.get_stepping_value_relabeled(&iter, key, set)? {
                 Got::Value(v) => {
@@ -1071,31 +1070,6 @@ fn callback_returned(vm: &mut Vm, fr: Frame, r: Value) -> Result<Step, Value> {
             next_loop(vm, fr)
         }
         HelperOp::FlatMap(..) => {
-            #[cfg(feature = "labels")]
-            let r = if r.is_lbl() {
-                let (inner, set) = vm.unlabel(&r);
-                if let Err(e) = flattenable_check(vm, &inner, false, "Iterator.prototype.flatMap") {
-                    return close_throw(vm, fr, e);
-                }
-                if let Err(e) = vm.decide(crate::labels::DecisionKind::Iterate, set, None) {
-                    return close_throw(vm, fr, e);
-                }
-                let labeled = if vm.is_iterable(&inner) {
-                    vm.label_iterator(&inner, set)
-                } else {
-                    vm.label_iterator_direct(&inner, set)
-                };
-                match labeled {
-                    Ok(labeled) => labeled,
-                    Err(e) => return close_throw(vm, fr, e),
-                }
-            } else {
-                if let Err(e) = flattenable_check(vm, &r, false, "Iterator.prototype.flatMap") {
-                    return close_throw(vm, fr, e);
-                }
-                r
-            };
-            #[cfg(not(feature = "labels"))]
             if let Err(e) = flattenable_check(vm, &r, false, "Iterator.prototype.flatMap") {
                 return close_throw(vm, fr, e);
             }

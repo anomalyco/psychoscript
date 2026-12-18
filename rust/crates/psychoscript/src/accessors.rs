@@ -796,6 +796,8 @@ impl Vm {
         self.get_calling_with(id, key, Value::Obj(id))
     }
 
+    /// `get_calling` with `receiver` as the `this` a program getter is called with (labeled when the read came
+    /// through a labeled value).
     pub(crate) fn get_calling_with(&mut self, id: Id, key: Atom, receiver: Value) -> Res {
         // Restored after, for the instruction whose read this is part of (a key's conversion).
         let outer = self.op_access;

@@ -619,7 +619,8 @@ fn relabel_potential_thenables(vm: &mut Vm, items: Vec<Value>, set: u32) -> Vec<
     items
         .into_iter()
         .map(|item| {
-            if matches!(item, Value::Obj(_)) && vm.as_promise(&item).is_none() {
+            let raw = vm.see_through(item);
+            if matches!(raw, Value::Obj(_)) && vm.as_promise(&raw).is_none() {
                 vm.relabel(item, set)
             } else {
                 item
