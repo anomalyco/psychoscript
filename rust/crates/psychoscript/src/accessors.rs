@@ -924,6 +924,24 @@ impl Vm {
         false
     }
 
+    /// Whether `key` of `id` or its prototypes is a getter (any accessor with a get half), so a read calls it or
+    /// takes the built-in's value instead of a data slot.
+    pub(crate) fn has_getter(&self, id: Id, key: Atom) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            let o = &self.heap[c as usize];
+            if let Some(p) = o.props.prop(key, &self.shapes) {
+                return p.flags & ACCESSOR != 0
+                    && !matches!(self.pair(p.value()).get, Value::Undef);
+            }
+            if self.has_own(c, key) {
+                return false;
+            }
+            cur = o.proto();
+        }
+        false
+    }
+
     /// `op_read` for a computed key.
     #[inline]
     pub(crate) fn op_read_elem(&mut self, o: &Value, k: &Value) -> Result<Read, Value> {

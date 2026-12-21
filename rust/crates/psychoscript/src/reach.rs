@@ -176,8 +176,12 @@ pub fn roots_non_code(vm: &Vm, visit: &mut impl FnMut(Ref)) {
         }
     }
     t.vals(vm.replay.iter());
+    if let Some(id) = vm.replay_list_inputs {
+        t.id(id);
+    }
     match &vm.convert_req {
         Some(crate::conversion::Request::One(v, _)) => t.val(v),
+        Some(crate::conversion::Request::Key(v, _)) => t.val(v),
         Some(crate::conversion::Request::List(values, ..)) => t.vals(values.iter()),
         Some(crate::conversion::Request::Read(pairs)) => {
             for (r, _) in pairs {

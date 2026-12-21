@@ -392,6 +392,8 @@ pub struct Vm {
     pub(crate) convert_req: Option<crate::conversion::Request>,
     /// The answers a rerun takes in order, and what the meter was when it started.
     pub(crate) replay: VecDeque<Value>,
+    pub(crate) replay_key_decided: bool,
+    pub(crate) replay_list_inputs: Option<Id>,
     pub(crate) replay_meter: Option<crate::conversion::Meter>,
     /// Program getters built-ins read ahead (see `accessors.rs`).
     pub(crate) reads: crate::accessors::Reads,
@@ -665,6 +667,8 @@ impl Vm {
             convert_ok: false,
             convert_req: None,
             replay: VecDeque::new(),
+            replay_key_decided: false,
+            replay_list_inputs: None,
             replay_meter: None,
             reads: Default::default(),
             op_access: false,
@@ -1996,7 +2000,7 @@ impl Vm {
     /// A native call from bytecode costs fifty, unless the built-in is one the reference writes in its bytecode
     /// prelude, which spent that bytecode's fuel itself (see `builtins/fuel.rs`).
     #[inline]
-    fn native_spent(&mut self) {
+    pub(crate) fn native_spent(&mut self) {
         if !std::mem::take(&mut self.host.meter.bytecode) {
             self.spend(NATIVE_FUEL);
         }
@@ -6145,10 +6149,7 @@ impl Vm {
                             || !matches!(k, Value::Num(_) | Value::Str(_) | Value::Sym(_))
                         {
                             self.frames[fi].pc = pc;
-                            if !o.is_nullish()
-                                && matches!(k, Value::Obj(_))
-                                && self.operand_calls(&k)
-                            {
+                            if !self.nullish_through(&o) && self.key_calls(&k) {
                                 self.stack.pop();
                                 conv_op!(code::WRITE_KEY, k, o, Value::Undef, 0, 0);
                             }
@@ -6240,7 +6241,7 @@ impl Vm {
                         }
                         let k = self.pop();
                         let o = self.pop();
-                        if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+                        if self.key_calls(&k) && !self.nullish_through(&o) {
                             conv_op!(code::GET_ELEM, o, k, Value::Undef, 0, 0);
                         }
                         self.frames[fi].pc = pc;
@@ -6341,7 +6342,7 @@ impl Vm {
                         let v = self.pop();
                         let k = self.pop();
                         let o = self.pop();
-                        if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+                        if !self.nullish_through(&o) && self.key_calls(&k) {
                             conv_op!(code::SET_ELEM, o, k, v, 0, 0);
                         }
                         if v.may_hold_obj() && o.may_hold_obj() {
@@ -6543,6 +6544,14 @@ impl Vm {
                         self.push(Value::Bool(r));
                     }
                     Op::DelElem => {
+                        let n = self.stack.len();
+                        let o = self.stack[n - 2].get();
+                        let k = self.stack[n - 1].get();
+                        if !self.nullish_through(&o) && self.key_calls(&k) {
+                            let k = self.pop();
+                            let o = self.pop();
+                            conv_op!(code::DEL_ELEM, o, k, Value::Undef, 0, 0);
+                        }
                         if_labels! {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
@@ -6554,8 +6563,8 @@ impl Vm {
                         }
                         let k = self.pop();
                         let o = self.pop();
-                        if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
-                            conv_op!(code::DEL_ELEM, o, k, Value::Undef, 0, 0);
+                        if o.is_nullish() {
+                            throw!(self.nullish_member_error(&o, &k));
                         }
                         // A namespace path takes only string names, as when it is read.
                         if !matches!(k, Value::Str(_))
@@ -6568,6 +6577,13 @@ impl Vm {
                         self.push(Value::Bool(r));
                     }
                     Op::In => {
+                        let n = self.stack.len();
+                        let (o, k) = (self.stack[n - 1].get(), self.stack[n - 2].get());
+                        if self.in_converts(&o, &k) {
+                            let o = self.pop();
+                            let k = self.pop();
+                            conv_op!(code::IN, o, k, Value::Undef, 0, 0);
+                        }
                         if_labels! {
                             let n = self.stack.len();
                             if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
@@ -6579,9 +6595,6 @@ impl Vm {
                         }
                         let o = self.pop();
                         let k = self.pop();
-                        if matches!(k, Value::Obj(_)) && self.in_key_calls(&o, &k) {
-                            conv_op!(code::IN, o, k, Value::Undef, 0, 0);
-                        }
                         let r = tri!(self.has_property(&o, &k));
                         self.push(Value::Bool(r));
                     }
@@ -6733,7 +6746,7 @@ impl Vm {
                         // the literal's object (`code::DEFINE_ELEM`).
                         if_labels! {
                             let n = self.stack.len();
-                            if self.stack[n - 3].is_lbl() && !self.operand_calls(&self.stack[n - 2].get()) {
+                            if self.stack[n - 3].is_lbl() && !self.key_calls(&self.stack[n - 2].get()) {
                                 if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
                                     return exit;
                                 }
@@ -6742,7 +6755,7 @@ impl Vm {
                         }
                         let v = self.pop();
                         let k = self.pop();
-                        if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+                        if self.key_calls(&k) {
                             conv_op!(code::DEFINE_ELEM, k, v, Value::Undef, 0, 0);
                         }
                         let a = tri!(self.key_of(&k));
@@ -6882,11 +6895,11 @@ impl Vm {
                         let k = self.top();
                         if !matches!(k, Value::Num(_) | Value::Str(_) | Value::Sym(_)) {
                             self.frames[fi].pc = pc;
-                            if self.operand_calls(&k) {
+                            if self.key_calls(&k) {
                                 self.stack.pop();
                                 conv_op!(code::TO_KEY, k, Value::Undef, Value::Undef, 0, 0);
                             }
-                            let a = tri!(self.key_of(&k));
+                            let (a, set) = tri!(self.key_of_labeled(&k));
                             self.stack.pop();
                             let v = if a <= SYM_LAST {
                                 Value::Sym(a)
@@ -6896,12 +6909,13 @@ impl Vm {
                             // A labeled key read through `super` keeps its labels for what it reads (`get_super`).
                             #[cfg(feature = "labels")]
                             let v = match code.get(pc) {
-                                Some(Op::GetSuper(_, f)) if f & 2 != 0 && k.is_lbl() => {
-                                    let set = self.set_of(&k);
+                                Some(Op::GetSuper(_, f)) if f & 2 != 0 && set != 0 => {
                                     self.relabel(v, set)
                                 }
                                 _ => v,
                             };
+                            #[cfg(not(feature = "labels"))]
+                            let _ = set;
                             self.push(v);
                         }
                     }
@@ -8266,7 +8280,7 @@ impl Vm {
             self.add(iv, Value::Num(off as f64))
                 .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?
         };
-        if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+        if !self.nullish_through(&o) && self.key_calls(&k) {
             return Ok(ElemOffRead::Conv {
                 code: code::GET_ELEM,
                 o,
@@ -8313,7 +8327,7 @@ impl Vm {
             }
             self.add(iv, Value::Num(off as f64))?
         };
-        if !o.is_nullish() && matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+        if !self.nullish_through(&o) && self.key_calls(&k) {
             return Ok(ElemOffWrite::Conv { o, k, v, off: 0 });
         }
         if self.write_checked(&o) || !matches!(k, Value::Num(_) | Value::Str(_) | Value::Sym(_)) {
@@ -8346,11 +8360,7 @@ impl Vm {
         }
         let o = arr_s.get();
         let k = if off == 0 {
-            let k = idx_s.get();
-            if !o.is_nullish() && matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
-                return Ok(ElemOffPrep::Conv { o, k, off: 0 });
-            }
-            k
+            idx_s.get()
         } else if idx_s.is_num() {
             Value::Num(idx_s.f() + off as f64)
         } else {
@@ -8364,7 +8374,7 @@ impl Vm {
             }
             self.add(iv, Value::Num(off as f64))?
         };
-        if !o.is_nullish() && matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+        if !self.nullish_through(&o) && self.key_calls(&k) {
             return Ok(ElemOffPrep::Conv { o, k, off: 0 });
         }
         let key = if self.write_checked(&o)
@@ -8385,7 +8395,7 @@ impl Vm {
         let o = os.get();
         let k = ks.get();
         let v = vs.get();
-        if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
+        if !self.nullish_through(&o) && self.key_calls(&k) {
             return Ok(ElemOffWrite::Conv { o, k, v, off: 0 });
         }
         if v.may_hold_obj() && o.may_hold_obj() {
@@ -8752,7 +8762,12 @@ impl Vm {
         }
         let o = arr_s.get();
         let k_raw = idx_s.get();
-        if matches!(k_raw, Value::Obj(_)) && self.operand_calls(&k_raw) {
+        let calls = if off == 0 {
+            !self.nullish_through(&o) && self.key_calls(&k_raw)
+        } else {
+            matches!(k_raw, Value::Obj(_)) && self.operand_calls(&k_raw)
+        };
+        if calls {
             self.convert_op(
                 code::GET_ELEM_LOCAL,
                 o,

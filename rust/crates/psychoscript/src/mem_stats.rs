@@ -992,7 +992,7 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     }
     if let Some(req) = &vm.convert_req {
         let req_bytes = match req {
-            ConvertRequest::One(_, _) => 0,
+            ConvertRequest::One(_, _) | ConvertRequest::Key(_, _) => 0,
             ConvertRequest::List(vals, hints, _) => {
                 vec_bytes(vals).saturating_add(vec_bytes(hints))
             }

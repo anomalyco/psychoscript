@@ -1468,6 +1468,8 @@ fn a_to_string(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         let t = format!("[object {}]", super::object::class_tag(vm, &this));
         return Ok(vm.static_str(&t));
     }
+    #[cfg(feature = "labels")]
+    let join = vm.labeled_callable(join)?;
     let join = super::require_callback(vm, &join, "Array.prototype.toString")?;
     if is_builtin_join(vm, &join) {
         // The built-in `join`, called here: the call costs a native's fifty, which the reference spends before it
@@ -1477,6 +1479,18 @@ fn a_to_string(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         }
         return a_join(vm, this, &[], callee);
     }
+    // In a built-in's label mode the program method it calls gets the labels the built-in carries on its receiver.
+    #[cfg(feature = "labels")]
+    let this = if vm.in_label_mode() && !this.is_lbl() {
+        let carry = vm.label_carry();
+        if carry != 0 {
+            vm.relabel(this, carry)
+        } else {
+            this
+        }
+    } else {
+        this
+    };
     super::object::invoke(vm, callee, join, this, &[])
 }
 

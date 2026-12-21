@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use psychoscript::{
     Decision, DecisionKind, Derivation, Derived, Failure, HostFunction, HostValue, Label, Labels,
-    Runtime, Verdict,
+    Namespace, Runtime, Verdict,
 };
 
 #[path = "labels/probes.rs"]
@@ -226,6 +226,16 @@ fn lab_runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
                             .push(args.into_iter().next().unwrap_or_default());
                         HostValue::Undefined
                     })),
+                ),
+                ("tok", HostValue::Token(7)),
+                (
+                    "ns",
+                    HostValue::Namespace(Namespace::new(
+                        |_| Ok(Vec::new()),
+                        |_| -> psychoscript::Resolved {
+                            HostFunction::new(|_, _| HostValue::from("v")).into()
+                        },
+                    )),
                 ),
             ]
         });
@@ -1866,6 +1876,12 @@ fn derive_runtime_picking(
                 ),
                 ("pending", labeled("pending:")),
                 ("known", labeled("from:")),
+                (
+                    "lab",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        Ok(ctx.label(args.get(0), &labels(&["from:lab"])))
+                    })),
+                ),
                 (
                     "sink",
                     HostValue::from(HostFunction::new(move |args, _| {
@@ -8543,4 +8559,1183 @@ fn iterator_and_next_getters_returning_labeled_members_work_and_ask_callee() {
             .any(|(k, l)| *k == DecisionKind::Callee && l == &["from:n".to_owned()]),
         "{seen:?}"
     );
+}
+
+type KeyCase<'a> = (
+    &'a str,
+    &'a str,
+    Vec<(serde_json::Value, Vec<String>)>,
+    Vec<(DecisionKind, Vec<String>)>,
+);
+
+#[test]
+fn labeled_key_objects_convert_with_labeled_this_and_ask_the_hook() {
+    let content_key = r#"const k = lab({
+        secret: "S",
+        toString() { sink(this.secret); if (this) return "x"; return "y" },
+    })"#;
+    let cases: &[KeyCase] = &[
+        (
+            "get",
+            "const o = { x: 1 }; sink(o[k])",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(1), vec!["from:lab".to_owned()]),
+            ],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+        (
+            "set",
+            "const o = {}; o[k] = 1; sink(o.x)",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(1), vec![]),
+            ],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+        (
+            "in",
+            "const o = { x: 1 }; sink(k in o)",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(true), vec!["from:lab".to_owned()]),
+            ],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+        (
+            "delete",
+            "const o = { x: 1 }; sink(delete o[k]); sink(o.x)",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(true), vec!["from:lab".to_owned()]),
+                (json!(null), vec![]),
+            ],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+        (
+            "literal",
+            "const o = { [k]: 1 }; sink(o.x)",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(1), vec![]),
+            ],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+        (
+            "super",
+            "class A {} A.prototype.x = 5; class B extends A { m(k) { return super[k] } }; sink(new B().m(k))",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(5), vec!["from:lab".to_owned()]),
+            ],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+        (
+            "hasOwn",
+            "const o = { x: 1 }; sink(Object.hasOwn(o, k))",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(true), vec!["from:lab".to_owned()]),
+            ],
+            vec![(DecisionKind::Branch, vec!["from:lab".to_owned()])],
+        ),
+        (
+            "defineProperty",
+            "const o = {}; Object.defineProperty(o, k, { value: 1, enumerable: true }); sink(o.x)",
+            vec![
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(1), vec![]),
+            ],
+            vec![
+                (DecisionKind::Builtin, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+        ),
+    ];
+    for (name, body, want_sunk, want_seen) in cases {
+        let code = format!("{content_key}\n{body}");
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(sunk, *want_sunk, "{name}: {sunk:?}");
+        assert_eq!(seen, *want_seen, "{name}: {seen:?}");
+    }
+}
+
+#[test]
+fn labeled_key_objects_returning_labeled_text_ask_key_and_carry_both_label_sets() {
+    let key = r#"const k = lab({ toString() { return known("inner", "x") } })"#;
+    let inner = vec!["from:inner".to_owned()];
+    let both = vec!["from:inner".to_owned(), "from:lab".to_owned()];
+    let cases: &[KeyCase] = &[
+        (
+            "get",
+            "const o = { x: 1 }; sink(o[k])",
+            vec![(json!(1), both.clone())],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+        (
+            "set",
+            "const o = {}; o[k] = 1; sink(o.x)",
+            vec![(json!(1), vec![])],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+        (
+            "in",
+            "const o = { x: 1 }; sink(k in o)",
+            vec![(json!(true), both.clone())],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+        (
+            "delete",
+            "const o = { x: 1 }; sink(delete o[k])",
+            vec![(json!(true), both.clone())],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+        (
+            "literal",
+            "const o = { [k]: 1 }; sink(o.x)",
+            vec![(json!(1), vec![])],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+        (
+            "super",
+            "class A {} A.prototype.x = 5; class B extends A { m(k) { return super[k] } }; sink(new B().m(k))",
+            vec![(json!(5), both.clone())],
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+        (
+            "hasOwn",
+            "const o = { x: 1 }; sink(Object.hasOwn(o, k))",
+            vec![(json!(true), both.clone())],
+            vec![(DecisionKind::Key, inner.clone())],
+        ),
+        (
+            "defineProperty",
+            "const o = {}; Object.defineProperty(o, k, { value: 1, enumerable: true }); sink(o.x)",
+            vec![(json!(1), vec![])],
+            vec![
+                (DecisionKind::Builtin, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, inner.clone()),
+            ],
+        ),
+    ];
+    for (name, body, want_sunk, want_seen) in cases {
+        let code = format!("{key}\n{body}");
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(sunk, *want_sunk, "{name}: {sunk:?}");
+        assert_eq!(seen, *want_seen, "{name}: {seen:?}");
+    }
+}
+
+#[test]
+fn labeled_key_decision_refusals_stop_before_conversion_or_replay() {
+    let (sunk, seen, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        const k = lab({ secret: "S", toString() { sink(this.secret); if (this) return "x"; return "y" } })
+        const o = { x: 1 }
+        let msg = ""
+        try { sink(o[k]) } catch (e) { msg = e.message }
+        sink(msg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!("Key on from:lab"), vec![])]);
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:lab".to_owned()])]);
+
+    let (sunk, seen, result) = lab_sinks(
+        &["from:inner"],
+        r#"
+        const k = lab({ toString() { return known("inner", "x") } })
+        const o = { x: 1 }
+        let msg = ""
+        try { sink(o[k]) } catch (e) { msg = e.message }
+        sink(msg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!("Key on from:inner"), vec![])]);
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, vec!["from:lab".to_owned()]),
+            (DecisionKind::Key, vec!["from:inner".to_owned()]),
+        ]
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        const k = lab({ secret: "S", toString() { sink(this.secret); if (this) return "x"; return "y" } })
+        const o = { x: 1 }
+        let msg = ""
+        try { sink(Object.hasOwn(o, k)) } catch (e) { msg = e.message }
+        sink(msg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [
+            (json!("S"), vec!["from:lab".to_owned()]),
+            (json!("Branch on from:lab"), vec![]),
+        ]
+    );
+    assert_eq!(seen, [(DecisionKind::Branch, vec!["from:lab".to_owned()])]);
+}
+
+#[test]
+fn labeled_key_objects_convert_with_value_of_and_symbol_to_primitive() {
+    for (name, key) in [
+        (
+            "valueOf",
+            r#"const k = lab({ secret: "S", toString: null, valueOf() { sink(this.secret); if (this) return "x"; return "y" } })"#,
+        ),
+        (
+            "Symbol.toPrimitive",
+            r#"const k = lab({ secret: "S", [Symbol.toPrimitive](hint) { sink(this.secret); if (this) return "x"; return "y" } })"#,
+        ),
+    ] {
+        let code = format!("{key}\nconst o = {{ x: 1 }}\nsink(o[k])");
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(
+            sunk,
+            [
+                (json!("S"), vec!["from:lab".to_owned()]),
+                (json!(1), vec!["from:lab".to_owned()]),
+            ],
+            "{name}"
+        );
+        assert_eq!(
+            seen,
+            [
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Branch, vec!["from:lab".to_owned()]),
+            ],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_object_key_returning_labeled_text_carries_its_label_when_labels_are_live() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const warm = lab(0)
+        const k = { toString() { return known("inner", "x") } }
+        const o = { x: 1 }
+        sink(o[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!(1), vec!["from:inner".to_owned()])]);
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:inner".to_owned()])]);
+}
+
+#[test]
+fn a_labeled_object_key_with_a_native_conversion_still_works() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab({})
+        const o = { "[object Object]": 7 }
+        sink(o[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!(7), vec!["from:lab".to_owned()])]);
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:lab".to_owned()])]);
+}
+
+#[test]
+fn a_labeled_key_object_whose_program_value_of_is_unused_asks_key_once() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab({ valueOf() { return "y" } })
+        const o = { "[object Object]": 7 }
+        sink(o[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!(7), vec!["from:lab".to_owned()])]);
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:lab".to_owned()])]);
+}
+
+#[test]
+fn labeled_key_objects_in_computed_class_keys_convert_with_labeled_this() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab({ secret: "S", toString() { sink(this.secret); if (this) return "m" } })
+        class C { [k]() { return 1 } }
+        sink(new C().m())
+        const f = lab({ secret: "F", toString() { sink(this.secret); if (this) return "f" } })
+        class D { [f] = 2 }
+        sink(new D().f)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = || vec!["from:lab".to_owned()];
+    assert_eq!(
+        sunk,
+        [
+            (json!("S"), lab()),
+            (json!(1), vec![]),
+            (json!("F"), lab()),
+            (json!(2), vec![]),
+        ]
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, lab()),
+            (DecisionKind::Branch, lab()),
+            (DecisionKind::Key, lab()),
+            (DecisionKind::Branch, lab()),
+        ]
+    );
+}
+
+#[test]
+fn a_labeled_conversion_method_is_called_with_labeled_this_and_asks_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab({
+            secret: "S",
+            toString: lab(function () { sink(this.secret); if (this) return "x"; return "y" }),
+        })
+        const o = { x: 1 }
+        sink(o[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk, [(json!("S"), lab.clone()), (json!(1), lab.clone())]);
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, lab.clone()),
+            (DecisionKind::Callee, lab.clone()),
+            (DecisionKind::Branch, lab),
+        ]
+    );
+}
+
+/// A key's conversion whose `toString` deletes itself still replays the answer it already gave, instead of
+/// converting again through the prototype (`conversion.rs`, `restartable`).
+#[test]
+fn a_key_conversion_replays_even_when_its_to_string_deletes_itself() {
+    for (name, key) in [
+        (
+            "labeled",
+            r#"const k = lab({ toString() { calls++; delete this.toString; return known("inner", "x") } })"#,
+        ),
+        (
+            "plain",
+            r#"const k = { toString() { calls++; delete this.toString; return known("inner", "x") } }"#,
+        ),
+    ] {
+        let code = format!(
+            r#"let calls = 0
+{key}
+sink(({{ x: 1, "[object Object]": 2 }})[k])
+sink(calls)"#
+        );
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        let labels = if name == "labeled" {
+            vec!["from:inner".to_owned(), "from:lab".to_owned()]
+        } else {
+            vec!["from:inner".to_owned()]
+        };
+        assert_eq!(sunk, [(json!(1), labels), (json!(1), vec![])], "{name}");
+        let want_seen = if name == "labeled" {
+            vec![
+                (DecisionKind::Key, vec!["from:lab".to_owned()]),
+                (DecisionKind::Key, vec!["from:inner".to_owned()]),
+            ]
+        } else {
+            vec![(DecisionKind::Key, vec!["from:inner".to_owned()])]
+        };
+        assert_eq!(seen, want_seen, "{name}");
+    }
+}
+
+/// The run's first labeled value made inside a key's conversion (a cold run) and one already live (a warm run)
+/// give the same values and ask the hook the same decisions; computed destructuring and compound assignment read the
+/// member without the key's labels.
+#[test]
+fn cold_and_warm_key_conversions_agree() {
+    let key = r#"const k = { toString() { return known("inner", "x") } }"#;
+    let cases = [
+        ("get", "const o = { x: 1 }; sink(o[k])"),
+        ("literal", "const o = { [k]: 1 }; sink(o.x)"),
+        ("compound", "const o = { x: 1 }; o[k] += 1; sink(o.x)"),
+        (
+            "destructuring",
+            "const o = { x: 1 }; const { [k]: v } = o; sink(v)",
+        ),
+        ("delete", "const o = { x: 1 }; sink(delete o[k]); sink(o.x)"),
+        ("in", "const o = { x: 1 }; sink(k in o)"),
+    ];
+    for (name, body) in cases {
+        let cold = lab_sinks(&[], &format!("{key}\n{body}"));
+        let warm = lab_sinks(&[], &format!("{key}\nconst warm = lab(0)\n{body}"));
+        assert_eq!(cold, warm, "{name}");
+        assert_eq!(
+            cold.1,
+            [(DecisionKind::Key, vec!["from:inner".to_owned()])],
+            "{name}"
+        );
+        let want = match name {
+            "get" => vec![(json!(1), vec!["from:inner".to_owned()])],
+            "literal" => vec![(json!(1), vec![])],
+            "compound" => vec![(json!(2), vec![])],
+            "destructuring" => vec![(json!(1), vec![])],
+            "delete" => vec![
+                (json!(true), vec!["from:inner".to_owned()]),
+                (json!(null), vec![]),
+            ],
+            _ => vec![(json!(true), vec!["from:inner".to_owned()])],
+        };
+        assert_eq!(cold.0, want, "{name}");
+    }
+}
+
+/// A descriptor getter read ahead reruns `Object.defineProperty`: the labels the key's conversion gave ask `Key`
+/// once, not once per rerun.
+#[test]
+fn a_descriptor_prefetch_rerun_asks_key_once() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab({ toString() { return known("inner", "x") } })
+        const o = {}
+        Object.defineProperty(o, k, { get value() { return 3 } })
+        sink(o.x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!(3), vec![])]);
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Builtin, vec!["from:lab".to_owned()]),
+            (DecisionKind::Key, vec!["from:inner".to_owned()]),
+        ]
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = { toString() { return known("inner", "x") } }
+        const o = {}
+        Object.defineProperty(o, k, { get value() { return 3 } })
+        sink(o.x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!(3), vec![])]);
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:inner".to_owned()])]);
+}
+
+/// Built-in conversion methods on a labeled array or Date called for a key: the built-in runs in label mode with
+/// its receiver unwrapped, its `join` sees the labeled array, and the conversion succeeds.
+#[test]
+fn labeled_array_and_date_keys_convert_through_builtin_tostring() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab([7, 8])
+        k.join = function () { sink(this[0]); return "x" }
+        const o = Object.fromEntries([[k, 1]])
+        sink(o.x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(7), vec!["from:lab".to_owned()]), "{sunk:?}");
+    assert_eq!(sunk[1].0, json!(1), "{sunk:?}");
+    assert!(seen.iter().all(|(k, _)| *k != DecisionKind::Builtin));
+
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab([7, 8])
+        k.join = function () { sink(this[0]); return "x" }
+        const g = Object.groupBy([1], () => k)
+        sink(g.x[0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(7), vec!["from:lab".to_owned()]), "{sunk:?}");
+    assert_eq!(sunk[1].0, json!(1), "{sunk:?}");
+    assert!(seen.iter().all(|(k, _)| *k != DecisionKind::Builtin));
+
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        sink(Object.fromEntries([[lab([{ toString() { sink("el"); return "x" } }]), 1]]).x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!("el"), "{sunk:?}");
+    assert_eq!(sunk[1].0, json!(1), "{sunk:?}");
+
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const d = lab(new Date(0))
+        d.valueOf = () => "x"
+        sink(Object.fromEntries([[d, 1]])["1970-01-01T00:00:00.000Z"])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(1), "{sunk:?}");
+}
+
+/// `Array.prototype.toString` calling a `join` getter or a labeled `join` keeps the labeled receiver: the getter
+/// converts in key mode, and a labeled `join` asks `Callee` and gets `this` labeled.
+#[test]
+fn a_join_getter_or_labeled_join_receives_the_labeled_array() {
+    let (sunk, _seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [7, 8]
+        Object.defineProperty(a, "join", { get() { return function () { sink(this[0]); return "x" } } })
+        const k = lab(a)
+        sink(Object.hasOwn({ x: 1 }, k))
+        sink(Object.prototype.hasOwnProperty.call({ x: 1 }, k))
+        sink(Object.getOwnPropertyDescriptor({ x: 1 }, k).value)
+        const d = {}
+        Object.defineProperty(d, k, { value: 4 })
+        sink(d.x)
+        sink(({ x: 1 })[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let joined: Vec<_> = sunk.iter().filter(|(v, _)| *v == json!(7)).collect();
+    assert_eq!(joined.len(), 5, "{sunk:?}");
+    assert!(
+        joined
+            .iter()
+            .all(|(_, l)| l == &vec!["from:lab".to_owned()]),
+        "{sunk:?}"
+    );
+    let results: Vec<_> = sunk
+        .iter()
+        .filter(|(v, _)| *v != json!(7))
+        .map(|(v, _)| v)
+        .collect();
+    assert_eq!(
+        results,
+        [&json!(true), &json!(true), &json!(1), &json!(4), &json!(1)]
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab([7, 8])
+        k.join = lab(function () { sink(this[0]); return "x" })
+        sink(({ x: 1 })[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(7), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1].0, json!(1));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+        ]
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = [7, 8]
+        k.join = lab(function () { sink(this[0]); return "x" })
+        sink(({ x: 1 })[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(7));
+    assert_eq!(sunk[1].0, json!(1));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Callee && l == &vec!["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const k = lab([7, 8])
+        k.join = lab(function () { sink(this[0]); return "x" })
+        sink(Object.hasOwn({ x: 1 }, k))
+        sink(Object.prototype.hasOwnProperty.call({ x: 1 }, k))
+        sink(Object.getOwnPropertyDescriptor({ x: 1 }, k).value)
+        const d = {}
+        Object.defineProperty(d, k, { value: 4 })
+        sink(d.x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let joined: Vec<_> = sunk.iter().filter(|(v, _)| *v == json!(7)).collect();
+    assert_eq!(joined.len(), 4, "{sunk:?}");
+    assert!(
+        joined
+            .iter()
+            .all(|(_, l)| l == &vec!["from:lab".to_owned()]),
+        "{sunk:?}"
+    );
+    let results: Vec<_> = sunk
+        .iter()
+        .filter(|(v, _)| *v != json!(7))
+        .map(|(v, _)| v)
+        .collect();
+    assert_eq!(results, [&json!(true), &json!(true), &json!(1), &json!(4)]);
+    assert!(
+        seen.iter()
+            .filter(|(k, l)| *k == DecisionKind::Callee && l == &vec!["from:lab".to_owned()])
+            .count()
+            >= 4,
+        "{seen:?}"
+    );
+}
+
+/// A getter under a labeled key is called once, on the base object, without relabeling its result twice.
+#[test]
+fn a_getter_under_a_labeled_key_is_called_once() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const o = { get x() { sink("getter"); return 5 } }
+        const k = lab({ toString() { return "x" } })
+        sink(o[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!("getter"));
+    assert_eq!(sunk[1].0, json!(5));
+}
+
+/// A text member read by a labeled key object, or one whose conversion returns labeled text, asks `get` for it.
+#[test]
+fn a_labeled_key_of_text_asks_the_get_derivation() {
+    let (rt, _, sunk, asked) =
+        derive_runtime_picking(|l| l.as_str().starts_with("from:"), |_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"
+        sink("abc"[lab({ toString() { return "0" } })])
+        sink(lab("abc")[lab({ toString() { return "0" } })])
+        sink("abc"[{ toString() { return known("inner", "0") } }])
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let got = ops(&asked);
+    assert_eq!(got.len(), 3, "{got:?}");
+    for (op, io) in &got {
+        assert_eq!(op, "get");
+        let inputs = io[0].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+    }
+    assert_eq!(got[0].1[1], json!("a"));
+    assert_eq!(got[1].1[1], json!("a"));
+    assert_eq!(got[2].1[1], json!("a"));
+    assert_eq!(got[0].1[0], json!(["abc", ["labeled", {}]]));
+    assert_eq!(got[1].1[0], json!([["labeled", "abc"], ["labeled", {}]]));
+    assert_eq!(got[2].1[0], json!(["abc", {}]));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 3);
+    assert_eq!(sunk[0].unlabeled().as_str(), Some("a"));
+    assert!(!sunk[0].all_labels().is_empty());
+}
+
+/// A nullish base fails before its key converts (reading, writing, deleting, fused reads); a namespace path's
+/// non-string key check runs before the key converts, while a key that converts to a string reaches the path.
+#[test]
+fn nullish_and_namespace_bases_fail_before_key_conversion() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        let calls = 0
+        const k = { toString() { calls++; return "x" } }
+        const n = lab(null)
+        const u = lab(undefined)
+        const msgs = []
+        try { sink(n[k]) } catch (e) { msgs.push(e.message) }
+        try { sink(u[k]) } catch (e) { msgs.push(e.message) }
+        try { const x = n[k]; sink(x) } catch (e) { msgs.push(e.message) }
+        try { n[k] = 1; sink("stored") } catch (e) { msgs.push(e.message) }
+        try { sink(delete null[k]) } catch (e) { msgs.push(e.message) }
+        try { sink(delete n[k]) } catch (e) { msgs.push(e.message) }
+        sink(calls)
+        sink(msgs)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(0), vec![]));
+    let msgs = sunk[1].0.as_array().unwrap();
+    assert_eq!(msgs.len(), 6, "{msgs:?}");
+    assert_eq!(
+        msgs[0],
+        json!("Cannot read properties of null (reading '[object Object]').")
+    );
+    assert_eq!(
+        msgs[1],
+        json!("Cannot read properties of undefined (reading '[object Object]').")
+    );
+    for (i, msg) in msgs.iter().enumerate() {
+        let want = if i == 1 { "undefined" } else { "null" };
+        assert_eq!(
+            *msg,
+            json!(format!(
+                "Cannot read properties of {want} (reading '[object Object]')."
+            ))
+        );
+    }
+
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        let calls = 0
+        const k = { toString() { calls++; return "ok" } }
+        const msgs = []
+        try { sink(ns[0]) } catch (e) { msgs.push(e.message) }
+        try { sink(ns[lab(0)]) } catch (e) { msgs.push(e.message) }
+        try { sink(ns[lab(Symbol.iterator)]) } catch (e) { msgs.push(e.message) }
+        try { sink(lab(ns)[0]) } catch (e) { msgs.push(e.message) }
+        try { sink(lab(ns)[lab(0)]) } catch (e) { msgs.push(e.message) }
+        const del = []
+        try { delete ns[0] } catch (e) { del.push(e.message) }
+        try { delete lab(ns)[0] } catch (e) { del.push(e.message) }
+        try { delete lab(ns)[lab(0)] } catch (e) { del.push(e.message) }
+        try { delete ns[k] } catch (e) { del.push(e.message) }
+        try { delete lab(ns)[k] } catch (e) { del.push(e.message) }
+        sink(msgs)
+        sink(del)
+        sink(calls)
+        sink(ns[k]())
+        sink(lab(ns)[k]())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let msgs = sunk[0].0.as_array().unwrap();
+    assert_eq!(msgs.len(), 5, "{msgs:?}");
+    for msg in msgs {
+        assert_eq!(
+            msg,
+            &json!("ns paths must use string property names."),
+            "{msgs:?}"
+        );
+    }
+    let del = sunk[1].0.as_array().unwrap();
+    assert_eq!(del.len(), 5, "{del:?}");
+    for msg in &del[..3] {
+        assert_eq!(
+            msg,
+            &json!("ns paths must use string property names."),
+            "{del:?}"
+        );
+    }
+    for msg in &del[3..] {
+        assert_eq!(msg, &json!("Only data fields may be deleted."), "{del:?}");
+    }
+    assert_eq!(sunk[2].0, json!(2), "{:?}", sunk[2]);
+    assert_eq!(sunk[3].0, json!("v"), "{:?}", sunk[3]);
+    assert_eq!(sunk[4].0, json!("v"), "{:?}", sunk[4]);
+}
+
+/// A sparse array's hole is no property `in` finds for a numeric key, with or without labels; a key that is not a
+/// number (a string, to-string key, array or BigInt) asks `has_key` and inherits `Array.prototype[0]`. A token's
+/// `in` converts a program key in a convert frame and carries its labels.
+#[test]
+fn in_sparse_array_holes_and_token_keys_agree_with_has_property() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        Array.prototype[0] = 3
+        const a = Array(1)
+        sink(0 in a)
+        sink("0" in a)
+        sink({ toString() { return "0" } } in a)
+        sink({ toString() { return known("inner", "0") } } in a)
+        sink([0] in a)
+        sink(0n in a)
+        sink(lab(0) in a)
+        sink(0 in lab(a))
+        sink(0 in [9])
+        delete Array.prototype[0]
+        Object.prototype.x = 1
+        const k = { toString() { return known("inner", "x") } }
+        sink(k in tok)
+        delete Object.prototype.x
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [
+            (json!(false), vec![]),
+            (json!(true), vec![]),
+            (json!(true), vec![]),
+            (json!(true), vec!["from:inner".to_owned()]),
+            (json!(true), vec![]),
+            (json!(true), vec![]),
+            (json!(false), vec!["from:lab".to_owned()]),
+            (json!(false), vec!["from:lab".to_owned()]),
+            (json!(true), vec![]),
+            (json!(true), vec!["from:inner".to_owned()]),
+        ]
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, vec!["from:inner".to_owned()]),
+            (DecisionKind::Key, vec!["from:lab".to_owned()]),
+            (DecisionKind::Key, vec!["from:inner".to_owned()]),
+        ]
+    );
+}
+
+/// Converted operands and conversion lists replay the answer for the operand that asked for it, even when the
+/// conversion method deleted itself.
+#[test]
+fn conversion_replay_answers_each_operand_and_list() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        let n = 0
+        const x = { valueOf() { return ++n + 1 } }
+        const sub = [3] - x
+        const n1 = n
+        const q = { toString() { return "q" } }
+        sink([sub, n1])
+        sink([1] + q)
+        sink(({}) + q)
+        n = 0
+        sink([new Date(0) - x, n])
+        n = 0
+        sink([[1] < x, n])
+        n = 0
+        sink([[2] * x, n])
+        let calls = 0
+        const a = { toString() { calls++; delete this.toString; return "a" } }
+        const b = { toString() { calls++; delete this.toString; return "b" } }
+        sink("".concat(a, b))
+        sink(calls)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(seen, vec![]);
+    let vals: Vec<_> = sunk.iter().map(|(v, l)| (v.clone(), l.clone())).collect();
+    assert_eq!(
+        vals,
+        [
+            (json!([1, 1]), vec![]),
+            (json!("1q"), vec![]),
+            (json!("[object Object]q"), vec![]),
+            (json!([-2, 1]), vec![]),
+            (json!([true, 1]), vec![]),
+            (json!([4, 1]), vec![]),
+            (json!("ab"), vec![]),
+            (json!(2), vec![]),
+        ]
+    );
+}
+
+/// `Object.hasOwn` replays a key whose `toString` deleted itself, and asks `Key` for the label it returned.
+#[test]
+fn object_has_own_replays_a_self_deleting_key_and_asks_key() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        let calls = 0
+        const k = { toString() { calls++; delete this.toString; return known("inner", "x") } }
+        const o = { x: 1 }
+        sink(Object.hasOwn(o, k))
+        sink(calls)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(true));
+    assert_eq!(sunk[1].0, json!(1));
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:inner".to_owned()])]);
+
+    let (sunk, seen, result) = lab_sinks(
+        &["from:inner"],
+        r#"
+        const k = { toString() { delete this.toString; return known("inner", "x") } }
+        const o = { x: 1 }
+        let msg = ""
+        try { sink(Object.hasOwn(o, k)) } catch (e) { msg = e.message }
+        sink(msg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk, [(json!("Key on from:inner"), vec![])]);
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:inner".to_owned()])]);
+}
+
+/// A run whose first label is made inside a generator called from `toString` converts a compound assignment's key
+/// the same cold and warm: the parked op convert frame stays out of label mode.
+#[test]
+fn cold_and_warm_compound_assignment_agree_when_a_generator_makes_the_first_label() {
+    let code = r#"
+        const k = {
+            toString() {
+                function* g() { yield 1; return known("inner", "x") }
+                const it = g()
+                it.next()
+                return it.next().value
+            }
+        }
+        const o = { x: 1 }
+        o[k] += 1
+        sink(o.x)
+        sink(o.x)
+    "#;
+    let cold = lab_sinks(&[], code);
+    let warm = lab_sinks(&[], &format!("const warm = lab(0)\n{code}"));
+    assert_eq!(cold, warm);
+    assert!(cold.2.is_ok(), "{:?}", cold.2);
+    assert_eq!(cold.0[0].0, json!(2));
+    assert_eq!(cold.1, [(DecisionKind::Key, vec!["from:inner".to_owned()])]);
+}
+
+/// A nullish member error decides `Key` for a labeled key before its text is made, so a refused key never appears in
+/// the message, and the decision is asked once for reads, writes and deletes, labeled base or not.
+#[test]
+fn nullish_member_errors_decide_key_before_a_labeled_key_can_leak() {
+    let code = r#"
+        const ops = [
+            () => null[lab("SECRET")],
+            () => { null[lab("SECRET")] = 1 },
+            () => { lab(null)[lab("SECRET")] = 1 },
+            () => lab(null)[lab("SECRET")],
+            () => delete null[lab("SECRET")],
+            () => delete lab(null)[lab("SECRET")],
+        ]
+        const msgs = []
+        for (const op of ops) {
+            try { op() } catch (e) { msgs.push(e.message) }
+        }
+        sink(msgs)
+    "#;
+    let (sunk, seen, result) = lab_sinks(&["from:lab"], code);
+    assert!(result.is_ok(), "{result:?}");
+    let msgs = sunk[0].0.as_array().unwrap();
+    assert_eq!(msgs.len(), 6, "{msgs:?}");
+    assert!(
+        msgs.iter().all(|m| *m == json!("Key on from:lab")),
+        "{msgs:?}"
+    );
+    assert!(!format!("{sunk:?}").contains("SECRET"), "{sunk:?}");
+    assert_eq!(
+        seen,
+        vec![(DecisionKind::Key, vec!["from:lab".to_owned()]); 6]
+    );
+
+    let (sunk, seen, result) = lab_sinks(&[], code);
+    assert!(result.is_ok(), "{result:?}");
+    let msgs = sunk[0].0.as_array().unwrap();
+    assert_eq!(msgs.len(), 6, "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .all(|m| *m == json!("Cannot read properties of null (reading 'SECRET').")),
+        "{msgs:?}"
+    );
+    assert_eq!(
+        seen,
+        vec![(DecisionKind::Key, vec!["from:lab".to_owned()]); 6]
+    );
+}
+
+/// `Object.fromEntries` and `Object.groupBy` convert labeled keys whose conversion calls the program (a `join`
+/// getter, or a plain `join`, or a Date's native conversion) through their convert path, keeping the labeled
+/// `this` and asking `Key` once.
+#[test]
+fn labeled_array_and_date_keys_work_with_from_entries_and_group_by() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [7, 8]
+        Object.defineProperty(a, "join", { get() { return function () { sink(this[0]); return "x" } } })
+        const k = lab(a)
+        sink(Object.fromEntries([[k, 1]]).x)
+        sink(Object.groupBy([1], () => k).x[0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(7), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1].0, json!(1));
+    assert_eq!(sunk[2], (json!(7), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3].0, json!(1));
+    assert_eq!(
+        seen.iter()
+            .filter(|(d, l)| *d == DecisionKind::Key && l == &vec!["from:lab".to_owned()])
+            .count(),
+        2,
+        "{seen:?}"
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(Object.groupBy([1], () => lab(new Date(0)))[String(new Date(0))][0])
+        sink(Object.groupBy([1], () => lab([7, 8]))["7,8"][0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(1));
+    assert_eq!(sunk[1].0, json!(1));
+    assert_eq!(
+        seen.iter()
+            .filter(|(d, l)| *d == DecisionKind::Key && l == &vec!["from:lab".to_owned()])
+            .count(),
+        2,
+        "{seen:?}"
+    );
+}
+
+/// A labeled built-in `join` on an array used as a key asks `Callee` through `o[k]` and `k in o`.
+#[test]
+fn a_labeled_array_join_builtin_key_asks_callee() {
+    let (sunk, seen, result) = tag_sinks(
+        &[],
+        r#"
+        const k = [7, 8]
+        k.join = tag("j", Array.prototype.join)
+        const o = { "7,8": 1 }
+        sink(o[k])
+        sink(k in o)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(1));
+    assert_eq!(sunk[1].0, json!(true));
+    assert_eq!(
+        seen.iter()
+            .filter(|(d, l)| *d == DecisionKind::Callee && l == &vec!["from:j".to_owned()])
+            .count(),
+        2,
+        "{seen:?}"
+    );
+
+    // On a labeled array with a differently labeled built-in `join`, `Key` is asked for `from:lab`, `Callee` for
+    // `from:j`, and then `Key` only for the newly introduced `from:j` (never re-asking `from:lab`).
+    let (sunk, seen, result) = tag_sinks(
+        &[],
+        r#"
+        const raw = [7, 8]
+        raw.join = tag("j", Array.prototype.join)
+        const k = tag("lab", raw)
+        const o = { "7,8": 1 }
+        sink(o[k])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [(json!(1), vec!["from:j".to_owned(), "from:lab".to_owned()])]
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:j".to_owned()]),
+            (DecisionKind::Key, vec!["from:j".to_owned()]),
+        ]
+    );
+}
+
+/// `Object.groupBy` and `Object.fromEntries` convert and decide each labeled key before advancing to the next
+/// callback or reading the entry's value getter.
+#[test]
+fn group_by_and_from_entries_convert_and_decide_labeled_keys_immediately() {
+    // Reusing and mutating a labeled array across `Object.groupBy` callbacks snapshots each item's key immediately.
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [0]
+        const k = lab(a)
+        const g = Object.groupBy([1, 2], (x) => { a[0] = x; return k })
+        sink(Object.keys(g))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(["1", "2"]));
+
+    // Refusing `Key` on the first `Object.groupBy` item stops before the second callback runs.
+    let (sunk, _, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        let calls = 0
+        let msg = ""
+        try {
+            Object.groupBy([1, 2], (x) => { calls++; return lab([x]) })
+        } catch (e) {
+            msg = e.message
+        }
+        sink([calls, msg])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!([1, "Key on from:lab"]));
+
+    // Refusing `Key` on an `Object.fromEntries` entry stops before reading entry[1]'s getter.
+    let (sunk, _, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        let ran = false
+        const entry = { 0: lab("x"), get 1() { ran = true; return 1 } }
+        let msg = ""
+        try { Object.fromEntries([entry]) } catch (e) { msg = e.message }
+        sink([ran, msg])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!([false, "Key on from:lab"]));
 }

@@ -699,7 +699,9 @@ impl Vm {
             let crate::vm::FrameKind::Native(op, sub) = self.frames[fi].kind else {
                 continue;
             };
-            if matches!(op, NativeOp::Labeled | NativeOp::EntryPause) {
+            if matches!(op, NativeOp::Labeled | NativeOp::EntryPause)
+                || crate::conversion::is_op_key_conversion_frame(self, fi)
+            {
                 continue;
             }
             // The built-in it runs, below its receiver, and whether as `new` of it: what its derivation is named.
@@ -980,17 +982,26 @@ impl Vm {
         }
     }
 
-    /// A labeled key decides which property an operation reaches: the hook is asked (`DecisionKind::Key`), and in a
-    /// built-in running in label mode the result carries the key's labels.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn key_through(&mut self, k: &Value) -> Result<Value, Value> {
-        let (inner, set) = self.unlabel(k);
-        self.decide(DecisionKind::Key, set, None)?;
-        if self.in_label_mode() {
-            self.label_seen(set);
+    /// The labels a built-in running in label mode carries on its receiver and arguments (`Mode::carry`) and what
+    /// it has read so far (`Mode::acc`), 0 outside label mode.
+    #[inline]
+    pub(crate) fn label_carry(&self) -> u32 {
+        match self.labels.as_deref() {
+            Some(l) if l.depth.get() > 0 => {
+                let m = l.mode.get();
+                l.union(m.carry, m.acc)
+            }
+            _ => 0,
         }
-        Ok(inner)
+    }
+
+    /// Whether `f` is a built-in, not the program's code or a host function.
+    pub(crate) fn is_builtin(&self, f: &Value) -> bool {
+        match f {
+            Value::Obj(id) => matches!(self.heap[*id as usize].kind,
+                Kind::Native { f, .. } if !std::ptr::fn_addr_eq(f, crate::host::host_native as crate::vm::NativeFn)),
+            _ => false,
+        }
     }
 
     /// Whether a built-in read a labeled value outside label mode (`LabelState::fault`), for `take_label_fault`.
@@ -1764,31 +1775,98 @@ impl Vm {
         self.derived_text("template", &parts, v, set, text)
     }
 
-    /// An element read with a labeled base or key: the element of the values. A labeled key decides which element
-    /// (`DecisionKind::Key`); the element carries the labels of both.
+    /// An element read with a labeled base or key, or a key whose conversion gives labeled text: the element of the
+    /// values. A labeled key decides which element (`DecisionKind::Key`); the element carries the labels of the base,
+    /// the key and what its conversion gave.
     #[cold]
     #[inline(never)]
     pub(crate) fn get_elem_labeled(&mut self, v: &Value, k: &Value) -> Res {
         let (o, so) = self.unlabel(v);
-        let (key, sk) = self.unlabel(k);
-        self.decide(DecisionKind::Key, sk, None)?;
+        let (key_raw, sk) = self.unlabel(k);
+        // A nullish base fails before the key converts, as `get_elem` does; `nullish_member_error` decides `Key`
+        // for a labeled key before its text.
+        if matches!(o, Value::Undef | Value::Null) {
+            return Err(self.nullish_member_error(v, k));
+        }
+        // A namespace path takes only string property names, as `get_elem` checks before the key converts.
+        if let Value::Obj(id) = o
+            && matches!(key_raw, Value::Num(_) | Value::Sym(_))
+        {
+            if sk != 0 && self.is_namespace(id) {
+                self.decide(DecisionKind::Key, sk, None)?;
+            }
+            self.namespace_key_check(id, &key_raw)?;
+        }
+        let calls = !k.is_lbl() && self.key_calls(k);
+        let (a, ks) = self.key_of_labeled(k)?;
         // A string's own member is made of its text whatever its key is before it converts (`s[0n]`, `s[[0]]`): the
         // key converts once, here.
         let (r, own) = match o {
             Value::Str(_) => {
-                let a = self.key_of(&key)?;
-                (self.get_computed(&o, a, true)?, self.string_own(a))
+                let r = self.get_computed(&o, a, true)?;
+                (r, self.string_own(a))
             }
-            _ => (self.get_elem(&o, &key)?, false),
+            _ => (self.get_computed(&o, a, true)?, false),
         };
         if self.getter_hit.is_some() {
             return Ok(r);
         }
-        let set = self.union(so, sk);
+        let set = self.union(so, ks);
         if own {
-            return self.derived("get", &[*v, *k], r, set);
+            let key = if calls {
+                crate::conversion::key_value(self, a)
+            } else {
+                *k
+            };
+            return self.derived("get", &[*v, key], r, set);
         }
         Ok(self.relabel(r, set))
+    }
+
+    /// `in` on operands that may be labeled or convert to labeled keys: the answer of the values and the labels that
+    /// decide it. An invalid base decides `Key` on the key's labels and then fails without converting it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn in_operands(
+        &mut self,
+        base0: &Value,
+        key0: &Value,
+    ) -> Result<(bool, u32), Value> {
+        let (base, sb) = self.unlabel(base0);
+        let (key_raw, sk) = self.unlabel(key0);
+        let object = match &base {
+            Value::Obj(id) if !self.is_namespace(*id) => Some(*id),
+            Value::Token(_) => Some(self.realm.object_proto),
+            _ => None,
+        };
+        let Some(object) = object else {
+            if key0.is_lbl() {
+                self.decide(DecisionKind::Key, sk, None)?;
+            }
+            if self.is_opaque_operand(&base) || self.is_opaque_operand(&key_raw) {
+                return Err(self.invalid_data("Binary operators require data values."));
+            }
+            return Err(
+                self.type_error("The 'in' operator requires a data object on the right-hand side.")
+            );
+        };
+        if self.is_opaque_operand(&key_raw) {
+            if key0.is_lbl() {
+                self.decide(DecisionKind::Key, sk, None)?;
+            }
+            return Err(self.invalid_data("Binary operators require data values."));
+        }
+        if let Value::Num(n) = key_raw
+            && let Some(r) = self.array_num_in(object, n)
+        {
+            if key0.is_lbl() {
+                self.key_decide(sk)?;
+            }
+            return Ok((r, self.union(sb, sk)));
+        }
+        let (key, ks) = self.key_of_labeled(key0)?;
+        let r = self.has_key(object, key);
+        Ok((r, self.union(sb, ks)))
     }
 
     /// Whether key `a` of a string is one of its own, which its text decides: `length` or an index.
@@ -2481,18 +2559,22 @@ impl Vm {
             // key of `in` decides which property is asked about (`DecisionKind::Key`).
             Op::In | Op::InstanceOf | Op::StrictEq | Op::StrictNe => {
                 let (b0, a0) = (self.pop(), self.pop());
-                let ((b, sb), (a, sa)) = (self.unlabel(&b0), self.unlabel(&a0));
-                let (r, name) = match op {
+                let (r, name, set) = match op {
                     // `k in o`: the key under the object.
                     Op::In => {
-                        self.decide(DecisionKind::Key, sa, None)?;
-                        (self.has_property(&b, &a)?, "in")
+                        let (r, set) = self.in_operands(&b0, &a0)?;
+                        (r, "in", set)
                     }
-                    Op::InstanceOf => (self.instance_of(&a, &b)?, "instanceof"),
-                    Op::StrictEq => (self.strict_eq(&a, &b), "==="),
-                    _ => (!self.strict_eq(&a, &b), "!=="),
+                    _ => {
+                        let ((b, sb), (a, sa)) = (self.unlabel(&b0), self.unlabel(&a0));
+                        let (r, name) = match op {
+                            Op::InstanceOf => (self.instance_of(&a, &b)?, "instanceof"),
+                            Op::StrictEq => (self.strict_eq(&a, &b), "==="),
+                            _ => (!self.strict_eq(&a, &b), "!=="),
+                        };
+                        (r, name, self.union(sa, sb))
+                    }
                 };
-                let set = self.union(sa, sb);
                 let r = self.derived(name, &[a0, b0], Value::Bool(r), set)?;
                 self.push(r);
             }
@@ -2507,11 +2589,22 @@ impl Vm {
             }
             Op::DelElem => {
                 let (k0, o0) = (self.pop(), self.pop());
-                let ((k, sk), (o, so)) = (self.unlabel(&k0), self.unlabel(&o0));
-                self.decide(DecisionKind::Key, sk, None)?;
-                let a = self.key_of(&k)?;
+                let (o, so) = self.unlabel(&o0);
+                let (key_raw, sk) = self.unlabel(&k0);
+                if matches!(o, Value::Undef | Value::Null) {
+                    return Err(self.nullish_member_error(&o0, &k0));
+                }
+                if let Value::Obj(id) = o
+                    && matches!(key_raw, Value::Num(_) | Value::Sym(_))
+                {
+                    if sk != 0 && self.is_namespace(id) {
+                        self.decide(DecisionKind::Key, sk, None)?;
+                    }
+                    self.namespace_key_check(id, &key_raw)?;
+                }
+                let (a, ks) = self.key_of_labeled(&k0)?;
                 let r = self.delete_computed(&o, a, true)?;
-                let set = self.union(so, sk);
+                let set = self.union(so, ks);
                 let r = self.derived("delete", &[o0, k0], Value::Bool(r), set)?;
                 self.push(r);
             }
@@ -3349,16 +3442,6 @@ impl Vm {
         }
     }
 
-    /// Whether `f` is a built-in, not the program's code or a host function: one a built-in calls gets what it is
-    /// given as it is.
-    fn is_builtin(&self, f: &Value) -> bool {
-        match f {
-            Value::Obj(id) => matches!(self.heap[*id as usize].kind,
-                Kind::Native { f, .. } if !std::ptr::fn_addr_eq(f, crate::host::host_native as crate::vm::NativeFn)),
-            _ => false,
-        }
-    }
-
     /// A built-in's name, for `Decision::detail`: where the runtime made it (`Vm::classify_natives`), or its own.
     pub(crate) fn native_name(&self, id: Id) -> String {
         match self
@@ -3536,6 +3619,69 @@ impl Vm {
         self.native_depth -= 1;
         self.host.meter.bytecode = false;
         let r = r?;
+        let parts = match class {
+            FastMath::LabelJoin if set != 0 => self.join_parts(id, &inputs, &r),
+            _ => None,
+        };
+        self.native_derived(id, false, &inputs, r, set, parts)
+    }
+
+    /// `call_counted` of a built-in with a labeled receiver or arguments: as `call_labeled_slice`, its class takes
+    /// the labels, and as the reference's bytecode calls a native it spends its call's fifty unless it is written in
+    /// bytecode.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn call_labeled_counted(
+        &mut self,
+        class: FastMath,
+        f: crate::vm::NativeFn,
+        id: Id,
+        this: Value,
+        args: &[Value],
+    ) -> Res {
+        let mut vals = Vec::with_capacity(args.len() + 1);
+        vals.push(this);
+        vals.extend_from_slice(args);
+        let inputs = match self.derivations_on() || class == FastMath::LabelJoin {
+            true => vals.clone(),
+            false => Vec::new(),
+        };
+        let (carry, store) = if class == FastMath::LabelHost {
+            (0, false)
+        } else {
+            self.prepare_labeled(class, id, &mut vals)?
+        };
+        if self.native_depth >= crate::vm::MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        self.native_depth += 1;
+        self.host.meter.counted = true;
+        self.reads.fault = None;
+        let outer = self.enter_label_mode(carry, id, store);
+        let r = f(self, vals[0], &vals[1..], id);
+        let m = self.leave_label_mode(outer);
+        let r = self.checked_native(r);
+        let set = self.union(carry, m.acc);
+        if self.entered {
+            let r = match self.wrap_frame(
+                set,
+                Mode {
+                    carry,
+                    native: id,
+                    store,
+                    ..m
+                },
+            ) {
+                Ok(()) => self.drive_entered(false),
+                Err(e) => Err(e),
+            };
+            self.native_depth -= 1;
+            return r;
+        }
+        self.native_depth -= 1;
+        let r = r?;
+        self.native_spent();
         let parts = match class {
             FastMath::LabelJoin if set != 0 => self.join_parts(id, &inputs, &r),
             _ => None,

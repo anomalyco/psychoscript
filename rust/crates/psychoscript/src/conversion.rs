@@ -188,10 +188,53 @@ pub(crate) fn constructing(vm: &Vm, fi: usize) -> bool {
 /// What a replay rewinds: the step budget and the meter.
 pub(crate) type Meter = [i32; 4];
 
+/// Whether the convert frame at `fi` is an opcode key conversion: its labels are decided by
+/// `key_of_labeled` / `key_conversion_decided`, so it stays out of built-in label mode and cold, warm, and
+/// format-4 resumed runs behave alike.
+#[cfg(feature = "labels")]
+pub(crate) fn is_op_key_conversion_frame(vm: &Vm, fi: usize) -> bool {
+    let Some(frame) = vm.frames.get(fi) else {
+        return false;
+    };
+    let crate::vm::FrameKind::Native(NativeOp::Convert, OP) = frame.kind else {
+        return false;
+    };
+    if matches!(
+        vm.frame_slot(fi, frame.base + LIST_OUT),
+        Some(Value::Bool(false)) | Some(Value::Lbl(_))
+    ) {
+        return true;
+    }
+    let Some(Value::Num(c)) = vm.frame_slot(fi, frame.base + CODE) else {
+        return false;
+    };
+    let slot_zero = |offset: usize| {
+        matches!(
+            vm.frame_slot(fi, frame.base + offset),
+            Some(Value::Num(n)) if n == 0.0
+        )
+    };
+    match c as u8 {
+        code::GET_ELEM
+        | code::SET_ELEM
+        | code::DEL_ELEM
+        | code::DEFINE_ELEM
+        | code::WRITE_KEY
+        | code::TO_KEY
+        | code::IN => true,
+        code::GET_ELEM_LOCAL => slot_zero(EXTRA2),
+        code::GET_ELEM_OFF | code::SET_ELEM_OFF | code::PREP_ELEM_OFF => slot_zero(EXTRA),
+        _ => false,
+    }
+}
+
 /// A conversion a restartable run asked for: one value, or a built-in's list of them (`fuel::Conversions`), whose
 /// answer is the whole list converted.
 pub(crate) enum Request {
     One(Value, Hint),
+    /// A property key's conversion: one value with the string hint, and the key's own labels that were already
+    /// decided, so labels the converted primitive carries do not decide `Key` twice on replay.
+    Key(Value, u32),
     List(Vec<Value>, Vec<Hint>, bool),
     /// Program getters a built-in met (`Vm::with_reads`), by receiver and key: read in program code, then the
     /// built-in runs again with their values, as the reference's `$vmReplay` reads a `Prefetch`.
@@ -221,6 +264,7 @@ impl Vm {
             return true;
         }
         let exotic = self.get_obj(*id, SYM_TO_PRIMITIVE);
+        let exotic = plain(self, exotic);
         if !matches!(exotic, Value::Undef | Value::Null | Value::Uninit) {
             return self.is_callable(&exotic)
                 && !matches!(&exotic, Value::Obj(m) if matches!(self.heap[*m as usize].kind, Kind::Native { .. }));
@@ -235,13 +279,19 @@ impl Vm {
                 return true;
             }
             let f = self.get_obj(*id, name);
+            let f = plain(self, f);
             if crate::builtins::array::is_builtin_to_string(self, &f) {
                 // `toString` calls the receiver's `join`.
                 let jk = self.atoms.intern_static("join");
-                if self.has_program_getter(*id, jk) {
+                if self.has_getter(*id, jk) {
                     return true;
                 }
                 let j = self.get_obj(*id, jk);
+                #[cfg(feature = "labels")]
+                if j.is_lbl() {
+                    return true;
+                }
+                let j = plain(self, j);
                 if !crate::builtins::array::is_builtin_join(self, &j) {
                     return self.is_callable(&j)
                         && !matches!(&j, Value::Obj(m) if matches!(self.heap[*m as usize].kind, Kind::Native { .. }));
@@ -271,29 +321,69 @@ impl Vm {
             && (self.converts_by_call(v, Hint::Number) || self.converts_by_call(v, Hint::String))
     }
 
-    /// Whether `in` converts its key `k` by calling the program: only with a data object on the right (see
-    /// `Vm::has_property`).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn in_key_calls(&mut self, o: &Value, k: &Value) -> bool {
-        self.is_convertible_obj(o) && self.operand_calls(k)
+    /// A conversion asked for where it can be restarted: the replayed answer (with whether its key conversion was
+    /// already decided), or the request (an `Err` the caller passes on). `None` when the conversion is made
+    /// inline. `receiver` is the `this` the conversion sees: the value itself, or a labeled wrapper around it.
+    #[inline]
+    pub(crate) fn restartable_conversion(
+        &mut self,
+        v: &Value,
+        receiver: Value,
+        hint: Hint,
+    ) -> Option<Result<(Value, bool), Value>> {
+        self.restartable(v, receiver, hint, None)
     }
 
-    /// A conversion asked for where it can be restarted: the replayed answer, or the request (an `Err` the caller
-    /// passes on). `None` when the conversion is made inline.
+    /// A property key's conversion, as `restartable_conversion`: its answer decides `Key` for the labels it carries
+    /// once, when the answer is made, and `outer` is the key's own label set already decided.
+    #[cfg(feature = "labels")]
     #[inline]
-    pub(crate) fn restartable_conversion(&mut self, v: &Value, hint: Hint) -> Option<Res> {
-        if !self.convert_ok || !matches!(v, Value::Obj(_)) || !self.converts_by_call(v, hint) {
+    pub(crate) fn restartable_key_conversion(
+        &mut self,
+        v: &Value,
+        receiver: Value,
+        outer: u32,
+    ) -> Option<Result<(Value, bool), Value>> {
+        self.restartable(v, receiver, Hint::String, Some(outer))
+    }
+
+    #[inline]
+    fn restartable(
+        &mut self,
+        v: &Value,
+        receiver: Value,
+        hint: Hint,
+        key: Option<u32>,
+    ) -> Option<Result<(Value, bool), Value>> {
+        if !self.convert_ok || !matches!(v, Value::Obj(_)) {
+            return None;
+        }
+        // A property key op converts only its key, so a pending replay answer belongs to it even if its `toString`
+        // deleted itself after converting. Non-key ops may convert multiple operands and only replay when the
+        // operand converts by calling the program.
+        if key.is_some()
+            && let Some(a) = self.replay.pop_front()
+        {
+            let decided = self.replay_key_decided;
+            if self.replay.is_empty() {
+                self.end_replay(true);
+            }
+            return Some(Ok((a, decided)));
+        }
+        if !self.converts_by_call(v, hint) {
             return None;
         }
         if let Some(a) = self.replay.pop_front() {
             if self.replay.is_empty() {
                 self.end_replay(true);
             }
-            return Some(Ok(a));
+            return Some(Ok((a, false)));
         }
         if self.convert_req.is_none() {
-            self.convert_req = Some(Request::One(*v, hint));
+            self.convert_req = Some(match key {
+                Some(outer) => Request::Key(receiver, outer),
+                None => Request::One(receiver, hint),
+            });
         }
         Some(Err(Value::Undef))
     }
@@ -308,6 +398,32 @@ impl Vm {
     ) -> Option<Result<Vec<Value>, Value>> {
         if !self.convert_ok {
             return None;
+        }
+        // Match a completed `Request::List` against the exact input values it converted (not just length), so a
+        // self-deleting `toString` still replays while an outer nested array of the same length does not steal it.
+        if self.replay.len() == 1
+            && let Some(req_id) = self.replay_list_inputs
+            && let Kind::Array(req_items) = &self.heap[req_id as usize].kind
+            && req_items.len() == values.len()
+            && req_items
+                .iter()
+                .zip(values.iter())
+                .all(|(s, v)| *s == Slot::pack(*v))
+            && let Some(a) = self.replay.front().copied()
+            && matches!(
+                a.as_obj().map(|id| &self.heap[id as usize].kind),
+                Some(Kind::Array(items)) if items.len() == values.len()
+            )
+        {
+            self.replay.pop_front();
+            if self.replay.is_empty() {
+                self.end_replay(true);
+            }
+            let list = match a.as_obj().map(|id| &self.heap[id as usize].kind) {
+                Some(Kind::Array(items)) => items.iter().map(|s| s.get()).collect(),
+                _ => values.to_vec(),
+            };
+            return Some(Ok(list));
         }
         let calls = (0..values.len())
             .any(|i| self.converts_by_call(&values[i], hints[i.min(hints.len() - 1)]));
@@ -334,14 +450,18 @@ impl Vm {
     }
 
     /// Starts a replay of `answers`.
-    fn start_replay(&mut self, answers: Vec<Value>) {
+    fn start_replay(&mut self, answers: Vec<Value>, key_decided: bool, list_inputs: Option<Id>) {
         self.replay = VecDeque::from(answers);
+        self.replay_key_decided = key_decided;
+        self.replay_list_inputs = list_inputs;
         self.replay_meter = Some(self.meter_state());
     }
 
     /// Ends a replay: with `rewind`, the fuel spent since it started is given back.
     pub(crate) fn end_replay(&mut self, rewind: bool) {
         self.replay.clear();
+        self.replay_key_decided = false;
+        self.replay_list_inputs = None;
         if let Some(m) = self.replay_meter.take()
             && rewind
         {
@@ -500,6 +620,7 @@ impl Vm {
                         | SET_ELEM_OFF
                         | PREP_ELEM_OFF
                         | GET_ELEM_LOCAL
+                        | IN
                 )
             {
                 return self.labeled_op(code, a, b, c, d, extra, extra2);
@@ -636,17 +757,41 @@ impl Vm {
             TO_STR => Value::Str(self.string_of(&a)?),
             // A program getter or setter the access meets is handed back for the convert frame to call (`run_op`).
             // A nullish base fails before its key converts.
-            GET_ELEM if a.is_nullish() => self.get_elem(&a, &b)?,
-            SET_ELEM if a.is_nullish() => {
+            GET_ELEM if self.nullish_through(&a) => self.get_elem(&a, &b)?,
+            SET_ELEM if self.nullish_through(&a) => {
                 self.set_elem(&a, &b, c)?;
                 c
             }
             GET_ELEM => {
-                let k = self.key_of(&b)?;
-                self.op_access = true;
-                let v = self.get_computed(&a, k, true);
-                self.op_access = false;
-                v?
+                #[cfg(feature = "labels")]
+                {
+                    if a.is_lbl() || b.is_lbl() {
+                        self.op_access = true;
+                        let v = self.get_elem_labeled(&a, &b);
+                        self.op_access = false;
+                        return v;
+                    }
+                    let (k, set) = self.key_of_labeled(&b)?;
+                    self.op_access = true;
+                    let v = self.get_computed(&a, k, true);
+                    self.op_access = false;
+                    let v = v?;
+                    if set != 0 {
+                        if matches!(a, Value::Str(_)) && self.string_own(k) {
+                            return self.derived("get", &[a, b], v, set);
+                        }
+                        return Ok(self.relabel(v, set));
+                    }
+                    return Ok(v);
+                }
+                #[cfg(not(feature = "labels"))]
+                {
+                    let k = self.key_of(&b)?;
+                    self.op_access = true;
+                    let v = self.get_computed(&a, k, true);
+                    self.op_access = false;
+                    v?
+                }
             }
             GET_ELEM_LOCAL => {
                 let k = if extra2 == 0 {
@@ -711,8 +856,22 @@ impl Vm {
                 key
             }
             DEL_ELEM => {
-                let k = self.key_of(&b)?;
-                Value::Bool(self.delete_computed(&a, k, true)?)
+                if self.nullish_through(&a) {
+                    return Err(self.nullish_member_error(&a, &b));
+                }
+                #[cfg(feature = "labels")]
+                {
+                    let (o, so) = self.unlabel(&a);
+                    let (key, ks) = self.key_of_labeled(&b)?;
+                    let r = self.delete_computed(&o, key, true)?;
+                    let set = self.union(so, ks);
+                    self.derived("delete", &[a, b], Value::Bool(r), set)?
+                }
+                #[cfg(not(feature = "labels"))]
+                {
+                    let k = self.key_of(&b)?;
+                    Value::Bool(self.delete_computed(&a, k, true)?)
+                }
             }
             DEFINE_ELEM => {
                 let k = self.key_of(&a)?;
@@ -720,14 +879,37 @@ impl Vm {
             }
             WRITE_KEY => self.write_key(&b, &a)?,
             TO_KEY => {
-                let k = self.key_of(&a)?;
-                if k <= SYM_LAST {
-                    Value::Sym(k)
-                } else {
-                    self.atom_val(k)
+                #[cfg(feature = "labels")]
+                {
+                    let (k, set) = self.key_of_labeled(&a)?;
+                    let v = if k <= SYM_LAST {
+                        Value::Sym(k)
+                    } else {
+                        self.atom_val(k)
+                    };
+                    if set != 0 { self.relabel(v, set) } else { v }
+                }
+                #[cfg(not(feature = "labels"))]
+                {
+                    let k = self.key_of(&a)?;
+                    if k <= SYM_LAST {
+                        Value::Sym(k)
+                    } else {
+                        self.atom_val(k)
+                    }
                 }
             }
-            IN => Value::Bool(self.has_property(&a, &b)?),
+            IN => {
+                #[cfg(feature = "labels")]
+                {
+                    let (r, set) = self.in_operands(&a, &b)?;
+                    self.derived("in", &[b, a], Value::Bool(r), set)?
+                }
+                #[cfg(not(feature = "labels"))]
+                {
+                    Value::Bool(self.has_property(&a, &b)?)
+                }
+            }
             ADD_MUL => {
                 let prod = self
                     .op_slow(MUL, b, c, Value::Undef, Value::Undef, 0, 0)
@@ -882,8 +1064,15 @@ fn step_inner(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Va
         Input::Returned(r) if fr.index(vm, PHASE) == GETTING => {
             fr.set_index(vm, PHASE, CONVERTING);
             let f = r.get();
+            #[cfg(feature = "labels")]
+            let f = if f.is_lbl() {
+                vm.labeled_callable(f)?
+            } else {
+                f
+            };
             if vm.is_callable(&f) {
                 let v = fr.get(vm, VALUE);
+                let v = method_receiver(vm, &f, v);
                 return fr.call_slots(vm, Slot::pack(f), Slot::pack(v), []);
             }
             next_method(vm, fr)
@@ -959,6 +1148,12 @@ fn exotic(vm: &mut Vm, fr: Frame, hint: Hint) -> Result<Step, Value> {
 fn call_exotic(vm: &mut Vm, fr: Frame, f: Value, hint: Hint) -> Result<Step, Value> {
     fr.set_index(vm, STAGE, 0);
     fr.set_index(vm, PHASE, CONVERTING);
+    #[cfg(feature = "labels")]
+    let f = if f.is_lbl() {
+        vm.labeled_callable(f)?
+    } else {
+        f
+    };
     if matches!(f, Value::Undef | Value::Null | Value::Uninit) {
         return next_method(vm, fr);
     }
@@ -967,7 +1162,23 @@ fn call_exotic(vm: &mut Vm, fr: Frame, f: Value, hint: Hint) -> Result<Step, Val
     }
     fr.set_index(vm, PHASE, EXOTIC);
     let (v, h) = (fr.get(vm, VALUE), vm.static_str(hint.name()));
+    let v = method_receiver(vm, &f, v);
     fr.call_slots(vm, Slot::pack(f), Slot::pack(v), [Slot::pack(h)])
+}
+
+/// The receiver of a conversion method call: a built-in method called in a built-in's label mode takes the labels
+/// the outer built-in carries, as a program method does through `carry_into_call`, so `Array.prototype.toString`'s
+/// `join` sees them.
+fn method_receiver(vm: &mut Vm, f: &Value, v: Value) -> Value {
+    #[cfg(feature = "labels")]
+    if vm.is_builtin(f) && vm.in_label_mode() {
+        let carry = vm.label_carry();
+        if carry != 0 {
+            return vm.relabel(v, carry);
+        }
+    }
+    let _ = (vm, f);
+    v
 }
 
 /// Calls the next of the value's methods that is callable, as bytecode calls it; none left fails.
@@ -992,9 +1203,16 @@ fn next_method(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
             fr.set_index(vm, PHASE, GETTING);
             return fr.call_slots(vm, Slot::pack(g), Slot::pack(v), []);
         }
+        #[cfg(feature = "labels")]
+        let f = if f.is_lbl() {
+            vm.labeled_callable(f)?
+        } else {
+            f
+        };
         if vm.is_callable(&f) {
             fr.set_index(vm, STAGE, stage);
-            return fr.call_slots(vm, Slot::pack(f), Slot::pack(v), []);
+            let receiver = method_receiver(vm, &f, v);
+            return fr.call_slots(vm, Slot::pack(f), Slot::pack(receiver), []);
         }
     }
     Err(unconvertible(vm))
@@ -1011,6 +1229,20 @@ fn unconvertible(vm: &mut Vm) -> Value {
 fn answered(vm: &mut Vm, sub: u16, fr: Frame, r: Value) -> Result<Step, Value> {
     if sub == RETURN {
         return Ok(Step::Done(r));
+    }
+    // A property key's converted primitive decides `Key` for the labels it carries here, once for the
+    // conversion: every replay of this answer afterwards keeps those labels without asking the hook again.
+    // Stored as `Bool(false)` (plain key) or `Lbl(Bool(true), outer)` so GC and snapshots trace and remap it.
+    #[cfg(feature = "labels")]
+    if !matches!(fr.get(vm, LISTING), Value::Bool(true)) {
+        match fr.get(vm, LIST_OUT) {
+            Value::Bool(false) => vm.key_conversion_decided(r, 0)?,
+            v if v.is_lbl() => {
+                let outer = vm.set_of(&v);
+                vm.key_conversion_decided(r, outer)?;
+            }
+            _ => {}
+        }
     }
     let answers = match fr.get(vm, ANSWERS) {
         Value::Obj(a) => a,
@@ -1040,6 +1272,21 @@ fn answers_of(vm: &Vm, fr: Frame) -> Vec<Value> {
     }
 }
 
+/// Whether the convert frame's key conversion already decided `Key` for its replayed primitive.
+/// Format-4 snapshots saved without labels leave `LIST_OUT` as `Undef`, so replay still decides `Key`.
+fn key_already_decided(vm: &Vm, fr: Frame) -> bool {
+    #[cfg(feature = "labels")]
+    {
+        !matches!(fr.get(vm, LISTING), Value::Bool(true))
+            && matches!(fr.get(vm, LIST_OUT), Value::Bool(false) | Value::Lbl(_))
+    }
+    #[cfg(not(feature = "labels"))]
+    {
+        let _ = (vm, fr);
+        false
+    }
+}
+
 /// After a run that asked for another conversion: converts that value, or that list, next.
 fn convert_next(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     let Some(req) = vm.convert_req.take() else {
@@ -1049,8 +1296,27 @@ fn convert_next(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     match req {
         Request::One(v, hint) => {
             fr.set(vm, LISTING, Value::Bool(false));
+            fr.set(vm, LIST_OUT, Value::Undef);
             fr.set(vm, VALUE, v);
             fr.set_index(vm, HINT, hint_code(hint) as usize);
+            begin(vm, fr)
+        }
+        Request::Key(v, outer) => {
+            fr.set(vm, LISTING, Value::Bool(false));
+            #[cfg(feature = "labels")]
+            let marker = if outer != 0 {
+                vm.relabel(Value::Bool(true), outer)
+            } else {
+                Value::Bool(false)
+            };
+            #[cfg(not(feature = "labels"))]
+            let marker = {
+                let _ = outer;
+                Value::Undef
+            };
+            fr.set(vm, LIST_OUT, marker);
+            fr.set(vm, VALUE, v);
+            fr.set_index(vm, HINT, hint_code(Hint::String) as usize);
             begin(vm, fr)
         }
         Request::Read(pairs) => {
@@ -1253,7 +1519,7 @@ fn run_chain_op(vm: &mut Vm, fr: Frame, code: u8) -> Result<Step, Value> {
         let stage = fr.index(vm, CHAIN_STAGE);
         let answers = answers_of(vm, fr);
         if !answers.is_empty() {
-            vm.start_replay(answers);
+            vm.start_replay(answers, key_already_decided(vm, fr), None);
         }
         vm.convert_ok = true;
         let r = match (code, stage) {
@@ -1313,7 +1579,7 @@ fn run_op(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     }
     let answers = answers_of(vm, fr);
     if !answers.is_empty() {
-        vm.start_replay(answers);
+        vm.start_replay(answers, key_already_decided(vm, fr), None);
     }
     let (a, b, c, d) = (fr.get(vm, A), fr.get(vm, B), fr.get(vm, C), fr.get(vm, D));
     let (extra, extra2) = (fr.index(vm, EXTRA) as u32, fr.index(vm, EXTRA2) as u32);
@@ -1430,6 +1696,19 @@ fn finish_op(
             }
             Ok(Step::DoneEmpty)
         }
+        code::TO_KEY => {
+            let caller = vm.frames.len().saturating_sub(2);
+            let next = vm
+                .frames
+                .get(caller)
+                .and_then(|f| f.func.code.get(f.pc))
+                .copied();
+            let keep = matches!(
+                next,
+                Some(crate::bytecode::Op::GetSuper(_, f)) if f & 2 != 0
+            );
+            Ok(Step::Done(if keep { v } else { plain(vm, v) }))
+        }
         code::DEFINE_ELEM => {
             let (k, val) = (v.as_num() as u32, fr.get(vm, B));
             let target = vm.stack[fr.base() - 3].get();
@@ -1457,7 +1736,10 @@ fn namespace_call(
 
 fn rerun_native(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     let answers = answers_of(vm, fr);
-    vm.start_replay(answers);
+    let list_inputs = matches!(fr.get(vm, LISTING), Value::Bool(true))
+        .then(|| fr.get(vm, LIST).as_obj())
+        .flatten();
+    vm.start_replay(answers, key_already_decided(vm, fr), list_inputs);
     let Some(id) = fr.slot(vm, CALLEE).obj() else {
         return Ok(Step::Done(Value::Undef));
     };

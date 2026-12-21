@@ -195,11 +195,60 @@ impl Vm {
 
     /// A key's text in a message about a nullish base, made without calling the program, as the reference's
     /// `coerceToString` does.
-    fn key_message(&mut self, k: &Value) -> String {
-        match k {
-            Value::Obj(_) => crate::builtins::builtin_string(self, k).unwrap_or_default(),
+    pub(crate) fn key_message(&mut self, k: &Value) -> String {
+        let k = self.see_through_value(*k);
+        match &k {
+            Value::Obj(_) => crate::builtins::builtin_string(self, &k).unwrap_or_default(),
             k => self.quiet_string(k),
         }
+    }
+
+    /// `v` without its labels, for a message or check made where labels don't matter.
+    #[inline]
+    fn see_through_value(&self, v: Value) -> Value {
+        #[cfg(feature = "labels")]
+        {
+            self.see_through(v)
+        }
+        #[cfg(not(feature = "labels"))]
+        {
+            v
+        }
+    }
+
+    /// The error for a member access on a nullish base: the reference's `requireMemberBase` fails it before the
+    /// key converts, with the base's and key's text made without calling the program.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn nullish_member_error(&mut self, o: &Value, k: &Value) -> Value {
+        // A labeled key decides `Key` before its text can appear in the error.
+        #[cfg(feature = "labels")]
+        if k.is_lbl() {
+            let set = self.set_of(k);
+            if let Err(e) = self.decide(crate::labels::DecisionKind::Key, set, None) {
+                return e;
+            }
+        }
+        let inner = self.see_through_value(*o);
+        let msg = self.key_message(k);
+        let t = if matches!(inner, Value::Null) {
+            "null"
+        } else {
+            "undefined"
+        };
+        self.nullish_read(t, &msg)
+    }
+
+    /// A namespace path takes only string property names: a number or symbol key fails before it converts, as the
+    /// reference's `resolveProperty` checks.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn namespace_key_check(&mut self, id: Id, key: &Value) -> Result<(), Value> {
+        if self.is_namespace(id) && matches!(key, Value::Num(_) | Value::Sym(_)) {
+            return Err(self.namespace_key_error(id));
+        }
+        Ok(())
     }
 
     /// [[Get]] of an error's `stack`, which its first read formats (see `stack.rs`).
@@ -517,6 +566,12 @@ impl Vm {
 
     #[inline(never)]
     pub fn get_elem(&mut self, v: &Value, k: &Value) -> Res {
+        // A namespace path takes only string property names: a number or symbol key fails before it converts.
+        if let (Value::Obj(id), Value::Num(_) | Value::Sym(_)) = (v, k)
+            && self.is_namespace(*id)
+        {
+            return Err(self.namespace_key_error(*id));
+        }
         match (v, k) {
             (Value::Obj(id), Value::Num(n)) => {
                 match &self.heap[*id as usize].kind {
@@ -539,12 +594,6 @@ impl Vm {
                     }
                     _ => {}
                 }
-                if self.is_namespace(*id) {
-                    return Err(self.namespace_key_error(*id));
-                }
-            }
-            (Value::Obj(id), Value::Sym(_)) if self.is_namespace(*id) => {
-                return Err(self.namespace_key_error(*id));
             }
             (Value::Str(s), Value::Num(n)) => {
                 let i = *n as usize;
@@ -556,30 +605,35 @@ impl Vm {
                 }
             }
             (Value::Undef | Value::Null, _) => {
-                let k = self.key_message(k);
-                let t = if let Value::Null = v {
-                    "null"
-                } else {
-                    "undefined"
-                };
-                return Err(self.nullish_read(t, &k));
+                return Err(self.nullish_member_error(v, k));
             }
             #[cfg(feature = "labels")]
             (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.get_elem_labeled(v, k),
             _ => {}
         }
-        let a = self.key_of(k)?;
-        self.get_computed(v, a, true)
+        #[cfg(feature = "labels")]
+        {
+            let (a, set) = self.key_of_labeled(k)?;
+            let r = self.get_computed(v, a, true)?;
+            if set != 0 {
+                if matches!(v, Value::Str(_)) && self.string_own(a) {
+                    return self.derived("get", &[*v, *k], r, set);
+                }
+                return Ok(self.relabel(r, set));
+            }
+            Ok(r)
+        }
+        #[cfg(not(feature = "labels"))]
+        {
+            let a = self.key_of(k)?;
+            self.get_computed(v, a, true)
+        }
     }
 
+    #[cfg(not(feature = "labels"))]
     #[inline(never)]
     pub fn key_of(&mut self, k: &Value) -> Result<Atom, Value> {
         Ok(match k {
-            #[cfg(feature = "labels")]
-            Value::Lbl(_) => {
-                let inner = self.key_through(k)?;
-                return self.key_of(&inner);
-            }
             Value::Str(s) => self.atoms.intern_id(*s),
             Value::Num(n) => {
                 let s = num_to_string(*n);
@@ -592,9 +646,8 @@ impl Vm {
             }
             Value::Obj(_) => {
                 // A member's key that fails to convert fails at the key.
-                let p = self
-                    .primitive_of(k, Hint::String)
-                    .map_err(|e| self.at_site(e, Site::Key))?;
+                let p = self.primitive_of(k, Hint::String);
+                let p = p.map_err(|e| self.at_site(e, Site::Key))?;
                 // A namespace or a promise stays as it is; its key is its text.
                 if let Value::Obj(_) = p {
                     let s = self.string_of(&p)?;
@@ -607,6 +660,192 @@ impl Vm {
             Value::Null => self.atoms.intern_static("null"),
             Value::Undef | Value::Uninit => self.atoms.intern_static("undefined"),
         })
+    }
+
+    #[cfg(feature = "labels")]
+    #[inline(always)]
+    pub fn key_of(&mut self, k: &Value) -> Result<Atom, Value> {
+        Ok(self.key_of_labeled(k)?.0)
+    }
+
+    /// `key_of` with the labels of the key and of what its conversion gave: the outer labels a labeled key decides
+    /// `Key` with, and those of a labeled primitive its `toString`, `valueOf` or `Symbol.toPrimitive` returned.
+    #[cfg(feature = "labels")]
+    #[inline(never)]
+    pub(crate) fn key_of_labeled(&mut self, k: &Value) -> Result<(Atom, u32), Value> {
+        Ok(match k {
+            Value::Lbl(_) => {
+                let (inner, set) = self.unlabel(k);
+                self.key_decide(set)?;
+                match inner {
+                    Value::Obj(_) => {
+                        // Only a conversion that calls the program sees its labeled receiver; a native one does
+                        // not observe labels and its built-in runs on the value as it is.
+                        let receiver = if self.converts_by_call(&inner, Hint::String) {
+                            *k
+                        } else {
+                            inner
+                        };
+                        let (p, decided) = self
+                            .primitive_of_key(&inner, receiver, set)
+                            .map_err(|e| self.at_site(e, Site::Key))?;
+                        if let Value::Obj(_) = plain(self, p) {
+                            let s = self.string_of(&p)?;
+                            return Ok((self.atoms.intern_id(s), set));
+                        }
+                        if decided {
+                            return self.key_of_labeled_decided(&p, set);
+                        }
+                        // A built-in conversion may give the key's own labels back (a native `toString` the
+                        // conversion called in label mode): they were decided already, so only new labels decide.
+                        if let Value::Lbl(_) = p {
+                            let (inner, pset) = self.unlabel(&p);
+                            let outer = self.labels_of(set);
+                            let got = self.labels_of(pset);
+                            if got.iter().all(|l| outer.contains(l.as_str())) {
+                                let (a, more) = self.key_of_labeled(&inner)?;
+                                return Ok((a, self.union(set, more)));
+                            }
+                        }
+                        let (a, more) = self.key_of_labeled(&p)?;
+                        return Ok((a, self.union(set, more)));
+                    }
+                    other => {
+                        let (a, more) = self.key_of_labeled(&other)?;
+                        return Ok((a, self.union(set, more)));
+                    }
+                }
+            }
+            Value::Str(s) => (self.atoms.intern_id(*s), 0),
+            Value::Num(n) => {
+                let s = num_to_string(*n);
+                (self.intern_key(&s)?, 0)
+            }
+            Value::Sym(s) => (*s, 0),
+            Value::Big(id) => {
+                let s = self.big_text(*id);
+                (self.intern_key(&s)?, 0)
+            }
+            Value::Obj(_) => {
+                // A member's key that fails to convert fails at the key.
+                let (p, decided) = self
+                    .primitive_of_key(k, *k, 0)
+                    .map_err(|e| self.at_site(e, Site::Key))?;
+                // A namespace or a promise stays as it is; its key is its text.
+                if let Value::Obj(_) = plain(self, p) {
+                    let s = self.string_of(&p)?;
+                    return Ok((self.atoms.intern_id(s), 0));
+                }
+                if decided {
+                    return self.key_of_labeled_decided(&p, 0);
+                }
+                return self.key_of_labeled(&p);
+            }
+            Value::Token(_) => (self.atoms.intern_static("[object Object]"), 0),
+            Value::Bool(b) => (
+                self.atoms.intern_static(if *b { "true" } else { "false" }),
+                0,
+            ),
+            Value::Null => (self.atoms.intern_static("null"), 0),
+            Value::Undef | Value::Uninit => (self.atoms.intern_static("undefined"), 0),
+        })
+    }
+
+    /// The key a converted primitive `p` gives, whose labels were already decided as `Key`, with those labels and
+    /// `outer`.
+    #[cfg(feature = "labels")]
+    fn key_of_labeled_decided(&mut self, p: &Value, outer: u32) -> Result<(Atom, u32), Value> {
+        if let Value::Lbl(_) = p {
+            let (inner, pset) = self.unlabel(p);
+            let (a, more) = self.key_of_labeled(&inner)?;
+            return Ok((a, self.union(outer, self.union(pset, more))));
+        }
+        let (a, more) = self.key_of_labeled(p)?;
+        Ok((a, self.union(outer, more)))
+    }
+
+    /// The labels a property key's conversion gave (`p`), if any, decide `Key` now: once, when the conversion's
+    /// answer is made, so replaying that answer for a built-in's rerun does not ask the hook again. `outer` is the
+    /// key's own label set already decided (0 for a plain key).
+    #[cfg(feature = "labels")]
+    pub(crate) fn key_conversion_decided(&mut self, p: Value, outer: u32) -> Result<(), Value> {
+        if !p.is_lbl() || matches!(self.see_through(p), Value::Obj(_)) {
+            return Ok(());
+        }
+        let (_, pset) = self.unlabel(&p);
+        let ask = if outer != 0 {
+            let outer_labels = self.labels_of(outer);
+            let got = self.labels_of(pset);
+            let fresh: crate::labels::Labels = got
+                .iter()
+                .filter(|l| !outer_labels.contains(l.as_str()))
+                .cloned()
+                .collect();
+            if fresh.is_empty() {
+                return Ok(());
+            }
+            if fresh.len() == got.len() {
+                pset
+            } else {
+                self.intern_labels(&fresh)
+            }
+        } else {
+            pset
+        };
+        self.decide(crate::labels::DecisionKind::Key, ask, None)?;
+        if self.in_label_mode() {
+            self.label_seen(pset);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "labels"))]
+    #[inline(always)]
+    pub(crate) fn key_of_labeled(&mut self, k: &Value) -> Result<(Atom, u32), Value> {
+        Ok((self.key_of(k)?, 0))
+    }
+
+    /// Whether converting a key with the string hint calls the program, seeing through a labeled key object.
+    #[inline(always)]
+    pub(crate) fn key_calls(&mut self, k: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if k.is_lbl() {
+            return self.labeled_key_calls(k);
+        }
+        matches!(k, Value::Obj(_)) && self.operand_calls(k)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn labeled_key_calls(&mut self, k: &Value) -> bool {
+        let (inner, _) = self.unlabel(k);
+        matches!(inner, Value::Obj(_)) && self.converts_by_call(&inner, Hint::String)
+    }
+
+    /// Whether `in` converts a key by calling the program: only with a data object or token on the right.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn in_converts(&mut self, o: &Value, k: &Value) -> bool {
+        self.key_calls(k)
+            && (matches!(self.obj_through(*o), Some(id) if !self.is_namespace(id))
+                || matches!(self.plain_through(*o), Value::Token(_)))
+    }
+
+    /// A labeled key decides which property a key operation reaches (`DecisionKind::Key`): asked once, and recorded
+    /// in a built-in's result when it runs in label mode.
+    #[cfg(feature = "labels")]
+    pub(crate) fn key_decide(&mut self, set: u32) -> Result<(), Value> {
+        if set == 0 {
+            return Ok(());
+        }
+        if self.replay.is_empty() {
+            self.decide(crate::labels::DecisionKind::Key, set, None)?;
+        }
+        if self.in_label_mode() {
+            self.label_seen(set);
+        }
+        Ok(())
     }
 
     // ---------- data guards ----------
@@ -1018,14 +1257,8 @@ impl Vm {
     /// A computed member's key as a write target: `[o, k]` -> the key, after the base is checked as read (a nullish
     /// one fails before the key converts) and then as written, as the reference's `emitWritableKey` checks it.
     pub(crate) fn write_key(&mut self, o: &Value, k: &Value) -> Res {
-        if o.is_nullish() {
-            let k = self.key_message(k);
-            let t = if let Value::Null = o {
-                "null"
-            } else {
-                "undefined"
-            };
-            return Err(self.nullish_read(t, &k));
+        if self.nullish_through(o) {
+            return Err(self.nullish_member_error(o, k));
         }
         // A number stays a number, as the reference's `TO_KEY` keeps it: a namespace path refuses it.
         let key = match k {
@@ -1339,15 +1572,9 @@ impl Vm {
                 }
             }
         }
-        // The reference resolves the base as a read does, so a nullish one fails as a read.
-        if v.is_nullish() {
-            let k = self.key_message(k);
-            let t = if let Value::Null = v {
-                "null"
-            } else {
-                "undefined"
-            };
-            return Err(self.nullish_read(t, &k));
+        // The reference resolves the base as a read does, so a nullish one fails as a read, before its key converts.
+        if self.nullish_through(v) {
+            return Err(self.nullish_member_error(v, k));
         }
         let a = self.key_of(k)?;
         self.set_computed(v, a, val, true)
@@ -1539,25 +1766,17 @@ impl Vm {
                 return self.has_property(&o, &k);
             }
         }
-        // A small non-negative integer in an array is one of its own elements or nothing, as the reference tests it
-        // on the array's items: a hole is not inherited.
-        if let (Value::Obj(id), Value::Num(n)) = (o, k)
-            && *n >= 0.0
-            && *n == (*n as i32) as f64
-            && let Kind::Array(items) = &self.heap[*id as usize].kind
-        {
-            let i = *n as usize;
-            if items.get(i).is_some_and(|s| !s.is_uninit()) {
-                return Ok(true);
-            }
-            return Ok(self.own_far_elem(*id, i).is_some());
-        }
         // The reference's `in`: an object on the right and no opaque value on the left, else an opaque operand is
         // not data, else the right side is no object.
         if let Value::Obj(id) = o
             && !self.is_namespace(*id)
             && !self.is_opaque_operand(k)
         {
+            if let Value::Num(n) = k
+                && let Some(r) = self.array_num_in(*id, *n)
+            {
+                return Ok(r);
+            }
             let key = self.key_of(k)?;
             return Ok(self.has_key(*id, key));
         }
@@ -1571,6 +1790,30 @@ impl Vm {
             return Err(self.invalid_data("Binary operators require data values."));
         }
         Err(self.type_error("The 'in' operator requires a data object on the right-hand side."))
+    }
+
+    /// An array's numeric `in` (`n in array`): a small non-negative integer is one of the array's own elements or
+    /// a far element, never an inherited slot, as the reference tests it on the array's items. `None` for anything
+    /// else, which asks `has_key`.
+    pub(crate) fn array_num_in(&self, object: Id, n: f64) -> Option<bool> {
+        let o = &self.heap[object as usize];
+        let Kind::Array(items) = &o.kind else {
+            return None;
+        };
+        if !(n >= 0.0 && n == (n as i32) as f64) {
+            return None;
+        }
+        let i = n as usize;
+        if items.get(i).is_some_and(|s| !s.is_uninit()) {
+            return Some(true);
+        }
+        Some(
+            o.flags & SPARSE != 0
+                && self
+                    .atoms
+                    .lookup(&i.to_string())
+                    .is_some_and(|k| o.props.get(k, &self.shapes).is_some()),
+        )
     }
 
     pub fn has_key(&self, id: Id, key: Atom) -> bool {
@@ -2053,7 +2296,7 @@ impl Vm {
 
     /// Reading `key` of a nullish base, which the reference reports at the member's object.
     #[cold]
-    fn nullish_read(&mut self, t: &str, k: &str) -> Value {
+    pub(crate) fn nullish_read(&mut self, t: &str, k: &str) -> Value {
         let e = self.type_error(&format!("Cannot read properties of {t} (reading '{k}')."));
         self.at_site(e, Site::Object)
     }
@@ -2456,6 +2699,12 @@ impl Vm {
         self.see_through(v).as_obj()
     }
 
+    /// `v` without its labels, for a label-aware fast path that tests its inner kind.
+    #[inline(always)]
+    pub(crate) fn plain_through(&self, v: Value) -> Value {
+        self.see_through_value(v)
+    }
+
     /// Whether `v` is null or undefined, seeing through a labeled value.
     #[inline(always)]
     pub(crate) fn nullish_through(&self, v: &Value) -> bool {
@@ -2835,11 +3084,56 @@ impl Vm {
         if self.is_namespace(*id) {
             return Ok(*v);
         }
-        if self.convert_ok
-            && let Some(r) = self.restartable_conversion(v, hint)
-        {
+        if let Some(r) = self.restartable_conversion(v, receiver, hint) {
+            return r.map(|(a, _)| a);
+        }
+        self.primitive_of_inline(v, receiver, hint, *id)
+    }
+
+    /// `primitive_of_with` for a property key: a restartable conversion answers with the key's labels decided once
+    /// (`key_conversion_decided`), and `true` when the answer came from replay, when those labels were already
+    /// decided.
+    #[cfg(feature = "labels")]
+    fn primitive_of_key(
+        &mut self,
+        v: &Value,
+        receiver: Value,
+        outer: u32,
+    ) -> Result<(Value, bool), Value> {
+        let Value::Obj(id) = v else {
+            return Ok((self.primitive_of_with(v, receiver, Hint::String)?, false));
+        };
+        if self.is_namespace(*id) {
+            return Ok((*v, false));
+        }
+        if let Some(r) = self.restartable_key_conversion(v, receiver, outer) {
             return r;
         }
+        let p = self.primitive_of_inline(v, receiver, Hint::String, *id)?;
+        Ok((p, false))
+    }
+
+    /// Calls a conversion method as the reference's bytecode does (a native costs fifty, unless a bytecode built-in):
+    /// a built-in selected on a labeled receiver runs in its label class, as `Vm::call_counted` would call a
+    /// program method (`label_vm.rs`, `call_labeled_counted`).
+    #[cfg(feature = "labels")]
+    #[inline]
+    fn call_method_counted(&mut self, f: &Value, receiver: Value, args: &[Value]) -> Res {
+        if receiver.is_lbl()
+            && self.labels_live()
+            && let Value::Obj(id) = *f
+            && let Kind::Native {
+                f: native, fast, ..
+            } = self.heap[id as usize].kind
+            && fast.is_label()
+        {
+            return self.call_labeled_counted(fast, native, id, receiver, args);
+        }
+        self.call_counted(f, receiver, args)
+    }
+
+    /// ToPrimitive inline, past the restartable check.
+    fn primitive_of_inline(&mut self, v: &Value, receiver: Value, hint: Hint, id: Id) -> Res {
         self.fuel(1);
         // `$vmToPrimitive` keeps an opaque value, so that what reads it rejects it (a promise as an un-awaited value)
         // or converts it without consulting its methods.
@@ -2847,7 +3141,7 @@ impl Vm {
             return Ok(*v);
         }
         // `Symbol.toPrimitive`, called with the hint, before `valueOf` and `toString`.
-        let f = self.get_calling_with(*id, SYM_TO_PRIMITIVE, receiver)?;
+        let f = self.get_calling_with(id, SYM_TO_PRIMITIVE, receiver)?;
         #[cfg(feature = "labels")]
         let f = if f.is_lbl() {
             self.labeled_callable(f)?
@@ -2859,13 +3153,16 @@ impl Vm {
                 return Err(self.type_error("Symbol.toPrimitive must be a function."));
             }
             let h = self.static_str(hint.name());
+            #[cfg(feature = "labels")]
+            let r = self.call_method_counted(&f, receiver, &[h])?;
+            #[cfg(not(feature = "labels"))]
             let r = self.call_counted(&f, receiver, &[h])?;
             if matches!(plain(self, r), Value::Obj(_) | Value::Token(_)) {
                 return Err(self.type_error("Cannot convert object to primitive value."));
             }
             return Ok(r);
         }
-        let hint = if hint == Hint::Default && exotic::prefers_string(self, *id) {
+        let hint = if hint == Hint::Default && exotic::prefers_string(self, id) {
             Hint::String
         } else {
             hint
@@ -2876,7 +3173,7 @@ impl Vm {
             [self.names.value_of, self.names.to_string]
         };
         for name in order {
-            let f = self.get_calling_with(*id, name, receiver)?;
+            let f = self.get_calling_with(id, name, receiver)?;
             #[cfg(feature = "labels")]
             let f = if f.is_lbl() {
                 self.labeled_callable(f)?
@@ -2884,6 +3181,9 @@ impl Vm {
                 f
             };
             if self.is_callable(&f) {
+                #[cfg(feature = "labels")]
+                let r = self.call_method_counted(&f, receiver, &[])?;
+                #[cfg(not(feature = "labels"))]
                 let r = self.call_counted(&f, receiver, &[])?;
                 if !matches!(plain(self, r), Value::Obj(_) | Value::Token(_)) {
                     return Ok(r);

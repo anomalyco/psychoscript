@@ -465,7 +465,26 @@ impl crate::native::ForOf for FromEntries {
                 Ok(crate::native::Flow::Next)
             }
             // The key's conversion returned.
-            None => entry_value(vm, fr, r.get()),
+            None => {
+                #[cfg(feature = "labels")]
+                let key = {
+                    let outer = fr.get(vm, FROM_OUTER);
+                    fr.set(vm, FROM_OUTER, Value::Undef);
+                    let k = r.get();
+                    let k = if outer.is_lbl() && k.is_lbl() {
+                        let set = vm.set_of(&outer);
+                        vm.key_conversion_decided(k, set)?;
+                        vm.unlabel(&k).0
+                    } else {
+                        k
+                    };
+                    let (a, _) = vm.key_of_labeled(&k)?;
+                    crate::conversion::key_value(vm, a)
+                };
+                #[cfg(not(feature = "labels"))]
+                let key = r.get();
+                entry_value(vm, fr, key)
+            }
         }
     }
 
@@ -477,6 +496,9 @@ impl crate::native::ForOf for FromEntries {
 
 /// Where `Object.fromEntries` keeps an entry while a getter of it runs (see `native::read_entry`).
 const ENTRY_AT: usize = crate::native::FOR_OF_SLOTS + 2;
+/// The labeled key whose conversion is running, whose own labels already decided `Key`.
+#[cfg(feature = "labels")]
+const FROM_OUTER: usize = ENTRY_AT + 2;
 
 /// An entry's key, read: converted (from the frame when that calls the program), then its value read.
 fn entry_key(
@@ -484,10 +506,29 @@ fn entry_key(
     fr: crate::native::Frame,
     k: Value,
 ) -> Result<crate::native::Flow, Value> {
-    if vm.converts_by_call(&k, Hint::String) {
+    if vm.key_calls(&k) {
+        #[cfg(feature = "labels")]
+        {
+            if k.is_lbl() {
+                let set = vm.set_of(&k);
+                vm.key_decide(set)?;
+                fr.set(vm, FROM_OUTER, k);
+            } else {
+                fr.set(vm, FROM_OUTER, Value::Undef);
+            }
+        }
         let step = super::convert_catching(vm, fr, k, Hint::String)?;
         return Ok(crate::native::Flow::Call(step));
     }
+    // Convert and decide a non-calling labeled key before reading entry[1], so a key refusal stops before any
+    // value getter runs and mutations during entry[1] cannot alter the key.
+    #[cfg(feature = "labels")]
+    let k = if k.is_lbl() {
+        let (a, _) = vm.key_of_labeled(&k)?;
+        crate::conversion::key_value(vm, a)
+    } else {
+        k
+    };
     entry_value(vm, fr, k)
 }
 

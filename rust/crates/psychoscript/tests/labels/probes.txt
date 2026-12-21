@@ -133,7 +133,7 @@ labeled	const o = known("r", {}); o.then = (res) => res(7); sink(await o)
 threw	sink(await Promise.resolve(known("r", { then(res) { res(7) } })))
 # 9 exceptions
 labeled	try { throw new Error(secret("a")) } catch (e) { sink(e.message) }
-gap-throw	try { null[secret("a")] } catch (e) { sink(e.message) }
+unlabeled-after-ask	try { null[secret("a")] } catch (e) { sink(e.message) }
 gap-throw	try { undefined.x[secret("a")] } catch (e) { sink(e.message) }
 unlabeled-after-ask	try { BigInt(secret("abc")) } catch (e) { sink(e.message) }
 gap-throw	try { "x".repeat(known("n", -1)) } catch (e) { sink(e.message) }

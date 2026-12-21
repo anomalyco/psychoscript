@@ -230,9 +230,31 @@ impl ForOf for GroupBy {
     }
 
     fn returned(vm: &mut Vm, fr: Frame, r: Slot) -> Result<Flow, Value> {
-        if fr.index(vm, GROUP_CONV) == 1 {
-            fr.set_index(vm, GROUP_CONV, 0);
-            return add_to_group(vm, fr, r.get());
+        match fr.get(vm, GROUP_CONV) {
+            Value::Num(n) if n == 1.0 => {
+                fr.set_index(vm, GROUP_CONV, 0);
+                #[cfg(feature = "labels")]
+                let key = {
+                    let (a, _) = vm.key_of_labeled(&r.get())?;
+                    crate::conversion::key_value(vm, a)
+                };
+                #[cfg(not(feature = "labels"))]
+                let key = r.get();
+                return add_to_group(vm, fr, key);
+            }
+            #[cfg(feature = "labels")]
+            outer if outer.is_lbl() => {
+                fr.set_index(vm, GROUP_CONV, 0);
+                let mut key = r.get();
+                if key.is_lbl() {
+                    let set = vm.set_of(&outer);
+                    vm.key_conversion_decided(key, set)?;
+                    key = vm.unlabel(&key).0;
+                }
+                let (a, _) = vm.key_of_labeled(&key)?;
+                return add_to_group(vm, fr, crate::conversion::key_value(vm, a));
+            }
+            _ => {}
         }
         let index = fr.index(vm, GROUP_INDEX);
         fr.set_index(vm, GROUP_INDEX, index + 1);
@@ -241,8 +263,19 @@ impl ForOf for GroupBy {
             fuel::native(vm);
             fuel::native(vm);
             // `String` of an object key: ToPrimitive now, as a call when it calls the program.
-            if matches!(key, Value::Obj(_)) {
-                if vm.converts_by_call(&key, Hint::String) {
+            if matches!(vm.plain_through(key), Value::Obj(_)) {
+                if vm.key_calls(&key) {
+                    #[cfg(feature = "labels")]
+                    {
+                        if key.is_lbl() {
+                            let set = vm.set_of(&key);
+                            vm.key_decide(set)?;
+                            fr.set(vm, GROUP_CONV, key);
+                        } else {
+                            fr.set_index(vm, GROUP_CONV, 1);
+                        }
+                    }
+                    #[cfg(not(feature = "labels"))]
                     fr.set_index(vm, GROUP_CONV, 1);
                     return Ok(Flow::Call(super::convert_catching(
                         vm,
@@ -251,7 +284,21 @@ impl ForOf for GroupBy {
                         Hint::String,
                     )?));
                 }
-                key = vm.primitive_of(&key, Hint::String)?;
+                if !key.is_lbl() {
+                    key = vm.primitive_of(&key, Hint::String)?;
+                } else {
+                    #[cfg(feature = "labels")]
+                    {
+                        let (a, _) = vm.key_of_labeled(&key)?;
+                        key = crate::conversion::key_value(vm, a);
+                    }
+                }
+            } else if key.is_lbl() {
+                #[cfg(feature = "labels")]
+                {
+                    let (a, _) = vm.key_of_labeled(&key)?;
+                    key = crate::conversion::key_value(vm, a);
+                }
             }
         }
         add_to_group(vm, fr, key)

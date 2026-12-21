@@ -172,6 +172,7 @@ the operands.
 | `===`, `!==`, `==`, `<` and the other comparisons, `in`, `instanceof` | labeled boolean |
 | `!x`, `typeof x` | labeled |
 | `o.k`, `o[i]` with a plain key, `.length` | the member, with the labels of `o` (a member stored labeled keeps its own too) |
+| `o[k]`, `k in o`, `delete o[k]`, `super[k]`, a computed key with `k` labeled | a `toString`, `valueOf` or `Symbol.toPrimitive` the key converts by receives the labeled key as `this`; the read, boolean or `super` result carries the key's labels and those of a labeled primitive the conversion gave |
 | A method call on a labeled value (`s.toUpperCase()`) | the built-in method runs on the value; its result is labeled. A built-in method found through the value's prototype is not itself labeled; an own member of a labeled object is |
 | `class D extends C` with `C` labeled | `D` carries `C`'s labels: reading its members carries them, `new D()` asks `Callee`, and its static initializer's `this` is labeled too |
 | A constructor's `return` | a labeled object is returned with its labels; a labeled `undefined` or non-object falling back to `this` carries both sets |
@@ -213,7 +214,7 @@ itself; refused, the failure is thrown there.
 | `??`, `?.`, a default value (`(a = 1) => a`, `const { a = 1 } = o`) | `Nullish` |
 | `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, a typed-array or iterator callback method on a labeled receiver, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
 | `Promise.all`/`allSettled`/`any`/`race` given a labeled iterable, `Array.from`/`Array.fromAsync` given any labeled source (iterable, array-like object or primitive), `Map.groupBy` and `Object.groupBy` given a labeled source, a typed array's `from` given a labeled source, `Iterator.prototype.flatMap`'s callback returning a labeled iterable | `Iterate` (a refusal rejects a promise combinator's or `Array.fromAsync`'s promise, or ends the run on `Abort`; the others throw) |
-| `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, an `Object.fromEntries` entry's key, with `k` labeled | `Key` |
+| `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, an `Object.fromEntries` entry's key, with `k` labeled or its conversion giving labeled text | `Key` |
 | `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key, and a `new Map`/`new WeakMap` entry's labeled key | `MapKey` |
 | Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in (`map`, `forEach`, `Promise.prototype.then`/`catch`/`finally`, `Promise.try`, `Map`/`WeakMap` `getOrInsertComputed`, `Array.from`/`Array.fromAsync`, `Object`/`Map.groupBy`, typed-array and iterator callback methods, ...), `new Promise`'s labeled executor, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |
@@ -242,8 +243,9 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
   labeled value outside label mode fails when it returns ("This built-in doesn't take a labeled value").
 - Outside a built-in, a conversion that meets a labeled value where no instruction expects one doesn't drop it: the
   instruction fails with a located `TypeError` ("... doesn't take a labeled value"). So does a conversion of a labeled
-  object that would call the program (getters in a spread), which would see the value without its labels, and a
-  conversion a direct host function asks for through `HostCtx`.
+  object that would call the program where no key operation expects it (an operator such as `+`, getters in a
+  spread), which would see the value without its labels, and a conversion a direct host function asks for through
+  `HostCtx`.
 - `for await` and an async generator's `yield*` iterate a labeled sync iterable; a labeled async iterable fails.
   `Array.fromAsync` over a labeled sync iterable wraps it lazily (the same labeled iterator `for await` uses) so the
   mapper sees live values labeled; over a labeled array-like object it wraps the indexes lazily, and a labeled
@@ -302,7 +304,7 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
 ## Known gaps
 
 - No program-counter label: implicit flows are only as safe as the hook's refusals (above).
-- Some flows a labeled value causes ask nothing yet: a throw it causes (`null[k]`, `o.a.b` with `a` a labeled null,
+- Some flows a labeled value causes ask nothing yet: a throw it causes (`o.a.b` with `a` a labeled null,
   `const {} = v`, `JSON.parse` of labeled text that fails, `new Array(n)` or `toFixed(n)` with a labeled `n` out of
   range), a write through a labeled reference (`[a, b].at(i).x = 1`, which changes `a` or `b`), and destructuring past
   a labeled array's end (`const [x, y = d] = arr`, where `y` is `d` and not labeled). The error and whether it is
@@ -311,9 +313,13 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
   made, one step back.
 - Text keeps where its labeled parts are only through `+`, templates, `join` and `concat`: `JSON.stringify` of an
   object holding labeled text, or any other derivation, gives text without parts, and a host can't give text with them.
-- A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), and `o[k] += 1` (and
-  `super[k] += 1`, `super[k]++`) reads the member without the key's labels. A getter read through a labeled object gets
-  it as `this`, labeled.
+- A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), a compound write
+  `o[k] += 1` (and `super[k] += 1`, `super[k]++`) reads the member without the key's labels, and a computed
+  destructuring `const { [k]: v } = o` binds `v` without them too. A getter read through a labeled object gets it as
+  `this`, labeled.
+- `Object.hasOwn` and `Object.prototype.hasOwnProperty` take their key as a pure built-in's argument: a labeled
+  key's own labels do not ask `Key` (the built-in unwraps them and its result carries them), while labels the key's
+  conversion returns still ask `Key` and carry to the result.
 - `Object.getPrototypeOf(Object.getPrototypeOf(d)).constructor` is unlabeled when `new D()` returns an unlabeled `d`: a
   base `lab(class {})` labels the constructor C, not what `C.prototype.constructor` holds. A derived
   `D.prototype.constructor` is labeled.

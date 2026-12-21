@@ -4153,3 +4153,72 @@ fn logical_keep_jumps_preserve_exact_values_and_short_circuit() {
     "#;
     assert_eq!(run(&rt, code).result.unwrap(), json!([]));
 }
+
+#[test]
+fn conversion_replay_answers_each_operand_and_list() {
+    let rt = Runtime::make();
+    let code = r#"
+        let n = 0
+        const x = { valueOf() { return ++n + 1 } }
+        const sub = [3] - x
+        const n1 = n
+        const q = { toString() { return "q" } }
+        const add = [1] + q
+        const plain = ({}) + q
+        n = 0
+        const date = new Date(0) - x
+        const ndate = n
+        n = 0
+        const lt = [1] < x
+        const nlt = n
+        n = 0
+        const mul = [2] * x
+        const nmul = n
+        let calls = 0
+        const a = { toString() { calls++; delete this.toString; return "a" } }
+        const b = { toString() { calls++; delete this.toString; return "b" } }
+        const joined = "".concat(a, b)
+        // Installing a conversion method on the left operand while converting the right must terminate.
+        const lx = {}
+        const ly = { toString() { lx.toString = () => "X"; return "y" } }
+        const mutated = lx + ly
+        // Deeply nested arrays (> 8 levels) must not hand an inner list's replay answer to an outer list of equal length.
+        let deepCalls = 0
+        const dq = { toString() { deepCalls++; return "q" } }
+        let d = [dq, "a"]
+        for (let i = 0; i < 9; i++) d = [d, "b" + i]
+        const deepStr = String(d)
+        let sibCalls = 0
+        const sq = { toString() { sibCalls++; return "q" } }
+        let s = [sq]
+        for (let i = 0; i < 8; i++) s = [s]
+        const sibStr = [[{}], s, [[]]].join("|")
+        return [
+            sub, n1, add, plain, date, ndate, lt, nlt, mul, nmul, joined, calls,
+            typeof mutated, deepStr, deepCalls, sibStr, sibCalls
+        ]
+    "#;
+    let outcome = run(&rt, code);
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!([
+            1,
+            1,
+            "1q",
+            "[object Object]q",
+            -2,
+            1,
+            true,
+            1,
+            4,
+            1,
+            "ab",
+            2,
+            "string",
+            "q,a,b0,b1,b2,b3,b4,b5,b6,b7,b8",
+            1,
+            "[object Object]|q|",
+            1
+        ])
+    );
+}
