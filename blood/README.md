@@ -6,8 +6,8 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, workspace package spl
 
 ## Prerequisites
 
-- **Blood compiler**: `blood 0.0.18` (self-hosted) in `PATH` with its bundled `std-store`.
-- **Blood `regex` dependency**: a sibling `blood-private` checkout (or set `BLOOD_REPO`) containing the commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise Git needs read access to fetch it at build time. The script replaces the ignored `pkg/regex` directory with the unmodified package. No checkout is needed at runtime.
+- **Blood compiler**: `blood 0.0.19` (self-hosted) in `PATH` with its bundled `std-store`.
+- **Blood `regex` dependency**: a sibling `blood-private` checkout (or set `BLOOD_REPO`) containing the commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise Git needs read access to fetch it at build time. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
 - **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads.
 - **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`, matching `crates/psychoscript-blood/Cargo.toml`).
 
@@ -19,7 +19,7 @@ From `blood/`:
 ./build.sh
 ```
 
-This fetches `pkg/regex`, stages the Blood workspace (`blood load --stage-only .`), and builds:
+This fetches `pkg/regex` (plus its `test_deps` sibling `pkg/verify`), stages the Blood workspace (`blood load --stage-only .`), and builds:
 
 - `bin/libpsychoscript_blood.{dylib,so}` — C11 shared library exporting the 34 public `ps_*` ABI entry points (plus 11 internal `ps__inner_*` trap-guard wrappers)
 - `bin/psychoscript_blood.h` — generated C11 header

@@ -129,6 +129,7 @@ priv struct Frame {
 priv const JOB_REACTION: u8 = 0u8
 priv const JOB_THENABLE: u8 = 1u8
 
+@derive(Copy)
 priv struct Job {
     kind: u8
     reaction: Reaction
