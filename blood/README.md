@@ -7,7 +7,7 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, workspace package spl
 ## Prerequisites
 
 - **Blood compiler**: `blood 0.0.19` (self-hosted) in `PATH` with its bundled `std-store`.
-- **Blood `regex` dependency**: a sibling `blood-private` checkout (or set `BLOOD_REPO`) containing the commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise Git needs read access to fetch it at build time. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
+- **Blood `regex` dependency**: a sibling `blood` checkout (or set `BLOOD_REPO`) containing the `v0.0.19` commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise the script fetches tag `v0.0.19` anonymously from `https://github.com/anomalyco/blood.git` and verifies its commit SHA. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
 - **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads.
 - **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`, matching `crates/psychoscript-blood/Cargo.toml`).
 
@@ -40,7 +40,7 @@ Pass `--smoke` to also compile and run the standalone C11 smoke test (`examples/
 From `blood/`:
 
 ```sh
-BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
+BLOOD_REPO=${BLOOD_REPO:-../../blood} ./psychoscript/deps.sh
 blood load --stage-only .
 blood check --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
 blood test psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
