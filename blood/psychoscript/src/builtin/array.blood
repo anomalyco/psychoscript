@@ -967,10 +967,14 @@ priv fn bi_arr_static_from_async(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
         return promise
     }
     let out: u32 = bi_arr_new(mut vm)
-    bi_arr_pin(mut vm, out)
+    // Awaiting and mapping run user code and drain microtasks, either of which can collect: the
+    // promise, the result array, the iterator and the values in flight stay on the VM stack.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(promise)
+    vm.stack.push(val_obj(out))
     let op: u64 = bi_arr_payload(vm, val_obj(out))
     let ok: bool = bi_arr_from_async_into(mut vm, items, mapper, has_map, this_arg, op, pid)
-    bi_arr_unpin(mut vm, out)
+    vm.stack.truncate(root_mark)
     if !ok { return promise }
     prom_resolve(mut vm, pid, val_obj(out))
     promise
@@ -995,6 +999,7 @@ priv fn bi_arr_from_async_into(mut vm: Vm, items: Slot, mapper: Slot, has_map: b
             return false
         }
         let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+        vm.stack.push(it)
         let done: bool = false
         while !done {
             let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
@@ -1042,7 +1047,18 @@ priv fn bi_arr_from_async_into(mut vm: Vm, items: Slot, mapper: Slot, has_map: b
 /// Awaits `value`, maps it, awaits the mapped value and appends it. `false` when the promise was
 /// rejected (the promise `pid` is then already rejected).
 priv fn bi_arr_async_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, array: Slot, op: u64, pid: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
+    let ok: bool = bi_arr_async_take_rooted(mut vm, value, index, mapper, has_map, this_arg, array, op, pid)
+    vm.stack.truncate(root_mark)
+    ok
+}
+
+/// `bi_arr_async_take` with the value, the awaited value and the mapped value pushed on the VM
+/// stack while microtasks drain; the caller truncates.
+priv fn bi_arr_async_take_rooted(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, array: Slot, op: u64, pid: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm.stack.push(value)
     let (awaited, kind): (Slot, u8) = bi_arr_settle(mut vm, value)
+    vm.stack.push(awaited)
     if kind == 1u8 {
         prom_reject(mut vm, pid, awaited)
         return false
@@ -1059,6 +1075,7 @@ priv fn bi_arr_async_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has
             return false
         }
         mapped = if res is .Some(x) { x } else { SLOT_UNDEF }
+        vm.stack.push(mapped)
     }
     let (final_v, kind2): (Slot, u8) = bi_arr_settle(mut vm, mapped)
     if kind2 == 1u8 {

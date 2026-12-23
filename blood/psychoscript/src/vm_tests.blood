@@ -528,3 +528,85 @@ out
         assert got == "range"
     }
 }
+/// `body` under a 64 MiB heap budget, after a `churn()` helper that allocates enough to force a
+/// collection when a callback calls it in the middle of a builtin.
+priv fn tvm_churn(body: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let src: str = "const churn = () => { for (let i = 0; i < 6000; i++) { const t = { i, s: 'x' + i } } };\n${body}"
+    tvm_value_limited(src, tvm_heap_limits(500000000u64, 67108864u64))
+}
+
+test "vm gc: JSON.parse's reviver keeps the parsed value" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("JSON.stringify(JSON.parse('{\"a\":[1,2]}', (k, v) => { churn(); return v }))") == "{\"a\":[1,2]}"
+    }
+}
+
+test "vm gc: object rest keeps the values copied before a getter" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("const { a, ...rest } = { a: 1, b: { n: 1 }, get c() { churn(); return 2 } }; JSON.stringify(rest)") == "{\"b\":{\"n\":1},\"c\":2}"
+    }
+}
+
+test "vm gc: defineProperty and create keep descriptor values read before a getter" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("const o = Object.defineProperty({}, 'k', { get value() { churn(); return { n: 1 } }, get writable() { churn(); return true }, enumerable: true }); JSON.stringify(o)") == "{\"k\":{\"n\":1}}"
+        assert tvm_churn("const o = Object.create(null, { k: { get value() { churn(); return { n: 1 } }, get writable() { churn(); return true }, enumerable: true } }); JSON.stringify(o.k)") == "{\"n\":1}"
+    }
+}
+
+test "vm gc: fromEntries, groupBy and AggregateError keep what they collected" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("const e = [{ get 0() { churn(); return 'a' + 1 }, get 1() { churn(); return { n: 1 } } }, { get 0() { churn(); return 'b' + 2 }, get 1() { churn(); return { n: 2 } } }]; JSON.stringify(Object.fromEntries(e))") == "{\"a1\":{\"n\":1},\"b2\":{\"n\":2}}"
+        assert tvm_churn("function* g() { yield { v: 1 }; churn(); yield { v: 2 }; churn(); yield { v: 3 } } JSON.stringify(Object.groupBy(g(), (x) => { churn(); return x.v % 2 ? 'odd' : 'even' }))") == "{\"odd\":[{\"v\":1},{\"v\":3}],\"even\":[{\"v\":2}]}"
+        assert tvm_churn("function* g() { yield { v: 1 }; churn(); yield { v: 2 }; churn() } const e = new AggregateError(g(), 'm'); JSON.stringify(e.errors)") == "[{\"v\":1},{\"v\":2}]"
+    }
+}
+
+test "vm gc: String.prototype.concat keeps the strings converted before a toString" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("'x'.concat({ toString() { churn(); return 'a' + 1 } }, { toString() { churn(); return 'b' + 2 } })") == "xa1b2"
+    }
+}
+
+test "vm gc: Array.fromAsync keeps its promise and the mapped values" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("JSON.stringify(await Array.fromAsync([1, 2], async (v) => { churn(); return { v } }))") == "[{\"v\":1},{\"v\":2}]"
+    }
+}
+
+test "vm gc: Map, Set, WeakMap and WeakSet constructors keep the new collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("function* g() { yield [{ k: 1 }, { v: 1 }]; churn(); yield [{ k: 2 }, { v: 2 }]; churn() } const m = new Map(g()); [m instanceof Map, m.size].join()") == "true,2"
+        assert tvm_churn("function* g() { yield { k: 1 }; churn(); yield { k: 2 }; churn() } const m = new Set(g()); [m instanceof Set, m.size].join()") == "true,2"
+        assert tvm_churn("const ks = [{}, {}]; function* g() { yield [ks[0], 1]; churn(); yield [ks[1], 2]; churn() } const m = new WeakMap(g()); [m instanceof WeakMap, m.get(ks[1])].join()") == "true,2"
+        assert tvm_churn("const ks = [{}, {}]; function* g() { yield ks[0]; churn(); yield ks[1]; churn() } const m = new WeakSet(g()); [m instanceof WeakSet, m.has(ks[1])].join()") == "true,true"
+    }
+}
+
+test "vm gc: Map.groupBy and the Set methods keep their result" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("const m = Map.groupBy([{ v: 1 }, { v: 2 }, { v: 3 }], (x) => { churn(); return x.v % 2 }); [m instanceof Map, m.size, m.get(1).length].join()") == "true,2,2"
+        assert tvm_churn("const s = new Set([1, 2]); const like = { size: 2, has(v) { churn(); return v == 3 }, keys() { const a = [3, 4]; let i = 0; return { next() { churn(); return i < a.length ? { value: a[i++], done: false } : { done: true } } } } }; [...s.union(like)].join() + '|' + [...s.intersection(like)].join() + '|' + [...s.difference(like)].join() + '|' + [...s.symmetricDifference(like)].join()") == "1,2,3,4||1,2|1,2,3,4"
+    }
+}
+
+test "vm: structuredClone calls getters and leaves setter-only properties out" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_value("JSON.stringify(structuredClone({ get a() { return { n: 1 } } }))") == "{\"a\":{\"n\":1}}"
+        assert tvm_churn("JSON.stringify(structuredClone({ x: { m: 1 }, get a() { churn(); return { n: 'q' + 1 } }, set b(v) {} }))") == "{\"x\":{\"m\":1},\"a\":{\"n\":\"q1\"}}"
+    }
+}
+
+test "vm gc: Iterator.prototype.filter and find keep the value they answer" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("JSON.stringify([...[{ n: 1 }, { n: 2 }].values().filter((v) => { churn(); return true })])") == "[{\"n\":1},{\"n\":2}]"
+        assert tvm_churn("JSON.stringify([...[{ n: 'a' + 1 }, { n: 'b' + 2 }].values().filter((v) => { v = 0; churn(); return true })])") == "[{\"n\":\"a1\"},{\"n\":\"b2\"}]"
+        assert tvm_churn("function* g() { yield { n: 'a' + 1 }; yield { n: 'b' + 2 } } JSON.stringify(g().find((v) => { const hit = v.n == 'b2'; v = 0; churn(); return hit }))") == "{\"n\":\"b2\"}"
+    }
+}
+
+test "vm gc: Map.groupBy keeps an item its callback dropped" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert tvm_churn("function* g() { yield { n: 'a' + 1 }; yield { n: 'b' + 2 } } const m = Map.groupBy(g(), (x) => { x = 0; churn(); return 1 }); JSON.stringify(m.get(1))") == "[{\"n\":\"a1\"},{\"n\":\"b2\"}]"
+    }
+}

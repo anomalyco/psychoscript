@@ -1747,7 +1747,12 @@ priv fn bi_json_snap_str(mut vm: Vm, u: Vec<u16>, mut pos: u64) -> Option<u32> {
 priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, snap_idx: i32, snaps: Vec<BiJsonSnap>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let got: Option<Slot> = bi_json_get(mut vm, holder, key)
     let value: Slot = match got { .Some(v) => v, .None => return .None }
+    // The reviver runs user code that can collect: the value, its context object and every key
+    // string made here stay on the VM stack until the walk of this node returns.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(value)
     let ctx_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    vm.stack.push(val_obj(ctx_oid))
     if !val_is_obj(value) && snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() {
         let sid: u32 = snaps[snap_idx.to_u64()].source_sid
         let rv_s: Slot = snaps[snap_idx.to_u64()].raw_val
@@ -1772,20 +1777,31 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                 let i: u64 = 0u64
                 while i < n {
                     let ik: u32 = str_from_u32(mut vm.strs, i.to_u32())
+                    vm.stack.push(val_str(ik))
                     let csnap: i32 = if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && snaps[snap_idx.to_u64()].is_array && i < snaps[snap_idx.to_u64()].child_snaps.len() {
                         snaps[snap_idx.to_u64()].child_snaps[i]
                     } else { -1i32 }
                     let child: Option<Slot> = bi_json_internalize(mut vm, value, ik, reviver, csnap, snaps)
-                    let cv: Slot = match child { .Some(v) => v, .None => return .None }
+                    let cv: Slot = match child {
+                        .Some(v) => v,
+                        .None => {
+                            vm.stack.truncate(root_mark)
+                            return .None
+                        }
+                    }
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, ik)
                     } else {
                         bi_json_set(mut vm, value, ik, cv)
                     }
+                    vm.stack.truncate(vm.stack.len() - 1u64)
                     i = i + 1u64
                 }
             } else {
                 let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false)
+                for k in keys {
+                    if !k.is_sym { vm.stack.push(val_str(k.key)) }
+                }
                 for k in keys {
                     let csnap: i32 = -1i32
                     if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && !snaps[snap_idx.to_u64()].is_array {
@@ -1799,7 +1815,13 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                         }
                     }
                     let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver, csnap, snaps)
-                    let cv: Slot = match child { .Some(v) => v, .None => return .None }
+                    let cv: Slot = match child {
+                        .Some(v) => v,
+                        .None => {
+                            vm.stack.truncate(root_mark)
+                            return .None
+                        }
+                    }
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, k.key)
                     } else {
@@ -1810,7 +1832,9 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
         }
     }
     let call_args: Vec<Slot> = [val_str(key), value, val_obj(ctx_oid)]
-    vm_call(mut vm, reviver, holder, call_args)
+    let out: Option<Slot> = vm_call(mut vm, reviver, holder, call_args)
+    vm.stack.truncate(root_mark)
+    out
 }
 
 // -- JSON.stringify -----------------------------------------------------------------------
@@ -3006,10 +3030,21 @@ priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
         snap_val = pair.0
         root_snap = pair.1
     }
+    // The source snapshots hold values and strings only in native memory; keep them, the holder
+    // and the reviver on the VM stack while the reviver runs.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(reviver)
+    vm.stack.push(value)
+    for snap in snaps {
+        vm.stack.push(snap.raw_val)
+        if snap.source_sid != 0u32 { vm.stack.push(val_str(snap.source_sid)) }
+    }
     let proto: i32 = vm.protos.object_proto.to_i32()
     let holder: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+    vm.stack.push(val_obj(holder))
     obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, snap_val, PROP_DEFAULT)
     let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps)
+    vm.stack.truncate(root_mark)
     match out { .Some(v) => v, .None => SLOT_UNDEF }
 }
 

@@ -1244,10 +1244,16 @@ priv fn bi_core_primitive_proto(mut vm: Vm, s: Slot) -> Option<Slot> {
 }
 
 /// An iterable's values, `None` when getting or stepping an iterator threw.
+///
+/// Stepping the iterator runs user code that can collect, so the iterable, the iterator and every
+/// value collected so far are pushed on the VM stack and left there: the caller takes
+/// `vm.stack.len()` before the call and truncates back to it once it no longer needs the values.
 priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    vm.stack.push(s)
     let got: Option<Slot> = iter_get(mut vm, s)
     if got is .None { return .None }
     let cur: Slot = if got is .Some(inner) { inner } else { SLOT_UNDEF }
+    vm.stack.push(cur)
     let out: Vec<Slot> = Vec.new<Slot>()
     let running: bool = true
     while running {
@@ -1258,6 +1264,7 @@ priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> nee
                 running = false
             } else {
                 out.push(val)
+                vm.stack.push(val)
                 if !vm_check_limits(mut vm, 4u64) { return .None }
                 if out.len() > vm.limits.max_array_length {
                     vm_throw_range(mut vm, "Too many entries in the iterable.")
@@ -1996,18 +2003,31 @@ priv fn bi_core_define_properties(mut vm: Vm, target: Slot, props: Slot) -> Slot
     let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, props, false, true)
     if list is .None { return SLOT_UNDEF }
     let keys: Vec<PropKey> = if list is .Some(k) { k } else { Vec.new<PropKey>() }
+    // Descriptor getters run user code that can collect: keep the target, `props` and the keys
+    // on the VM stack for the whole walk.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(target)
+    vm.stack.push(props)
+    for k in keys {
+        if !k.is_sym { vm.stack.push(val_str(k.key)) }
+    }
     let i: u64 = 0u64
     while i < keys.len() {
         let k: PropKey = keys[i]
         let d: Option<Slot> = bi_core_read_key(mut vm, props, k)
         if d is .Some(desc) {
             let ok: bool = bi_core_apply_descriptor(mut vm, target, k.key, k.is_sym, desc)
-            if ok == false { return SLOT_UNDEF }
+            if ok == false {
+                vm.stack.truncate(root_mark)
+                return SLOT_UNDEF
+            }
         } else {
+            vm.stack.truncate(root_mark)
             return SLOT_UNDEF
         }
         i = i + 1u64
     }
+    vm.stack.truncate(root_mark)
     target
 }
 
@@ -2026,7 +2046,22 @@ priv fn bi_core_define_property(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
 }
 
 /// Reads a descriptor object and defines (or redefines) the property it describes.
+///
+/// Reading the attributes can run getters, which can collect: the target, the descriptor, the
+/// key and every attribute value read so far stay on the VM stack until the property is stored.
 priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: bool, desc: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(target)
+    vm.stack.push(desc)
+    if !is_sym { vm.stack.push(val_str(key)) }
+    let ok: bool = bi_core_apply_descriptor_rooted(mut vm, target, key, is_sym, desc)
+    vm.stack.truncate(root_mark)
+    ok
+}
+
+/// `bi_core_apply_descriptor` once its operands are rooted; pushes the attribute values it reads
+/// on the VM stack, which the caller truncates.
+priv fn bi_core_apply_descriptor_rooted(mut vm: Vm, target: Slot, key: u32, is_sym: bool, desc: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(desc) {
         vm_throw_type(mut vm, "Property description must be an object.")
         return false
@@ -2069,6 +2104,13 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     let has_ex: bool = existing is .Some(_)
     let ex_prop: Prop = if existing is .Some(ep) { ep } else { Prop { key: key, is_sym: is_sym, val: SLOT_UNDEF, flags: 0u8 } }
     let ex_is_acc: bool = has_ex && (ex_prop.flags & PROP_ACCESSOR) != 0u8
+    if ex_is_acc {
+        let ex_acc: u64 = val_as_id(ex_prop.val).to_u64()
+        vm.stack.push(vm.heap.accessors[ex_acc].get)
+        vm.stack.push(vm.heap.accessors[ex_acc].set)
+    } else if has_ex {
+        vm.stack.push(ex_prop.val)
+    }
     let enumerable: bool = if has_enum {
         bi_core_desc_bool(mut vm, desc, ATOM_ENUMERABLE, own_only)
     } else if has_ex {
@@ -2090,6 +2132,7 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
         let ex_get: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].get } else { SLOT_UNDEF }
         let ex_set: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].set } else { SLOT_UNDEF }
         let getter: Slot = if has_get { bi_core_desc_attr(mut vm, desc, ATOM_GET, own_only) } else { ex_get }
+        vm.stack.push(getter)
         let setter: Slot = if has_set { bi_core_desc_attr(mut vm, desc, ATOM_SET, own_only) } else { ex_set }
         if !val_is_undef(getter) && !ops_is_callable(vm, getter) {
             let gd: str = ops_describe(vm, getter)
@@ -2111,6 +2154,7 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     } else {
         SLOT_UNDEF
     }
+    vm.stack.push(value)
     let writable: bool = if has_writable {
         bi_core_desc_bool(mut vm, desc, ATOM_WRITABLE, own_only)
     } else if has_ex && !ex_is_acc {
@@ -2491,13 +2535,25 @@ priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.
     let k0: Option<Slot> = ops_get_elem(mut vm, item, val_int(0i32))
     if !(k0 is .Some(_)) { return false }
     let ks: Slot = if k0 is .Some(x) { x } else { SLOT_UNDEF }
+    // Reading `1` and converting the key can run getters that collect: the key and the value read
+    // so far stay on the VM stack until the entry is defined.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(ks)
     let v1: Option<Slot> = ops_get_elem(mut vm, item, val_int(1i32))
-    if !(v1 is .Some(_)) { return false }
+    if !(v1 is .Some(_)) {
+        vm.stack.truncate(root_mark)
+        return false
+    }
     let vs: Slot = if v1 is .Some(x) { x } else { SLOT_UNDEF }
+    vm.stack.push(vs)
     let key: Option<PropKey> = bi_core_to_key(mut vm, ks)
-    if !(key is .Some(_)) { return false }
+    if !(key is .Some(_)) {
+        vm.stack.truncate(root_mark)
+        return false
+    }
     let k: PropKey = if key is .Some(x) { x } else { PropKey { key: ATOM_EMPTY, is_sym: false } }
     bi_core_def_key(mut vm, out, k.key, k.is_sym, vs, 3u8)
+    vm.stack.truncate(root_mark)
     true
 }
 
@@ -2537,12 +2593,18 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
         vm_throw_type(mut vm, "Object.groupBy expects an iterable collection.")
         return SLOT_UNDEF
     }
+    // The items, the group key strings and the iterator live on the VM stack from here on.
+    let root_mark: u64 = vm.stack.len()
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, arg0)
-    if list is .None { return SLOT_UNDEF }
+    if list is .None {
+        vm.stack.truncate(root_mark)
+        return SLOT_UNDEF
+    }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() }
     let cb: Slot = bi_core_arg(args, 1u64)
     if !ops_is_callable(vm, cb) {
         vm_throw_type(mut vm, "Object.groupBy callback must be a function.")
+        vm.stack.truncate(root_mark)
         return SLOT_UNDEF
     }
     let out: u32 = bi_core_new_object(mut vm, -1i32)
@@ -2573,6 +2635,7 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
             bi_core_release_groups(mut vm, group_arrs, group_pins)
             bi_core_drop(mut vm, val_obj(out), keep_out)
             bi_core_drop(mut vm, cb, keep_cb)
+            vm.stack.truncate(root_mark)
             return SLOT_UNDEF
         }
         let keyv: Slot = if r is .Some(v) { v } else { SLOT_UNDEF }
@@ -2582,6 +2645,7 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
             bi_core_release_groups(mut vm, group_arrs, group_pins)
             bi_core_drop(mut vm, val_obj(out), keep_out)
             bi_core_drop(mut vm, cb, keep_cb)
+            vm.stack.truncate(root_mark)
             return SLOT_UNDEF
         }
         let k: PropKey = if ko is .Some(v) { v } else { PropKey { key: ATOM_EMPTY, is_sym: false } }
@@ -2594,6 +2658,7 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
             group_arrs.push(arr)
             group_pins.push(keep_arr)
             group_keys.push(k)
+            if !k.is_sym { vm.stack.push(val_str(k.key)) }
             bi_core_array_push(mut vm, arr, item)
         } else {
             let at: u64 = found.to_u64()
@@ -2611,6 +2676,7 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
     bi_core_release_groups(mut vm, group_arrs, group_pins)
     bi_core_drop(mut vm, val_obj(out), keep_out)
     bi_core_drop(mut vm, cb, keep_cb)
+    vm.stack.truncate(root_mark)
     val_obj(out)
 }
 
@@ -3506,7 +3572,9 @@ priv fn bi_xsum_compute(mut s: BiXsum) -> f64 {
 
 /// `Math.sumPrecise`: exact xsum summation over an iterable of numbers.
 priv fn bi_core_math_sum_precise(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64))
+    vm.stack.truncate(root_mark)
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() }
     let xsum: BiXsum = BiXsum {
@@ -3906,7 +3974,18 @@ priv fn bi_core_apply_cause(mut vm: Vm, oid: u32, options: Slot) needs { ps.Host
 }
 
 /// `AggregateError(errors, message, options)`: an Error carrying a `.errors` array.
+///
+/// The collected errors and the new error stay on the VM stack while the message conversion and
+/// the `cause` read run user code.
 priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
+    let out: Slot = bi_core_aggregate_error_rooted(mut vm, proto, args)
+    vm.stack.truncate(root_mark)
+    out
+}
+
+/// `bi_core_aggregate_error_with_proto` without the final truncation of the VM stack.
+priv fn bi_core_aggregate_error_rooted(mut vm: Vm, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64))
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() }
@@ -3921,6 +4000,7 @@ priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slo
     let kind_id: u32 = str_intern(mut vm.strs, name)
     let ap: i32 = proto.to_i32()
     let oid: u32 = heap_alloc_error(mut vm.heap, ap, kind_id, msg)
+    vm.stack.push(val_obj(oid))
     if has_msg {
         bi_core_def(mut vm, oid, "message", val_str(msg), 2u8)
     }

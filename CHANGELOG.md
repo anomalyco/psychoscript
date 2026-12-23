@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Blood engine: builtins that run program code (a callback, a getter, a `toString`, a generator step) no longer
+  lose values to a collection in the middle of the call. `JSON.parse` with a reviver, object rest,
+  `Object.defineProperty`/`defineProperties`/`create`, `Object.fromEntries`, `Object.groupBy`, `AggregateError`,
+  `Array.fromAsync`, the String methods (such as `concat`), `Iterator.prototype.filter` and `find`, the `Map`, `Set`, `WeakMap`
+  and `WeakSet` constructors, `Map.groupBy` and the Set composition methods now keep what they hold on the VM stack
+  while program code runs. An async call that returns without suspending keeps its promise until the caller has it.
+  `structuredClone` now calls getters and leaves setter-only properties out, as documented, instead of copying an
+  internal accessor index as a number.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

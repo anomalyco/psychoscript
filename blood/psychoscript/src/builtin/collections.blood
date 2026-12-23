@@ -688,7 +688,13 @@ priv fn bi_col_map_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_map(mut vm, target, src) { return SLOT_UNDEF }
+        // Iterating `src` runs user code that can collect: the new collection and the iterator
+        // stay on the VM stack until it is filled.
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(target)
+        let ok: bool = bi_col_fill_map(mut vm, target, src)
+        vm.stack.truncate(root_mark)
+        if !ok { return SLOT_UNDEF }
     }
     target
 }
@@ -699,6 +705,8 @@ priv fn bi_col_fill_map(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.
     let got: Option<Slot> = iter_get(mut vm, src)
     if got is .None { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(it)
+    let entry_mark: u64 = vm.stack.len()
     let key0: u32 = str_intern(mut vm.strs, "0")
     let key1: u32 = str_intern(mut vm.strs, "1")
     let done: bool = false
@@ -721,7 +729,11 @@ priv fn bi_col_fill_map(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.
                 iter_close(mut vm, it)
                 return false
             }
+            // Reading `1` can run a getter that collects; the key read from `0` stays rooted.
+            vm.stack.push(item)
+            vm.stack.push(if first is .Some(v) { v } else { SLOT_UNDEF })
             let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
+            vm.stack.truncate(entry_mark)
             if second is .None {
                 iter_close(mut vm, it)
                 return false
@@ -935,10 +947,23 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     let cb: Slot = bi_col_arg(args, 1u64)
     if !bi_col_check_cb(mut vm, cb, "Map.groupBy") { return SLOT_UNDEF }
     let oid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+    // The callback runs user code that can collect: the new Map and the iterator stay on the VM
+    // stack for the whole walk.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(oid))
+    let out: Slot = bi_col_map_group_into(mut vm, oid, items, cb)
+    vm.stack.truncate(root_mark)
+    out
+}
+
+/// Fills the group Map `oid` for `Map.groupBy`; pushes the iterator on the VM stack, which the
+/// caller truncates.
+priv fn bi_col_map_group_into(mut vm: Vm, oid: u32, items: Slot, cb: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mp: u32 = vm.heap.objs[oid.to_u64()].payload
     let got: Option<Slot> = iter_get(mut vm, items)
     if got is .None { return SLOT_UNDEF }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(it)
     let index: u64 = 0u64
     // One 2-slot argument vector for the whole walk: the callback pair (item, index) only changes
     // in place, so the loop never allocates one per item.
@@ -956,13 +981,19 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
         } else {
             call_args[0] = item
             call_args[1] = val_num(index.to_f64())
+            // The item is grouped after the callback ran, and the callback can collect and need not
+            // keep its argument: it stays on the VM stack until it is in its group.
+            let item_mark: u64 = vm.stack.len()
+            vm.stack.push(item)
             let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
             if r is .None {
+                vm.stack.truncate(item_mark)
                 iter_close(mut vm, it)
                 return SLOT_UNDEF
             }
             let key: Slot = bi_col_canon(if r is .Some(x) { x } else { SLOT_UNDEF })
             bi_col_group_add(mut vm, mp, key, item)
+            vm.stack.truncate(item_mark)
             index += 1u64
             if !vm_check_limits(mut vm, 8u64) {
                 iter_close(mut vm, it)
@@ -1003,7 +1034,13 @@ priv fn bi_col_set_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_set(mut vm, target, src) { return SLOT_UNDEF }
+        // Iterating `src` runs user code that can collect: the new collection and the iterator
+        // stay on the VM stack until it is filled.
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(target)
+        let ok: bool = bi_col_fill_set(mut vm, target, src)
+        vm.stack.truncate(root_mark)
+        if !ok { return SLOT_UNDEF }
     }
     target
 }
@@ -1014,6 +1051,7 @@ priv fn bi_col_fill_set(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.
     let got: Option<Slot> = iter_get(mut vm, src)
     if got is .None { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(it)
     let done: bool = false
     while !done {
         let value: Option<Slot> = bi_col_step(mut vm, it)
@@ -1197,8 +1235,21 @@ priv fn bi_col_set_copy(mut vm: Vm, sp: u32) -> u32 {
     }
     nid
 }
+
 /// The seven ES2025 Set composition methods, over a `Set` or any Set-like object.
+///
+/// The Set-like object's `size`, `has`, `keys` and `next` run user code that can collect: the
+/// methods read from it, the result Set and the iterators stay on the VM stack until the call
+/// returns.
 priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
+    let out: Slot = bi_col_set_method_rooted(mut vm, op, this_val, sp, args)
+    vm.stack.truncate(root_mark)
+    out
+}
+
+/// `bi_col_set_method` without the final truncation of the VM stack.
+priv fn bi_col_set_method_rooted(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let short: str = bi_col_set_short_name(op)
     let other: Slot = bi_col_arg(args, 0u64)
     if !val_is_obj(other) || ops_obj_kind(vm, val_as_id(other)) == KIND_NAMESPACE {
@@ -1225,9 +1276,11 @@ priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Ve
     let has_raw: Option<Slot> = ops_get_prop(mut vm, other, has_key, false)
     if has_raw is .None { return SLOT_UNDEF }
     let has_fn: Slot = if has_raw is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(has_fn)
     let keys_raw: Option<Slot> = ops_get_prop(mut vm, other, keys_key, false)
     if keys_raw is .None { return SLOT_UNDEF }
     let keys_fn: Slot = if keys_raw is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(keys_fn)
     if !ops_is_callable(vm, has_fn) || !ops_is_callable(vm, keys_fn) {
         vm_throw_type(mut vm, "Set.${short} expects callable 'has' and 'keys' methods.")
         return SLOT_UNDEF
@@ -1241,11 +1294,13 @@ priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Ve
     } else if op == BI_SP_UNION || op == BI_SP_DIFFERENCE || op == BI_SP_SYMMETRIC_DIFFERENCE {
         res = bi_col_set_copy(mut vm, sp)
     }
+    if res != 0u32 { vm.stack.push(val_obj(res)) }
     let rp: u32 = if res == 0u32 { 0u32 } else { vm.heap.objs[res.to_u64()].payload }
     let asks: bool = op == BI_SP_IS_SUBSET_OF || ((op == BI_SP_INTERSECTION || op == BI_SP_DIFFERENCE || op == BI_SP_IS_DISJOINT_FROM) && own.to_f64() <= size)
     if asks {
         let src: Slot = if op == BI_SP_DIFFERENCE { val_obj(res) } else { this_val }
         let it: Slot = bi_col_make_iter(mut vm, src, ITER_SET, 0u8)
+        vm.stack.push(it)
         // One 1-slot argument vector for the whole walk: 'has' is called once per item.
         let call_args: Vec<Slot> = []
         call_args.push(SLOT_UNDEF)
@@ -1281,6 +1336,7 @@ priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Ve
     let keys_got: Option<Slot> = vm_call(mut vm, keys_fn, other, keys_args)
     if keys_got is .None { return SLOT_UNDEF }
     let keys_val: Slot = if keys_got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(keys_val)
     if !val_is_obj(keys_val) {
         vm_throw_type(mut vm, "Set.${short} expects 'keys' to return an iterator object.")
         return SLOT_UNDEF
@@ -1292,10 +1348,12 @@ priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Ve
         let wrapped: Option<Slot> = iter_get(mut vm, keys_val)
         if wrapped is .None { return SLOT_UNDEF }
         it = if wrapped is .Some(v) { v } else { SLOT_UNDEF }
+        vm.stack.push(it)
     } else {
         let nf: Option<Slot> = ops_get_prop(mut vm, keys_val, ATOM_NEXT, false)
         if nf is .None { return SLOT_UNDEF }
         cached_next = if nf is .Some(v) { v } else { SLOT_UNDEF }
+        vm.stack.push(cached_next)
         if !ops_is_callable(vm, cached_next) {
             vm_throw_type(mut vm, "The called value is not a function.")
             return SLOT_UNDEF
@@ -1366,7 +1424,13 @@ priv fn bi_col_weakmap_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> 
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_weakmap(mut vm, target, src) { return SLOT_UNDEF }
+        // Iterating `src` runs user code that can collect: the new collection and the iterator
+        // stay on the VM stack until it is filled.
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(target)
+        let ok: bool = bi_col_fill_weakmap(mut vm, target, src)
+        vm.stack.truncate(root_mark)
+        if !ok { return SLOT_UNDEF }
     }
     target
 }
@@ -1377,6 +1441,8 @@ priv fn bi_col_fill_weakmap(mut vm: Vm, target: Slot, src: Slot) -> bool needs {
     let got: Option<Slot> = iter_get(mut vm, src)
     if got is .None { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(it)
+    let entry_mark: u64 = vm.stack.len()
     let key0: u32 = str_intern(mut vm.strs, "0")
     let key1: u32 = str_intern(mut vm.strs, "1")
     let done: bool = false
@@ -1399,7 +1465,11 @@ priv fn bi_col_fill_weakmap(mut vm: Vm, target: Slot, src: Slot) -> bool needs {
                 iter_close(mut vm, it)
                 return false
             }
+            // Reading `1` can run a getter that collects; the key read from `0` stays rooted.
+            vm.stack.push(item)
+            vm.stack.push(if first is .Some(v) { v } else { SLOT_UNDEF })
             let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
+            vm.stack.truncate(entry_mark)
             if second is .None {
                 iter_close(mut vm, it)
                 return false
@@ -1488,7 +1558,13 @@ priv fn bi_col_weakset_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> 
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_weakset(mut vm, target, src) { return SLOT_UNDEF }
+        // Iterating `src` runs user code that can collect: the new collection and the iterator
+        // stay on the VM stack until it is filled.
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(target)
+        let ok: bool = bi_col_fill_weakset(mut vm, target, src)
+        vm.stack.truncate(root_mark)
+        if !ok { return SLOT_UNDEF }
     }
     target
 }
@@ -1499,6 +1575,7 @@ priv fn bi_col_fill_weakset(mut vm: Vm, target: Slot, src: Slot) -> bool needs {
     let got: Option<Slot> = iter_get(mut vm, src)
     if got is .None { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.stack.push(it)
     let done: bool = false
     while !done {
         let value: Option<Slot> = bi_col_step(mut vm, it)

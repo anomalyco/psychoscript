@@ -1510,24 +1510,33 @@ priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, 
             let i: u64 = index
             index += 1u64
             let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
+            // `find` answers the value after the predicate and `return` ran, and either can collect
+            // and need not keep it: it stays on the VM stack until this step is over.
+            let root_mark: u64 = vm.stack.len()
+            vm.stack.push(v)
             let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
             if r is .None {
                 iter_close(mut vm, this_val)
+                vm.stack.truncate(root_mark)
                 return SLOT_UNDEF
             }
             let rv: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
             if mode == 1u8 && ops_truthy(vm, rv) {
                 iter_close(mut vm, this_val)
+                vm.stack.truncate(root_mark)
                 return SLOT_TRUE
             }
             if mode == 2u8 && !ops_truthy(vm, rv) {
                 iter_close(mut vm, this_val)
+                vm.stack.truncate(root_mark)
                 return SLOT_FALSE
             }
             if mode == 3u8 && ops_truthy(vm, rv) {
                 iter_close(mut vm, this_val)
+                vm.stack.truncate(root_mark)
                 return v
             }
+            vm.stack.truncate(root_mark)
         }
     }
     if mode == 2u8 { return SLOT_TRUE }
@@ -1622,7 +1631,12 @@ priv fn iter_helper_filter(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { p
         vm.heap.iters[p].index = i + 1u64
         let cb: Slot = vm.heap.iters[p].callback
         let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
+        // The value is answered after the predicate ran, and the predicate can collect and need
+        // not keep its argument: it stays on the VM stack for the call.
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(v)
         let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+        vm.stack.truncate(root_mark)
         if r is .None {
             vm.heap.iters[p].done = true
             iter_close(mut vm, src)

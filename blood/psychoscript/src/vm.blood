@@ -2929,14 +2929,19 @@ priv fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<
             is_program: false
         })
     }
-    let mark: u64 = vm.stack.len()
+    // A body that returns without suspending recycles its coroutine, the promise's only other
+    // root, and the loop can collect on its way out: the promise stays on the VM stack, under the
+    // frame, until the call answers it.
+    let root: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
     if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_ASYNC, coro, false, SLOT_UNDEF) {
         vm.coroutines[coro.to_u64()].done = true
+        vm.stack.truncate(root)
         return .None
     }
     vm_resume_loop(mut vm)
-    if vm.stack.len() > mark {
-        vm.stack.truncate(mark)
+    if vm.stack.len() > root {
+        vm.stack.truncate(root)
     }
     if vm.has_exception {
         let reason: Slot = vm.exception
@@ -3010,6 +3015,9 @@ priv fn vm_call_async_1(mut vm: Vm, callee: Slot, payload: u64, proto_id: u32, t
     let at: u64 = proto_id.to_u64()
     let nlocals: u64 = vm.program.protos[at].nlocals.to_u64()
     let nparams: u64 = vm.program.protos[at].nparams.to_u64()
+    // The promise stays on the VM stack under the frame, as in `vm_call_async_inner`.
+    let root: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
     let base: u64 = vm.stack.len()
     let i: u64 = 0u64
     while i < nlocals {
@@ -3047,8 +3055,8 @@ priv fn vm_call_async_1(mut vm: Vm, callee: Slot, payload: u64, proto_id: u32, t
         stack_drop: 0u32
     })
     vm_resume_loop(mut vm)
-    if vm.stack.len() > base {
-        vm.stack.truncate(base)
+    if vm.stack.len() > root {
+        vm.stack.truncate(root)
     }
     if vm.has_exception {
         let reason: Slot = vm.exception

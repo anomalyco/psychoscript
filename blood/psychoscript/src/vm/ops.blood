@@ -3267,9 +3267,31 @@ priv fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> {
     .Some(ops_own_keys_full(mut vm, id, false, true))
 }
 
+/// Pushes the rest object `result` and the string keys still to copy into it on the VM stack.
+priv fn ops_root_rest(mut vm: Vm, result: u32, keys: Vec<PropKey>) {
+    vm.stack.push(val_obj(result))
+    for k in keys {
+        if !k.is_sym { vm.stack.push(val_str(k.key)) }
+    }
+}
+
 /// Object rest in a destructuring pattern: a fresh object with every own enumerable property of
 /// `src` except the names the pattern bound explicitly.
+///
+/// Getters on `src` run user code that can collect, so `src`, the excluded names and the new
+/// object stay on the VM stack until the copy is done.
 priv fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(src)
+    vm.stack.push(excluded_arr)
+    let out: Option<Slot> = ops_obj_rest_rooted(mut vm, src, excluded_arr)
+    vm.stack.truncate(root_mark)
+    out
+}
+
+/// `ops_obj_rest` once its operands are rooted; pushes the new object and the copied keys on the
+/// VM stack, which the caller truncates.
+priv fn ops_obj_rest_rooted(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let excluded: Option<Vec<PropKey>> = ops_key_list(mut vm, excluded_arr)
     if excluded is .None { return .None }
     let skip: Vec<PropKey> = if excluded is .Some(x) { x } else { Vec.new<PropKey>() }
@@ -3286,6 +3308,7 @@ priv fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> 
         let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
         let oproto: i32 = vm.protos.object_proto.to_i32()
         let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
+        ops_root_rest(mut vm, result, keys)
         for i in 0..keys.len() {
             let k: PropKey = keys[i]
             if !ops_key_list_has(skip, k) {
@@ -3320,6 +3343,7 @@ priv fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> 
     let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
     let oproto: i32 = vm.protos.object_proto.to_i32()
     let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
+    ops_root_rest(mut vm, result, keys)
     let i: u64 = 0u64
     while i < keys.len() {
         let k: PropKey = keys[i]
