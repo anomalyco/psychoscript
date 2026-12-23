@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Rust: a function written inside a `finally` block keeps its own local variables on every way out of the `try`. The
+  block compiles once for each way out, and from the second copy on such a function had no room for the locals it
+  declared, so a program could get a wrong result, a false "is not a function" error or an internal interpreter
+  error, for example when a callback in `finally` ran while an exception was pending.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
