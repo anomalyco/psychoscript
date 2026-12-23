@@ -498,6 +498,87 @@ for (let i = 0; i < 2000; i++) { let t = { i: i }; wm.set(t, new Array(500).fill
     }
 }
 
+test "vm: gc inside a TypedArray.from or map callback keeps the items and the new array" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+function churn() { for (let k = 0; k < 150000; k++) { let t = { x: k }; } }
+({
+    from: function () {
+        let r = Uint8Array.from([1, 2, 3, 4, 5], function (v, j) {
+            if (j == 0) { churn(); }
+            return v * 10 + j;
+        });
+        return [r[0], r[1], r[2], r[3], r[4]];
+    },
+    fromObjects: function () {
+        let src = [{ valueOf() { return 7; } }, { valueOf() { return 8; } }];
+        let r = Uint8Array.from(src, function (v, j) {
+            if (j == 0) { src.length = 0; churn(); }
+            return v;
+        });
+        return [r[0], r[1]];
+    },
+    map: function () {
+        let r = new Uint8Array([1, 2, 3]).map(function (v, j) {
+            if (j == 0) { churn(); }
+            return v + 1;
+        });
+        return [r[0], r[1], r[2]];
+    }
+})
+""")
+        let out: OutcomeData = rt_session_call(mut rt, "from", "[]")
+        assert out.ok
+        assert out.value_json == "[10,21,32,43,54]"
+        let objs: OutcomeData = rt_session_call(mut rt, "fromObjects", "[]")
+        assert objs.ok
+        assert objs.value_json == "[7,8]"
+        let mapped: OutcomeData = rt_session_call(mut rt, "map", "[]")
+        assert mapped.ok
+        assert mapped.value_json == "[2,3,4]"
+    }
+}
+
+test "vm: gc keeps a pending promise reachable only through its resolve function" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+({ go: async function () {
+    function mk(v) { return function () { return v; }; }
+    let r;
+    let p = new Promise(function (res) { r = res; });
+    let seen = "none";
+    p.then(function (v) { seen = v; });
+    p = null;
+    for (let k = 0; k < 150000; k++) { let t = { x: k }; }
+    let d = [];
+    for (let j = 0; j < 2000; j++) { d.push(mk(j)); }
+    r(42);
+    await null;
+    return seen;
+} })
+""")
+        let out: OutcomeData = rt_session_call(mut rt, "go", "[]")
+        assert out.ok
+        assert out.value_json == "42"
+    }
+}
+
+test "vm: gc keeps non-ASCII string, regex and template literals of the program" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+({ go: function () {
+    for (let k = 0; k < 150000; k++) { let t = { x: k }; }
+    let f1 = "aaaaaaaaaaaaaaaaaaaaaaaa";
+    let f2 = "bbbbbbbbbbbbbbbbbbbbbbbb";
+    return /héllo/.test("say héllo") + "|" + `héllo` + "|" + "wörld";
+} })
+""")
+        let out: OutcomeData = rt_session_call(mut rt, "go", "[]")
+        assert out.ok
+        assert tvm_unquote(out.value_json) == "true|héllo|wörld"
+    }
+}
+
 test "vm: max_steps stops an infinite loop with StepExceeded" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let kind: u8 = tvm_kind("""

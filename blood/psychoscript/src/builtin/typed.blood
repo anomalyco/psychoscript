@@ -1306,30 +1306,46 @@ priv fn bi_typed_ta_from(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { 
                 return SLOT_UNDEF
             }
         }
-        let made: Option<u32> = bi_typed_new_ta(mut vm, kind, got.len(), proto)
-        if made is .Some(dest) {
-            let i: u64 = 0
-            let n: u64 = got.len()
-            while i < n {
-                let val: Slot = got[i]
-                if has_map {
-                    let argv: Vec<Slot> = [val, val_num(i.to_f64())]
-                    let mapped: Option<Slot> = vm_call(mut vm, mapper, this_arg, argv)
-                    if mapped is .Some(mv) {
-                        if !bi_typed_set_elem(mut vm, dest, i, mv) { return SLOT_UNDEF }
-                    } else {
-                        return SLOT_UNDEF
-                    }
-                } else {
-                    if !bi_typed_set_elem(mut vm, dest, i, val) { return SLOT_UNDEF }
-                }
-                i += 1u64
-            }
-            return val_obj(dest)
+        // The collected items and the new array live only in this function while the mapper runs,
+        // and a collection inside the mapper would free them: keep them on the VM stack until done.
+        let root_mark: u64 = vm.stack.len()
+        let n: u64 = got.len()
+        for k in 0..n {
+            vm.stack.push(got[k])
         }
-        return SLOT_UNDEF
+        let made: Option<u32> = bi_typed_new_ta(mut vm, kind, n, proto)
+        let out: Slot = SLOT_UNDEF
+        if made is .Some(dest) {
+            vm.stack.push(val_obj(dest))
+            if bi_typed_from_fill(mut vm, dest, got, has_map, mapper, this_arg) { out = val_obj(dest) }
+        }
+        vm.stack.truncate(root_mark)
+        return out
     }
     SLOT_UNDEF
+}
+
+/// Writes `got` (each item passed through `mapper` when `has_map`) into the typed array `dest`;
+/// `false` when an element or the mapper threw.
+priv fn bi_typed_from_fill(mut vm: Vm, dest: u32, got: Vec<Slot>, has_map: bool, mapper: Slot, this_arg: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let i: u64 = 0
+    let n: u64 = got.len()
+    while i < n {
+        let val: Slot = got[i]
+        if has_map {
+            let argv: Vec<Slot> = [val, val_num(i.to_f64())]
+            let mapped: Option<Slot> = vm_call(mut vm, mapper, this_arg, argv)
+            if mapped is .Some(mv) {
+                if !bi_typed_set_elem(mut vm, dest, i, mv) { return false }
+            } else {
+                return false
+            }
+        } else {
+            if !bi_typed_set_elem(mut vm, dest, i, val) { return false }
+        }
+        i += 1u64
+    }
+    true
 }
 
 /// `TA.of(...items)`.
@@ -2094,6 +2110,30 @@ priv fn bi_typed_get_elem_default(mut vm: Vm, id: u32, i: u64) -> Slot {
     SLOT_UNDEF
 }
 
+/// `%TypedArray%.prototype.map`'s walk: `cb(value, index, receiver)` for each of the `n` elements
+/// of `id`, written into `dest`; `false` when the callback threw or a limit stopped the run.
+priv fn bi_typed_map_fill(mut vm: Vm, id: u32, dest: u32, n: u64, cb: Slot, this_arg: Slot, mut argv: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let i: u64 = 0
+    while i < n {
+        let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
+        if e is .Some(v) {
+            argv[0] = v
+            argv[1] = val_num(i.to_f64())
+            let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
+            if res is .Some(rv) {
+                if !bi_typed_set_elem(mut vm, dest, i, rv) { return false }
+            } else {
+                return false
+            }
+        }
+        i += 1u64
+        if (i & 63u64) == 0u64 {
+            if !vm_check_limits(mut vm, 0u64) { return false }
+        }
+    }
+    true
+}
+
 /// The body of one `%TypedArray%.prototype` callback method.
 priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: TypedViewObj, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let kind: u8 = view.elem_kind
@@ -2126,25 +2166,13 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
     if op == 0u32 {
         let made: Option<u32> = bi_typed_new_like(mut vm, id, kind, n)
         if made is .Some(dest) {
-            let i: u64 = 0
-            while i < n {
-                let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-                if e is .Some(v) {
-                    argv[0] = v
-                    argv[1] = val_num(i.to_f64())
-                    let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
-                    if res is .Some(rv) {
-                        if !bi_typed_set_elem(mut vm, dest, i, rv) { return SLOT_UNDEF }
-                    } else {
-                        return SLOT_UNDEF
-                    }
-                }
-                i += 1u64
-                if (i & 63u64) == 0u64 {
-                    if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
-                }
-            }
-            return val_obj(dest)
+            // The new array is only a local while the callback runs: keep it on the VM stack so a
+            // collection inside the callback cannot free it.
+            let root_mark: u64 = vm.stack.len()
+            vm.stack.push(val_obj(dest))
+            let ok: bool = bi_typed_map_fill(mut vm, id, dest, n, cb, this_arg, mut argv)
+            vm.stack.truncate(root_mark)
+            if ok { return val_obj(dest) }
         }
         return SLOT_UNDEF
     }

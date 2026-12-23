@@ -3679,6 +3679,23 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.program.consts[i])
         i += 1u64
     }
+    // Literal strings the bytecode names by id: `OP_STR`, `OP_REGEXP` and `OP_TEMPLATE` operands.
+    // ASCII literals are interned and live forever, but any other literal is a plain table entry
+    // that only these pools refer to.
+    for s in vm.program.const_strs {
+        roots.push(val_str(s))
+    }
+    for s in vm.program.regex_pats {
+        roots.push(val_str(s))
+    }
+    for site in vm.program.templates {
+        for s in site.raw {
+            roots.push(val_str(s))
+        }
+        for c in site.cooked {
+            if c >= 0i32 { roots.push(val_str(c.to_u32())) }
+        }
+    }
     let mc_vals: Vec<Slot> = vm.module_cache.values()
     i = 0u64
     n = mc_vals.len()

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood engine: a collection that ran during a builtin call could free values the call still needed.
+  `TypedArray.from` with a mapper and `%TypedArray%.prototype.map` now keep the collected items and the new array
+  alive while the callback runs, a pending promise reachable only through its `resolve`/`reject` functions is kept
+  alive, and non-ASCII string, regex and template literals stay rooted for the whole run instead of reading back as
+  unrelated strings.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

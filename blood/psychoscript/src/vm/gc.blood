@@ -707,7 +707,17 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         return
     }
     if kind == KIND_NATIVE {
-        if p < heap.natives.len() { gc_mark_str(mut gc, heap.natives[p].name) }
+        if p < heap.natives.len() {
+            gc_mark_str(mut gc, heap.natives[p].name)
+            // An unclaimed resolve function settles a promise its `data` names (see
+            // `prom_make_resolver_pair`). That promise may be reachable through nothing else, and
+            // its reactions must still run when the resolver is called.
+            let nat: NativeObj = heap.natives[p]
+            if !nat.is_host && nat.native_id == PROM_NATIVE_RESOLVER && (nat.data & 1i64) == 0i64 {
+                let pid: u32 = ((nat.data >> 1i64) & 0xffff_ffffi64).to_u32()
+                if pid.to_u64() < heap.objs.len() && heap.objs[pid.to_u64()].alive { gc_mark_obj(mut gc, mut grey, pid) }
+            }
+        }
         return
     }
     if kind == KIND_URL {
@@ -1033,8 +1043,9 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
         if gc.str_marked[i] != GC_WHITE { continue }
         // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
         // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
-        // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
-        // owns nothing but its own buffers, so it is swept like any other dead string.
+        // every `vm.program.consts` slot and every string, regex pattern and template raw/cooked
+        // id the bytecode names. An unreachable lone-surrogate string built at runtime owns
+        // nothing but its own buffers, so it is swept like any other dead string.
         if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
     }
     if freed_grow { str_gc_after_sweep(mut strs) }
@@ -1042,9 +1053,11 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
 
 /// Mark every `StrId` the intern map still hands out, so its text outlives the collection.
 ///
-/// `const_strs`, `globals`, and the regex pattern pool hold `StrId`s that are not GC roots: the
-/// compiler interns them, and that intern entry is what keeps them alive. Marking the ids is one
-/// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
+/// Interned ids (atoms, ASCII literals, global names, property keys) are kept alive here, whatever
+/// refers to them. Not every literal is interned: a non-ASCII entry in `const_strs`, the regex
+/// pattern pool or a template site is a plain table entry, so `vm_collect_roots` roots those pools
+/// itself. Marking the ids is one bounds-checked write each, and it keeps exactly the protection
+/// the old per-string probe gave.
 priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
     let ids: [u32] = strs.intern.values_view()
     let n: u64 = ids.len()
