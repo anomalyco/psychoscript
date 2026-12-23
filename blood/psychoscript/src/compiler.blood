@@ -4860,7 +4860,9 @@ priv fn comp_arguments_local(mut c: Comp, mut strs: StrTable) {
     let key: u64 = c.fns[f].key
     let nm: u32 = str_intern(mut strs, "arguments")
     if comp_name_used(c, key, nm) == false { return }
-    if comp_find(c, nm).found { return }
+    // Only this function's own bindings (a parameter named `arguments`) suppress it;
+    // an enclosing function's `arguments` must not, or the inner reads resolve outward.
+    if comp_find_scope(c, 0u32, nm) != COMP_NONE { return }
     let cell: bool = comp_is_captured(c, key, nm)
     let slot: u32 = comp_declare(mut c, nm, COMP_LK_IMPLICIT, false, false, cell)
     let pi: u32 = c.fns[f].proto

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood engine: a non-arrow function nested inside another function that uses `arguments` (or has a parameter
+  named `arguments`) now gets its own `arguments` object. Before, its `arguments` reads resolved to the
+  enclosing function's binding, so `function (a) { function inner(b) { return arguments[0] + b } return inner(10) }`
+  called with `1` returned `11` instead of `20`.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

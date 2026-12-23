@@ -177,6 +177,20 @@ c2.inc();
     }
 }
 
+test "vm: a nested function gets its own arguments, while an arrow sees the enclosing one" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+let obj = { m: function (a) { function inner(b) { return arguments[0] + b } return inner(10) + arguments[0] } };
+let plain = (function () { function f() { return arguments[0] + arguments[1] } return f(10, 20) })();
+let arrow = (function () { let g = () => arguments[0]; return g(99) })(7);
+let deep = (function () { return (function () { return (function () { return arguments.length })(1, 2, 3) })(1) })();
+let shadow = (function (arguments) { function h() { return arguments[0] } return h(5) + arguments })(100);
+[obj.m(1, 2, 3), plain, arrow, deep, shadow].join(",")
+""")
+        assert got == "21,30,7,3,105"
+    }
+}
+
 test "vm: recursion reaches fib(15) through the frame stack" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let got: str = tvm_value("""
