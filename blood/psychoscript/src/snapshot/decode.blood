@@ -808,7 +808,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if bad_lbl is .Some(lmsg) {
         return .Some(lmsg)
     }
-    snap_rebuild_free_objs(mut vm)
+    snap_rebuild_free_lists(mut vm)
     .None
 }
 
@@ -3065,6 +3065,17 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
     .None
 }
 
+/// Rebuilds every reuse list the live runtime keeps from the restored state. None of them travels
+/// in the payload, so without this a restored run appends every new object, string, promise and
+/// async call after the dead slots it was saved with, and each save/restore cycle grows the next
+/// snapshot even when the program holds nothing live (#455).
+priv fn snap_rebuild_free_lists(mut vm: Vm) {
+    snap_rebuild_free_objs(mut vm)
+    snap_rebuild_free_strs(mut vm)
+    snap_rebuild_free_promises(mut vm)
+    snap_rebuild_free_coros(mut vm)
+}
+
 /// Rebuilds the object free list from the restored arena: every dead slot above the built-in
 /// watermark is available for reuse and nothing below it ever is. One clean pass replaces whatever
 /// order the payload's dead entries happened to arrive in.
@@ -3079,6 +3090,64 @@ priv fn snap_rebuild_free_objs(mut vm: Vm) {
         i += 1u64
     }
     vm.heap.free_objs = free
+}
+
+/// Rebuilds the string free list: every dead entry from `base_count` on. The built-in atoms below
+/// the base are recreated by `str_table_new` and never freed, and a dead restored entry is a blank
+/// slot that owns no intern key, so `str_take_slot` can hand it out as is.
+priv fn snap_rebuild_free_strs(mut vm: Vm) {
+    let free: Vec<u32> = []
+    let i: u64 = vm.strs.base_count.to_u64()
+    let n: u64 = vm.strs.entries.len()
+    while i < n {
+        if !vm.strs.entries[i].alive {
+            free.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    vm.strs.free_ids = free
+}
+
+/// Rebuilds the promise arena free list: a slot no live promise object names as its payload is one
+/// the collector had already published (or one the payload left as a gap), and `heap_alloc_promise`
+/// resets a reused slot before handing it out.
+priv fn snap_rebuild_free_promises(mut vm: Vm) {
+    let pn: u64 = vm.heap.promises.len()
+    let used: Vec<bool> = []
+    for _ in 0..pn {
+        used.push(false)
+    }
+    let n: u64 = vm.heap.objs.len()
+    for oid in 0..n {
+        if !vm.heap.objs[oid].alive { continue }
+        if vm.heap.objs[oid].kind != KIND_PROMISE { continue }
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if p < pn {
+            used[p] = true
+        }
+    }
+    let free: Vec<u32> = []
+    for p in 0..pn {
+        if !used[p] {
+            free.push(p.to_u32())
+        }
+    }
+    vm.heap.free_promises = free
+}
+
+/// Rebuilds the coroutine free list from the slots `prom_recycle_coro` had retired: done, not the
+/// program, and no longer standing for a promise. Slot 0 is the program's and is never reused.
+priv fn snap_rebuild_free_coros(mut vm: Vm) {
+    let free: Vec<u32> = []
+    let n: u64 = vm.coroutines.len()
+    let i: u64 = 1u64
+    while i < n {
+        if vm.coroutines[i].done && !vm.coroutines[i].is_program && vm.coroutines[i].promise_id < 0i32 {
+            free.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    vm.coro_free = free
 }
 
 // -- arena placement: always at the exact index the payload names -------------------------

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood engine: restoring a snapshot rebuilds the dead string ids, retired coroutine slots and unused promise slots
+  the live runtime reuses, not only the object free list. Before, a restored run appended every new string and async
+  call after the dead slots it was saved with, so each save/restore cycle made the next snapshot larger even when the
+  program held nothing new.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

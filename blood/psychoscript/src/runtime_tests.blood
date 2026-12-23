@@ -531,6 +531,47 @@ test "runtime: a session snapshot round-trips into a fresh runtime and continues
     }
 }
 
+/// One `step(300)` call, a collection, and the snapshot bytes of what is left.
+priv fn trt_churn_snapshot(mut rt: Runtime) -> Vec<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    assert trt_result(mut rt, "step", "[300]") == "346"
+    // Collect first so every save carries only live state and the slots it left behind.
+    let _ = rt_gc_collect(mut rt)
+    trt_snapshot(rt)
+}
+
+test "runtime: a restored run reuses dead slots like the live run, so saves do not grow (#455)" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let src: str = """
+({
+  step: async function (n) {
+    function* gen() { for (let i = 0; i < 10; i++) { yield i; } }
+    let c = 0;
+    for (let v of gen()) { c += v; }
+    const inner = async (x) => { await null; return x; };
+    c += await inner(1);
+    let a = [];
+    for (let i = 0; i < n; i++) { a.push({ v: i, s: "s" + i }); }
+    return c + a.length;
+  }
+})
+"""
+        let live: Runtime = trt_session(src)
+        let cycled: Runtime = trt_session(src)
+        for _ in 0..6 {
+            let live_bytes: Vec<u8> = trt_churn_snapshot(mut live)
+            let bytes: Vec<u8> = trt_churn_snapshot(mut cycled)
+            // Free slots are numbered in a different order after a restore, which can change a few
+            // digits, but the restored run must not keep appending after its dead slots.
+            assert bytes.len() <= live_bytes.len() + 64u64
+            trt_restore(mut cycled, bytes)
+            // The reuse lists the live runtime keeps are rebuilt from the restored state.
+            assert cycled.active_vm.strs.free_ids.len() >= 300u64
+            assert cycled.active_vm.heap.free_objs.len() >= 300u64
+            assert cycled.active_vm.coro_free.len() > 0u64
+        }
+    }
+}
+
 test "runtime: a tampered or truncated snapshot is refused and a clean one restores" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = trt_session(trt_counter_source())
