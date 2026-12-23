@@ -81,6 +81,13 @@ pub fn rt_set_plan_mode(mut rt: Runtime, enabled: bool, no_clock: str, no_random
     rt.no_random_msg = no_random.clone()
 }
 
+/// Plan mode belongs to the host runtime and is applied to both fresh and restored VMs.
+priv fn rt_apply_plan_mode(rt: Runtime, mut vm: Vm) {
+    vm.plan_mode = rt.plan_mode
+    vm.no_clock_msg = rt.no_clock_msg.clone()
+    vm.no_random_msg = rt.no_random_msg.clone()
+}
+
 /// Configures the C-ABI on-demand module loader callback for `__ps_module(name)`.
 priv fn rt_set_module_hook(mut rt: Runtime, cb: u64, user_data: u64) {
     rt.module_cb = cb
@@ -341,6 +348,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     }
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
     lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
+    rt_apply_plan_mode(rt, mut vm)
     rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
     rt.is_session = !val_is_undef(vm.session_exports)
     rt.session_failed = false
@@ -532,9 +540,7 @@ priv fn rt_boot_vm(mut rt: Runtime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi,
     let vm: Vm = vm_new(lim, rt.translate)
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
     vm.std_state.cfg = std_config_clone(rt.std_cfg)
-    vm.plan_mode = rt.plan_mode
-    vm.no_clock_msg = rt.no_clock_msg.clone()
-    vm.no_random_msg = rt.no_random_msg.clone()
+    rt_apply_plan_mode(rt, mut vm)
     vm.module_cb = rt.module_cb
     vm.module_user_data = rt.module_user_data
     vm_init_builtins(mut vm)
