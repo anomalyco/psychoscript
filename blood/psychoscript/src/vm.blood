@@ -3720,12 +3720,23 @@ priv fn vm_live_strs(vm: Vm) -> u64 {
     if total > free { total - free } else { 0u64 }
 }
 
-/// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
+/// Objects plus strings holding an arena slot, live or not yet swept: what the collection pacing
+/// in `HeapMeter` counts. Freed slots sit in the free lists, so this grows with every allocation
+/// even while the arenas reuse old ids.
+priv fn vm_live_units(vm: Vm) -> u64 {
+    gc_add_saturating(vm_live_objs(vm), vm_live_strs(vm))
+}
+
+/// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache, and
+/// starts the meter's next collection interval.
 priv fn vm_gc_force(mut vm: Vm) {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
     vm.ns_last_oid = 0xffff_ffffu32
     bi_re_cache_clear(mut vm)
+    gc_meter_collected(mut vm.meter, vm_live_units(vm))
+    // A pending promise the collector just freed would otherwise leave the incremental counter
+    // high forever; the walk here is already linear, so recalibrating costs nothing extra.
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
 }
@@ -3906,35 +3917,36 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     .Some(str_concat(mut vm.strs, a, b))
 }
 
-/// Collects when the meter says the heap grew enough to be worth a walk.
+/// Collects when the meter says enough was allocated since the last collection to be worth a walk.
 priv fn vm_gc_if_needed(mut vm: Vm) {
-    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) {
+    if !vm_gc_due(vm) {
         return
     }
-    let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
-    vm.ns_last_oid = 0xffff_ffffu32
-    bi_re_cache_clear(mut vm)
-    // A pending promise the collector just freed would otherwise leave the incremental counter
-    // high forever; the walk here is already linear, so recalibrating costs nothing extra.
-    let recount: u64 = prom_pending_recount(vm)
-    vm.pending_promises = recount
-    // Without a `maxHeapBytes` budget nothing reads what the heap measures to: the second root
-    // walk, the byte measure and the comparison exist only to decide that one fatal diagnostic, so
-    // the collection is recorded with no measured size and the walk the collector just did is the
-    // last one. With a budget the full measurement stays exactly as it was.
+    let _: u64 = vm_gc_collect(mut vm)
+}
+
+/// Whether enough was allocated since the last collection for `vm_gc_if_needed` to collect.
+priv fn vm_gc_due(vm: Vm) -> bool {
+    gc_meter_needs_collect(vm.meter, vm_live_units(vm))
+}
+
+/// Collects now and starts the meter's next collection interval. With a `maxHeapBytes` budget the
+/// surviving heap is measured, recorded and enforced, and the measured size is returned; without
+/// one nothing reads that size, so the second root walk is skipped and the result is 0.
+priv fn vm_gc_collect(mut vm: Vm) -> u64 {
+    vm_gc_force(mut vm)
     if !vm.limits.has_max_heap_bytes {
-        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), vm.strs.entries.len())
-        return
+        return 0u64
     }
     let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued + lbytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    let over: bool = gc_meter_record(mut vm.meter, measured)
     if over {
         vm_set_heap_fatal(mut vm)
     }
+    measured
 }
 
 /// Bytes the microtask queue still holds. A job is `JOB_SIZE` bytes of native queue, counted as
@@ -3986,7 +3998,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     let log_bytes: u64 = vm.log_bytes + queued + lbytes
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, log_bytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    let over: bool = gc_meter_record(mut vm.meter, measured)
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false

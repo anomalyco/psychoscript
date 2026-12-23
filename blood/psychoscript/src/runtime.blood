@@ -450,7 +450,7 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
         let settled: Slot = rt_promise_value(rt.active_vm, returned)
         rt_set_program_result(mut rt.active_vm, settled)
     }
-    rt_finish_session(mut rt)
+    rt_finish_session_call(mut rt)
 }
 
 /// Compiles and runs the module `source` inside the active session, keeping its heap, globals and
@@ -789,10 +789,7 @@ priv fn rt_measure(mut vm: Vm) -> u64 {
 
 /// Collects `vm`'s garbage and returns the measured heap size afterwards.
 priv fn rt_gc_vm(mut vm: Vm) -> u64 {
-    let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
-    vm.ns_last_oid = 0xffff_ffffu32
-    bi_re_cache_clear(mut vm)
+    vm_gc_force(mut vm)
     let again: Vec<Slot> = vm_collect_roots(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + lbytes)
@@ -1027,6 +1024,18 @@ priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Se
     rt_store(mut rt, out)
 }
 
+/// Finishes a session call that returned normally. A call too short to reach a collection point
+/// inside the VM still leaves its garbage behind, so the session collects here, between calls,
+/// when the meter says enough was allocated since the last collection. Only a call's own finish
+/// does this: a module evaluation runs with the session's program set aside, unrooted.
+priv fn rt_finish_session_call(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
+    let measured: u64 = if vm_gc_due(rt.active_vm) { rt_gc_vm(mut rt.active_vm) } else { rt_measure(mut rt.active_vm) }
+    rt.last_heap_bytes = measured
+    rt_store(mut rt, out)
+}
+
 /// Records that a session was stopped by a fatal limit. From then on the session can never run
 /// again: every call reports this diagnostic and it can no longer be snapshotted.
 priv fn rt_session_mark_failed(mut rt: Runtime, fatal: Diagnostic) {
@@ -1157,5 +1166,5 @@ priv fn rt_unwrap_session_promise(mut rt: Runtime) -> OutcomeData needs { ps.Hos
     }
     let settled: Slot = rt_promise_value(rt.active_vm, awaited)
     rt_set_program_result(mut rt.active_vm, settled)
-    rt_finish_session(mut rt)
+    rt_finish_session_call(mut rt)
 }

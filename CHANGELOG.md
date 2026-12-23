@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: the garbage collector runs again under `max_heap_bytes`. Every heap-limit measurement used to reset the
+  counters that schedule a collection, so collections almost never ran and garbage piled up in the arenas (and in
+  snapshots); a session of short calls grew without bound. Collection now paces on its own counters (slots in use
+  since the last collection and bytes charged since then), and a session call that returns normally collects on the
+  way out when enough was allocated. The heap limit is still enforced by the same periodic measurement.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

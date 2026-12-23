@@ -478,6 +478,28 @@ test "runtime: a session keeps closure state across calls and survives failures"
     }
 }
 
+test "runtime: session calls under max_heap_bytes collect their garbage between calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, trt_heap(67108864u64)) is .None
+        let start: OutcomeData = rt_session_start(mut rt, """
+({ tick: function (n) { let m = 0; for (let i = 0; i < n; i++) { let t = { a: [1, 2, 3], s: "junk" + i }; m = i } return m } })
+""")
+        assert start.ok
+        assert trt_result(mut rt, "tick", "[20000]") == "19999"
+        let first: u64 = rt.active_vm.heap.objs.len() + rt.active_vm.strs.entries.len()
+        let i: u64 = 0u64
+        while i < 9u64 {
+            assert trt_result(mut rt, "tick", "[20000]") == "19999"
+            i += 1u64
+        }
+        let last: u64 = rt.active_vm.heap.objs.len() + rt.active_vm.strs.entries.len()
+        // Each call drops ~60000 objects and strings; uncollected they would pile up tenfold.
+        assert last <= first * 2u64
+        assert rt.active_vm.gc.collections > 0u64
+    }
+}
+
 test "runtime: rt_session_eval_module runs a module inside the live session" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = trt_session(trt_counter_source())

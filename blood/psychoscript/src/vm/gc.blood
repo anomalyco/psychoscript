@@ -95,13 +95,17 @@ priv struct GcState {
     trigger: u64
 }
 
-/// The allocation pace between measurements.
+/// The allocation pace between measurements and between collections.
 ///
 /// `spent` is bytes charged since the last `gc_meter_record`, `measured` is the last reachable-heap
-/// byte count, and `heap_len`/`str_len` are the object and string counts the measurement saw. The
-/// meter never measures on its own: the VM asks with `gc_meter_needs_measure`, measures with
-/// `gc_measure_bytes`, records with `gc_meter_record`, and only then learns whether the heap limit
-/// was exceeded.
+/// byte count, and `measures` counts measurements. The meter never measures on its own: callers
+/// measure with `gc_measure_bytes`, record with `gc_meter_record`, and only then learn whether the
+/// heap limit was exceeded.
+///
+/// Collection pacing is kept apart from measurement: `gc_units` is the objects and strings in use
+/// right after the last collection and `gc_spent` is bytes charged since then. Only
+/// `gc_meter_collected` resets them, so the periodic `max_heap_bytes` measurement cannot keep
+/// pushing the next collection back while garbage piles up.
 @derive(Copy)
 priv struct HeapMeter {
     limit: u64
@@ -109,8 +113,8 @@ priv struct HeapMeter {
     spent: u64
     measured: u64
     measures: u64
-    heap_len: u64
-    str_len: u64
+    gc_units: u64
+    gc_spent: u64
 }
 
 /// A fresh collector: empty mark sets, no collections yet, and the first trigger.
@@ -245,38 +249,47 @@ priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
         spent: 0u64
         measured: 0u64
         measures: 0u64
-        heap_len: 0u64
-        str_len: 0u64
+        gc_units: 0u64
+        gc_spent: 0u64
     }
 }
 
-/// Charge `bytes` of allocation and report whether a collection is now due. The charge cumulates
-/// until `gc_meter_record` resets it, so many small allocations pace like one large one.
+/// Charge `bytes` of allocation and report whether a measurement is now due. The charge cumulates
+/// until `gc_meter_record` resets it, so many small allocations pace like one large one. The same
+/// bytes also count toward the next collection until `gc_meter_collected` resets that count.
 @inline
 priv fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
     m.spent = gc_add_saturating(m.spent, bytes)
+    m.gc_spent = gc_add_saturating(m.gc_spent, bytes)
     m.spent >= gc_meter_slack(m)
 }
 
-/// Report whether the heap has grown enough since the last measurement to be worth walking again.
-/// `heap_len` and `str_len` are the *current* arena lengths, not the last measured ones.
-priv fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> bool {
-    let units: u64 = gc_add_saturating(heap_len, str_len)
-    let seen: u64 = gc_add_saturating(m.heap_len, m.str_len)
-    let grew: u64 = if units > seen { units - seen } else { 0u64 }
-    let half: u64 = seen / 2u64
+/// Report whether enough was allocated since the last collection to be worth a mark-sweep:
+/// `units` (from `vm_live_units`) grew by half of what the last collection kept, never less than
+/// the growth floor, or the bytes charged since then reached the slack. Measurements do not move
+/// this baseline.
+priv fn gc_meter_needs_collect(m: HeapMeter, units: u64) -> bool {
+    let grew: u64 = if units > m.gc_units { units - m.gc_units } else { 0u64 }
+    let half: u64 = m.gc_units / 2u64
     let step_floor: u64 = if m.has_limit { GC_METER_MIN_GROWTH } else { GC_UNBOUNDED_GROWTH }
     let step: u64 = if half > step_floor { half } else { step_floor }
-    grew >= step || m.spent >= gc_meter_slack(m)
+    grew >= step || m.gc_spent >= gc_meter_slack(m)
 }
 
-/// Store one measurement and reset the charge. Returns true when the measured heap exceeds the
-/// configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`; it is never a reason to
-/// collect first, because the measurement already describes what a collection would keep.
-priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len: u64) -> bool {
+/// Start a new collection interval after a collection that left `units` in use.
+/// Without a limit nothing else records a measurement, so the measurement charge restarts here too.
+priv fn gc_meter_collected(mut m: HeapMeter, units: u64) {
+    m.gc_units = units
+    m.gc_spent = 0u64
+    if !m.has_limit { m.spent = 0u64 }
+}
+
+/// Store one measurement and reset the measurement charge. Returns true when the measured heap
+/// exceeds the configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`; it is never
+/// a reason to collect first, because the measurement already describes what a collection would
+/// keep. It leaves the collection pacing alone.
+priv fn gc_meter_record(mut m: HeapMeter, measured: u64) -> bool {
     m.measured = measured
-    m.heap_len = heap_len
-    m.str_len = str_len
     m.spent = 0u64
     m.measures += 1u64
     gc_meter_over(m)
