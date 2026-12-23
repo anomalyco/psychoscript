@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: with `max_heap_bytes` set, native builtins such as `JSON.parse` and `Object.entries` no longer measure the
+  whole reachable heap on every call. They measure only when the heap meter says enough was allocated since the last
+  measurement, the same pacing the periodic check and the Rust engine use, so a loop of small builtin calls no longer
+  scales with the number of live objects.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
