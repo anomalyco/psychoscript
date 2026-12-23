@@ -262,7 +262,8 @@ describe("AbortController and AbortSignal", () => {
         const clearedIsNull = cClear.signal.onabort === null
         cClear.abort()
 
-        return { log, clearedIsNull }
+        const badRemove = (() => { try { cClear.signal.removeEventListener("abort", 123); return null } catch (e) { return e.name } })()
+        return { log, clearedIsNull, badRemove }
       `),
     ).toEqual({
       log: [
@@ -274,6 +275,7 @@ describe("AbortController and AbortSignal", () => {
         ["handle", "h", "abort"],
       ],
       clearedIsNull: true,
+      badRemove: "TypeError",
     })
   })
 
@@ -344,8 +346,9 @@ describe("AbortSignal.timeout", () => {
     expect(
       await value(`
         const s0 = AbortSignal.timeout(0)
+        const sNegFrac = AbortSignal.timeout(-0.5)
         const sStr = AbortSignal.timeout("1000")
-        const sync = [s0.aborted, sStr.aborted]
+        const sync = [s0.aborted, sNegFrac.aborted, sStr.aborted]
         await Promise.resolve()
         const micro = s0.aborted
         const threw = (fn) => { try { fn(); return null } catch (e) { return e.name } }
@@ -363,7 +366,7 @@ describe("AbortSignal.timeout", () => {
         }
       `),
     ).toEqual({
-      sync: [false, false],
+      sync: [false, false, false],
       micro: false,
       bad: ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
     })
@@ -418,6 +421,20 @@ describe("AbortSignal.timeout", () => {
         { globals: () => ({ wait: Host.fn(([ms]) => sleep(ms as number), { type: "async" }) }) },
       ),
     ).toEqual([true, true, "TimeoutError"])
+
+    expect(
+      await value(
+        `
+          const c = new AbortController()
+          let fired = false
+          c.signal.addEventListener("abort", () => { fired = true }, { signal: AbortSignal.timeout(10) })
+          await wait(35)
+          c.abort()
+          return fired
+        `,
+        { globals: () => ({ wait: Host.fn(([ms]) => sleep(ms as number), { type: "async" }) }) },
+      ),
+    ).toBe(false)
 
     const timedOut = await Runtime.make({ limits: { timeoutMs: 25 } }).execute(`
       const s = AbortSignal.timeout(60_000)

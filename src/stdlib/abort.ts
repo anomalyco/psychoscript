@@ -288,7 +288,7 @@ export const abortSignalGlobal = <R>(ctx: Interpreter<R>) => {
                   optSignal = rawSignal
                 }
               } else if (options !== undefined && options !== null) {
-                throw typeError("addEventListener's options must be a boolean or an object.")
+                capture = Boolean(options)
               }
               if (readsPending()) return undefined
               if (listener === null || listener === undefined) return undefined
@@ -342,8 +342,15 @@ export const abortSignalGlobal = <R>(ctx: Interpreter<R>) => {
               const listener = args[1]
               const options = args[2]
               const capture =
-                typeof options === "boolean" ? options : options instanceof Obj ? Boolean(get(options, "capture")) : false
-              if (readsPending() || type !== "abort" || listener === null || listener === undefined) return undefined
+                options instanceof Obj ? Boolean(get(options, "capture")) : options !== undefined && options !== null && Boolean(options)
+              if (readsPending()) return undefined
+              if (listener === null || listener === undefined) return undefined
+              if (typeofValue(listener) !== "function" && !(listener instanceof Obj)) {
+                throw typeError(
+                  "AbortSignal.prototype.removeEventListener expects a function or an object with a handleEvent method.",
+                )
+              }
+              if (type !== "abort") return undefined
               const entry = target.listeners.find(
                 (item) => !item.onabort && !item.removed && item.listener === listener && item.capture === capture,
               )
@@ -377,7 +384,13 @@ export const abortSignalGlobal = <R>(ctx: Interpreter<R>) => {
           [args[0]],
           ([raw]) => {
             const value = typeof raw === "number" ? raw : Number(raw)
-            if (!Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+            if (!Number.isFinite(value)) {
+              throw typeError(
+                `AbortSignal.timeout delay ${String(value)} is outside the range [0, ${Number.MAX_SAFE_INTEGER}].`,
+              )
+            }
+            const delay = Math.trunc(value)
+            if (delay < 0 || delay > Number.MAX_SAFE_INTEGER) {
               throw typeError(
                 `AbortSignal.timeout delay ${String(value)} is outside the range [0, ${Number.MAX_SAFE_INTEGER}].`,
               )
@@ -386,7 +399,7 @@ export const abortSignalGlobal = <R>(ctx: Interpreter<R>) => {
               throw typeError("AbortSignal.timeout is not available in this environment.")
             }
             const signal = new AbortSignalObj(proto)
-            signal.timeoutAt = Date.now() + Math.trunc(value)
+            signal.timeoutAt = Date.now() + delay
             signal.readyTurn = ctx.vm.turn + 1
             signal.cellTag = ctx.vm.activeTag
             return signal
