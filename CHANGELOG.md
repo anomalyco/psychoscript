@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: `fill` (and the other `Array.prototype` methods that write indices) on a sparse array, such as
+  `new Array(n)` with `n` over 65,536, now charges `max_heap_bytes` for each index property it adds, and a heap
+  measurement now counts an object a built-in is holding while it runs. `new Array(3000000).fill(1.5)` under a
+  16 MiB limit fails with `MemoryLimitExceeded` instead of finishing several times over the limit.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

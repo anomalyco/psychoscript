@@ -456,7 +456,16 @@ priv fn bi_arr_put(mut vm: Vm, s: Slot, i: u64, v: Slot) -> bool needs { ps.Host
         return true
     }
     if i > 4294967295u64 { return false }
-    ops_set_elem(mut vm, s, val_u32(i.to_u32()), v)
+    if !val_is_obj(s) { return ops_set_elem(mut vm, s, val_u32(i.to_u32()), v) }
+    // A sparse array (or any other array-like) keeps each index as an own property: charge the
+    // meter for every property the write adds, as the dense path charges for its elements, so a
+    // long `fill` over `new Array(n)` reaches a heap measurement instead of growing unchecked.
+    let at: u64 = val_as_id(s).to_u64()
+    let before: u64 = vm.heap.objs[at].props.len()
+    if !ops_set_elem(mut vm, s, val_u32(i.to_u32()), v) { return false }
+    let after: u64 = vm.heap.objs[at].props.len()
+    if after > before && !bi_arr_charge(mut vm, (after - before) * HEAP_PROPERTY_BYTES) { return false }
+    true
 }
 
 /// Removes the element at `i`, leaving a hole in a dense array.

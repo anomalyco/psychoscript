@@ -174,8 +174,8 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
 ///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
 ///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
 ///
-/// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
-/// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
+/// Built-in objects (below `heap.builtin_watermark`), built-in prototypes, and the base atoms count
+/// zero: they are the runtime's fixed cost, identical for every program.
 /// `log_bytes` is added unchanged, because the console log is heap the program caused.
 priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
     let marks: GcState = gc_marks_for(heap, strs, cells)
@@ -189,8 +189,10 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Ve
     gc_ephemerons(mut marks, heap, mut grey, cells, big_count, mut big_marks)
     let total: u64 = log_bytes
     let counted: Vec<u32> = []
-    // Built-ins count zero whether they are below the watermark or pinned above it, so the cheap
-    // index compare comes first and the arena reads are left to the user objects behind it.
+    // Built-ins all sit below the watermark and count zero. An object above it that carries
+    // `OBJ_BUILTIN` is a user object a running built-in is holding across user code (the array
+    // `fill` is writing, the result `map` is building): it is the program's memory and counts in
+    // full, or a call that grows its receiver would never see its own growth measured.
     let wm: u64 = heap.builtin_watermark.to_u64()
     let n: u64 = heap.objs.len()
     for oid in 0..n {
@@ -198,8 +200,6 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Ve
         if !heap.objs[oid].alive { continue }
         let color: u8 = marks.colors[oid]
         if color != GC_GREY && color != GC_BLACK { continue }
-        let flags: u8 = heap.objs[oid].flags
-        if (flags & OBJ_BUILTIN) != 0u8 { continue }
         total += HEAP_OBJECT_BYTES
         total += heap.objs[oid].props.len() * HEAP_PROPERTY_BYTES
         let kind: u8 = heap.objs[oid].kind

@@ -451,6 +451,29 @@ a.length
     }
 }
 
+test "runtime: max_heap_bytes stops fill on a sparse array" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // Above 65,536 elements `new Array(n)` is sparse, so `fill` adds one property per index.
+        let progs: Vec<str> = [
+            "const a = new Array(3000000).fill(1.5); return a.length",
+            "const a = new Array(3000000).fill(1.5); return a.reduce((s, x) => s + x, 0)",
+        ]
+        for js: str in progs {
+            let rt: Runtime = rt_new()
+            assert rt_set_limits(mut rt, trt_heap(16777216u64)) is .None
+            let out: OutcomeData = rt_eval(mut rt, js)
+            assert !out.ok
+            assert out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        }
+        // A sparse array that fits still fills.
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, trt_heap(16777216u64)) is .None
+        let ok: OutcomeData = rt_eval(mut rt, "const a = new Array(70000).fill(1); return a.length")
+        assert ok.ok
+        assert ok.value_json == "70000"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Persistent sessions
 // ---------------------------------------------------------------------------

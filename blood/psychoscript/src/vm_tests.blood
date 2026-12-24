@@ -518,6 +518,36 @@ a.length
     }
 }
 
+test "vm: heap measurement counts a user object a built-in is holding" {
+    // `bi_arr_hold` and friends flag a user object `OBJ_BUILTIN` while a built-in runs user code.
+    // Above the watermark that object is still the program's memory and must count in full.
+    let heap: Heap = heap_new()
+    let strs: StrTable = str_table_new()
+    let _ = heap_alloc_obj(mut heap, KIND_ORDINARY, -1i32, 0u32)
+    heap.builtin_watermark = 1u32
+    let id: u32 = heap_alloc_obj(mut heap, KIND_ORDINARY, -1i32, 0u32)
+    // Base atoms as keys, so no string is counted and only the object and its properties remain.
+    for k in 0..4u64 {
+        obj_define_prop(mut heap, id, k.to_u32(), false, val_num(1.0), PROP_DEFAULT)
+    }
+    let roots: Vec<Slot> = [val_obj(id)]
+    let want: u64 = HEAP_OBJECT_BYTES + 4u64 * HEAP_PROPERTY_BYTES
+    assert gc_measure_bytes(heap, strs, Vec.new<Slot>(), roots, 0u64) == want
+    heap.objs[id.to_u64()].flags = heap.objs[id.to_u64()].flags | OBJ_BUILTIN
+    assert gc_measure_bytes(heap, strs, Vec.new<Slot>(), roots, 0u64) == want
+    assert gc_measure_bytes(heap, strs, Vec.new<Slot>(), Vec.new<Slot>(), 0u64) == want
+}
+
+test "vm: max_heap_bytes stops fill on a sparse array before about a million elements" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // The sparse `fill` loop spends about 4 steps an element, so 4,000,000 steps cover about
+        // a million elements, each a 32-byte property plus its index key: well past the 16 MiB
+        // limit. The heap limit must trip before the step budget does.
+        let kind: u8 = tvm_kind("new Array(3000000).fill(1.5).length", tvm_heap_limits(4000000u64, 16777216u64))
+        assert kind == DIAG_MEMORY_LIMIT_EXCEEDED
+    }
+}
+
 test "vm: unbounded recursion throws a catchable RangeError" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let got: str = tvm_value_limited("""
