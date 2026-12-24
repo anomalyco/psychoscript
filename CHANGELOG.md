@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: resolving a promise with another promise (`new Promise((y) => y(p))`, a `then` callback returning `p`, an
+  async function returning `p`) adopts it through a queued job as ECMAScript and the TypeScript engine do, instead of
+  attaching to `p` at once and settling one microtask early. Programs that start host calls from several async
+  functions now make them in the same order as V8.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

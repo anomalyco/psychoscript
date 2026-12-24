@@ -912,15 +912,11 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
         prom_reject(mut vm, pid, cycle)
         return
     }
+    // Adopting a promise is NewPromiseResolveThenableJob like any thenable: the reaction is attached
+    // when the job runs (an undefined then_fn marks the intrinsic then), not here, so the adopting
+    // promise settles a turn later than its source exactly as in ECMAScript.
     if prom_is_promise(vm, val) {
-        prom_attach_reaction(mut vm, val_as_id(val), Reaction {
-            kind: REACT_RESOLVE,
-            on_fulfill: SLOT_UNDEF,
-            on_reject: SLOT_UNDEF,
-            child_promise: pid.to_i32(),
-            aux_id: 0u32,
-            aux_idx: 0u32,
-        })
+        prom_enqueue_job(mut vm, prom_thenable_job(pid, val, SLOT_UNDEF))
         return
     }
     if prom_is_thenable(vm, val) {
@@ -1140,7 +1136,8 @@ priv fn prom_reaction_job(pid: u32, move reaction: Reaction, is_reject: bool, va
     }
 }
 
-/// A JOB_THENABLE job: call then_fn with thenable as the receiver.
+/// A JOB_THENABLE job: call then_fn with thenable as the receiver, or, when then_fn is undefined and
+/// thenable is a promise, attach a REACT_RESOLVE reaction to it (adopting through the intrinsic then).
 priv fn prom_thenable_job(pid: u32, thenable: Slot, then_fn: Slot) -> Job {
     Job {
         kind: JOB_THENABLE,
@@ -1350,6 +1347,17 @@ priv fn prom_compact_jobs(mut vm: Vm) {
 /// adopted unless the pair was already used. The job's fields arrive as arguments (the drain read
 /// them out of the queue before publishing the job for the collector).
 priv fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(then_fn) && prom_is_promise(vm, thenable) {
+        prom_attach_reaction(mut vm, val_as_id(thenable), Reaction {
+            kind: REACT_RESOLVE,
+            on_fulfill: SLOT_UNDEF,
+            on_reject: SLOT_UNDEF,
+            child_promise: pid.to_i32(),
+            aux_id: 0u32,
+            aux_idx: 0u32,
+        })
+        return
+    }
     let (resolve_fn, reject_fn): (Slot, Slot) = prom_make_resolver_pair(mut vm, pid)
     let call_args: Vec<Slot> = []
     call_args.push(resolve_fn)

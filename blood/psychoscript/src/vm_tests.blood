@@ -400,6 +400,23 @@ log.join(",")
     }
 }
 
+test "vm: resolving with a promise adopts it through a job, a turn later" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const o = [];
+let p = Promise.resolve();
+for (let i = 0; i < 5; i++) p = p.then(() => o.push(i));
+const f = async () => Promise.resolve(1);
+const x = f().then(() => o.push("X"));
+const a = new Promise((y) => y(Promise.resolve(1))).then(() => o.push("A"));
+const b = Promise.resolve().then(() => Promise.resolve(2)).then(() => o.push("B"));
+await Promise.all([x, a, b, p]);
+o.join(",")
+""")
+        assert got == "0,1,2,X,A,3,B,4"
+    }
+}
+
 test "vm: Promise.all, allSettled, any and race settle as specified" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let got: str = tvm_value("""
