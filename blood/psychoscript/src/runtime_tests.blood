@@ -679,6 +679,44 @@ return first.concat(second);
     }
 }
 
+/// Spins until `ms` milliseconds of host time have passed, standing in for a slow host answer.
+priv fn trt_host_wait(ms: u64) needs { std.sys.Clock } {
+    let until: u64 = vm_mono_ns() + ms * 1_000_000u64
+    while vm_mono_ns() < until {}
+}
+
+/// Runs two awaited host calls under `lim`, answering each one 30 ms late.
+priv fn trt_late_answers(lim: VmLimits) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_register_host_fn(mut rt, "ask", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+    assert rt_set_limits(mut rt, lim) is .None
+    let first: OutcomeData = rt_eval_resumable(mut rt, "let n = 0; for (let i = 0; i < 2; i++) { n += await ask(i) } return n")
+    assert first.ok
+    trt_host_wait(30u64)
+    let second: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+    assert second.ok
+    trt_host_wait(30u64)
+    rt_resume_call(mut rt, 2u64, false, "", "1")
+}
+
+test "runtime: the wait for a host call is not charged to timeout_ms or slice_ms" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let time: VmLimits = diag_limits_default()
+        time.has_timeout_ms = true
+        time.timeout_ms = 20u64
+        let timed: OutcomeData = trt_late_answers(time)
+        assert timed.ok
+        assert timed.value_json == "2"
+
+        let slice: VmLimits = diag_limits_default()
+        slice.has_slice_ms = true
+        slice.slice_ms = 20u64
+        let sliced: OutcomeData = trt_late_answers(slice)
+        assert sliced.ok
+        assert sliced.value_json == "2"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native bench tools
 // ---------------------------------------------------------------------------

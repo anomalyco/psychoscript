@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
+  `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
+  while settling the call (its promise jobs) is now charged instead of being dropped.
+
 - Blood: a promise rejected and never awaited after a suspended host call was answered with `rt_resume_call` now
   becomes a `warnings` diagnostic, as it already did before the first suspension and does in the TypeScript engine.
   Before, the run ended `ok` with no warning.
