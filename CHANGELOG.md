@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Blood engine: `structuredClone` of an array keeps its own enumerable named properties (such as a match result's
+  `index`), and a sparse array (written far past its end, or `new Array(n)` with `n` above 65,536) keeps its length,
+  elements and holes instead of becoming `[]`, as `interpreter-support.md` already describes. Getters on cloned plain
+  objects, arrays and errors are now called (with the source as `this`) and their results cloned, and setter-only
+  properties are left out; before, a plain object's or error's getter came out as a meaningless number and an
+  array's was dropped.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
