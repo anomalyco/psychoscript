@@ -407,6 +407,34 @@ while (true) { }
     }
 }
 
+/// How many times one `rt_eval` of `js` reads the clock under a generous `timeout_ms`, on a
+/// simulated clock that moves 1 ms per read.
+priv fn trt_clock_reads(js: str) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sim.ClockCtrl } {
+    let rt: Runtime = rt_new()
+    let lim: VmLimits = diag_limits_default()
+    lim.has_timeout_ms = true
+    lim.timeout_ms = 1_000_000u64
+    assert rt_set_limits(mut rt, lim) is .None
+    std.sim.ClockCtrl.set_step(1_000_000u64)
+    let before: u64 = std.sim.ClockCtrl.peek_ns()
+    let out: OutcomeData = rt_eval(mut rt, js)
+    assert out.ok
+    (std.sim.ClockCtrl.peek_ns() - before) / 1_000_000u64
+}
+
+test "runtime: built-in calls and long concatenations pace the timeout_ms clock" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sim.SimClockStore(), std.sim.SimClock } {
+        // Both loops stay well under one 4096-instruction batch, so only the charge a built-in
+        // call or a long concatenation makes can bring the clock reads forward.
+        let plain: u64 = trt_clock_reads("const s = 'x'.repeat(16); let n = 0; for (let i = 0; i < 400; i++) n = n + i; return 1")
+        let calls: u64 = trt_clock_reads("const s = 'x'.repeat(16); for (let i = 0; i < 400; i++) s.toUpperCase(); return 1")
+        assert calls >= plain + 4u64
+        let short: u64 = trt_clock_reads("const s = 'x'.repeat(16); for (let i = 0; i < 40; i++) 'y' + s; return 1")
+        let long: u64 = trt_clock_reads("const s = 'x'.repeat(2 ** 20); for (let i = 0; i < 40; i++) 'y' + s; return 1")
+        assert long >= short + 2u64
+    }
+}
+
 test "runtime: max_source_bytes refuses oversized source with a parse error" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()

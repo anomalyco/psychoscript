@@ -1434,7 +1434,9 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
             }
         }
         if !vm_check_str_limit(mut vm) { return .None }
-        return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
+        let joined: u32 = str_concat(mut vm.strs, ia, ib)
+        if !vm_concat_fuel(mut vm, joined) { return .None }
+        return .Some(val_str(joined))
     }
     // A string plus an integer in the i32 range appends its digits where the string already lives,
     // so the result takes no formatter and no second text allocation.
@@ -1494,7 +1496,9 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
             }
         }
         if !vm_check_str_limit(mut vm) { return .None }
-        return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
+        let joined: u32 = str_concat(mut vm.strs, ia, ib)
+        if !vm_concat_fuel(mut vm, joined) { return .None }
+        return .Some(val_str(joined))
     }
     let na: Option<Slot> = ops_to_numeric(mut vm, x)
     if na is .None { return .None }

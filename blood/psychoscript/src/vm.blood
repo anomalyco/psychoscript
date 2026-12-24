@@ -223,6 +223,10 @@ priv struct Vm {
     /// its own compares its exit against this, so a global step, clock or heap limit still catches
     /// up instead of being reset by every short loop entered from a native.
     last_limit_steps: u64
+    /// Work charged by built-in calls and long concatenations since the clock was last read, in
+    /// instruction units. It only paces `timeoutMs` / `sliceMs` checks and is never added to
+    /// `steps`, so `maxSteps` keeps counting instructions alone.
+    native_fuel: u64
     start_ns: u64
     slice_start_ns: u64
     rng_state: u64
@@ -352,6 +356,17 @@ priv const VM_MAX_NATIVE_DEPTH: u32 = 120u32
 
 /// Instructions between limit and collector checks.
 priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
+
+/// What a built-in call costs toward the next clock check, in instructions: the same charge the
+/// TypeScript and Rust VMs make, so a loop of calls that each take a while reads the clock within
+/// about 80 calls instead of 4096.
+priv const NATIVE_FUEL: u64 = 50u64
+
+/// A concatenation whose result is at least this long (in UTF-16 units) also pays toward the next
+/// clock check, one instruction per `1 << CONCAT_FUEL_SHIFT` units. Shorter ones stay free, so a
+/// string builder's appends cost nothing extra.
+priv const CONCAT_FUEL_MIN: u64 = 65536u64
+priv const CONCAT_FUEL_SHIFT: u64 = 12u64
 
 /// Guard against a microtask queue that keeps replenishing itself forever.
 priv const VM_MAX_DRAIN_ROUNDS: u64 = 1_000_000u64
@@ -522,6 +537,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         batch_calls: false
         steps: 0u64
         last_limit_steps: 0u64
+        native_fuel: 0u64
         start_ns: 0u64
         slice_start_ns: 0u64
         rng_state: seed
@@ -3890,7 +3906,7 @@ priv fn vm_str_slice_checked(mut vm: Vm, id: u32, lo: u64, hi: u64) -> Option<u3
 }
 
 /// Concatenates `a` and `b` with `MAX_STRING_LEN`, `max_strings`, and `max_heap_bytes` checks.
-priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
+priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> needs { std.sys.Clock } {
     let la: u64 = str_len_utf16(vm.strs, a)
     let lb: u64 = str_len_utf16(vm.strs, b)
     if la + lb > MAX_STRING_LEN {
@@ -3903,7 +3919,9 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     if vm.limits.has_max_heap_bytes {
         gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
     }
-    .Some(str_concat(mut vm.strs, a, b))
+    let joined: u32 = str_concat(mut vm.strs, a, b)
+    if !vm_concat_fuel(mut vm, joined) { return .None }
+    .Some(joined)
 }
 
 /// Collects when the meter says the heap grew enough to be worth a walk.
@@ -4016,6 +4034,13 @@ priv fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Cloc
             return false
         }
     }
+    vm_check_time(mut vm)
+}
+
+/// The `timeoutMs` and `sliceMs` half of `vm_check_limits`: reads the clock and sets the fatal when
+/// either budget is spent. Touches neither `steps` nor the check watermark.
+priv fn vm_check_time(mut vm: Vm) -> bool needs { std.sys.Clock } {
+    vm.native_fuel = 0u64
     if vm.limits.has_timeout_ms || vm.limits.has_slice_ms {
         let now: u64 = vm_mono_ns()
         if vm.start_ns == 0u64 {
@@ -4046,6 +4071,35 @@ priv fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Cloc
         }
     }
     true
+}
+
+/// Charges `cost` instructions of built-in work toward the next clock check, and reads the clock
+/// once a whole `FUEL_CHECK_INTERVAL` has built up. False when a time budget is spent (the fatal is
+/// set). The dispatch loop counts instructions only, so without this a loop of calls that each take
+/// a millisecond would run thousands of them between two clock reads.
+@inline
+priv fn vm_native_fuel(mut vm: Vm, cost: u64) -> bool needs { std.sys.Clock } {
+    if !vm.limits.has_timeout_ms && !vm.limits.has_slice_ms {
+        return true
+    }
+    vm.native_fuel += cost
+    if vm.native_fuel < FUEL_CHECK_INTERVAL || vm.has_fatal {
+        return !vm.has_fatal
+    }
+    vm_check_time(mut vm)
+}
+
+/// `vm_native_fuel` for a concatenation that produced `id`: free below `CONCAT_FUEL_MIN` units.
+@inline
+priv fn vm_concat_fuel(mut vm: Vm, id: u32) -> bool needs { std.sys.Clock } {
+    if !vm.limits.has_timeout_ms && !vm.limits.has_slice_ms {
+        return true
+    }
+    let n: u64 = str_len_utf16(vm.strs, id)
+    if n < CONCAT_FUEL_MIN {
+        return true
+    }
+    vm_native_fuel(mut vm, n >> CONCAT_FUEL_SHIFT)
 }
 
 /// How many instructions the dispatch loop runs before it charges the step budget and asks for a
@@ -4090,8 +4144,15 @@ priv fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
 // Native dispatch by id range
 // ---------------------------------------------------------------------------
 
-/// Routes a built-in call to the module that owns its native-id range.
+/// Runs a built-in call and charges `NATIVE_FUEL` for it toward the next clock check.
 priv fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out: Slot = vm_route_native(mut vm, native_id, data, this_val, args, is_ctor)
+    let _: bool = vm_native_fuel(mut vm, NATIVE_FUEL)
+    out
+}
+
+/// Routes a built-in call to the module that owns its native-id range.
+priv fn vm_route_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id >= 800u32 {
         return std_host_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
     }
@@ -5415,7 +5476,11 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
-                        continue
+                        if vm_concat_fuel(mut vm, joined) {
+                            continue
+                        }
+                        vm.frames[fi].pc = pc.to_u32()
+                        break
                     }
                     if vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
@@ -5580,7 +5645,11 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
-                        continue
+                        if vm_concat_fuel(mut vm, joined) {
+                            continue
+                        }
+                        vm.frames[fi].pc = pc.to_u32()
+                        break
                     }
                     if !vm.limits.has_max_strings && val_is_str(lhs) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
@@ -6108,8 +6177,13 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 }
                 if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) {
                     if val_is_str(rhs) {
-                        vm.stack[slot] = val_str(str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs)))
-                        continue
+                        let joined: u32 = str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs))
+                        vm.stack[slot] = val_str(joined)
+                        if vm_concat_fuel(mut vm, joined) {
+                            continue
+                        }
+                        vm.frames[fi].pc = pc.to_u32()
+                        break
                     }
                     if vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
@@ -6522,7 +6596,11 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         }
                         vm.stack[slot] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
-                        continue
+                        if vm_concat_fuel(mut vm, joined) {
+                            continue
+                        }
+                        vm.frames[fi].pc = pc.to_u32()
+                        break
                     }
                     if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)

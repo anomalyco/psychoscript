@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: a loop of built-in calls or long string concatenations stops close to `timeout_ms` / `slice_ms`. A built-in
+  call now counts 50 instructions toward the next clock check, as in the TypeScript and Rust engines, and a
+  concatenation of 64Ki units or more counts one per 4Ki units. Before this, `for (;;) s.toUpperCase()` on a string of
+  2^20 characters ran for about 3.3 s under a 100 ms `timeout_ms`; it now stops after about 0.35 s. The charge only
+  paces clock reads: `max_steps` still counts instructions alone.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
