@@ -223,6 +223,10 @@ priv struct Vm {
     /// its own compares its exit against this, so a global step, clock or heap limit still catches
     /// up instead of being reset by every short loop entered from a native.
     last_limit_steps: u64
+    /// Work built-ins reported (elements, characters or code units they went through) since the
+    /// last budget check they caused. It never touches `steps`, so `maxSteps` still counts
+    /// instructions alone; it only makes the clock get read sooner. See [[vm_charge_work]].
+    work: u64
     start_ns: u64
     slice_start_ns: u64
     rng_state: u64
@@ -522,6 +526,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         batch_calls: false
         steps: 0u64
         last_limit_steps: 0u64
+        work: 0u64
         start_ns: 0u64
         slice_start_ns: 0u64
         rng_state: seed
@@ -3962,6 +3967,25 @@ priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
         if vm.has_fatal { return false }
     }
     true
+}
+
+/// How much reported built-in work (see [[vm_charge_work]]) passes between two budget checks: a
+/// few milliseconds of element or character steps.
+priv const WORK_CHECK_INTERVAL: u64 = 1_048_576u64
+
+/// Reports `units` of work a built-in did or is about to do (one per element, character or code
+/// unit it goes through) and checks the budgets once `WORK_CHECK_INTERVAL` units have built up.
+/// A call that goes through millions of elements, or a loop of such calls, then stops near
+/// `timeoutMs` / `sliceMs` instead of running for as many instructions as it takes to reach the
+/// next instruction-count check. `false` means a limit was hit and the caller must stop.
+@inline
+@overflow(wrap)
+priv fn vm_charge_work(mut vm: Vm, units: u64) -> bool needs { std.sys.Clock } {
+    if vm.has_fatal { return false }
+    vm.work += if units < WORK_CHECK_INTERVAL { units } else { WORK_CHECK_INTERVAL }
+    if vm.work < WORK_CHECK_INTERVAL { return true }
+    vm.work = 0u64
+    vm_check_limits(mut vm, 0u64)
 }
 
 /// Final rooted heap-limit check for a single-call builtin returning `val`: pushes `val` as a

@@ -1557,6 +1557,9 @@ priv struct BiJsonSnap {
     is_array: bool,
     child_keys: Vec<u32>,
     child_snaps: Vec<i32>,
+    /// An object's key id to its position in `child_keys`, so neither the parse (a repeated key
+    /// replaces the earlier one) nor the reviver walk scans the key list once per member.
+    child_index: Map<u32, u32>,
 }
 
 /// Parses JSON source into a parallel snapshot tree for `JSON.parse(text, reviver)` context.
@@ -1584,7 +1587,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
         pos += 1u64
         let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
         let sidx: i32 = snaps.len().to_i32()
-        snaps.push(BiJsonSnap { raw_val: SLOT_UNINIT, source_sid: 0u32, is_array: false, child_keys: [], child_snaps: [] })
+        snaps.push(BiJsonSnap { raw_val: SLOT_UNINIT, source_sid: 0u32, is_array: false, child_keys: [], child_snaps: [], child_index: Map.new<u32, u32>() })
         while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 }
         if pos < u.len() && u[pos] == 0x7du16 {
             pos += 1u64
@@ -1601,19 +1604,15 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
             let v_opt: Option<(Slot, i32)> = bi_json_snap_val(mut vm, u, mut pos, depth + 1u32, mut snaps)
             let (vv, vs): (Slot, i32) = match v_opt { .Some(p) => p, .None => return .None }
             obj_define_prop(mut vm.heap, oid, kid, false, vv, PROP_DEFAULT)
-            let replaced: bool = false
-            let ci: u64 = 0u64
-            while ci < snaps[sidx.to_u64()].child_keys.len() {
-                if snaps[sidx.to_u64()].child_keys[ci] == kid {
-                    snaps[sidx.to_u64()].child_snaps[ci] = vs
-                    replaced = true
-                    break
-                }
-                ci += 1u64
-            }
-            if !replaced {
-                snaps[sidx.to_u64()].child_keys.push(kid)
-                snaps[sidx.to_u64()].child_snaps.push(vs)
+            let si: u64 = sidx.to_u64()
+            match snaps[si].child_index.lookup(kid) {
+                .Some(ci) => { snaps[si].child_snaps[ci.to_u64()] = vs },
+                .None => {
+                    let at: u32 = snaps[si].child_keys.len().to_u32()
+                    snaps[si].child_keys.push(kid)
+                    snaps[si].child_snaps.push(vs)
+                    snaps[si].child_index.insert(kid, at)
+                },
             }
             while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 }
             if pos >= u.len() { return .None }
@@ -1628,7 +1627,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
         let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
         let ap: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
         let sidx: i32 = snaps.len().to_i32()
-        snaps.push(BiJsonSnap { raw_val: SLOT_UNINIT, source_sid: 0u32, is_array: true, child_keys: [], child_snaps: [] })
+        snaps.push(BiJsonSnap { raw_val: SLOT_UNINIT, source_sid: 0u32, is_array: true, child_keys: [], child_snaps: [], child_index: Map.new<u32, u32>() })
         while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 }
         if pos < u.len() && u[pos] == 0x5du16 {
             pos += 1u64
@@ -1695,7 +1694,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
     while si < pos { slice_u.push(u[si]); si += 1u64 }
     let src_id: u32 = str_alloc_utf16(mut vm.strs, slice_u)
     let sidx: i32 = snaps.len().to_i32()
-    snaps.push(BiJsonSnap { raw_val: prim, source_sid: src_id, is_array: false, child_keys: [], child_snaps: [] })
+    snaps.push(BiJsonSnap { raw_val: prim, source_sid: src_id, is_array: false, child_keys: [], child_snaps: [], child_index: Map.new<u32, u32>() })
     .Some((prim, sidx))
 }
 
@@ -1789,13 +1788,8 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                 for k in keys {
                     let csnap: i32 = -1i32
                     if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && !snaps[snap_idx.to_u64()].is_array {
-                        let ci: u64 = 0u64
-                        while ci < snaps[snap_idx.to_u64()].child_keys.len() {
-                            if snaps[snap_idx.to_u64()].child_keys[ci] == k.key {
-                                csnap = snaps[snap_idx.to_u64()].child_snaps[ci]
-                                break
-                            }
-                            ci += 1u64
+                        if snaps[snap_idx.to_u64()].child_index.lookup(k.key) is .Some(ci) {
+                            csnap = snaps[snap_idx.to_u64()].child_snaps[ci.to_u64()]
                         }
                     }
                     let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver, csnap, snaps)
@@ -1853,7 +1847,17 @@ priv struct BiJsonEmitState {
     /// The byte length of the matching `clean_key_words` entry: 4..=8 when the word holds the
     /// whole member prefix, 0 when only the id is cached and the key text is still copied.
     clean_key_lens: Vec<u8>,
+    /// Array elements and object members visited so far; every `BI_JSON_TICK_MASK + 1` of them
+    /// the walk checks the output length and reports its work, see [[bi_json_tick]].
+    ticks: u64,
 }
+
+/// One less than how many members the writers visit between two looks at the limits (4096, the
+/// `>> 12` in [[bi_json_tick_slow]]).
+priv const BI_JSON_TICK_MASK: u64 = 4095u64
+
+/// The tick cost of a member the shared writer visits, see [[bi_json_tick]].
+priv const BI_JSON_SLOW_TICK: u64 = 8u64
 
 /// The slot count of the clean-key cache.
 priv const BI_JSON_CLEAN_KEY_SLOTS: u64 = 64u64
@@ -1999,6 +2003,39 @@ priv fn bi_json_raise_type(mut vm: Vm, raise: bool, msg: str) {
 /// Throws a RangeError when the caller wants errors raised.
 priv fn bi_json_raise_range(mut vm: Vm, raise: bool, msg: str) {
     if raise { vm_throw_range(mut vm, msg) }
+}
+
+/// Counts one array element or object member the fast writer reads straight off the heap and,
+/// every `BI_JSON_TICK_MASK + 1` of them, stops a walk whose text is already longer than any string
+/// can be, or which has run past the time limits. A huge sparse array, a long property list or a
+/// value that reaches the same objects many times otherwise writes for as long as it takes before
+/// either is looked at. `false` means the walk must stop: the RangeError was raised (when `raise`
+/// is on) or a limit was hit.
+@inline
+@overflow(wrap)
+priv fn bi_json_tick(mut vm: Vm, mut st: BiJsonEmitState) -> bool needs { std.sys.Clock } {
+    st.ticks = st.ticks + 1u64
+    if (st.ticks & BI_JSON_TICK_MASK) != 0u64 { return true }
+    bi_json_tick_check(mut vm, mut st)
+}
+
+/// [[bi_json_tick]] for a member the shared writer names and reads as a property, which takes
+/// several times longer: it counts `BI_JSON_SLOW_TICK`.
+@overflow(wrap)
+priv fn bi_json_tick_slow(mut vm: Vm, mut st: BiJsonEmitState) -> bool needs { std.sys.Clock } {
+    let before: u64 = st.ticks
+    st.ticks = before + BI_JSON_SLOW_TICK
+    if (st.ticks >> 12u64) == (before >> 12u64) { return true }
+    bi_json_tick_check(mut vm, mut st)
+}
+
+/// The look at the output length and the limits that [[bi_json_tick]] makes now and then.
+priv fn bi_json_tick_check(mut vm: Vm, mut st: BiJsonEmitState) -> bool needs { std.sys.Clock } {
+    if st.out.len() > MAX_STRING_LEN {
+        bi_json_raise_range(mut vm, st.raise, "Invalid string length")
+        return false
+    }
+    vm_charge_work(mut vm, BI_JSON_TICK_MASK + 1u64)
 }
 
 /// Writes the newline and gap repeats that a non-empty gap puts before a member.
@@ -2385,6 +2422,7 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
         st.out.push_byte(0x5bu8)
         let i: u64 = 0u64
         while i < n {
+            if !bi_json_tick_slow(mut vm, mut st) { return .None }
             if i > 0u64 { st.out.push_byte(0x2cu8) }
             bi_json_newline(mut st, depth + 1u32)
             if direct && i < vm.heap.arrays[payload.to_u64()].len() {
@@ -2432,6 +2470,7 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
             // A child's `toJSON` can delete a property under the walk, so the live list length is
             // re-read before every index.
             if pi >= vm.heap.objs[id.to_u64()].props.len() { break }
+            if !bi_json_tick_slow(mut vm, mut st) { return .None }
             let p: Prop = vm.heap.objs[id.to_u64()].props[pi]
             pi = pi + 1u64
             if (p.flags & PROP_ENUM) == 0u8 { continue }
@@ -2469,6 +2508,7 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
     st.out.push_byte(0x7bu8)
     let first: bool = true
     for key in keys {
+        if !bi_json_tick_slow(mut vm, mut st) { return .None }
         let prep: Option<Slot> = bi_json_prepare(mut vm, mut st, value, key)
         let item: Slot = match prep { .Some(v) => v, .None => return .None }
         if val_is_undef(item) { continue }
@@ -2632,6 +2672,7 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
             st.out.push_byte(0x5bu8)
             let i: u64 = 0u64
             while i < n {
+                if !bi_json_tick(mut vm, mut st) { return false }
                 if i > 0u64 { st.out.push_byte(0x2cu8) }
                 // A member's getter or `toJSON` can shrink the array under the walk: any slot past
                 // the live length reads as a hole (and serializes as `null` per ECMA-262).
@@ -2684,6 +2725,7 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
             // A child's `toJSON` can delete a property under the walk, so the live list length is
             // re-read before every index; the count taken above only bounds the visit.
             if pi >= vm.heap.objs[at].props.len() { break }
+            if !bi_json_tick(mut vm, mut st) { return false }
             let p: Prop = vm.heap.objs[at].props[pi]
             pi = pi + 1u64
             if (p.flags & PROP_ENUM) == 0u8 { continue }
@@ -2846,6 +2888,7 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
         clean_keys: clean,
         clean_key_words: clean_words,
         clean_key_lens: clean_lens,
+        ticks: 0u64,
     }
     let flag: bool = false
     if has_replacer {
@@ -2885,13 +2928,15 @@ priv fn bi_json_stringify_slot(mut vm: Vm, val: Slot, max_depth: u32) -> Option<
 }
 
 /// The property list of an array replacer: string and number entries, first occurrence kept.
-priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> {
+priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> needs { std.sys.Clock } {
     let out: Vec<u32> = Vec.new<u32>()
     if !val_is_obj(replacer) { return out }
     let id: u32 = val_as_id(replacer)
     let n: u64 = bi_str_array_len(vm, id)
+    let seen: StrSet = str_set_new()
     let i: u64 = 0u64
     while i < n {
+        if (i & 1023u64) == 1023u64 && !vm_charge_work(mut vm, 1024u64) { return out }
         // A sparse replacer array keeps its elements as own properties named by their index, so
         // the element is the index's own property; its slot store is empty and must not be read.
         let e: Slot = SLOT_UNDEF
@@ -2929,13 +2974,7 @@ priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> {
             }
         }
         if has {
-            let dup: bool = false
-            let j: u64 = 0u64
-            while j < out.len() {
-                if str_eq(vm.strs, out[j], key) { dup = true }
-                j = j + 1u64
-            }
-            if !dup { out.push(key) }
+            if str_set_add(vm.strs, mut seen, key) { out.push(key) }
         }
         i = i + 1u64
     }
@@ -3009,7 +3048,16 @@ priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     let proto: i32 = vm.protos.object_proto.to_i32()
     let holder: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
     obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, snap_val, PROP_DEFAULT)
+    // The reviver can run long enough for a collection: the holder (and through it the parsed
+    // tree) and the source texts `context.source` hands out are rooted for the whole walk, or the
+    // ids would be reused under it.
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(holder))
+    for sn in snaps {
+        if sn.source_sid != 0u32 { vm.stack.push(val_str(sn.source_sid)) }
+    }
     let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps)
+    vm.stack.truncate(root_mark)
     match out { .Some(v) => v, .None => SLOT_UNDEF }
 }
 
@@ -3025,6 +3073,7 @@ priv fn bi_json_m_stringify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     let has_replacer: bool = prom_supported_callback(vm, replacer)
     let has_props: bool = !has_replacer && bi_str_is_array(vm, replacer)
     let props: Vec<u32> = if has_props { bi_json_property_list(mut vm, replacer) } else { Vec.new<u32>() }
+    if vm.has_fatal { return SLOT_UNDEF }
     let gap: str = bi_json_space_gap(mut vm, space)
     let max_depth: u32 = vm.limits.max_value_depth
     let text_opt: Option<u32> = bi_json_stringify_value(mut vm, val, replacer, has_replacer, props, has_props, gap, max_depth, true)

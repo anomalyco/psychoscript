@@ -1190,6 +1190,7 @@ priv fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bo
                 }
             }
             let n: u64 = bi_typed_ta_len(vm, src_id)
+            if !vm_charge_work(mut vm, n) { return SLOT_UNDEF }
             let made: Option<u32> = bi_typed_new_ta(mut vm, kind, n, proto)
             if made is .Some(dest) {
                 let i: u64 = 0
@@ -1218,6 +1219,7 @@ priv fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bo
         let want: f64 = if np.0 { np.1 } else { 0.0f64 }
         let idx: Option<u64> = bi_typed_to_index(mut vm, want, "typed array length")
         if idx is .Some(len) {
+            if !vm_charge_work(mut vm, len) { return SLOT_UNDEF }
             let made: Option<u32> = bi_typed_new_ta(mut vm, kind, len, proto)
             if made is .Some(id) { return val_obj(id) }
         }
@@ -1737,6 +1739,12 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
     let kind: u8 = view.elem_kind
     let esz: u64 = obj_elem_size(kind)
     let sid: u64 = view.store_id.to_u64()
+    // Every method here but `at` and `subarray` may go through all n elements (a sort several
+    // times over), so a loop of them on a large array reaches the time limits within a call or two.
+    if op != 0u32 && op != 2u32 {
+        let work: u64 = if op == 6u32 || op == 7u32 { n * 16u64 } else { n }
+        if !vm_charge_work(mut vm, work) { return SLOT_UNDEF }
+    }
     if op == 0u32 {
         let a: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, 0u64)
         if a is .Some(ap) {
@@ -1988,12 +1996,32 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
     let sep_val: Option<u32> = if has_sep { ops_to_string(mut vm, args[0]) } else { .Some(ATOM_EMPTY) }
     if sep_val is .Some(sep_id) {
         let sep: str = if !has_sep { "," } else { str_get_utf8(vm.strs, sep_id) }
+        let sep_units: u64 = if !has_sep { 1u64 } else { str_len_utf16(vm.strs, sep_id) }
+        // Every element prints at least one character, so the text's length is known to be too
+        // long before any of it is built; past that, the code units are counted as they are written
+        // (element text is ASCII, one unit per byte).
+        if n > 0u64 && (n > MAX_STRING_LEN || (n - 1u64) * sep_units + n > MAX_STRING_LEN) {
+            vm_throw_range(mut vm, "Invalid string length")
+            return SLOT_UNDEF
+        }
         let out: str = ""
+        let units: u64 = 0u64
         let i: u64 = 0
         while i < n {
-            if i > 0u64 { out.push(sep) }
+            if i > 0u64 {
+                out.push(sep)
+                units += sep_units
+            }
             let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) { out.push(bi_typed_elem_str(mut vm, kind, v)) }
+            if e is .Some(v) {
+                let text: str = bi_typed_elem_str(mut vm, kind, v)
+                units += text.len()
+                out.push(text)
+            }
+            if units > MAX_STRING_LEN {
+                vm_throw_range(mut vm, "Invalid string length")
+                return SLOT_UNDEF
+            }
             i += 1u64
         }
         return val_str(str_alloc(mut vm.strs, out))

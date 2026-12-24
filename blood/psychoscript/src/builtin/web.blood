@@ -1552,22 +1552,15 @@ priv fn bi_web_params_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
     val_obj(it)
 }
 
-// Stable sort of entries by key.
+// Stable sort of entries by key: positions sorted by key with ties in list order, so equal keys
+// keep their order and a long list is not sorted by insertion.
 priv fn bi_web_stable_sort(mut entries: Vec<KeyValPair>) {
-    let n: u64 = entries.len()
-    let i: u64 = 1u64
-    while i < n {
-        let j: u64 = i
-        while j > 0u64 {
-            if bi_web_str_lt(entries[j].key, entries[j - 1u64].key) {
-                entries.swap(j, j - 1u64)
-                j = j - 1u64
-            } else {
-                break
-            }
-        }
-        i = i + 1u64
+    let order: Vec<u32> = bi_web_headers_order(entries)
+    let sorted: Vec<KeyValPair> = Vec.with_capacity<KeyValPair>(order.len())
+    for at in order {
+        sorted.push(entries[at.to_u64()].clone())
     }
+    entries = sorted
 }
 
 // URLSearchParams.append, delete, get, getAll, has, set and sort.
@@ -1861,6 +1854,20 @@ priv fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
     entries.push(pair.clone())
 }
 
+// Append a validated pair to an entries list whose names `index` maps to their positions, so a
+// constructor fed many pairs finds the entry to join in one lookup instead of a scan.
+priv fn bi_web_headers_append_indexed(mut entries: Vec<KeyValPair>, mut index: Map<str, u64>, pair: KeyValPair) {
+    if pair.key != "set-cookie" {
+        if index.lookup(pair.key) is .Some(at) {
+            let joined: str = bi_web_concat3(entries[at].val, ", ", pair.val)
+            entries[at].val = joined
+            return
+        }
+        index.insert(pair.key.clone(), entries.len())
+    }
+    entries.push(pair.clone())
+}
+
 // new Headers(init).
 priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
@@ -1869,6 +1876,7 @@ priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot 
     }
     let init: Slot = bi_web_arg(args, 0u64)
     let entries: Vec<KeyValPair> = Vec.new<KeyValPair>()
+    let index: Map<str, u64> = Map.new<str, u64>()
     if !val_is_undef(init) {
         if !val_is_obj(init) {
             vm_throw_type(mut vm, "new Headers expects a record, iterable pairs or Headers")
@@ -1929,7 +1937,7 @@ priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot 
                 let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, raw_kn, str_get_utf8(vm.strs, vsid))
                 if ok is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
                 let pair: KeyValPair = if ok is .Some(v) { v } else { return SLOT_UNDEF }
-                bi_web_headers_append(mut entries, pair)
+                bi_web_headers_append_indexed(mut entries, mut index, pair)
             }
         } else {
             let oid_h: u32 = val_as_id(init)
@@ -1952,7 +1960,7 @@ priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot 
                     let ok: Option<KeyValPair> = bi_web_header_pair(mut vm, raw_kn2, str_get_utf8(vm.strs, vsid))
                     if ok is .None { return SLOT_UNDEF }
                     let pair: KeyValPair = if ok is .Some(v) { v } else { return SLOT_UNDEF }
-                    bi_web_headers_append(mut entries, pair)
+                    bi_web_headers_append_indexed(mut entries, mut index, pair)
                 }
                 i = i + 1u64
             }
@@ -2017,30 +2025,23 @@ priv fn bi_web_headers_has_name(entries: Vec<KeyValPair>, name: str) -> bool {
     false
 }
 
-// Order indices sorted by header name.
+// Order indices sorted by name, ties in list order.
 priv fn bi_web_headers_order(entries: Vec<KeyValPair>) -> Vec<u32> {
-    let order: Vec<u32> = Vec.new<u32>()
+    let order: Vec<u32> = Vec.with_capacity<u32>(entries.len())
     let i: u64 = 0u64
     while i < entries.len() {
         order.push(i.to_u32())
         i = i + 1u64
     }
-    let a: u64 = 1u64
-    while a < order.len() {
-        let j: u64 = a
-        while j > 0u64 {
-            let x: u32 = order[j]
-            let y: u32 = order[j - 1u64]
-            if bi_web_str_lt(entries[x.to_u64()].key, entries[y.to_u64()].key) {
-                order[j] = y
-                order[j - 1u64] = x
-                j = j - 1u64
-            } else {
-                break
-            }
-        }
-        a = a + 1u64
-    }
+    order.sort_by(|x: u32, y: u32| -> std.Ordering {
+        let a: str = entries[x.to_u64()].key
+        let b: str = entries[y.to_u64()].key
+        if bi_web_str_lt(a, b) { std.Ordering.Less }
+        else if bi_web_str_lt(b, a) { std.Ordering.Greater }
+        else if x < y { std.Ordering.Less }
+        else if x > y { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
     order
 }
 

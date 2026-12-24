@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Blood engine: `JSON.stringify` with a key list, `for...in`, `Object.keys` and other key walks over many integer
+  keys, `URLSearchParams.prototype.sort`, `new Headers(pairs)`, Headers iteration, `JSON.parse` with a reviver, and
+  cutting a sparse array's `length` took time growing with the square of their input; they are now linear or
+  `n log n`. Built-ins that go through many elements or characters (typed array methods and constructors, BigInt
+  arithmetic and printing, `for...in`, `JSON.stringify` walks) report that work so `timeoutMs` and `sliceMs` are
+  checked within a call or two of a loop of them (`maxSteps` still counts instructions only), and `JSON.stringify`
+  stops with `RangeError: Invalid string length` as soon as its text passes the longest string instead of after
+  writing all of it, as does a typed array `join`. `JSON.parse` with a reviver no longer loses the parsed value when a
+  collection runs during the walk (an object of 50,000 keys came back empty).
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

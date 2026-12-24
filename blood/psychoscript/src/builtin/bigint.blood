@@ -208,6 +208,7 @@ priv fn bi_big_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Sl
     }
     if op == BI_BP_VALUE_OF { return self_val }
     let b: BigIntVal = vm.heap.bigints[val_as_id(self_val).to_u64()].clone()
+    if !vm_charge_work(mut vm, ops_big_square_work(b, b)) { return SLOT_UNDEF }
     if op == BI_BP_TO_LOCALE {
         let loc_arg: Slot = bi_col_arg(args, 0u64)
         let opt_arg: Slot = bi_col_arg(args, 1u64)

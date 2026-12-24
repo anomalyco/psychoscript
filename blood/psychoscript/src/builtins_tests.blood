@@ -678,3 +678,33 @@ test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
     }
 }
 
+
+test "builtins: key lists, sorts and joins keep their results on long inputs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        // JSON.stringify with a key list: first occurrence of each name kept, numbers named.
+        assert tbi_text(mut rt, "JSON.stringify({a:1,b:2,'1':3}, ['b','a','b',1,'a'])") == "{\"b\":2,\"a\":1,\"1\":3}"
+        assert tbi_text(mut rt, "(()=>{const a=[];for(let i=0;i<50000;i++)a.push(i%7);return JSON.stringify({0:'x',6:'y',7:'z'},a)})()") == "{\"0\":\"x\",\"6\":\"y\"}"
+        // for...in: a key shadowed on the prototype chain appears once, in own-then-proto order.
+        assert tbi_text(mut rt, "(()=>{const p={a:1,z:2};const o=Object.create(p);o.z=3;o.b=4;const ks=[];for(const k in o)ks.push(k);return ks.join(',')})()") == "z,b,a"
+        assert tbi_text(mut rt, "(()=>{const o={};for(let i=0;i<50000;i++)o['k'+i]=1;let c=0;for(const k in o)c++;return c})()") == "50000"
+        // Integer keys sort ascending, ahead of the other keys.
+        assert tbi_text(mut rt, "Object.keys({b:1,10:1,2:1,a:1,0:1}).join(',')") == "0,2,10,b,a"
+        assert tbi_text(mut rt, "(()=>{const o={};for(let i=30000;i>0;i--)o[i*3]=1;const k=Object.keys(o);return k.length+'|'+k[0]+'|'+k[k.length-1]})()") == "30000|3|90000"
+        // URLSearchParams.sort and Headers keep equal names in order.
+        assert tbi_text(mut rt, "(()=>{const p=new URLSearchParams('c=1&a=2&b=3&a=1&c=0');p.sort();return p.toString()})()") == "a=2&a=1&b=3&c=1&c=0"
+        assert tbi_text(mut rt, "(()=>{const ps=[];for(let i=20000;i>0;i--)ps.push(['k'+String(i).padStart(5,'0'),String(i)]);const p=new URLSearchParams(ps);p.sort();const k=[...p.keys()];return k[0]+'|'+k[k.length-1]})()") == "k00001|k20000"
+        assert tbi_text(mut rt, "(()=>{const h=new Headers([['B','1'],['a','2'],['b','3'],['Set-Cookie','x'],['set-cookie','y']]);return [...h].map(e=>e.join('=')).join(';')})()") == "a=2;b=1, 3;set-cookie=x;set-cookie=y"
+        assert tbi_text(mut rt, "(()=>{const ps=[];for(let i=0;i<20000;i++)ps.push(['x-'+(i%1000),String(i)]);const h=new Headers(ps);return [...h.keys()].length+'|'+h.get('x-1').split(', ').length})()") == "1000|20"
+        // JSON.parse with a reviver: every key survives a long walk (the parsed tree stays rooted
+        // while the reviver allocates), a repeated key keeps the later value and source text.
+        assert tbi_text(mut rt, "(()=>{const o={};for(let i=0;i<60000;i++)o['k'+i]=i;const r=JSON.parse(JSON.stringify(o),(k,v)=>v);return Object.keys(r).length+'|'+r.k59999})()") == "60000|59999"
+        assert tbi_text(mut rt, "(()=>{let src='';JSON.parse('{\"a\":1,\"a\":20}',(k,v,c)=>{if(k==='a')src=c.source;return v});return src})()") == "20"
+        // Cutting a sparse array's length drops every index past it and nothing else.
+        assert tbi_text(mut rt, "(()=>{const s=[];for(let i=0;i<5000;i++)s[i*1000]=i;s.foo=1;s.length=2001;return Object.keys(s).join(',')})()") == "0,1000,2000,foo"
+        // A typed array join longer than any string fails before the text is built.
+        assert tbi_error(mut rt, "new Uint8Array(1e7).join('ab '.repeat(1000))").contains("Invalid string length")
+        assert tbi_text(mut rt, "new Uint8Array([1,2,3]).join('--')") == "1--2--3"
+        assert tbi_error(mut rt, "(()=>{const s=[];s[4000000000]=1;return JSON.stringify(s)})()").contains("Invalid string length")
+    }
+}

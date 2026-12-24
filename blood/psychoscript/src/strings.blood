@@ -949,6 +949,83 @@ priv fn str_hash_cache(mut tbl: StrTable, id: u32) -> u64 {
     hv
 }
 
+/// A list of distinct texts, by value and not by id: `ids[i]` is the i-th text added. Up to
+/// `STR_SET_LINEAR_MAX` members a lookup scans them; past that it costs one hash and the `str_eq`
+/// of the few members sharing it, where a scan would cost one `str_eq` per member. A
+/// lone-surrogate string is a member like any other (no interning is involved), so it matches
+/// exactly the texts `str_eq` says it equals.
+priv struct StrSet {
+    /// Text hash to the position of the latest member with that hash; empty while the set is
+    /// small enough to scan.
+    heads: Map<u64, u32>,
+    ids: Vec<u32>,
+    /// The position of the previous member with the same hash, or `STR_SET_END`.
+    next: Vec<u32>,
+}
+
+/// The end of a `StrSet` hash chain.
+priv const STR_SET_END: u32 = 0xffff_ffffu32
+
+/// How many members a `StrSet` holds before it hashes them.
+priv const STR_SET_LINEAR_MAX: u64 = 16u64
+
+priv fn str_set_new() -> StrSet {
+    StrSet { heads: Map.new<u64, u32>(), ids: Vec.new<u32>(), next: Vec.new<u32>() }
+}
+
+/// The position of the member with the same text as `id`, if there is one.
+priv fn str_set_find(tbl: StrTable, set: StrSet, id: u32) -> Option<u64> {
+    if set.ids.len() <= STR_SET_LINEAR_MAX {
+        let i: u64 = 0u64
+        while i < set.ids.len() {
+            if str_eq(tbl, set.ids[i], id) { return .Some(i) }
+            i += 1u64
+        }
+        return .None
+    }
+    let h: u64 = str_hash(tbl, id)
+    let cur: u32 = match set.heads.lookup(h) { .Some(at) => at, .None => return .None }
+    while cur != STR_SET_END {
+        let at: u64 = cur.to_u64()
+        if str_eq(tbl, set.ids[at], id) { return .Some(at) }
+        cur = set.next[at]
+    }
+    .None
+}
+
+/// Links member `at` into its hash chain.
+priv fn str_set_link(tbl: StrTable, mut set: StrSet, at: u64) {
+    let h: u64 = str_hash(tbl, set.ids[at])
+    let prev: u32 = match set.heads.lookup(h) { .Some(p) => p, .None => STR_SET_END }
+    set.next[at] = prev
+    set.heads.insert(h, at.to_u32())
+}
+
+/// Adds `id`, which the caller has checked is not a member yet, and returns its position.
+priv fn str_set_push(tbl: StrTable, mut set: StrSet, id: u32) -> u64 {
+    let at: u64 = set.ids.len()
+    set.ids.push(id)
+    set.next.push(STR_SET_END)
+    if at == STR_SET_LINEAR_MAX {
+        // The set has just outgrown a scan: hash every member, this one included.
+        let i: u64 = 0u64
+        while i <= at {
+            str_set_link(tbl, mut set, i)
+            i += 1u64
+        }
+    } else if at > STR_SET_LINEAR_MAX {
+        str_set_link(tbl, mut set, at)
+    }
+    at
+}
+
+/// Adds `id` unless a member already has its text; `true` when it was added.
+priv fn str_set_add(tbl: StrTable, mut set: StrSet, id: u32) -> bool {
+    if str_set_find(tbl, set, id) is .Some(_) { return false }
+    let _at: u64 = str_set_push(tbl, mut set, id)
+    true
+}
+
 /// Every code unit of `id`, as a fresh `Vec`.
 priv fn str_to_utf16(tbl: StrTable, id: u32) -> Vec<u16> {
     let n: u64 = str_len_utf16(tbl, id)

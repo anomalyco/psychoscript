@@ -448,3 +448,30 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         }
     }
 }
+
+test "hostile: heavy built-in calls and long built-in walks stop near timeoutMs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_timeout_ms = true
+        lim.timeout_ms = 200u64
+        let progs: Vec<str> = [
+            "const b = new Uint8Array(1 << 20); for (;;) b.sort()",
+            "const b = new Uint8Array(1 << 20); for (;;) new Uint8Array(b)",
+            "const b = new Uint8Array(1 << 20); for (;;) b.reverse()",
+            "for (;;) String(3n ** 60000n)",
+            "const s = []; s[4000000000] = 1; return JSON.stringify(s).length",
+            "let a = {}; for (let i = 0; i < 40; i++) a = [a, a]; return JSON.stringify(a).length",
+        ]
+        for js in progs {
+            let start: u64 = std.sys.Clock.now()
+            let o: OutcomeData = thost_run(lim, js)
+            let ms: u64 = (std.sys.Clock.now() - start) / 1_000_000u64
+            let kind: str = diag_kind_name(o.error)
+            // The two JSON walks may instead reach the longest string first: either way they stop.
+            let stopped: bool = kind == "TimeoutExceeded" || o.error.message.contains("Invalid string length")
+            // Generous against slow machines and debug builds; each ran for seconds to minutes.
+            let verdict: str = if !o.ok && stopped && ms <= 5000u64 { "stopped" } else { "${js}: ok=${o.ok} kind=${kind} ms=${ms}" }
+            assert verdict == "stopped"
+        }
+    }
+}

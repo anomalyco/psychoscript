@@ -917,7 +917,7 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(it))
     vm.stack.push(val_obj(root))
-    let seen: Vec<u32> = Vec.new<u32>()
+    let seen: StrSet = str_set_new()
     let out: Vec<u32> = Vec.new<u32>()
     let id: u32 = root
     let depth: u64 = 0u64
@@ -928,10 +928,14 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
             vm.stack.truncate(root_mark)
             return SLOT_UNDEF
         }
+        if !vm_charge_work(mut vm, keys.len()) {
+            vm.stack.truncate(root_mark)
+            return SLOT_UNDEF
+        }
         for k in keys {
             if k.is_sym { continue }
-            if iter_seen_has(vm, seen, k.key) { continue }
-            seen.push(k.key)
+            // Compared as text, so a lone surrogate key still matches the one it shadows.
+            if !str_set_add(vm.strs, mut seen, k.key) { continue }
             out.push(k.key)
         }
         depth += 1u64
@@ -946,16 +950,6 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
     vm.stack.truncate(root_mark)
     if !vm_heap_point_slot(mut vm, val_obj(it)) { return SLOT_UNDEF }
     val_obj(it)
-}
-
-/// Whether `seen` already holds `key` (compared as text, so a lone surrogate key still matches).
-priv fn iter_seen_has(vm: Vm, seen: Vec<u32>, key: u32) -> bool {
-    let i: u64 = 0u64
-    while i < seen.len() {
-        if str_eq(vm.strs, seen[i], key) { return true }
-        i += 1u64
-    }
-    false
 }
 
 // -- built-in cursors ----------------------------------------------------------------------

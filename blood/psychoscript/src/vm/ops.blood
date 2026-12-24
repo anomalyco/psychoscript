@@ -1051,6 +1051,7 @@ priv fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Se
     if val_is_sym(s) { return vm_intern_key(mut vm, ops_sym_display(val_as_id(s))) }
     if val_is_big(s) {
         let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone()
+        if !vm_charge_work(mut vm, ops_big_square_work(b, b)) { return .None }
         let text: str = big_to_str(b, 10u32)
         return vm_str_alloc_checked(mut vm, text)
     }
@@ -1230,6 +1231,18 @@ priv fn ops_big_done(mut vm: Vm, r: Option<BigIntVal>) -> Option<Slot> {
     .None
 }
 
+/// The work of a BigInt step whose cost grows with the product of its operands' sizes (a
+/// multiplication, a division, or the repeated division that prints one): limbs times limbs, for
+/// [[vm_charge_work]].
+@overflow(wrap)
+priv fn ops_big_square_work(a: BigIntVal, b: BigIntVal) -> u64 {
+    let la: u64 = a.limbs.len() + 1u64
+    let lb: u64 = b.limbs.len() + 1u64
+    // Past 2^32 limbs either way the product is beyond any interval; keep it from wrapping.
+    if la > 0xffff_ffffu64 || lb > 0xffff_ffffu64 { return 0xffff_ffff_ffff_ffffu64 }
+    la * lb
+}
+
 /// The BigInt stored in a Slot, cloned out of the arena.
 priv fn ops_big_val(vm: Vm, s: Slot) -> BigIntVal {
     vm.heap.bigints[val_as_id(s).to_u64()].clone()
@@ -1290,6 +1303,7 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
         let bx: BigIntVal = ops_big_val(vm, x)
         let by: BigIntVal = ops_big_val(vm, y)
         if op == OP_SUB { return ops_big_done(mut vm, big_sub(bx, by)) }
+        if op != OP_POW && !vm_charge_work(mut vm, ops_big_square_work(bx, by)) { return .None }
         if op == OP_MUL { return ops_big_done(mut vm, big_mul(bx, by)) }
         if op == OP_DIV {
             if ops_big_zero(by) {
@@ -1309,7 +1323,12 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
             vm_throw_range(mut vm, "Exponent must be non-negative")
             return .None
         }
-        return ops_big_done(mut vm, big_pow(bx, by))
+        let pw: Option<BigIntVal> = big_pow(bx, by)
+        // The squarings cost about the square of the result's size, known only once it is built.
+        if pw is .Some(pv) {
+            if !vm_charge_work(mut vm, ops_big_square_work(pv, pv)) { return .None }
+        }
+        return ops_big_done(mut vm, pw)
     }
     let fx: f64 = val_as_num(x)
     let fy: f64 = val_as_num(y)
@@ -1757,21 +1776,29 @@ priv fn ops_sparse_index_write(mut vm: Vm, id: u32, recv: Slot, idx: u64, val: S
 /// Sets a sparse array's length, dropping the indices at or past it.
 priv fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
     obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_num(want.to_f64()), PROP_WRIT)
-    let doomed: Vec<u32> = Vec.new<u32>()
-    let n: u64 = vm.heap.objs[id.to_u64()].props.len()
+    // One pass keeps every property but the configurable indices at or past `want`, and the
+    // property index is rebuilt once: deleting them one at a time shifted the list and rebuilt the
+    // index after each, which cost the square of the element count.
+    let oid: u64 = id.to_u64()
+    let n: u64 = vm.heap.objs[oid].props.len()
+    let kept: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let p: Prop = vm.heap.objs[id.to_u64()].props[i]
-        if !p.is_sym {
-            let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
-            if at is .Some(x) {
-                if x.to_u64() >= want { doomed.push(p.key) }
-            }
+        let p: Prop = vm.heap.objs[oid].props[i]
+        let doomed: bool = if p.is_sym || (p.flags & PROP_FIXED) != 0u8 { false } else {
+            match str_parse_array_index(vm.strs, p.key) { .Some(x) => x.to_u64() >= want, .None => false }
+        }
+        if !doomed {
+            if kept != i { vm.heap.objs[oid].props[kept] = p }
+            kept += 1u64
         }
         i += 1u64
     }
-    for k in doomed {
-        obj_delete_prop(mut vm.heap, id, k, false)
+    if kept != n {
+        vm.heap.objs[oid].props.truncate(kept)
+        if vm.heap.objs[oid].prop_idx != OBJ_NO_PROP_IDX {
+            heap_rebuild_prop_idx(mut vm.heap, id)
+        }
     }
     true
 }
@@ -2464,39 +2491,30 @@ priv fn ops_own_keys_canonical(vm: Vm, obj_id: u32, include_non_enum: bool, incl
     let kind: u8 = ops_obj_kind(vm, obj_id)
     let push_length: bool = include_non_enum && kind == KIND_ARRAY
     let nprops: u64 = vm.heap.objs[obj_id.to_u64()].props.len()
-    let keys: Vec<u32> = Vec.new<u32>()
-    let vals: Vec<u32> = Vec.new<u32>()
+    // (index, key) pairs, sorted by index with ties in property order and the later duplicates of
+    // an index dropped: one sort, where an insertion sort and a membership scan per key made an
+    // object with many integer keys cost the square of their count.
+    let pairs: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
     let i: u64 = 0u64
     while i < nprops {
         let p: Prop = vm.heap.objs[obj_id.to_u64()].props[i]
         if !p.is_sym {
             let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
-            if at is .Some(x) {
-                if !vals.contains(x) {
-                    keys.push(p.key)
-                    vals.push(x)
-                }
-            }
+            if at is .Some(x) { pairs.push((x, i.to_u32())) }
         }
         i += 1u64
     }
-    let a: u64 = 1u64
-    while a < keys.len() {
-        let kv: u32 = keys[a]
-        let iv: u32 = vals[a]
-        let b: u64 = a
-        let going: bool = true
-        while going && b > 0u64 {
-            if vals[b - 1u64] > iv {
-                keys[b] = keys[b - 1u64]
-                vals[b] = vals[b - 1u64]
-                b -= 1u64
-            } else {
-                going = false
-            }
+    pairs.sort_by(|a: (u32, u32), b: (u32, u32)| -> std.Ordering {
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater }
+        else if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let keys: Vec<u32> = Vec.with_capacity<u32>(pairs.len())
+    let a: u64 = 0u64
+    while a < pairs.len() {
+        if a == 0u64 || pairs[a].0 != pairs[a - 1u64].0 {
+            keys.push(vm.heap.objs[obj_id.to_u64()].props[pairs[a].1.to_u64()].key)
         }
-        keys[b] = kv
-        vals[b] = iv
         a += 1u64
     }
     let j: u64 = 0u64
@@ -2574,15 +2592,25 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
         let p: Prop = vm.heap.objs[obj_id.to_u64()].props[i]
         if !p.is_sym {
             let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
-            if at is .Some(x) {
-                if !idxs.contains(x) { idxs.push(x) }
-            }
+            if at is .Some(x) { idxs.push(x) }
         }
         i += 1u64
     }
     idxs.sort_by(|a: u32, b: u32| -> std.Ordering {
         if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
     })
+    // Sorted, so a duplicate index (a dense element that is also an own property) is a neighbour:
+    // one pass drops it, where a membership scan per property cost the square of their count.
+    let kept: u64 = 0u64
+    let di: u64 = 0u64
+    while di < idxs.len() {
+        if kept == 0u64 || idxs[di] != idxs[kept - 1u64] {
+            idxs[kept] = idxs[di]
+            kept += 1u64
+        }
+        di += 1u64
+    }
+    idxs.truncate(kept)
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(obj_id))
     let j: u64 = 0u64
