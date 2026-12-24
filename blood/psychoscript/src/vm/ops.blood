@@ -1421,6 +1421,10 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
     if val_is_str(a) && val_is_str(b) {
         let ia: u32 = val_as_id(a)
         let ib: u32 = val_as_id(b)
+        if !str_concat_fits(vm.strs, ia, ib) {
+            vm_throw_range(mut vm, "Invalid string length")
+            return .None
+        }
         if vm.limits.has_max_heap_bytes {
             let la: u64 = str_len_utf16(vm.strs, ia)
             let lb: u64 = str_len_utf16(vm.strs, ib)
@@ -1440,7 +1444,8 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
     // so the result takes no formatter and no second text allocation.
     if val_is_str(a) && val_is_num(b) {
         let x: f64 = val_as_num(b)
-        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+        // A result past `MAX_STRING_LEN` goes on to the general path below, which throws for it.
+        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x && str_concat_i64_fits(vm.strs, val_as_id(a), x.to_i64()) {
             let ia: u32 = val_as_id(a)
             // The digits appended are 12 bytes at most: a sign, an i32's ten digits and slack.
             if !vm.limits.has_max_heap_bytes || str_len_utf16(vm.strs, ia) + 12u64 <= vm.limits.max_heap_bytes {
@@ -1479,6 +1484,10 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
         if sy is .None { return .None }
         let ia: u32 = if sx is .Some(v) { v } else { ATOM_EMPTY }
         let ib: u32 = if sy is .Some(v) { v } else { ATOM_EMPTY }
+        if !str_concat_fits(vm.strs, ia, ib) {
+            vm_throw_range(mut vm, "Invalid string length")
+            return .None
+        }
         // Fail closed before allocating: a concatenation whose result would already exceed the
         // heap budget is a memory-limit failure, not a transient allocation the meter catches later.
         if vm.limits.has_max_heap_bytes {

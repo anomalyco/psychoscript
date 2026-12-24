@@ -2590,7 +2590,11 @@ priv fn bi_arr_to_locale_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> 
             let text: u32 = if text_opt is .Some(x) { x } else { ATOM_EMPTY }
             str_append_units_fast(vm.strs, text, mut out)
         }
-        if out.len() >= MAX_STRING_LEN { break }
+        if out.len() > MAX_STRING_LEN {
+            bi_arr_drop(mut vm, this_val, keep_recv)
+            vm_throw_range(mut vm, "Invalid string length")
+            return SLOT_UNDEF
+        }
         i += 1u64
     }
     if out.len() == 0u64 {

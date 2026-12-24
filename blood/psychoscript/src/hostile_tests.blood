@@ -448,3 +448,54 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         }
     }
 }
+
+test "hostile: `+`, `+=`, template literals and toLocaleString throw past 2^24 characters" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // Each program builds a string one code unit over the limit; none may come back cut.
+        let over: Vec<str> = [
+            "const s = 'x'.repeat(2 ** 24); const r = s + 'y'; return [r.length, r.at(-1)];",
+            "const s = 'x'.repeat(2 ** 24); const r = `$${s}y`; return [r.length, r.at(-1)];",
+            "let r = 'x'.repeat(2 ** 24); r += 'y'; return [r.length, r.at(-1)];",
+            "let r = 'x'.repeat(2 ** 24); r += 7; return [r.length, r.at(-1)];",
+            "const s = 'x'.repeat(2 ** 24 - 1); const r = s + 77; return [r.length, r.at(-1)];",
+            "const s = 'x'.repeat(2 ** 24 - 1); const r = `$${s}$${-7}`; return [r.length, r.at(-1)];",
+            "function f() { let r = 'x'.repeat(2 ** 24); r += 'y'; return r; } const r = f(); return [r.length, r.at(-1)];",
+            "function f() { let r = 'x'.repeat(2 ** 24); r += 7; return r; } const r = f(); return [r.length, r.at(-1)];",
+            "const r = ['x'.repeat(2 ** 24), 'y'].toLocaleString(); return [r.length, r.at(-1)];",
+            "const r = ['x'.repeat(2 ** 24 - 1), 'y'].toLocaleString(); return [r.length, r.at(-1)];",
+            "const r = 'x'.repeat(2 ** 24).concat('y'); return [r.length, r.at(-1)];",
+            "const r = ['x'.repeat(2 ** 24), 'y'].join(''); return [r.length, r.at(-1)];",
+        ]
+        // The same text at exactly the limit is still a string.
+        let at_limit: Vec<str> = [
+            "const s = 'x'.repeat(2 ** 24 - 1); const r = s + 'y'; return [r.length, r.at(-1)];",
+            "const s = 'x'.repeat(2 ** 24 - 1); const r = `$${s}y`; return [r.length, r.at(-1)];",
+            "let r = 'x'.repeat(2 ** 24 - 1); r += 'y'; return [r.length, r.at(-1)];",
+            "function f() { let r = 'x'.repeat(2 ** 24 - 1); r += 'y'; return r; } const r = f(); return [r.length, r.at(-1)];",
+            "const r = ['x'.repeat(2 ** 24 - 2), 'y'].toLocaleString(); return [r.length, r.at(-1)];",
+        ]
+        // No limits take the dispatch loop's fast paths; a heap or string budget takes `ops_add`.
+        let lims: Vec<VmLimits> = []
+        lims.push(diag_limits_default())
+        let lim_heap: VmLimits = diag_limits_default()
+        lim_heap.has_max_heap_bytes = true
+        lim_heap.max_heap_bytes = 1_073_741_824u64
+        lims.push(lim_heap)
+        let lim_strs: VmLimits = diag_limits_default()
+        lim_strs.has_max_strings = true
+        lim_strs.max_strings = 1_000_000u64
+        lims.push(lim_strs)
+        for li in 0..lims.len() {
+            for code in over {
+                let out: OutcomeData = thost_run(lims[li], code)
+                let got: str = if out.ok { "ok:${out.value_json}" } else { out.error.message }
+                assert "lim=${li}:${code}:${got}".contains("Invalid string length")
+            }
+            for code in at_limit {
+                let out: OutcomeData = thost_run(lims[li], code)
+                let got: str = if out.ok { out.value_json } else { "error:${out.error.message}" }
+                assert "lim=${li}:${code}:${got}" == "lim=${li}:${code}:[16777216,\"y\"]"
+            }
+        }
+    }
+}

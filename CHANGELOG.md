@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: `+`, `+=`, template literals and `Array.prototype.toLocaleString` throw `RangeError: Invalid string length`
+  for a result longer than 2^24 characters, as `concat`, `join` and the TypeScript engine do, instead of silently
+  cutting it to 2^24 characters.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

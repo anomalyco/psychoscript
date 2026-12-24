@@ -544,6 +544,20 @@ priv fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     out
 }
 
+/// Whether `a` ++ `b` fits in `MAX_STRING_LEN` code units. `str_concat` clamps a longer result,
+/// so a caller that has to throw `RangeError` instead asks this first.
+@inline
+priv fn str_concat_fits(tbl: StrTable, a: u32, b: u32) -> bool {
+    str_len_utf16(tbl, a) + str_len_utf16(tbl, b) <= MAX_STRING_LEN
+}
+
+/// Whether `a` followed by the decimal spelling of `n` fits in `MAX_STRING_LEN` code units:
+/// the same question as `str_concat_fits`, asked before `str_concat_str_i64`.
+@inline
+priv fn str_concat_i64_fits(tbl: StrTable, a: u32, n: i64) -> bool {
+    str_len_utf16(tbl, a) + std.text.i64_len(n) <= MAX_STRING_LEN
+}
+
 priv fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a }
     if a == ATOM_EMPTY && str_entry_ok(tbl, b) { return b }

@@ -5411,7 +5411,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     continue
                 }
                 if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(lhs) {
-                    if val_is_str(rhs) {
+                    if val_is_str(rhs) && str_concat_fits(vm.strs, val_as_id(lhs), val_as_id(rhs)) {
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
@@ -5419,7 +5419,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     }
                     if vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x && str_concat_i64_fits(vm.strs, val_as_id(lhs), x.to_i64()) {
                             let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(lhs), x.to_i64())
                             vm.stack[n - 2u64] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
@@ -5576,7 +5576,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     // string joined with an integer, whose decimal spelling is written straight into
                     // the grow arena instead of being formed and then copied. Bounded heaps take the
                     // cold path so the heap meter accounts for every concatenated grow buffer.
-                    if !vm.limits.has_max_strings && val_is_str(lhs) && val_is_str(rhs) {
+                    if !vm.limits.has_max_strings && val_is_str(lhs) && val_is_str(rhs) && str_concat_fits(vm.strs, val_as_id(lhs), val_as_id(rhs)) {
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
@@ -5584,7 +5584,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     }
                     if !vm.limits.has_max_strings && val_is_str(lhs) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x && str_concat_i64_fits(vm.strs, val_as_id(lhs), x.to_i64()) {
                             let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(lhs), x.to_i64())
                             vm.stack[n - 2u64] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
@@ -6107,13 +6107,13 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     continue
                 }
                 if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) {
-                    if val_is_str(rhs) {
+                    if val_is_str(rhs) && str_concat_fits(vm.strs, val_as_id(cur), val_as_id(rhs)) {
                         vm.stack[slot] = val_str(str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs)))
                         continue
                     }
                     if vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x && str_concat_i64_fits(vm.strs, val_as_id(cur), x.to_i64()) {
                             vm.stack[slot] = val_str(str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64()))
                             continue
                         }
@@ -6514,7 +6514,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && val_is_str(rhs) {
+                    if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && val_is_str(rhs) && str_concat_fits(vm.strs, val_as_id(cur), val_as_id(rhs)) {
                         let joined: u32 = if b == 1u32 {
                             str_concat_sole(mut vm.strs, val_as_id(cur), val_as_id(rhs))
                         } else {
@@ -6526,7 +6526,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     }
                     if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x && str_concat_i64_fits(vm.strs, val_as_id(cur), x.to_i64()) {
                             let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64())
                             vm.stack[slot] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
