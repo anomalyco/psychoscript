@@ -356,6 +356,24 @@ test "builtins: date utc iso parse and getters" {
     }
 }
 
+test "builtins: date parses legacy formats" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "Date.parse('June 15, 2024')") == "1718409600000"
+        assert tbi_text(mut rt, "Date.parse('2024-01-02 03:04:05')===Date.UTC(2024,0,2,3,4,5)") == "true"
+        assert tbi_text(mut rt, "Date.parse('Tue Jan 02 2024 03:04:05 GMT+0100 (CET)')") == "1704161045000"
+        assert tbi_text(mut rt, "Date.parse('Thu, 01 Jan 1970 00:00:00 GMT+0130')") == "-5400000"
+        assert tbi_text(mut rt, "Date.parse('1/2/2024 3:04 PM')===Date.UTC(2024,0,2,15,4)") == "true"
+        assert tbi_text(mut rt, "Date.parse('1/2/2024 12:30 AM')===Date.UTC(2024,0,2,0,30)") == "true"
+        assert tbi_text(mut rt, "Date.parse('2024/01/02')===Date.UTC(2024,0,2)") == "true"
+        assert tbi_text(mut rt, "Date.parse('June 5')===Date.UTC(2001,5,5)") == "true"
+        assert tbi_text(mut rt, "Date.parse('5')===Date.UTC(2001,4,1)") == "true"
+        assert tbi_text(mut rt, "[Date.parse('garbage'),Date.parse('12:00'),Date.parse('Jan Feb 2024'),Date.parse('99999999999999999999/1/1')].join()") == "NaN,NaN,NaN,NaN"
+        assert tbi_text(mut rt, "new Date(Date.UTC(-5,5,15)).toLocaleString()") == "6/15/6, 12:00:00 AM"
+        assert tbi_text(mut rt, "(()=>{try{Date.prototype.getTime.call({})}catch(e){return e.message}})()") == "Date.prototype.getTime called on incompatible receiver a data object."
+    }
+}
+
 test "builtins: date setters and invalid date" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()

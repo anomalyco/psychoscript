@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: `Date.parse` and `new Date(string)` accept the same non-ISO formats as the TypeScript and Rust engines
+  (`June 15, 2024`, `2024-01-02 03:04:05`, `1/2/2024 3:04 PM`, `2024/01/02`, `2024-1-2`, `toString` output such as
+  `Tue Jan 02 2024 03:04:05 GMT+0100 (CET)`, and the like) instead of returning `NaN`. `toLocaleString` writes years
+  before 1 AD without a sign as en-US does (`-5` is `6`), and Date methods called on a non-Date name the receiver in
+  their `TypeError` (`called on incompatible receiver a data object.`).
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
