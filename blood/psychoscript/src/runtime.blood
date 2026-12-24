@@ -309,6 +309,10 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     if rt.is_session {
         return rt_unwrap_session_promise(mut rt)
     }
+    // Only once the run is finishing: a promise that rejected while a call was still pending may
+    // be awaited and caught in a later slice. A session call's awaited promise is left to
+    // `rt_unwrap_session_promise`, which turns its rejection into the call's error.
+    prom_collect_unhandled(mut rt.active_vm)
     rt_finish_active(mut rt)
 }
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: a promise rejected and never awaited after a suspended host call was answered with `rt_resume_call` now
+  becomes a `warnings` diagnostic, as it already did before the first suspension and does in the TypeScript engine.
+  Before, the run ended `ok` with no warning.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

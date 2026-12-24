@@ -798,3 +798,51 @@ return JSON.stringify({ pre, snaps, finalLen: out.length });
     }
 }
 
+/// A fresh runtime with the durable async host function `job` for the resume tests below.
+priv fn trt_job_runtime() -> Runtime needs { std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_register_host_fn(mut rt, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+    rt
+}
+
+test "runtime: rejections left un-awaited after rt_resume_call become warnings" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // Rejected after the only host call was answered.
+        let a: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut a, "await job(1); Promise.reject(new Error('lost')); await null; return 1").ok
+        let a_done: OutcomeData = rt_resume_call(mut a, 1u64, false, "", "1")
+        assert a_done.ok && a_done.value_json == "1"
+        assert a_done.warnings.len() == 1u64
+        assert a_done.warnings[0u64].message == "Unhandled rejection from an un-awaited promise."
+
+        // An un-awaited async function that throws after its host call, while another call is still pending.
+        let b: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut b, "async function f() { await job(1); throw new Error('lost') } f(); await job(2); return 1").ok
+        assert rt_resume_call(mut b, 1u64, false, "", "1").ok
+        let b_done: OutcomeData = rt_resume_call(mut b, 2u64, false, "", "2")
+        assert b_done.ok && b_done.value_json == "1"
+        assert b_done.warnings.len() == 1u64
+
+        // A rejection the program handles is not reported.
+        let c: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut c, "await job(1); try { await Promise.reject(new Error('seen')) } catch {} return 2").ok
+        let c_done: OutcomeData = rt_resume_call(mut c, 1u64, false, "", "1")
+        assert c_done.ok && c_done.value_json == "2"
+        assert c_done.warnings.len() == 0u64
+
+        // A top-level rejection after a resume is still the run's error, not a warning.
+        let d: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut d, "await job(1); throw new Error('top')").ok
+        let d_done: OutcomeData = rt_resume_call(mut d, 1u64, false, "", "1")
+        assert !d_done.ok
+        assert d_done.warnings.len() == 0u64
+
+        // A rejection that settles while another call is pending, then is awaited and caught later.
+        let e: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut e, "const a = job(1); const b = job(2); await a; try { await b } catch {} return 3").ok
+        assert rt_resume_call(mut e, 2u64, true, "", "\"no\"").ok
+        let e_done: OutcomeData = rt_resume_call(mut e, 1u64, false, "", "1")
+        assert e_done.ok && e_done.value_json == "3"
+        assert e_done.warnings.len() == 0u64
+    }
+}
