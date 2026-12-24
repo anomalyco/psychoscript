@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: a counted `for` loop whose body is just `s += piece` no longer copies all the text built so far on every
+  step once that text holds a character beyond ASCII. The builder's UTF-16 text now grows in place and its UTF-8
+  spelling is rebuilt once when the loop ends, as the ASCII builder already worked: 256 appends of 8,192 characters
+  with an `é` in each went from about 860 ms to about 5 ms. Other `+=` shapes (a `while` loop, a body with more than
+  one statement) still copy for text beyond ASCII.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

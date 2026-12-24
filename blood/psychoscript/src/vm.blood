@@ -2779,7 +2779,7 @@ priv fn vm_unwind(mut vm: Vm) {
 /// running: an exception that escapes a native-driven inner loop leaves the outer loop to unwind
 /// its own frames, so a handler in an outer frame still receives the reason on its stack.
 priv fn vm_unwind_to(mut vm: Vm, floor: u64) {
-    vm.strs.sole_grow_id = STR_NO_GROW
+    str_sole_end(mut vm.strs)
     while vm.has_exception {
         let n: u64 = vm.frames.len()
         if n == 0u64 {
@@ -5876,7 +5876,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     if nv < vm_val_as_num(vl) {
                         pc = b.to_u64()
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_sole_end(mut vm.strs)
                     }
                     continue
                 }
@@ -5905,7 +5905,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     if nv <= vm_val_as_num(vl) {
                         pc = b.to_u64()
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_sole_end(mut vm.strs)
                     }
                     continue
                 }
@@ -5934,7 +5934,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     if nv < limit {
                         pc = body_pc
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_sole_end(mut vm.strs)
                     }
                     continue
                 }
@@ -5963,7 +5963,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                     if nv <= limit {
                         pc = body_pc
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_sole_end(mut vm.strs)
                     }
                     continue
                 }

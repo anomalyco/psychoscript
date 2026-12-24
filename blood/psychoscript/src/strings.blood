@@ -140,9 +140,14 @@ priv struct StrTable {
     /// Every hit is verified against `alive` and exact bytes; entries are never GC roots.
     ci_tag: Vec<u64>,
     ci_id: Vec<u32>,
-    /// Freshly allocated private grow-buffer id owned exclusively by an in-progress loop-local
-    /// `OP_STR_APPEND_LOCAL (b=1)` builder, or `STR_NO_GROW`. Cleared at loop exit, unwind, and GC.
+    /// Freshly allocated id owned exclusively by an in-progress loop-local
+    /// `OP_STR_APPEND_LOCAL (b=1)` builder, or `STR_NO_GROW`: a private grow buffer for ASCII text,
+    /// or a plain entry whose `utf16` grows in place for text beyond ASCII. Ended by
+    /// [[str_sole_end]] at loop exit, unwind, and GC.
     sole_grow_id: u32,
+    /// Whether `sole_grow_id` is a non-ASCII builder whose `utf16` has grown past its `utf8`, which
+    /// [[str_sole_end]] then rebuilds once instead of on every append.
+    sole_utf8_stale: bool,
 }
 
 /// The table with all `ATOM_BASE_COUNT` atoms interned as ids `0..52`.
@@ -161,6 +166,7 @@ priv fn str_table_new() -> StrTable {
         ci_tag: Vec.new<u64>(),
         ci_id: Vec.new<u32>(),
         sole_grow_id: STR_NO_GROW,
+        sole_utf8_stale: false,
     }
     str_seed_atoms(mut tbl)
     tbl
@@ -501,13 +507,31 @@ priv fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32
 /// In-place builder append for a loop-local string proved unaliased inside its loop (`b == 1` on
 /// `OP_STR_APPEND_LOCAL`): when `a == tbl.sole_grow_id`, appends `b`'s bytes straight onto `a`'s
 /// private grow buffer and advances `grow_refs[a].len` in place with zero `StrEntry` allocation.
+/// Text beyond ASCII takes the same shape through the entry itself: `b`'s units go onto the end of
+/// `a`'s own `utf16` and the UTF-8 spelling is rebuilt once by [[str_sole_end]], so such a loop
+/// is linear too instead of copying everything built so far on every step.
 /// On the first call (or any non-sole string), allocates a fresh entry via `str_concat` so any
 /// pre-loop alias keeps its original immutable text, then marks the newly allocated private grow
-/// entry as `sole_grow_id`.
+/// entry (or fresh non-ASCII entry) as `sole_grow_id`.
 priv fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a }
     let ai: u64 = a.to_u64()
     let bi: u64 = b.to_u64()
+    if a != STR_NO_GROW && a == tbl.sole_grow_id && a != b && ai < tbl.entries.len() && bi < tbl.entries.len() {
+        // A sole entry beyond ASCII has no grow ref, so only this branch can extend it. Well-formed
+        // text appended to well-formed text stays well-formed, so `has_lone_surrogates` holds.
+        if tbl.entries[ai].alive && !tbl.entries[ai].is_ascii && tbl.entries[bi].alive && !tbl.entries[bi].has_lone_surrogates {
+            let lb: u64 = str_len_utf16(tbl, b)
+            if tbl.entries[ai].utf16.len() + lb <= MAX_STRING_LEN {
+                let units: Vec<u16> = std.mem.take(mut tbl.entries[ai].utf16)
+                str_append_entry_units(tbl, b, mut units)
+                tbl.entries[ai].utf16 = units
+                tbl.entries[ai].hash = 0u64
+                tbl.sole_utf8_stale = true
+                return a
+            }
+        }
+    }
     if a != STR_NO_GROW && a == tbl.sole_grow_id && ai < tbl.grow_refs.len() && bi < tbl.entries.len() {
         let ra: StrGrowRef = tbl.grow_refs[ai]
         if ra.buf_id != STR_NO_GROW && ra.buf_id != tbl.arena_id && tbl.entries[ai].alive {
@@ -532,16 +556,38 @@ priv fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
             }
         }
     }
-    tbl.sole_grow_id = STR_NO_GROW
+    str_sole_end(mut tbl)
     let out: u32 = str_concat(mut tbl, a, b)
     let oi: u64 = out.to_u64()
     if oi < tbl.grow_refs.len() && out != a && out != b {
         let ro: StrGrowRef = tbl.grow_refs[oi]
         if ro.buf_id != STR_NO_GROW && ro.buf_id != tbl.arena_id {
             tbl.sole_grow_id = out
+            return out
+        }
+    }
+    // A fresh plain entry beyond ASCII is just as private: nothing but the builder names it yet,
+    // and it is never a key, so its `utf16` may grow in place from the next step on.
+    if out != a && out != b && oi < tbl.entries.len() && tbl.entries[oi].alive && !tbl.entries[oi].is_ascii {
+        let no_grow: bool = oi >= tbl.grow_refs.len() || tbl.grow_refs[oi].buf_id == STR_NO_GROW
+        if no_grow && !tbl.entries[oi].interned && !tbl.entries[oi].has_lone_surrogates {
+            tbl.sole_grow_id = out
         }
     }
     out
+}
+
+/// End the sole builder, if any: a non-ASCII builder whose `utf16` grew in place gets its `utf8`
+/// rebuilt here, once, so every reader after the loop sees both spellings agree.
+priv fn str_sole_end(mut tbl: StrTable) {
+    if tbl.sole_utf8_stale {
+        let at: u64 = tbl.sole_grow_id.to_u64()
+        if tbl.sole_grow_id != STR_NO_GROW && at < tbl.entries.len() && tbl.entries[at].alive && !tbl.entries[at].is_ascii {
+            tbl.entries[at].utf8 = str_utf16_to_utf8_lossy(tbl.entries[at].utf16)
+        }
+        tbl.sole_utf8_stale = false
+    }
+    tbl.sole_grow_id = STR_NO_GROW
 }
 
 priv fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {

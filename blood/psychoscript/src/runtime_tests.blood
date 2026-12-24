@@ -798,3 +798,43 @@ return JSON.stringify({ pre, snaps, finalLen: out.length });
     }
 }
 
+test "runtime: a sole-owner loop builder beyond ASCII grows in place and keeps aliases (#473)" {
+    // The builder entry keeps its id from the second step on, so no step copies the text so far,
+    // and the UTF-8 spelling is rebuilt once when the builder ends.
+    let tbl: StrTable = str_table_new()
+    let head: u32 = str_alloc(mut tbl, "é")
+    let piece: u32 = str_alloc(mut tbl, "xy")
+    let wide: u32 = str_alloc(mut tbl, "😀")
+    let built: u32 = str_concat_sole(mut tbl, head, piece)
+    assert built != head
+    assert tbl.sole_grow_id == built
+    assert str_concat_sole(mut tbl, built, piece) == built
+    assert str_concat_sole(mut tbl, built, wide) == built
+    assert str_len_utf16(tbl, built) == 7u64
+    str_sole_end(mut tbl)
+    assert tbl.sole_grow_id == STR_NO_GROW
+    assert str_get_utf8(tbl, built) == "éxyxy😀"
+    assert str_get_utf8(tbl, head) == "é"
+
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let src: str = """
+const parts = ["a", "é", "😀", "b"];
+let out = "ü";
+const pre = out;
+const snaps = [];
+for (let k = 0; k < 3; k++) {
+  for (let i = 0; i < 100; i++) out += parts[(k + i) % 4];
+  snaps.push(out.length + ":" + [...out].slice(0, 4).join("") + ":" + [...out].slice(-2).join(""));
+}
+let lone = "";
+for (let i = 0; i < 3; i++) lone += i === 1 ? "\\ud83d" : "é";
+const m = new Map([[out, 1]]);
+return { pre, snaps, same: m.get(pre + out.slice(1)), lone: lone.length + ":" + lone.charCodeAt(1) };
+"""
+        let res: OutcomeData = rt_eval(mut rt, src)
+        assert res.ok
+        assert res.value_json == "{\"pre\":\"ü\",\"snaps\":[\"126:üaé😀:😀b\",\"251:üaé😀:ba\",\"376:üaé😀:aé\"],\"same\":1,\"lone\":\"3:55357\"}"
+    }
+}
+
