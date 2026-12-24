@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood engine: `Buffer.from` of an object that is not a byte view, an array, a Buffer's JSON
+  (`{ type: "Buffer", data: [...] }`) or an object whose `length` is a number (for example `{}`, a `Set`, or
+  `{ length: "2" }`) throws a `TypeError` with code `ERR_INVALID_ARG_TYPE`, as the TypeScript and Rust engines do,
+  instead of making an empty Buffer. Calling it with no argument or a non-string primitive throws the same error.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
