@@ -528,3 +528,80 @@ out
         assert got == "range"
     }
 }
+
+test "vm: for await over a sync generator keeps its values across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const churn = () => { for (let k = 0; k < 150000; k++) { const t = { x: k } } };
+function* g() { churn(); yield 1; churn(); yield 2 }
+const out = [];
+for await (const x of g()) out.push(x);
+JSON.stringify(out)
+""")
+        assert got == "[1,2]"
+    }
+}
+
+test "vm: for await over a sync next() keeps its values across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const churn = () => { for (let k = 0; k < 150000; k++) { const t = { x: k } } };
+const it = { [Symbol.iterator]() { let i = 0; return { next() { churn(); return { value: ++i, done: i > 3 } } } } };
+const out = [];
+for await (const x of it) out.push(x);
+JSON.stringify(out)
+""")
+        assert got == "[1,2,3]"
+    }
+}
+
+test "vm: async yield* of a sync generator keeps its values across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const churn = () => { for (let k = 0; k < 150000; k++) { const t = { x: k } } };
+function* g() { churn(); yield 1; churn(); yield 2 }
+async function* h() { yield* g() }
+const q = h();
+const a = (await q.next()).value;
+const b = (await q.next()).value;
+JSON.stringify([a, b])
+""")
+        assert got == "[1,2]"
+    }
+}
+
+test "vm: async-from-sync return keeps its promise across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const churn = () => { for (let k = 0; k < 150000; k++) { const t = { x: k } } };
+const src = { [Symbol.iterator]() { return {
+    next() { return { value: 1, done: false } },
+    return(v) { churn(); return { value: { r: v }, done: true } },
+    throw(e) { churn(); return { value: { t: e }, done: true } },
+} } };
+async function* viaReturn() { yield* src }
+const r = viaReturn();
+await r.next();
+JSON.stringify((await r.return(7)).value)
+""")
+        assert got == "{\"r\":7}"
+    }
+}
+
+test "vm: async-from-sync throw keeps its promise across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const churn = () => { for (let k = 0; k < 150000; k++) { const t = { x: k } } };
+const src = { [Symbol.iterator]() { return {
+    next() { return { value: 1, done: false } },
+    return(v) { churn(); return { value: { r: v }, done: true } },
+    throw(e) { churn(); return { value: { t: e }, done: true } },
+} } };
+async function* viaThrow() { return yield* src }
+const t = viaThrow();
+await t.next();
+JSON.stringify((await t.throw(8)).value)
+""")
+        assert got == "{\"t\":8}"
+    }
+}

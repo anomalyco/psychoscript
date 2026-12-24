@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood engine: `for await` and an async generator's `yield*` over a sync iterable no longer lose a value when a
+  collection runs while the iterable's `next`, `return` or `throw` is running. The async-from-sync iterator kept its
+  result promise only in a native local during that call, so the collector freed it and the step answered
+  `undefined`. The promise now stays on the VM stack until the step returns.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

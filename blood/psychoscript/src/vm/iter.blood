@@ -2447,10 +2447,24 @@ priv fn iter_afs_next_native(mut vm: Vm, this_val: Slot, send_val: Slot) -> Slot
         vm_throw_type(mut vm, "Async-from-sync iterator next called on incompatible receiver.")
         return SLOT_UNDEF
     }
-    let oid: u32 = val_as_id(this_val)
-    let p: u64 = iter_payload(vm, oid)
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
+    // The sync source runs program code, so a collection can happen before the promise is
+    // returned: keep it, the receiver and the argument on the stack until then.
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
+    vm.stack.push(this_val)
+    vm.stack.push(send_val)
+    iter_afs_next_settle(mut vm, pid, this_val, send_val)
+    if vm.stack.len() > mark { vm.stack.truncate(mark) }
+    val_obj(pid)
+}
+
+/// Settles `pid` for `iter_afs_next_native`. The caller keeps `pid` on the stack; values read from the
+/// source are pushed there too and dropped when the caller truncates.
+priv fn iter_afs_next_settle(mut vm: Vm, pid: u32, this_val: Slot, send_val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let oid: u32 = val_as_id(this_val)
+    let p: u64 = iter_payload(vm, oid)
     let done: bool = vm.heap.iters[p].done
     let src: Slot = vm.heap.iters[p].target
     let step: Option<(Slot, bool)> = if done { .Some((SLOT_UNDEF, true)) } else { iter_next(mut vm, src, send_val) }
@@ -2458,13 +2472,13 @@ priv fn iter_afs_next_native(mut vm: Vm, this_val: Slot, send_val: Slot) -> Slot
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    vm.stack.push(v)
     if d { vm.heap.iters[p].done = true }
     let reject_src: i64 = if !d && val_is_obj(src) { val_as_id(src).to_i64() } else { -1i64 }
     iter_settle_awaited_record_src(mut vm, pid, v, d, reject_src)
-    val_obj(pid)
 }
 
 /// `return` of an async-from-sync iterator: close the sync source, answer `{value, done}`.
@@ -2475,30 +2489,44 @@ priv fn iter_afs_return_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot ne
     }
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
+    // The sync source runs program code, so a collection can happen before the promise is
+    // returned: keep it, the receiver and the argument on the stack until then.
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
+    vm.stack.push(this_val)
+    vm.stack.push(val)
+    iter_afs_return_settle(mut vm, pid, this_val, val)
+    if vm.stack.len() > mark { vm.stack.truncate(mark) }
+    val_obj(pid)
+}
+
+/// Settles `pid` for `iter_afs_return_native`. The caller keeps `pid` on the stack; values read from the
+/// source are pushed there too and dropped when the caller truncates.
+priv fn iter_afs_return_settle(mut vm: Vm, pid: u32, this_val: Slot, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let p: u64 = iter_payload(vm, val_as_id(this_val))
     let src: Slot = iter_unwrap_custom(vm, vm.heap.iters[p].target)
     if !val_is_obj(src) {
         let res: Slot = iter_make_result(mut vm, val, true)
         prom_resolve(mut vm, pid, res)
-        return val_obj(pid)
+        return
     }
     let rm_opt: Option<Slot> = ops_get_prop(mut vm, src, ATOM_RETURN, false)
     if rm_opt is .None {
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let rm: Slot = if rm_opt is .Some(f) { f } else { SLOT_UNDEF }
     if val_is_nullish(rm) {
         let res: Slot = iter_make_result(mut vm, val, true)
         prom_resolve(mut vm, pid, res)
-        return val_obj(pid)
+        return
     }
     if !ops_is_callable(vm, rm) {
         let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator return must be a function.")
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let called: Option<Slot> = if val_is_uninit(val) {
         vm_call(mut vm, rm, src, iter_no_args())
@@ -2509,20 +2537,21 @@ priv fn iter_afs_return_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot ne
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let r_obj: Slot = if called is .Some(x) { x } else { SLOT_UNDEF }
+    vm.stack.push(r_obj)
     if !val_is_obj(r_obj) {
         let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator return() result must be an object.")
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let d_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_DONE, false)
     if d_opt is .None {
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let r_done: bool = ops_truthy(vm, if d_opt is .Some(dv) { dv } else { SLOT_FALSE })
     let v_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_VALUE, false)
@@ -2530,12 +2559,12 @@ priv fn iter_afs_return_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot ne
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let r_val: Slot = if v_opt is .Some(vv) { vv } else { SLOT_UNDEF }
+    vm.stack.push(r_val)
     if r_done { vm.heap.iters[p].done = true }
     iter_settle_awaited_record(mut vm, pid, r_val, r_done)
-    val_obj(pid)
 }
 
 /// `throw` of an async-from-sync iterator: forward to sync source `throw` if present, else close & reject.
@@ -2546,19 +2575,33 @@ priv fn iter_afs_throw_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot nee
     }
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
+    // The sync source runs program code, so a collection can happen before the promise is
+    // returned: keep it, the receiver and the argument on the stack until then.
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
+    vm.stack.push(this_val)
+    vm.stack.push(val)
+    iter_afs_throw_settle(mut vm, pid, this_val, val)
+    if vm.stack.len() > mark { vm.stack.truncate(mark) }
+    val_obj(pid)
+}
+
+/// Settles `pid` for `iter_afs_throw_native`. The caller keeps `pid` on the stack; values read from the
+/// source are pushed there too and dropped when the caller truncates.
+priv fn iter_afs_throw_settle(mut vm: Vm, pid: u32, this_val: Slot, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let p: u64 = iter_payload(vm, val_as_id(this_val))
     let src: Slot = iter_unwrap_custom(vm, vm.heap.iters[p].target)
     if !val_is_obj(src) {
         vm.heap.iters[p].done = true
         prom_reject(mut vm, pid, val)
-        return val_obj(pid)
+        return
     }
     let tm_opt: Option<Slot> = ops_get_prop(mut vm, src, ATOM_THROW, false)
     if tm_opt is .None {
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let tm: Slot = if tm_opt is .Some(f) { f } else { SLOT_UNDEF }
     if val_is_nullish(tm) {
@@ -2568,36 +2611,37 @@ priv fn iter_afs_throw_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot nee
             let err: Slot = vm.exception
             vm.has_exception = false
             prom_reject(mut vm, pid, err)
-            return val_obj(pid)
+            return
         }
         let err: Slot = vm_make_error(mut vm, "TypeError", "The delegated iterator does not provide a throw() method.")
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     if !ops_is_callable(vm, tm) {
         let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator throw must be a function.")
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let called: Option<Slot> = vm_call1(mut vm, tm, src, val)
     if called is .None {
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let r_obj: Slot = if called is .Some(x) { x } else { SLOT_UNDEF }
+    vm.stack.push(r_obj)
     if !val_is_obj(r_obj) {
         let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator throw() result must be an object.")
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let d_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_DONE, false)
     if d_opt is .None {
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let r_done: bool = ops_truthy(vm, if d_opt is .Some(dv) { dv } else { SLOT_FALSE })
     if r_done { vm.heap.iters[p].done = true }
@@ -2606,10 +2650,10 @@ priv fn iter_afs_throw_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot nee
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
-        return val_obj(pid)
+        return
     }
     let r_val: Slot = if v_opt is .Some(vv) { vv } else { SLOT_UNDEF }
+    vm.stack.push(r_val)
     let reject_src: i64 = if !r_done { val_as_id(src).to_i64() } else { -1i64 }
     iter_settle_awaited_record_src(mut vm, pid, r_val, r_done, reject_src)
-    val_obj(pid)
 }
