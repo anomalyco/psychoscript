@@ -528,3 +528,97 @@ out
         assert got == "range"
     }
 }
+
+test "vm: apply keeps array-like elements read by getters across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { let n = 0; for (let i = 0; i < 200000; i++) n += [{ i }].length; return n };
+const f = (...a) => a.map((x) => x.text).join();
+f.apply(null, { length: 3, get 0() { return { text: "a" + 1 } }, get 1() { junk(); return { text: "b" + 2 } }, get 2() { junk(); return { text: "c" + 3 } } })
+""")
+        assert got == "a1,b2,c3"
+    }
+}
+
+test "vm: an async generator named only by the promise it awaits survives a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const wait = async () => { const keep = []; for (let i = 0; i < 300000; i++) keep[i % 1000] = { text: "other" + i }; return 1 };
+const make = () => { const g = async function* (o) { await wait(); yield o.text; await wait(); yield o.text }; return g({ text: "kept" }) };
+return JSON.stringify(await Promise.all((() => { const it = make(); return [it.next(), it.next()] })()))
+""")
+        assert got == "[{\"value\":\"kept\",\"done\":false},{\"value\":\"kept\",\"done\":false}]"
+    }
+}
+
+test "vm: a suspended async function's arguments object survives a collection and a snapshot" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // `f` reassigns its `arguments` binding before it waits, so only the suspended coroutine's
+        // saved frame still names the arguments object. A snapshot checks that every saved frame's
+        // `args_obj` is a live object, so a collection that freed it made the VM unrestorable.
+        let rt: Runtime = tvm_session("""
+let res = null;
+const gate = new Promise((r) => { res = r });
+async function f() { arguments = 0; await gate; return "ok" }
+const pending = f({ text: "x" + 1 }, { text: "y" + 2 });
+({ go: async function () { res(1); return await pending } })
+""")
+        let _ = rt_gc_collect(mut rt)
+        let bytes: Vec<u8> = match snap_to_bytes(rt.active_vm) {
+            .Ok(b) => b,
+            .Err(_) => [],
+        }
+        assert bytes.len() > 0u64
+        let restored: Result<Vm, str> = snap_from_bytes(bytes.view_of(), diag_limits_default(), diag_translate_default())
+        assert restored is .Ok(_)
+        let went: OutcomeData = rt_session_call(mut rt, "go", "[]")
+        assert went.error.message == ""
+        assert went.value_json == "\"ok\""
+    }
+}
+
+test "vm: builtins that read an iterable keep its values across a collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { let n = 0; for (let i = 0; i < 200000; i++) n += [{ i }].length; return n };
+function* it() { yield { text: "a" + 1 }; junk(); yield { text: "b" + 2 }; junk(); yield { text: "c" + 3 } }
+new AggregateError(it()).errors.map((x) => x.text).join()
+""")
+        assert got == "a1,b2,c3"
+    }
+}
+
+test "vm: Object.groupBy keeps every item while the callback collects" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { let n = 0; for (let i = 0; i < 200000; i++) n += [{ i }].length; return n };
+function* it() { yield { text: "a" + 1 }; yield { text: "b" + 2 }; yield { text: "c" + 3 } }
+Object.groupBy(it(), (x) => { junk(); return "k" }).k.map((x) => x.text).join()
+""")
+        assert got == "a1,b2,c3"
+    }
+}
+
+test "vm: AggregateError keeps its errors while the message converts and the cause is read" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { let n = 0; for (let i = 0; i < 200000; i++) n += [{ i }].length; return n };
+function* it() { yield { text: "a" + 1 }; yield { text: "b" + 2 } }
+const a = new AggregateError(it(), { toString() { junk(); return "m" } });
+const b = new AggregateError(it(), "m", { get cause() { junk(); return 1 } });
+[a.errors.map((x) => x.text).join(), a.message, b.errors.map((x) => x.text).join(), b.cause].join("|")
+""")
+        assert got == "a1,b2|m|a1,b2|1"
+    }
+}
+
+test "vm: an Error keeps its message while a cause getter collects" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { let n = 0; for (let i = 0; i < 200000; i++) n += [{ i }].length; return n };
+const e = new TypeError("bad" + 1, { get cause() { junk(); return 2 } });
+[e instanceof TypeError, e.message, e.cause].join("|")
+""")
+        assert got == "true|bad1|2"
+    }
+}

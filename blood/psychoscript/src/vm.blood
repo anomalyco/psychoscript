@@ -3586,6 +3586,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.frames[i].this_val)
         roots.push(vm.frames[i].callee_val)
         roots.push(vm.frames[i].ctor_obj)
+        if vm.frames[i].args_obj >= 0i32 {
+            roots.push(val_obj(vm.frames[i].args_obj.to_u32()))
+        }
         i += 1u64
     }
     i = 0u64
@@ -3610,6 +3613,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.coroutines[i].saved.this_val)
         roots.push(vm.coroutines[i].saved.callee_val)
         roots.push(vm.coroutines[i].saved.ctor_obj)
+        if vm.coroutines[i].saved.args_obj >= 0i32 {
+            roots.push(val_obj(vm.coroutines[i].saved.args_obj.to_u32()))
+        }
         i += 1u64
     }
     i = vm.jobs_head
@@ -3619,6 +3625,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.jobs[i].reaction.on_reject)
         if vm.jobs[i].reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.jobs[i].reaction.child_promise.to_u32()))
+        }
+        if gc_reaction_holds_obj(vm.jobs[i].reaction.kind) {
+            roots.push(val_obj(vm.jobs[i].reaction.aux_id))
         }
         roots.push(val_obj(vm.jobs[i].promise_id))
         roots.push(vm.jobs[i].value)
@@ -3656,6 +3665,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.running_job.reaction.on_reject)
         if vm.running_job.reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
+        }
+        if gc_reaction_holds_obj(vm.running_job.reaction.kind) {
+            roots.push(val_obj(vm.running_job.reaction.aux_id))
         }
         if vm.running_job.promise_id != VM_NO_PROMISE {
             roots.push(val_obj(vm.running_job.promise_id))

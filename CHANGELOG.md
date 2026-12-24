@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Blood engine: a collection no longer frees values still in use, which gave wrong values (`,,c3` instead of
+  `a1,b2,c3`), lost objects or an unresolved promise:
+  - the elements `f.apply`, `Reflect.apply` and `Reflect.construct` have read from an array-like while a later getter
+    runs, and the values `Math.sumPrecise`, `Object.groupBy` and `new AggregateError` have taken from an iterable
+    while a later step runs;
+  - every item `Object.groupBy` passes to its callback, not only the current one;
+  - `new AggregateError`'s errors while its message converts, and a new error of any kind (`Error`, `TypeError`,
+    `AggregateError`, ...) while a `cause` getter runs;
+  - an async generator named only by the promise it awaits;
+  - a suspended async function's `arguments` object after the function reassigns `arguments`, which made a later
+    snapshot unrestorable.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
