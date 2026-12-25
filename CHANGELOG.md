@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: an uncaught value that is not an `Error` is shown as the TypeScript engine shows it. A thrown object, array
+  or class instance (or a rejection with one) was reported as `Uncaught a non-data value`, because it was turned into
+  JSON while the exception was still pending; it is now shown as `console.log` shows it (`Uncaught {"code":4}`,
+  `Uncaught Problem {"code":4}`). A thrown string is no longer quoted (`Uncaught a text`). A value holding a
+  function, promise, collection or other runtime reference is still `Uncaught a non-data value`.
+
 - Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
   `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
   while settling the call (its promise jobs) is now charged instead of being dropped.
