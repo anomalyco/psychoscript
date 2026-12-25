@@ -4229,3 +4229,49 @@ fn template_literal_tag_errors_preserve_hint_and_location_across_modes() {
         format!("TypeError: {expected}\n    at bad (<program>:3:9)")
     );
 }
+
+/// `o[0]` with a constant index compiles to one instruction for a local `o` and one for any other: past a plain
+/// array's element, both read as any computed member does.
+#[test]
+fn constant_index_reads_fall_back_to_the_member_read() {
+    let rt = Runtime::make();
+    let out = run(
+        &rt,
+        r#"const local = (o) => o[1], other = (o) => o.x[1], second = (a, b) => a[0] - b[1];
+        const both = (o) => [local(o), other({ x: o })];
+        let built = "";
+        for (let i = 0; i < 40; i++) built += i;
+        return [
+          both([1, 2]), both([1]).map((v) => v === undefined), both([1, , 3]).map((v) => v === undefined),
+          both("ab"), both(built), both({ 1: "own" }), both(Object.create({ 1: "proto" })),
+          both({ get 1() { return this.v; }, v: 7 }), both(new Float32Array([1, 2.5])), both(5).map((v) => v === undefined),
+          second([5], [0, 3]), [[1, [2, 3]]][0][1][1], null?.[1] === undefined,
+        ];"#,
+    );
+    assert_eq!(
+        out.result.expect("result").to_json(),
+        json!([
+            [2, 2],
+            [true, true],
+            [true, true],
+            ["b", "b"],
+            ["1", "1"],
+            ["own", "own"],
+            ["proto", "proto"],
+            [7, 7],
+            [2.5, 2.5],
+            [true, true],
+            2,
+            3,
+            true
+        ])
+    );
+    for (code, at) in [
+        ("const o = null;\nreturn 1 + o[1];", (2, 12)),
+        ("const o = {};\nreturn 1 + o.x[1];", (2, 12)),
+    ] {
+        let err = run(&rt, code).result.unwrap_err();
+        assert_eq!(err.location, Some(at));
+        assert!(err.message.to_string_lossy().contains("(reading '1')"));
+    }
+}

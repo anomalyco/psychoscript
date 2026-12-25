@@ -74,6 +74,10 @@ pub enum Op {
     GetElem,
     /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
     GetElemLocalOff(u8, u32, u32),
+    /// `Int(k)` followed by `GetElem`, `k >= 0`: `obj` -> `obj[k]`.
+    GetElemI(u32),
+    /// `GetLocal(l)` followed by `GetElemI(k)`: `(l, k)`.
+    GetElemLocalI(u32, u32),
     SetElem,
     /// Statement-position `SetElem` that discards the assigned value.
     SetElemDrop,
@@ -559,6 +563,8 @@ pub(crate) fn rebase_op(
         | Op::Rest(_)
         | Op::GetElem
         | Op::GetElemLocalOff(_, _, _)
+        | Op::GetElemI(_)
+        | Op::GetElemLocalI(_, _)
         | Op::SetElem
         | Op::SetElemDrop
         | Op::PrepElemLocalOff(_, _, _)

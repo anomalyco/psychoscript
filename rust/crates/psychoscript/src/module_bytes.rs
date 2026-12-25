@@ -696,6 +696,8 @@ define_op_codec! {
     172 => Dot2Locals u32_u32,
     173 => ForLoopLt u32_u32,
     174 => ForLoopLe u32_u32,
+    175 => GetElemI u32,
+    176 => GetElemLocalI u32_u32,
 }
 
 // ---------- encode ----------
@@ -1582,6 +1584,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                     check_local(a)?;
                     check_local(b)?;
                 }
+                Op::GetElemLocalI(l, _) => check_local(l)?,
                 Op::GetElemLocalOff(_, arr, idx)
                 | Op::PrepElemLocalOff(_, arr, idx)
                 | Op::SetElemLocalOff(_, arr, idx) => {
@@ -1803,6 +1806,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                 | Op::Arguments
                 | Op::Rest(_)
                 | Op::GetElem
+                | Op::GetElemI(_)
                 | Op::SetElem
                 | Op::SetElemDrop
                 | Op::DestructElem
