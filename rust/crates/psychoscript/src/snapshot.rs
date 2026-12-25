@@ -1483,13 +1483,22 @@ impl Enc<'_> {
             Kind::Cross(c) => self.cross(c),
             Kind::ListIter { items, pos } => json!(["li", self.vals(items), pos]),
             Kind::Namespace(ns) => json!(["t", (!ns.is_root()).then_some(ns.parent), ns.name]),
-            Kind::HostItems(hooks) => match hooks[2] {
-                Value::Undef => json!(["hi", self.val(&hooks[0]), self.val(&hooks[1])]),
-                del => json!([
+            Kind::HostItems(hooks) => match (hooks[2], hooks[3]) {
+                (Value::Undef, Value::Undef) => {
+                    json!(["hi", self.val(&hooks[0]), self.val(&hooks[1])])
+                }
+                (del, Value::Undef) => json!([
                     "hi",
                     self.val(&hooks[0]),
                     self.val(&hooks[1]),
                     self.val(&del)
+                ]),
+                (del, keys) => json!([
+                    "hi",
+                    self.val(&hooks[0]),
+                    self.val(&hooks[1]),
+                    self.val(&del),
+                    self.val(&keys)
                 ]),
             },
             Kind::Resolvers { promise, done } => json!(["r", promise, done]),
@@ -3466,11 +3475,16 @@ impl Dec<'_> {
                 pos: u32_(f(2)?)?,
             },
             "hi" => {
-                let del = match j.as_array().and_then(|a| a.get(3)) {
+                let arr = j.as_array();
+                let del = match arr.and_then(|a| a.get(3)) {
                     Some(v) => self.val(v)?,
                     None => Value::Undef,
                 };
-                Kind::HostItems(Box::new([self.val(f(1)?)?, self.val(f(2)?)?, del]))
+                let keys = match arr.and_then(|a| a.get(4)) {
+                    Some(v) => self.val(v)?,
+                    None => Value::Undef,
+                };
+                Kind::HostItems(Box::new([self.val(f(1)?)?, self.val(f(2)?)?, del, keys]))
             }
             "t" => Kind::Namespace(NsPath {
                 parent: match f(1)? {

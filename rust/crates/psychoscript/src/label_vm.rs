@@ -1823,6 +1823,30 @@ impl Vm {
         if self.heap[src as usize].flags & crate::object::ACCESSORS != 0 {
             return Err(self.label_unsupported("A spread of an object with getters"));
         }
+        if self.has_host_items_keys(src) {
+            let label = if excluded.is_empty() {
+                "Object spread"
+            } else {
+                "Object destructuring"
+            };
+            self.enumerable_source(label, &inner)?;
+            let before = self.heap[target as usize].props.len(&self.shapes);
+            let mut entries = self.read_host_item_entries(src, excluded)?;
+            entries.extend(self.own_symbol_entries(src));
+            self.heap[target as usize]
+                .props
+                .reserve_exact(entries.len());
+            for (k, v) in entries {
+                if !excluded.contains(&k) {
+                    let v = self.relabel(v, set);
+                    self.define(target, k, v);
+                }
+            }
+            if excluded.is_empty() {
+                self.charge_props(target, before);
+            }
+            return Ok(());
+        }
         if excluded.is_empty() {
             self.spread_props(target, &inner)?;
         } else {

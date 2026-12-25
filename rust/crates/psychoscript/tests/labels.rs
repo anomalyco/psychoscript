@@ -1575,6 +1575,143 @@ fn a_host_items_delete_that_answers_labeled_fails_and_nothing_after_it() {
 }
 
 #[test]
+fn a_host_items_keys_that_answers_labeled_fails_and_nothing_after_it() {
+    use psychoscript::{HostItemsHooks, Val};
+    let rt = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+        .globals(|_| {
+            [
+                (
+                    "known",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_default()
+                            .labeled(labels(&["from:k"]))
+                    })),
+                ),
+                (
+                    "make5",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        ctx.host_items_with(
+                            args.get(0),
+                            HostItemsHooks::new(args.get(1))
+                                .set(args.get(2))
+                                .delete(args.get(3))
+                                .keys(args.get(4)),
+                        )
+                    })),
+                ),
+                (
+                    "nothing",
+                    HostValue::from(HostFunction::direct(|_, _| Ok(Val::undefined()))),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        const hiArr = make5(null, nothing, undefined, undefined, () => known("k", ["a"]))
+        const hiElem = make5(null, nothing, undefined, undefined, () => [known("k", "a")])
+        let msgArr = ""
+        let msgElem = ""
+        try { Object.keys(hiArr) } catch (e) { msgArr = e.message }
+        try { Object.keys(hiElem) } catch (e) { msgElem = e.message }
+        return [msgArr, msgElem, [3, 1].map((x) => x + 1)]
+        "#,
+    );
+    let v = out.json().unwrap();
+    assert!(v[0].as_str().unwrap().contains("labeled"), "{v}");
+    assert!(v[1].as_str().unwrap().contains("labeled"), "{v}");
+    assert_eq!(v[2], json!([4, 2]));
+}
+
+#[test]
+fn labeled_host_items_with_keys_propagates_labels_and_runs_hooks_once_on_spread() {
+    use psychoscript::HostItemsHooks;
+    let rt = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+        .globals(|_| {
+            [
+                (
+                    "tag",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        Ok(ctx.label(args.get(0), &labels(&["from:k"])))
+                    })),
+                ),
+                (
+                    "make5",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        ctx.host_items_with(
+                            args.get(0),
+                            HostItemsHooks::new(args.get(1))
+                                .set(args.get(2))
+                                .delete(args.get(3))
+                                .keys(args.get(4)),
+                        )
+                    })),
+                ),
+                (
+                    "seen",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let mut out: Vec<String> = args
+                            .first()
+                            .and_then(|v| v.labels())
+                            .map(|ls| ls.iter().map(|l| l.as_str().to_owned()).collect())
+                            .unwrap_or_default();
+                        out.sort();
+                        HostValue::from(out.join(","))
+                    })),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        let keysCalls = 0
+        let getCalls = 0
+        const data = { a: 1, b: 2 }
+        const hi = tag(make5(
+            null,
+            (k) => { getCalls++; return data[k] },
+            undefined,
+            undefined,
+            () => { keysCalls++; return Object.keys(data) }
+        ))
+        const spread = { ...hi }
+        const spreadCalls = [keysCalls, getCalls]
+        const { a, ...rest } = hi
+        const restCalls = [keysCalls, getCalls]
+        const ks = Object.keys(hi)
+        const vals = Object.values(hi)
+        return {
+            spreadA: spread.a,
+            spreadLabels: seen(spread.a),
+            restB: rest.b,
+            restLabels: seen(rest.b),
+            aLabels: seen(a),
+            ksLabels: seen(ks),
+            valsLabels: seen(vals),
+            spreadCalls,
+            restCalls,
+        }
+        "#,
+    );
+    assert_eq!(
+        out.json().unwrap(),
+        json!({
+            "spreadA": 1,
+            "spreadLabels": "from:k",
+            "restB": 2,
+            "restLabels": "from:k",
+            "aLabels": "from:k",
+            "ksLabels": "from:k",
+            "valsLabels": "from:k",
+            "spreadCalls": [1, 2],
+            "restCalls": [2, 4],
+        })
+    );
+}
+
+#[test]
 fn the_memory_a_session_reports_counts_its_labels() {
     let (rt, _, _) = runtime(&[]);
     let measure = |code: &str| {

@@ -154,6 +154,35 @@ pub fn to_data(vm: &mut Vm, v: &Value) -> Result<Data, Value> {
     Ok(to_data_inner(vm, v, Key::Empty, &mut stack)?.unwrap_or(Data::Null))
 }
 
+#[cold]
+#[inline(never)]
+fn to_data_host_items(vm: &mut Vm, id: Id, stack: &mut Vec<Id>) -> Result<Data, Value> {
+    let entries = vm.own_entries(id)?;
+    let root_base = vm.stack.len();
+    for &(k, val) in &entries {
+        vm.stack.push(Slot::pack(Value::Str(vm.atoms.atom_str(k))));
+        vm.stack.push(Slot::pack(val));
+    }
+    let mut map = Vec::new();
+    for (k, val) in entries {
+        if vm.atoms.text(k) == "__proto__" {
+            continue;
+        }
+        match to_data_inner(vm, &val, Key::Atom(k), stack) {
+            Ok(Some(j)) => {
+                map.push((HostString::from_run_text(vm.text(vm.atoms.atom_str(k))), j));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                vm.stack.truncate(root_base);
+                return Err(e);
+            }
+        }
+    }
+    vm.stack.truncate(root_base);
+    Ok(Data::Object(map))
+}
+
 fn to_data_inner(
     vm: &mut Vm,
     v: &Value,
@@ -238,6 +267,15 @@ fn to_data_inner(
                         }
                     }
                     Data::Object(map)
+                }
+                Kind::HostItems(hooks) if !matches!(hooks[3], Value::Undef) => {
+                    match to_data_host_items(vm, id, stack) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            stack.pop();
+                            return Err(e);
+                        }
+                    }
                 }
                 Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     let mut map = Vec::new();
@@ -704,6 +742,7 @@ fn write_head_obj_slow(
     // executes program code.
     let (tk, nk, mk) = (vm.names.to_json, vm.names.name, vm.names.message);
     if vm.heap[id as usize].flags & ACCESSORS != 0
+        || vm.has_host_items_keys(id)
         || vm.has_program_getter(id, tk)
         || (matches!(vm.heap[id as usize].kind, Kind::Error(_))
             && (vm.has_program_getter(id, nk)
@@ -1058,12 +1097,66 @@ fn atom_slot(a: Atom) -> Value {
     Value::Num(a as f64)
 }
 
+#[inline(always)]
+fn push_plain_walk_keys(vm: &mut Vm, id: Id, start: usize) -> Result<(), Value> {
+    // Without index keys, the own keys are the enumerable string-keyed properties in their order.
+    let mut has_int = false;
+    match &vm.heap[id as usize].props {
+        Props::Empty => {}
+        Props::Inline1 { key, flags, .. } => {
+            if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
+                vm.stack.push(key_slot(&vm.atoms, *key));
+            }
+        }
+        Props::Shaped2 { shape, .. }
+        | Props::Shaped4 { shape, .. }
+        | Props::Shaped8 { shape, .. }
+        | Props::Shaped16 { shape, .. }
+        | Props::Shaped32 { shape, .. }
+        | Props::Shaped64 { shape, .. } => {
+            if !shape.is_empty() {
+                let desc = vm.shapes.get(*shape);
+                vm.stack.reserve(desc.len());
+                for (i, &(k, ())) in desc.keys.iter().enumerate() {
+                    if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
+                        continue;
+                    }
+                    if vm.atoms.index(k).is_some() {
+                        has_int = true;
+                        break;
+                    }
+                    vm.stack.push(key_slot(&vm.atoms, k));
+                }
+            }
+        }
+        props => {
+            for p in props.iter(&vm.shapes) {
+                if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
+                    continue;
+                }
+                if vm.atoms.index(p.key).is_some() {
+                    has_int = true;
+                    break;
+                }
+                vm.stack.push(key_slot(&vm.atoms, p.key));
+            }
+        }
+    }
+    if has_int {
+        vm.stack.truncate(start);
+        let keys = vm.own_keys(id)?;
+        vm.stack
+            .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
+    }
+    Ok(())
+}
+
 /// Pushes the reference's `$JsonNames` off the host boundary as atoms (an error's name and message first, then the own
 /// keys), or with a property list the listed ones it has, in the list's order: how many.
 fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> Result<usize, Value> {
     let (nk, mk) = (vm.names.name, vm.names.message);
     let start = vm.stack.len();
-    match vm.heap[id as usize].kind {
+    match &vm.heap[id as usize].kind {
         Kind::Error(_) => {
             let rest = vm
                 .own_keys(id)?
@@ -1073,58 +1166,13 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> Result<usize, Value
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
         }
-        Kind::Ordinary | Kind::HostItems(_) => {
-            // Without index keys, the own keys are the enumerable string-keyed properties in their order.
-            let mut has_int = false;
-            match &vm.heap[id as usize].props {
-                Props::Empty => {}
-                Props::Inline1 { key, flags, .. } => {
-                    if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
-                        vm.stack.push(key_slot(&vm.atoms, *key));
-                    }
-                }
-                Props::Shaped2 { shape, .. }
-                | Props::Shaped4 { shape, .. }
-                | Props::Shaped8 { shape, .. }
-                | Props::Shaped16 { shape, .. }
-                | Props::Shaped32 { shape, .. }
-                | Props::Shaped64 { shape, .. } => {
-                    if !shape.is_empty() {
-                        let desc = vm.shapes.get(*shape);
-                        vm.stack.reserve(desc.len());
-                        for (i, &(k, ())) in desc.keys.iter().enumerate() {
-                            if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
-                                continue;
-                            }
-                            if vm.atoms.index(k).is_some() {
-                                has_int = true;
-                                break;
-                            }
-                            vm.stack.push(key_slot(&vm.atoms, k));
-                        }
-                    }
-                }
-                props => {
-                    for p in props.iter(&vm.shapes) {
-                        if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
-                            continue;
-                        }
-                        if vm.atoms.index(p.key).is_some() {
-                            has_int = true;
-                            break;
-                        }
-                        vm.stack.push(key_slot(&vm.atoms, p.key));
-                    }
-                }
-            }
-            if has_int {
-                vm.stack.truncate(start);
-                let keys = vm.own_keys(id)?;
-                vm.stack
-                    .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
-            }
+        Kind::Ordinary => {
+            push_plain_walk_keys(vm, id, start)?;
         }
-        Kind::Arguments(_) => {
+        Kind::HostItems(hooks) if matches!(hooks[3], Value::Undef) => {
+            push_plain_walk_keys(vm, id, start)?;
+        }
+        Kind::Arguments(_) | Kind::HostItems(_) => {
             let keys = vm.own_keys(id)?;
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
@@ -1357,7 +1405,7 @@ fn stringify_walk(
                         let atom = fr.index(vm, J_ATOM) as Atom;
                         match plain_prop(vm, fr, holder, atom, depth) {
                             Some(v) => Ok(v),
-                            None => vm.get(&holder, atom),
+                            None => vm.get_computed(&holder, atom, true),
                         }
                     }
                 };

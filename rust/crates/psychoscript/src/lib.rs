@@ -129,7 +129,7 @@ pub use runtime::{
     TranslateFunctions, TranslatePromises, UndeclaredAssignment,
 };
 pub use serde_json::Value as Json;
-pub use session::{Args, HostCtx, Session, Val};
+pub use session::{Args, HostCtx, HostItemsHooks, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 pub use value::TOKEN_MASK;

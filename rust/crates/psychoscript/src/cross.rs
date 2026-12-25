@@ -213,8 +213,12 @@ impl FastWalk {
         if vm.heap[id as usize].is_callable() {
             return Ok(Visited::Done(marked(vm)));
         }
-        if matches!(vm.heap[id as usize].kind, Kind::Promise(_)) {
-            return Ok(Visited::Walk);
+        match &vm.heap[id as usize].kind {
+            Kind::Promise(_) => return Ok(Visited::Walk),
+            Kind::HostItems(hooks) if !matches!(hooks[3], Value::Undef) => {
+                return Ok(Visited::Walk);
+            }
+            _ => {}
         }
         // Program getters run in the walk.
         let (tk, nk, mk) = (vm.names.to_json, vm.names.name, vm.names.message);

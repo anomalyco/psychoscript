@@ -2163,6 +2163,7 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         Kind::Array(_) => array_to_host,
         Kind::Map(_) | Kind::Set(_) => collection_to_host,
         Kind::Error(_) => error_to_host,
+        Kind::HostItems(hooks) if !matches!(hooks[3], Value::Undef) => fields_to_host_items,
         Kind::Date(_)
         | Kind::RegExp(_)
         | Kind::Url(_)
@@ -2221,6 +2222,39 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
         }
     }
     Ok(HostValue::Array(out))
+}
+
+#[cold]
+#[inline(never)]
+fn fields_to_host_items(
+    vm: &mut Vm,
+    id: Id,
+    depth: usize,
+    cx: &mut ToHost,
+) -> Result<HostValue, Value> {
+    let entries = vm.own_entries(id)?;
+    let root_base = vm.stack.len();
+    for &(k, val) in &entries {
+        vm.stack.push(Slot::pack(Value::Str(vm.atoms.atom_str(k))));
+        vm.stack.push(Slot::pack(val));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, val) in entries {
+        let key = HostString::from_run_text(vm.atoms.text(k));
+        if key == "__proto__" || vm.setter_only(id, k) {
+            continue;
+        }
+        match to_host(vm, &val, depth + 1, cx) {
+            Ok(Some(item)) => out.push((key, item)),
+            Ok(None) => {}
+            Err(e) => {
+                vm.stack.truncate(root_base);
+                return Err(e);
+            }
+        }
+    }
+    vm.stack.truncate(root_base);
+    Ok(HostValue::Object(out))
 }
 
 fn fields_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {

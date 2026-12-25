@@ -376,6 +376,48 @@ impl<'a> Val<'a> {
     }
 }
 
+/// Hook functions for [`HostCtx::host_items_with`].
+///
+/// `get` is required; `set`, `delete`, and `keys` default to `undefined` (unset) and may each be
+/// `undefined` or `null` for none, or a callable value.
+#[derive(Clone, Copy, Debug)]
+pub struct HostItemsHooks<'a> {
+    pub(crate) get: Val<'a>,
+    pub(crate) set: Val<'a>,
+    pub(crate) delete: Val<'a>,
+    pub(crate) keys: Val<'a>,
+}
+
+impl<'a> HostItemsHooks<'a> {
+    /// Creates hooks with the required `get` hook and no `set`, `delete`, or `keys` hook.
+    pub fn new(get: Val<'a>) -> Self {
+        Self {
+            get,
+            set: Val::undefined(),
+            delete: Val::undefined(),
+            keys: Val::undefined(),
+        }
+    }
+
+    /// Sets the optional `set` hook (`undefined` or `null` for none).
+    pub fn set(mut self, set: Val<'a>) -> Self {
+        self.set = set;
+        self
+    }
+
+    /// Sets the optional `delete` hook (`undefined` or `null` for none).
+    pub fn delete(mut self, delete: Val<'a>) -> Self {
+        self.delete = delete;
+        self
+    }
+
+    /// Sets the optional `keys` hook (`undefined` or `null` for none).
+    pub fn keys(mut self, keys: Val<'a>) -> Self {
+        self.keys = keys;
+        self
+    }
+}
+
 /// The receiver and arguments of a direct host function's call.
 #[derive(Clone, Copy)]
 pub struct Args<'a> {
@@ -730,17 +772,17 @@ impl<'a> HostCtx<'a> {
     /// indexed access to a host's collections: `items["name"]`, `items[0]`. `get` and `set` are host functions (a
     /// program function is called the same way, inline).
     ///
-    /// There is no `delete` hook here, so deleting a missing non-symbol key fails deletion and throws `TypeError`
-    /// (PsychoScript is always strict mode). To take deletes, use
-    /// [`host_items_with_delete`](Self::host_items_with_delete). An own property or a symbol key still deletes
-    /// normally.
+    /// There is no `delete` or `keys` hook here, so deleting a missing non-symbol key fails deletion and throws
+    /// `TypeError` (PsychoScript is always strict mode), and enumeration sees only own properties. To supply
+    /// optional hooks, use [`host_items_with_delete`](Self::host_items_with_delete) or
+    /// [`host_items_with`](Self::host_items_with). An own property or a symbol key still deletes normally.
     pub fn host_items(
         &mut self,
         proto: Val<'a>,
         get: Val<'a>,
         set: Val<'a>,
     ) -> Result<Val<'a>, Val<'a>> {
-        self.host_items_with_delete(proto, get, set, Val::undefined())
+        self.host_items_with(proto, HostItemsHooks::new(get).set(set))
     }
 
     /// [`host_items`](Self::host_items) with a host `delete`: deleting a key that neither the object nor its
@@ -757,37 +799,68 @@ impl<'a> HostCtx<'a> {
         set: Val<'a>,
         delete: Val<'a>,
     ) -> Result<Val<'a>, Val<'a>> {
+        self.host_items_with(proto, HostItemsHooks::new(get).set(set).delete(delete))
+    }
+
+    /// [`host_items`](Self::host_items) with any combination of hooks from [`HostItemsHooks`].
+    ///
+    /// When `keys` is set, enumeration (`Object.keys`, `Object.values`, `Object.entries`, `Object.getOwnPropertyNames`,
+    /// `for...in`, object spread, `Object.assign`, `JSON.stringify`, host crossing, [`HostCtx::keys`] and
+    /// [`HostCtx::for_each_own`]) calls `keys()` with the object as `this`. It must return an array of strings
+    /// (otherwise `TypeError` is thrown). Returned keys already present on the object or its prototype chain are
+    /// skipped so own and inherited properties keep precedence, duplicates are removed, and keys are ordered in
+    /// standard JavaScript property order (array indices ascending, then remaining strings). Values for host keys
+    /// read during enumeration are fetched via `get(key, true)`. Display (`console.*` and [`HostCtx::format_val`])
+    /// remains side-effect-free and inspects only own properties without invoking hooks.
+    ///
+    /// `set`, `delete` and `keys` may each be undefined or null for none; otherwise they must be functions.
+    pub fn host_items_with(
+        &mut self,
+        proto: Val<'a>,
+        hooks: HostItemsHooks<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
         let proto = match proto.v {
             Value::Obj(id) => Some(id),
             Value::Null => None,
             _ => return Err(self.error("host_items: the prototype must be an object or null")),
         };
-        if !self.vm.is_callable(&get.v) {
+        if !self.vm.is_callable(&hooks.get.v) {
             return Err(self.error("host_items: get must be a function"));
         }
-        let set = if set.is_undefined() || set.is_null() {
+        let set = if hooks.set.is_undefined() || hooks.set.is_null() {
             Value::Undef
-        } else if self.vm.is_callable(&set.v) {
-            set.v
+        } else if self.vm.is_callable(&hooks.set.v) {
+            hooks.set.v
         } else {
             return Err(self.type_error("host_items: set must be a function"));
         };
-        let delete = if delete.is_undefined() || delete.is_null() {
+        let delete = if hooks.delete.is_undefined() || hooks.delete.is_null() {
             Value::Undef
-        } else if self.vm.is_callable(&delete.v) {
-            delete.v
+        } else if self.vm.is_callable(&hooks.delete.v) {
+            hooks.delete.v
         } else {
             return Err(self.type_error("host_items: delete must be a function"));
+        };
+        let keys = if hooks.keys.is_undefined() || hooks.keys.is_null() {
+            Value::Undef
+        } else if self.vm.is_callable(&hooks.keys.v) {
+            hooks.keys.v
+        } else {
+            return Err(self.type_error("host_items: keys must be a function"));
         };
         if self.vm.heap.marking {
             if let Some(pid) = proto {
                 self.vm.gc_shade_value(Value::Obj(pid));
             }
-            self.vm.gc_shade_value(get.v);
+            self.vm.gc_shade_value(hooks.get.v);
             self.vm.gc_shade_value(set);
             self.vm.gc_shade_value(delete);
+            self.vm.gc_shade_value(keys);
         }
-        let obj = crate::object::Obj::new(proto, Kind::HostItems(Box::new([get.v, set, delete])));
+        let obj = crate::object::Obj::new(
+            proto,
+            Kind::HostItems(Box::new([hooks.get.v, set, delete, keys])),
+        );
         Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
     }
 
@@ -1481,18 +1554,59 @@ impl<'a> HostCtx<'a> {
             }
         }
         let is_ns = self.vm.is_namespace(id);
+        let has_host_keys = self.vm.has_host_items_keys(id);
         let keys = self.vm.own_keys(id).map_err(|e| self.failure(e))?;
+        let root_base = self.vm.stack.len();
+        if has_host_keys {
+            self.vm.stack.push(Slot::pack(o.v));
+            for &k in &keys {
+                self.vm
+                    .stack
+                    .push(Slot::pack(Value::Str(self.vm.atoms.atom_str(k))));
+            }
+        }
+        let mut res = Ok(());
         for key in keys {
-            if !is_ns && !self.vm.own_slot(id, key).is_some_and(|s| s.enumerable) {
+            let is_host_key = !is_ns
+                && has_host_keys
+                && key > crate::object::SYM_LAST
+                && !self.vm.has_key(id, key);
+            if !is_ns && !is_host_key && !self.vm.own_slot(id, key).is_some_and(|s| s.enumerable) {
                 continue;
             }
-            let val = {
-                let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
-                self.read(o, read)?
+            let val = if is_host_key {
+                match self.vm.get_computed(&o.v, key, true) {
+                    Ok(v) => Val::of(v),
+                    Err(e) => {
+                        res = Err(self.failure(e));
+                        break;
+                    }
+                }
+            } else {
+                let read = match self.vm.op_read(&o.v, key) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        res = Err(self.failure(e));
+                        break;
+                    }
+                };
+                match self.read(o, read) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
             };
-            emit_own_key(&self.vm.atoms, key, val, &mut f)?;
+            if let Err(e) = emit_own_key(&self.vm.atoms, key, val, &mut f) {
+                res = Err(e);
+                break;
+            }
         }
-        Ok(())
+        if has_host_keys {
+            self.vm.stack.truncate(root_base);
+        }
+        res
     }
 
     /// Whether the VM has terminated with a fatal error (such as timeout or memory limit),
