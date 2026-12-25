@@ -1984,7 +1984,11 @@ impl Vm {
 
     /// Steps spent since the run, call or entry started, including the current unsettled batch.
     pub(crate) fn steps_used(&self) -> u64 {
-        let pending = (self.host.meter.start - self.budget).max(0) as u64;
+        let (budget, start) = match self.replay_meter {
+            Some(m) => (m[0], m[1]),
+            None => (self.budget, self.host.meter.start),
+        };
+        let pending = (start - budget).max(0) as u64;
         self.host.meter.steps.saturating_add(pending)
     }
 

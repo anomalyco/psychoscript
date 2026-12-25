@@ -1501,6 +1501,18 @@ impl<'a> HostCtx<'a> {
         self.vm.fatal.is_some()
     }
 
+    /// Steps spent so far in the current run, session call, or live-session entry in the step
+    /// model of [`Limits::max_steps`](crate::Limits::max_steps), or `None` when `max_steps` is
+    /// unset.
+    #[inline]
+    pub fn steps_used(&self) -> Option<u64> {
+        self.vm
+            .limits
+            .max_steps
+            .is_some()
+            .then(|| self.vm.steps_used())
+    }
+
     /// Formats `v` into a human-readable string without invoking any JavaScript code or mutating
     /// the VM. Safe on circular objects and deeply nested structures.
     pub fn format_val(&self, v: Val<'a>) -> String {
