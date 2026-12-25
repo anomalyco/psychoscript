@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: a run that suspends on a host call no longer walks the whole heap to measure it at every suspension, so the
+  time a host call takes to come back no longer grows with what the program keeps alive or has left as garbage.
+  `rt_heap_bytes` / `ps_runtime_heap_bytes` measures a suspended run when asked and reports the same number as before.
+
 - Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
   `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
   while settling the call (its promise jobs) is now charged instead of being dropped.
