@@ -948,14 +948,54 @@ priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, 
     diag_new(DIAG_EXECUTION_FAILURE, msg)
 }
 
-/// A value as JSON text for an uncaught-value message, or a stand-in when it has no JSON form.
+/// A value for an uncaught-value message, as the reference shows it: a string as it is, any other
+/// data as `console.log` does, and a stand-in for a value that holds a runtime reference. Both
+/// steps only read the heap, so they work while the exception being reported is still pending
+/// and never run program code.
 priv fn rt_show_value(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, s, 8u32)
-    let out: str = match conv {
-        .Ok(t) => t,
-        .Err(_) => "a non-data value",
+    if rt_holds_runtime_reference(vm, s) { return "a non-data value" }
+    bi_core_format_arg(mut vm, s)
+}
+
+/// Whether `s` is or reaches (through array elements and own data properties, never accessors) a
+/// value that is not plain data: anything but an ordinary object, array or arguments object, or a
+/// labeled value or host token.
+priv fn rt_holds_runtime_reference(vm: Vm, s: Slot) -> bool {
+    let seen: Vec<u32> = Vec.new<u32>()
+    let pending: Vec<Slot> = []
+    pending.push(s)
+    while pending.len() > 0u64 {
+        let v: Slot = pending[pending.len() - 1u64]
+        pending.truncate(pending.len() - 1u64)
+        if val_is_lbl(v) || val_is_token(v) { return true }
+        if !val_is_obj(v) { continue }
+        let id: u32 = val_as_id(v)
+        if !ops_obj_live(vm, id) { return true }
+        if bi_core_seen_has(seen, id) { continue }
+        seen.push(id)
+        let at: u64 = id.to_u64()
+        let kind: u8 = vm.heap.objs[at].kind
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            if !ops_arr_sparse(vm, id) {
+                let store: u64 = ops_elem_store(vm, id)
+                if store < vm.heap.arrays.len() {
+                    let n: u64 = vm.heap.arrays[store].len()
+                    for j in 0..n {
+                        pending.push(vm.heap.arrays[store][j])
+                    }
+                }
+            }
+        } else if kind != KIND_ORDINARY {
+            return true
+        }
+        let nprops: u64 = vm.heap.objs[at].props.len()
+        for k in 0..nprops {
+            if (vm.heap.objs[at].props[k].flags & PROP_ACCESSOR) == 0u8 {
+                pending.push(vm.heap.objs[at].props[k].val)
+            }
+        }
     }
-    out
+    false
 }
 
 /// Saves `out` as the runtime's last outcome and returns it.
