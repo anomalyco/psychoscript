@@ -717,6 +717,26 @@ test "runtime: the wait for a host call is not charged to timeout_ms or slice_ms
     }
 }
 
+test "runtime: the heap size of a suspended run is measured when it is asked for" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert rt_heap_bytes(rt) == 0u64
+        rt_register_host_fn(mut rt, "ask", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        let first: OutcomeData = rt_eval_resumable(mut rt, "const keep = []; for (let i = 0; i < 1000; i++) keep.push({ i }); await ask(0); return keep.length")
+        assert first.ok
+        // The suspension itself measured nothing.
+        assert rt.last_heap_bytes == 0u64
+        let size: u64 = rt_heap_bytes(rt)
+        assert size > 1000u64 * HEAP_OBJECT_BYTES
+        assert rt_heap_bytes(rt) == size
+        // Only what is reachable counts, so collecting changes nothing.
+        assert rt_gc_collect(mut rt) == size
+        let out: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+        assert out.ok && out.value_json == "1000"
+        assert rt_heap_bytes(rt) > 0u64
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native bench tools
 // ---------------------------------------------------------------------------

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Blood: a suspension no longer measures the heap, which took as long as the heap is large. `rt_heap_bytes` measures when
+  it is called.
+
 - Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
   `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
   while settling the call (its promise jobs) is now charged instead of being dropped.
