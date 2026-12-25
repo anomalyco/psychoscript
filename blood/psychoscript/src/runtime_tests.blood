@@ -884,3 +884,43 @@ test "runtime: rejections left un-awaited after rt_resume_call become warnings" 
         assert e_done.warnings.len() == 0u64
     }
 }
+
+test "runtime: a suspension leaves the heap unmeasured until rt_heap_bytes asks" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trt_job_runtime()
+        let src: str = "const keep = []; await job(1); for (let i = 0; i < 2000; i++) keep.push({ i }); await job(2); keep.length = 0; await job(3); return 1"
+        assert rt_eval_resumable(mut rt, src).ok
+        assert rt.heap_bytes_stale
+        let small: u64 = rt_heap_bytes(rt)
+        assert small == rt_measure(rt.active_vm)
+        assert rt_resume_call(mut rt, 1u64, false, "", "1").ok
+        assert rt.heap_bytes_stale
+        let big: u64 = rt_heap_bytes(rt)
+        assert big == rt_measure(rt.active_vm)
+        assert big > small + 2000u64 * 64u64
+        // A collection measures and leaves the cached size fresh.
+        assert rt_gc_collect(mut rt) == big
+        assert !rt.heap_bytes_stale
+        assert rt_heap_bytes(rt) == big
+        assert rt_resume_call(mut rt, 2u64, false, "", "1").ok
+        assert rt_heap_bytes(rt) < big
+        let done: OutcomeData = rt_resume_call(mut rt, 3u64, false, "", "1")
+        assert done.ok && done.value_json == "1"
+        assert !rt.heap_bytes_stale
+        assert rt_heap_bytes(rt) > 0u64
+    }
+}
+
+test "runtime: a suspended run released unmeasured keeps its size for rt_heap_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trt_job_runtime()
+        assert rt_eval_resumable(mut rt, "const keep = []; for (let i = 0; i < 500; i++) keep.push({ i }); await job(1); return keep.length").ok
+        assert rt.heap_bytes_stale
+        let parked: u64 = rt_measure(rt.active_vm)
+        // A program that does not compile releases the suspended run without measuring a new one.
+        assert !rt_eval(mut rt, "return (").ok
+        assert !rt.has_active_vm
+        assert !rt.heap_bytes_stale
+        assert rt_heap_bytes(rt) == parked
+    }
+}
