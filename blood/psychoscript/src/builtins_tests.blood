@@ -534,6 +534,35 @@ test "builtins: errors aggregate and console" {
         assert tbi_logs(mut rt, "console.count('k'); console.countReset('k'); console.count('k')") == "k: 1\nk: 1"
     }
 }
+test "builtins: a thrown value that is not an error reads as console.log shows it" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_error(mut rt, "throw { code: 4, why: 'because' }") == "Uncaught {\"code\":4,\"why\":\"because\"}"
+        assert tbi_error(mut rt, "throw {}") == "Uncaught {}"
+        assert tbi_error(mut rt, "throw [1, 2]") == "Uncaught [1,2]"
+        assert tbi_error(mut rt, "throw { a: { b: [1, { c: 'd' }] }, e: null, f: undefined }")
+            == "Uncaught {\"a\":{\"b\":[1,{\"c\":\"d\"}]},\"e\":null,\"f\":undefined}"
+        assert tbi_error(mut rt, "class Problem { constructor() { this.code = 4 } } throw new Problem()")
+            == "Uncaught Problem {\"code\":4}"
+        assert tbi_error(mut rt, "throw { get x() { return 1 } }") == "Uncaught {\"x\":[Getter]}"
+        assert tbi_error(mut rt, "throw { cause: new TypeError('deep') }") == "Uncaught {\"cause\":TypeError: deep}"
+        assert tbi_error(mut rt, "await 1; throw { code: 4 }") == "Uncaught {\"code\":4}"
+        assert tbi_error(mut rt, "await Promise.reject({ code: 4 })") == "Uncaught {\"code\":4}"
+        assert tbi_error(mut rt, "throw 'a text'") == "Uncaught a text"
+        assert tbi_error(mut rt, "throw 42") == "Uncaught 42"
+        assert tbi_error(mut rt, "throw null") == "Uncaught null"
+        assert tbi_error(mut rt, "throw undefined") == "Uncaught undefined"
+        assert tbi_error(mut rt, "throw 10n") == "Uncaught 10n"
+        assert tbi_error(mut rt, "throw new Map([['a', 1]])") == "Uncaught a non-data value"
+        assert tbi_error(mut rt, "throw new Set([1])") == "Uncaught a non-data value"
+        assert tbi_error(mut rt, "throw function named() {}") == "Uncaught a non-data value"
+        assert tbi_error(mut rt, "throw new Date(0)") == "Uncaught a non-data value"
+        assert tbi_error(mut rt, "throw /a+/g") == "Uncaught a non-data value"
+        assert tbi_error(mut rt, "throw [{ deep: [new Map()] }]") == "Uncaught a non-data value"
+        assert tbi_error(mut rt, "throw { toJSON() { return 1 } }") == "Uncaught a non-data value"
+    }
+}
+
 test "builtins: regexp split fast path and edge cases" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()

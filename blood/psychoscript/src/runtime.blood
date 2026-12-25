@@ -948,14 +948,56 @@ priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, 
     diag_new(DIAG_EXECUTION_FAILURE, msg)
 }
 
-/// A value as JSON text for an uncaught-value message, or a stand-in when it has no JSON form.
+/// A thrown value for an uncaught-value message: as `console.log` shows it, or a stand-in when it holds a value that
+/// is not data. The same text as the TypeScript engine's `normalizeError`.
 priv fn rt_show_value(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, s, 8u32)
-    let out: str = match conv {
-        .Ok(t) => t,
-        .Err(_) => "a non-data value",
-    }
+    if rt_holds_reference(vm, s) { return "a non-data value" }
+    // The exception being reported is still set, and reading the value's elements stops on it.
+    let thrown: bool = vm.has_exception
+    vm.has_exception = false
+    let out: str = bi_core_format_arg(mut vm, s)
+    vm.has_exception = thrown
     out
+}
+
+/// Whether `s` is, or holds in a data property or element, a value that is not data: a function, a promise, a
+/// collection, a date and the like. Reads the heap only, so no program code runs.
+priv fn rt_holds_reference(vm: Vm, s: Slot) -> bool {
+    let pending: Vec<Slot> = []
+    pending.push(s)
+    let seen: Vec<bool> = []
+    for _ in 0u64..vm.heap.objs.len() {
+        seen.push(false)
+    }
+    while pending.len() > 0u64 {
+        let next: Slot = lbl_see_through(vm, pending[pending.len() - 1u64])
+        pending.truncate(pending.len() - 1u64)
+        if !val_is_obj(next) { continue }
+        let id: u32 = val_as_id(next)
+        if !ops_obj_live(vm, id) || seen[id.to_u64()] { continue }
+        seen[id.to_u64()] = true
+        let kind: u8 = ops_obj_kind(vm, id)
+        if ops_is_opaque_kind(kind) || kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP
+            || kind == KIND_WEAKSET || kind == KIND_DATE || kind == KIND_REGEXP || kind == KIND_URL
+            || kind == KIND_SEARCH_PARAMS || kind == KIND_HEADERS || kind == KIND_STORAGE || kind == KIND_TYPED_VIEW
+            || kind == KIND_TEXT_DECODER
+        {
+            return true
+        }
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            let i: u64 = 0u64
+            let len: u64 = ops_arr_len(vm, id)
+            let sparse: bool = ops_arr_sparse(vm, id)
+            while !sparse && i < len {
+                if ops_dense_read(vm, id, i) is .Some(item) { pending.push(item) }
+                i += 1u64
+            }
+        }
+        for p in vm.heap.objs[id.to_u64()].props {
+            if (p.flags & PROP_ACCESSOR) == 0u8 { pending.push(p.val) }
+        }
+    }
+    false
 }
 
 /// Saves `out` as the runtime's last outcome and returns it.
