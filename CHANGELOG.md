@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: TypeScript type erasure (`typescript: true`) no longer takes quadratic time on input that makes it backtrack
+  (for example `(x):(` repeated), which `timeout_ms` does not cover. Its lexing work is capped at 64 times the source
+  length, and input past that fails with `SyntaxError: TypeScript source is too complex to erase.` Erased text that
+  is not ASCII is now blanked with whitespace of the same UTF-16 width (U+00A0, U+2000), and U+2028/U+2029 are kept
+  like `\n`, so error columns after `let a: 'éééé' = …` are no longer shifted by one per extra UTF-8 byte.
+
 - Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
   `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
   while settling the call (its promise jobs) is now charged instead of being dropped.

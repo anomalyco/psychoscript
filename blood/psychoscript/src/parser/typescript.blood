@@ -1,14 +1,19 @@
 /// `ps.typescript`: Opt-in erasable TypeScript stripper aligned with `src/compiler/typescript.ts`
 /// and `rust/crates/psychoscript/src/compiler.rs` (including `#356` and `#407` edge cases).
 ///
-/// Erased spans are replaced with ASCII spaces while preserving `\n` and `\r` byte-for-byte,
-/// so every line and UTF-16 column in parse errors, runtime diagnostics, and stack traces matches
+/// Erased spans are replaced with whitespace of the same UTF-8 length and UTF-16 width (ASCII spaces,
+/// U+00A0 or U+2000) while preserving `\n`, `\r`, U+2028 and U+2029, so every line and UTF-16 column
+/// in parse errors, runtime diagnostics, and stack traces matches
 /// the original TypeScript source. Expressions unwrapped from `as`, `satisfies`, or `!` record
 /// their start offset in `no_directive_offsets` so `"use strict" as string` never enables strict
 /// mode, while `"use strict"` immediately after erased declarations naturally promotes to strict.
 namespace ps
 
 priv const TS_MAX_DEPTH: u32 = 128u32
+
+/// Lookahead rewinds the lexer, so pathological input could rescan the source quadratically.
+/// Lexing work (token bytes plus one per token) is capped at this multiple of the source length.
+priv const TS_WORK_FACTOR: u64 = 64u64
 
 priv struct TsStripResult {
     ok: bool
@@ -43,6 +48,9 @@ priv struct TsStripper {
     fail_msg: str
     fail_pos: u32
     depth: u32
+    work: u64
+    work_limit: u64
+    exhausted: bool
 }
 
 priv fn ts_stripper_new(src: str) -> TsStripper {
@@ -58,6 +66,9 @@ priv fn ts_stripper_new(src: str) -> TsStripper {
         fail_msg: "",
         fail_pos: 0u32,
         depth: 0u32,
+        work: 0u64,
+        work_limit: (src.len() + 1u64) * TS_WORK_FACTOR,
+        exhausted: false,
     }
 }
 
@@ -78,6 +89,8 @@ priv fn ts_save(st: TsStripper) -> TsSave {
 }
 
 priv fn ts_restore(mut st: TsStripper, sv: TsSave) {
+    // Once the work budget is spent the stripper stays failed at EOF, so lookahead can't resume scanning.
+    if st.exhausted { return }
     st.lex.pos = sv.lex_pos
     st.lex.cur = sv.lex_cur.clone()
     st.lex.has_peek = sv.lex_has_peek
@@ -157,10 +170,28 @@ priv fn ts_expr_allowed_after(k: u8) -> bool {
     true
 }
 
+/// Charges the lexing work for `t` and, once the budget is spent, fails and parks the lexer at EOF.
+priv fn ts_charge(mut st: TsStripper, t: Token) {
+    let span: u64 = if t.end > t.start { (t.end - t.start).to_u64() } else { 0u64 }
+    st.work = st.work + span + 1u64
+    if st.work > st.work_limit && !st.exhausted {
+        st.failed = true
+        st.fail_kind = DIAG_PARSE_ERROR
+        st.fail_msg = "TypeScript source is too complex to erase."
+        st.fail_pos = t.start
+        st.exhausted = true
+        st.lex.pos = st.lex.len
+        st.lex.has_peek = false
+        st.lex.cur.kind = TOK_EOF
+    }
+}
+
 priv fn ts_advance(mut st: TsStripper) -> Token {
+    if st.exhausted { return st.lex.cur.clone() }
     let t: Token = lex_next(mut st.lex)
     st.prev_end = t.end
     st.expr_allowed = ts_expr_allowed_after(t.kind)
+    ts_charge(mut st, t)
     t
 }
 
@@ -254,6 +285,7 @@ priv fn ts_skip_balanced(mut st: TsStripper, open_kind: u8) -> bool {
         if is_tmpl_close {
             let tm: Token = lex_continue_template(mut st.lex)
             st.prev_end = tm.end
+            ts_charge(mut st, tm)
             if tm.kind == TOK_TMPL_MID {
                 closers.push(TOK_TMPL_TAIL)
                 st.expr_allowed = true
@@ -265,6 +297,7 @@ priv fn ts_skip_balanced(mut st: TsStripper, open_kind: u8) -> bool {
             if (st.lex.cur.kind == TOK_SLASH || st.lex.cur.kind == TOK_SLASHEQ) && (st.expr_allowed || maybe_type_end) {
                 let sv: TsSave = ts_save(st)
                 let rx: Token = lex_scan_regex(mut st.lex)
+                ts_charge(mut st, rx)
                 if rx.kind == TOK_ERROR {
                     if maybe_type_end {
                         // `#407`: `a as Box<T> / 2` or `a as void / 2` falls back to division.
@@ -609,6 +642,7 @@ priv fn ts_skip_type_primary(mut st: TsStripper) -> bool {
             if st.lex.cur.kind != TOK_RBRACE { return false }
             let tm: Token = lex_continue_template(mut st.lex)
             st.prev_end = tm.end
+            ts_charge(mut st, tm)
             if tm.kind == TOK_TMPL_TAIL { break }
             if tm.kind != TOK_TMPL_MID { return false }
         }
@@ -798,6 +832,7 @@ priv fn ts_skip_ambient_init(mut st: TsStripper) -> bool {
         if (st.lex.cur.kind == TOK_SLASH || st.lex.cur.kind == TOK_SLASHEQ) && (st.expr_allowed || maybe_end) {
             let sv: TsSave = ts_save(st)
             let rx: Token = lex_scan_regex(mut st.lex)
+            ts_charge(mut st, rx)
             if rx.kind == TOK_ERROR {
                 ts_restore(mut st, sv)
                 st.expr_allowed = false
@@ -2350,6 +2385,7 @@ priv fn ts_strip_unary_or_primary(mut st: TsStripper, stop_implements: bool) -> 
             if st.lex.cur.kind != TOK_RBRACE { break }
             let tm: Token = lex_continue_template(mut st.lex)
             st.prev_end = tm.end
+            ts_charge(mut st, tm)
             st.expr_allowed = tm.kind == TOK_TMPL_MID
             if tm.kind == TOK_TMPL_TAIL { break }
             if tm.kind != TOK_TMPL_MID { break }
@@ -2551,10 +2587,32 @@ priv fn ts_strip(src: str) -> TsStripResult {
         let k: u64 = lo
         while k < hi {
             let b: u8 = buf[k]
-            if b != 10u8 && b != 13u8 {
-                buf[k] = 32u8
+            let n: u64 = if b >= 0xf0u8 { 4u64 } else if b >= 0xe0u8 { 3u64 } else if b >= 0xc0u8 { 2u64 } else { 1u64 }
+            if n == 1u64 || k + n > hi {
+                if b != 10u8 && b != 13u8 { buf[k] = 32u8 }
+                k = k + 1u64
+            } else if n == 2u64 {
+                // One UTF-16 unit in two bytes: U+00A0.
+                buf[k] = 0xc2u8
+                buf[k + 1u64] = 0xa0u8
+                k = k + 2u64
+            } else if n == 3u64 {
+                // U+2028 and U+2029 are line terminators and stay; others become U+2000.
+                let is_ls: bool = b == 0xe2u8 && buf[k + 1u64] == 0x80u8 && (buf[k + 2u64] == 0xa8u8 || buf[k + 2u64] == 0xa9u8)
+                if !is_ls {
+                    buf[k] = 0xe2u8
+                    buf[k + 1u64] = 0x80u8
+                    buf[k + 2u64] = 0x80u8
+                }
+                k = k + 3u64
+            } else {
+                // Two UTF-16 units (a surrogate pair) in four bytes: U+00A0 twice.
+                buf[k] = 0xc2u8
+                buf[k + 1u64] = 0xa0u8
+                buf[k + 2u64] = 0xc2u8
+                buf[k + 3u64] = 0xa0u8
+                k = k + 4u64
             }
-            k = k + 1u64
         }
     }
     TsStripResult {
