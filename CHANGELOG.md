@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix (Blood, `ps.run*`): console lines dropped by `max_output_bytes` are no longer lost silently. `ps.Outcome.logs`
+  now ends with `[logs truncated: showing K of T lines]`, as `ps.rt_eval` and the reference report it.
+
 - TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
   `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
   `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both

@@ -384,3 +384,26 @@ test "align010 #383: snapshot persists maxResultBytes, maxObjects, maxStrings an
         assert diag_limit_name_or(restored.limits.names.max_result_bytes, "x") == "resumer.resultCap"
     }
 }
+test "#506: ps.run_pure reports console lines dropped by max_output_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let src: str = "console.log('first'); console.log('x'.repeat(100)); console.log('last');"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.limits.max_output_bytes = .Some(50u64)
+        let pout: ps.Outcome = ps.run_pure(spec, ps.Script { name: "logs.js", code: src })
+        assert pout.result is ps.RunResult.Done
+        assert pout.logs.len() == 3u64
+        assert pout.logs[0u64] == "first"
+        assert pout.logs[1u64] == "last"
+        assert pout.logs[2u64] == "[logs truncated: showing 2 of 3 lines]"
+
+        // A failed run reports them too.
+        let failed: ps.Outcome = ps.run_pure(spec, ps.Script { name: "fail.js", code: "console.log('x'.repeat(100)); throw new Error('boom');" })
+        assert failed.result is ps.RunResult.Failed
+        assert failed.logs.len() == 1u64
+        assert failed.logs[0u64] == "[logs truncated: showing 0 of 1 lines]"
+
+        // Nothing is added when every line fits.
+        let fits: ps.Outcome = ps.run_pure(spec, ps.Script { name: "fits.js", code: "console.log('a'); console.log('b');" })
+        assert fits.logs.len() == 2u64
+    }
+}

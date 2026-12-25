@@ -1115,7 +1115,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, pc.program.source, eff_n)
                     return ps.Outcome {
                         result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
-                        logs: vm.logs.clone(),
+                        logs: api_vm_logs(vm),
                     }
                 }
                 vm_load_program(mut vm, move comp.program)
@@ -1137,7 +1137,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                                 let formatted: Diagnostic = diag_format_parse_error(err_d, script.code, script_name)
                                 return ps.Outcome {
                                     result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
-                                    logs: vm.logs.clone(),
+                                    logs: api_vm_logs(vm),
                                 }
                             }
                         }
@@ -1149,7 +1149,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
                     return ps.Outcome {
                         result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
-                        logs: vm.logs.clone(),
+                        logs: api_vm_logs(vm),
                     }
                 }
                 vm_load_program(mut vm, move comp.program)
@@ -1160,17 +1160,29 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     api_finish_outcome(mut vm, lim)
 }
 
+/// The run's console lines for a `ps.Outcome`. Lines dropped by `max_output_bytes` end the list
+/// with `[logs truncated: showing K of T lines]`, as the reference and `rt_eval` report them.
+priv fn api_vm_logs(vm: Vm) -> Vec<str> {
+    let logs: Vec<str> = vm.logs.clone()
+    if vm.dropped_logs > 0u64 {
+        let kept: u64 = logs.len()
+        let total: u64 = kept + vm.dropped_logs
+        logs.push("[logs truncated: showing ${kept} of ${total} lines]")
+    }
+    logs
+}
+
 priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.labels.has_aborted {
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
-            logs: vm.logs.clone(),
+            logs: api_vm_logs(vm),
         }
     }
     if vm.has_fatal {
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.fatal) },
-            logs: vm.logs.clone(),
+            logs: api_vm_logs(vm),
         }
     }
     if vm.program_rejected || vm.has_exception {
@@ -1188,7 +1200,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
                 if vm.labels.has_aborted {
                     return ps.Outcome {
                         result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
-                        logs: vm.logs.clone(),
+                        logs: api_vm_logs(vm),
                     }
                 }
                 let ex_slot: Slot = vm.exception
@@ -1196,7 +1208,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
                 vm.has_exception = false
                 return ps.Outcome {
                     result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
-                    logs: vm.logs.clone(),
+                    logs: api_vm_logs(vm),
                 }
             }
             thrown = clean_thrown
@@ -1208,14 +1220,14 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
         }
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(err) },
-            logs: vm.logs.clone(),
+            logs: api_vm_logs(vm),
         }
     }
     if !vm.program_done {
         let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, "The program stopped with an unresolved promise.")
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(err) },
-            logs: vm.logs.clone(),
+            logs: api_vm_logs(vm),
         }
     }
     let result_slot: Slot = vm.program_result
@@ -1226,7 +1238,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             if vm.labels.has_aborted {
                 return ps.Outcome {
                     result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
-                    logs: vm.logs.clone(),
+                    logs: api_vm_logs(vm),
                 }
             }
             let ex_slot: Slot = vm.exception
@@ -1234,7 +1246,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             vm.has_exception = false
             return ps.Outcome {
                 result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
-                logs: vm.logs.clone(),
+                logs: api_vm_logs(vm),
             }
         }
     }
@@ -1248,14 +1260,14 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
                         result: ps.RunResult.Failed {
                             error: api_run_error_from_diag(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg)),
                         },
-                        logs: vm.logs.clone(),
+                        logs: api_vm_logs(vm),
                     }
                 }
             }
             .Err(je) => {
                 return ps.Outcome {
                     result: ps.RunResult.Failed { error: api_run_error_from_diag(je) },
-                    logs: vm.logs.clone(),
+                    logs: api_vm_logs(vm),
                 }
             }
         }
@@ -1263,13 +1275,13 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
     match api_slot_to_value(vm, result_slot, lim.max_value_depth, true) {
         .Ok(val) => ps.Outcome {
             result: ps.RunResult.Done { value: val },
-            logs: vm.logs.clone(),
+            logs: api_vm_logs(vm),
         },
         .Err(msg) => ps.Outcome {
             result: ps.RunResult.Failed {
                 error: api_run_error_from_diag(diag_new(DIAG_INVALID_DATA_VALUE, msg)),
             },
-            logs: vm.logs.clone(),
+            logs: api_vm_logs(vm),
         },
     }
 }
