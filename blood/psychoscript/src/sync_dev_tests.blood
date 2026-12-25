@@ -564,3 +564,63 @@ test "sync_dev #392: PositionMap shifts, anchors, validation, and runtime error 
         assert pos_map_from_parts([], [PosAnchor { start: 0u32, end: 5u32, to: 2u32 }]) is .None
     }
 }
+// ---------------------------------------------------------------------------
+// #519: TypeScript erasure work budget & UTF-16 columns after erased non-ASCII text
+// ---------------------------------------------------------------------------
+
+priv fn tsd_run_error(code: str) -> ps.RunError needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.typescript = true
+    let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "", code: code.clone() })
+    match out.result {
+        ps.RunResult.Failed { error } => error,
+        _ => ps.RunError { kind: "", message: "finished", line: 0u32, column: 0u32, located: false, suggestions: [] },
+    }
+}
+
+test "sync_dev #519: erased non-ASCII text keeps UTF-16 columns" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let codes: Vec<str> = [
+            "let a: 'eeee' = null; a.b",
+            "let a: 'éééé' = null; a.b",
+            "let a: '€€€€' = null; a.b",
+            "let a: '😀😀' = null; a.b",
+        ]
+        for i in 0..codes.len() {
+            let err: ps.RunError = tsd_run_error(codes[i].clone())
+            assert err.kind == "ExecutionFailure" && err.message.starts_with("TypeError")
+            assert err.line == 1u32 && err.column == 23u32
+        }
+        // Erased U+2028 stays a line terminator, like erased `\n`.
+        let ls: ps.RunError = tsd_run_error("let a: /*\u{2028}*/ number = null; a.b")
+        assert ls.kind == "ExecutionFailure" && ls.message.starts_with("TypeError")
+        assert ls.line == 1u32 && ls.column == 29u32
+        // Stripped output with erased non-ASCII text still runs.
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.typescript = true
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "", code: "type É = 'ü'; const x: 'ü' | '😀' = 'ü'; return x;" })
+        assert out.result is ps.RunResult.Done
+    }
+}
+
+test "sync_dev #519: pathological backtracking hits the erasure work budget" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let err: ps.RunError = tsd_run_error("(x):(".repeat(4_000u64))
+        assert err.kind == "ParseError"
+        assert err.message.contains("too complex to erase")
+        // Small inputs still reach the JavaScript parser's own error.
+        let small: ps.RunError = tsd_run_error("(x):(".repeat(10u64))
+        assert small.kind == "ParseError"
+        assert !small.message.contains("too complex to erase")
+        // Large, ordinary TypeScript stays well within the budget.
+        let big: str = "let s: number = 0;\n"
+        for i in 0..2_000u64 {
+            big.push("const v${i}: Array<{ a: number; b?: string }> = [{ a: ${i} }] as Array<{ a: number }>; s += ((v${i}[0]!) as { a: number }).a;\n")
+        }
+        big.push("return s;")
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.typescript = true
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "", code: big })
+        assert out.result is ps.RunResult.Done
+    }
+}
