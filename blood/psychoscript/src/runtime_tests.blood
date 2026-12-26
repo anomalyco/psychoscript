@@ -937,3 +937,130 @@ return {
         assert trt_result(mut rt3, "status", "[]") == "\"alive\""
     }
 }
+
+test "runtime: rt_set_limits propagates to an active session and suspended run" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trt_session("""
+return {
+    spin(n) { let s = 0; for (let i = 0; i < n; i++) { s += i; } return s; },
+    ping() { return 1; },
+};
+""")
+        // Refused limits leave the active VM unchanged.
+        let bad: VmLimits = trt_steps(0u64)
+        assert rt_set_limits(mut rt, bad) is .Some(_)
+        assert !rt.active_vm.limits.has_max_steps
+
+        // Heap limit propagates immediately into both active_vm.limits and active_vm.meter.
+        let hlim: VmLimits = trt_heap(2_000_000u64)
+        assert rt_set_limits(mut rt, hlim) is .None
+        assert rt.active_vm.limits.has_max_heap_bytes
+        assert rt.active_vm.limits.max_heap_bytes == 2_000_000u64
+        assert rt.active_vm.meter.has_limit
+        assert rt.active_vm.meter.limit == 2_000_000u64
+
+        // Clearing the heap limit clears the meter too, and tightening max_steps stops a call.
+        let slim: VmLimits = trt_steps(200u64)
+        assert rt_set_limits(mut rt, slim) is .None
+        assert !rt.active_vm.meter.has_limit
+        assert rt.active_vm.meter.limit == 0u64
+        assert rt.active_vm.limits.has_max_steps && rt.active_vm.limits.max_steps == 200u64
+        let stopped: OutcomeData = rt_session_call(mut rt, "spin", "[50000]")
+        assert !stopped.ok
+        assert stopped.error.kind == DIAG_STEP_EXCEEDED
+
+        // Tightening max_steps while suspended applies on rt_resume_call.
+        let sus: Runtime = trt_job_runtime()
+        assert rt_eval_resumable(mut sus, "await job(1); let s = 0; for (let i = 0; i < 50000; i++) { s += i; } return s;").ok
+        assert rt_set_limits(mut sus, trt_steps(200u64)) is .None
+        let resumed: OutcomeData = rt_resume_call(mut sus, 1u64, false, "", "1")
+        assert !resumed.ok
+        assert resumed.error.kind == DIAG_STEP_EXCEEDED
+
+        // Snapshot-persisted maxObjects is retained in either call order and clamped to the
+        // stricter of the snapshot and runtime limit.
+        let src_rt: Runtime = rt_new()
+        let olim: VmLimits = diag_limits_default()
+        olim.has_max_objects = true
+        olim.max_objects = 50_000u64
+        assert rt_set_limits(mut src_rt, olim) is .None
+        assert rt_session_start(mut src_rt, "return { ok() { return 7; } };").ok
+        let snap: Vec<u8> = trt_snapshot(src_rt)
+
+        let dst_default: Runtime = rt_new()
+        trt_restore(mut dst_default, snap)
+        assert trt_result(mut dst_default, "ok", "[]") == "7"
+        assert dst_default.active_vm.limits.has_max_objects
+        assert dst_default.active_vm.limits.max_objects == 50_000u64
+        // Restore-then-set without max_objects (as in the C ABI) keeps the persisted cap.
+        assert rt_set_limits(mut dst_default, trt_steps(5_000u64)) is .None
+        assert dst_default.active_vm.limits.has_max_objects
+        assert dst_default.active_vm.limits.max_objects == 50_000u64
+        // A looser explicit cap cannot widen the persisted cap.
+        let loose_lim: VmLimits = diag_limits_default()
+        loose_lim.has_max_objects = true
+        loose_lim.max_objects = 100_000u64
+        assert rt_set_limits(mut dst_default, loose_lim) is .None
+        assert dst_default.active_vm.limits.max_objects == 50_000u64
+
+        // A stricter explicit cap wins in set-then-restore and restore-then-set orders.
+        let dst_strict: Runtime = rt_new()
+        let strict_lim: VmLimits = diag_limits_default()
+        strict_lim.has_max_objects = true
+        strict_lim.max_objects = 40_000u64
+        assert rt_set_limits(mut dst_strict, strict_lim) is .None
+        trt_restore(mut dst_strict, snap)
+        assert dst_strict.active_vm.limits.has_max_objects
+        assert dst_strict.active_vm.limits.max_objects == 40_000u64
+        assert trt_result(mut dst_strict, "ok", "[]") == "7"
+        assert dst_strict.active_vm.limits.max_objects == 40_000u64
+
+        // On a non-snapshot session, rt_set_limits can still clear or raise max_objects.
+        assert rt_set_limits(mut src_rt, diag_limits_default()) is .None
+        assert !src_rt.active_vm.limits.has_max_objects
+
+        // Snapshot-persisted maxResultBytes is enforced in both call orders (session and resume).
+        let rsrc: Runtime = rt_new()
+        let rlim: VmLimits = diag_limits_default()
+        rlim.has_max_result_bytes = true
+        rlim.max_result_bytes = 8u64
+        assert rt_set_limits(mut rsrc, rlim) is .None
+        assert rt_session_start(mut rsrc, "return { big() { return '0123456789abcdef'; }, small() { return 'ok'; } };").ok
+        let rsnap: Vec<u8> = trt_snapshot(rsrc)
+
+        let rdst1: Runtime = rt_new()
+        trt_restore(mut rdst1, rsnap)
+        let rbig1: OutcomeData = rt_session_call(mut rdst1, "big", "[]")
+        assert !rbig1.ok && rbig1.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        let rloose: VmLimits = diag_limits_default()
+        rloose.has_max_result_bytes = true
+        rloose.max_result_bytes = 5_000u64
+        assert rt_set_limits(mut rdst1, rloose) is .None
+        let rbig2: OutcomeData = rt_session_call(mut rdst1, "big", "[]")
+        assert !rbig2.ok && rbig2.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        assert trt_result(mut rdst1, "small", "[]") == "\"ok\""
+
+        let rdst2: Runtime = rt_new()
+        assert rt_set_limits(mut rdst2, rloose) is .None
+        trt_restore(mut rdst2, rsnap)
+        let rbig3: OutcomeData = rt_session_call(mut rdst2, "big", "[]")
+        assert !rbig3.ok && rbig3.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        let rstrict: VmLimits = diag_limits_default()
+        rstrict.has_max_result_bytes = true
+        rstrict.max_result_bytes = 2u64
+        assert rt_set_limits(mut rdst2, rstrict) is .None
+        let rsmall_cut: OutcomeData = rt_session_call(mut rdst2, "small", "[]")
+        assert !rsmall_cut.ok && rsmall_cut.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+
+        // Suspended (non-session) run restored into a looser runtime also enforces maxResultBytes.
+        let rsus: Runtime = trt_job_runtime()
+        assert rt_set_limits(mut rsus, rlim) is .None
+        assert rt_eval_resumable(mut rsus, "await job(1); return '0123456789abcdef';").ok
+        let rsus_snap: Vec<u8> = trt_snapshot(rsus)
+        let rsus_dst: Runtime = trt_job_runtime()
+        assert rt_set_limits(mut rsus_dst, rloose) is .None
+        trt_restore(mut rsus_dst, rsus_snap)
+        let rsus_out: OutcomeData = rt_resume_call(mut rsus_dst, 1u64, false, "", "1")
+        assert !rsus_out.ok && rsus_out.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+    }
+}

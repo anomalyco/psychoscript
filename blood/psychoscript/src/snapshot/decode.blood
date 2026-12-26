@@ -743,6 +743,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
         }
         vm.limits.has_max_result_bytes = true
         vm.limits.max_result_bytes = rb
+        vm.snap_max_result_bytes = .Some(rb)
     }
     if snap_r_key_opt(mut r, "maxObjects") {
         let mo: u64 = snap_r_uint(mut r)
@@ -751,6 +752,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
         }
         vm.limits.has_max_objects = true
         vm.limits.max_objects = mo
+        vm.snap_max_objects = .Some(mo)
     }
     if snap_r_key_opt(mut r, "maxStrings") {
         let ms: u64 = snap_r_uint(mut r)
@@ -759,6 +761,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
         }
         vm.limits.has_max_strings = true
         vm.limits.max_strings = ms
+        vm.snap_max_strings = .Some(ms)
     }
     let has_labels_sec: bool = false
     let lbl_err: Option<str> = .None

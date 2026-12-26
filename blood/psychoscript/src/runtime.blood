@@ -124,14 +124,19 @@ priv fn rt_label_derivations(rt: Runtime) -> Vec<DerivationRecord> {
     out
 }
 
-/// Replaces the budgets of every later run. `.Some(msg)` means `lim` was refused and nothing
-/// changed; `.None` means it was validated and installed.
+/// Replaces the budgets of every later run and any active VM. On a VM restored from a snapshot,
+/// persisted `maxResultBytes`, `maxObjects` and `maxStrings` caps are retained and clamped to the
+/// stricter of the snapshot and `lim`. `.Some(msg)` means `lim` was refused and nothing changed;
+/// `.None` means it was validated and installed.
 pub fn rt_set_limits(mut rt: Runtime, lim: VmLimits) -> Option<str> {
     let bad: Option<str> = diag_limits_validate(lim)
     if bad is .Some(msg) {
         return .Some(msg.clone())
     }
     rt.limits = vm_limits_copy(lim)
+    if rt.has_active_vm {
+        rt_apply_limits(mut rt.active_vm, lim)
+    }
     .None
 }
 
@@ -354,6 +359,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     rt.is_session = !val_is_undef(vm.session_exports)
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    rt_apply_limits(mut vm, rt.limits)
     // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
     // program time, and carrying it would charge a restore for time nobody ran.
     rt_stamp_clocks(mut vm)
@@ -410,6 +416,7 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
         return rt_fail(mut rt, "No session is active.")
     }
     rt_reset_call_budget(mut rt.active_vm)
+    rt_apply_limits(mut rt.active_vm, rt.limits)
     let exports: Slot = rt.active_vm.session_exports
     if !val_is_obj(exports) {
         return rt_fail(mut rt, "The session exported nothing callable.")
@@ -475,6 +482,7 @@ priv fn rt_session_eval_module(mut rt: Runtime, name: str, source: str) -> Outco
         return rt_fail(mut rt, "No session is active.")
     }
     rt_reset_call_budget(mut rt.active_vm)
+    rt_apply_limits(mut rt.active_vm, rt.limits)
     let comp: CompileResult = rt_compile_vm(mut rt.active_vm, source, name, rt.limits.max_source_bytes, true, rt.typescript)
     if !comp.ok {
         return rt_finish_error(mut rt, comp.error)
@@ -585,6 +593,28 @@ priv fn rt_rebind_hosts(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>
 /// Records `v` as the VM's program result.
 priv fn rt_set_program_result(mut vm: Vm, v: Slot) {
     vm.program_result = v
+}
+
+/// Installs `lim` on `vm`, keeping the heap meter ceiling in step with `max_heap_bytes` and
+/// retaining the stricter of `lim` and any snapshot-persisted `maxResultBytes`, `maxObjects` or
+/// `maxStrings` cap.
+priv fn rt_apply_limits(mut vm: Vm, lim: VmLimits) {
+    let next: VmLimits = vm_limits_copy(lim)
+    if vm.snap_max_result_bytes is .Some(cap) {
+        next.max_result_bytes = if next.has_max_result_bytes && next.max_result_bytes < cap { next.max_result_bytes } else { cap }
+        next.has_max_result_bytes = true
+    }
+    if vm.snap_max_objects is .Some(cap) {
+        next.max_objects = if next.has_max_objects && next.max_objects < cap { next.max_objects } else { cap }
+        next.has_max_objects = true
+    }
+    if vm.snap_max_strings is .Some(cap) {
+        next.max_strings = if next.has_max_strings && next.max_strings < cap { next.max_strings } else { cap }
+        next.has_max_strings = true
+    }
+    vm.limits = next
+    vm.meter.has_limit = lim.has_max_heap_bytes
+    vm.meter.limit = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
 }
 
 /// Resets the per-call step, timeout and slice clocks and clears a previous call's error state.
@@ -1019,7 +1049,7 @@ priv fn rt_finish_vm(mut rt: Runtime, mut vm: Vm) -> OutcomeData needs { ps.Host
 
 /// Finishes the active one-shot run and releases its VM.
 priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let lim: VmLimits = vm_limits_copy(rt.active_vm.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured
@@ -1030,7 +1060,7 @@ priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Sec
 /// Finishes the active session's result while keeping the session alive, unless a fatal limit
 /// fired (including while converting the result to JSON), in which case the session is marked dead.
 priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let lim: VmLimits = vm_limits_copy(rt.active_vm.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
     if rt.active_vm.has_fatal && !rt.session_failed {
         let fatal: Diagnostic = rt.active_vm.fatal.clone()
@@ -1082,8 +1112,8 @@ priv fn rt_finish_session_null(mut rt: Runtime) -> OutcomeData needs { ps.Host, 
         return rt_session_killed(mut rt)
     }
     let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs, rt.active_vm.warnings, false, rt.active_vm.metadata_json)
-    if rt.limits.has_max_output_bytes {
-        diag_bound_output(mut out, rt.limits.max_output_bytes, rt.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
+    if rt.active_vm.limits.has_max_output_bytes {
+        diag_bound_output(mut out, rt.active_vm.limits.max_output_bytes, rt.active_vm.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
     }
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured
