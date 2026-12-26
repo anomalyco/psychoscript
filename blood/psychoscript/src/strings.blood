@@ -1218,19 +1218,25 @@ priv fn str_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
             if hit < lh { return hit.to_i64() }
             return -1i64
         }
-        let hit: u64 = std.bytes.find(d, at, lh, e)
-        if hit <= last { return hit.to_i64() }
+        // Keep the vectorized search for short needles; longer needles use KMP so repeated
+        // rare-byte pairs stay O(N + M) in the worst case.
+        if ln <= 16u64 {
+            let hit: u64 = std.bytes.find(d, at, lh, e)
+            if hit <= last { return hit.to_i64() }
+            return -1i64
+        }
+        return str_kmp_index_of_bytes(d, e, at, lh, ln)
+    }
+    if ln == 1u64 {
+        let head: u16 = str_unit(tbl, needle, 0u64)
+        let i: u64 = at
+        while i <= last {
+            if str_unit(tbl, hay, i) == head { return i.to_i64() }
+            i = i + 1u64
+        }
         return -1i64
     }
-    let head: u16 = str_unit(tbl, needle, 0u64)
-    let i: u64 = at
-    while i <= last {
-        if str_unit(tbl, hay, i) == head && str_units_match_at(tbl, hay, needle, i) {
-            return i.to_i64()
-        }
-        i = i + 1u64
-    }
-    -1i64
+    str_kmp_index_of(tbl, hay, needle, at, lh, ln)
 }
 
 /// The code-unit index of the last `needle` inside `hay` starting at or before `from`,
@@ -1256,22 +1262,155 @@ priv fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i6
             }
             return -1i64
         }
-        let j: u64 = hi
+        return str_kmp_last_index_of_bytes(d, e, hi, ln)
+    }
+    if ln == 1u64 {
+        let head: u16 = str_unit(tbl, needle, 0u64)
+        let i: u64 = hi
         loop {
-            if std.bytes.eq(d[j..(j + ln)], e) { return j.to_i64() }
-            if j == 0u64 { break }
-            j = j - 1u64
+            if str_unit(tbl, hay, i) == head { return i.to_i64() }
+            if i == 0u64 { break }
+            i = i - 1u64
         }
         return -1i64
     }
-    let head: u16 = str_unit(tbl, needle, 0u64)
-    let i: u64 = hi
+    str_kmp_last_index_of(tbl, hay, needle, hi, ln)
+}
+
+/// Linear-time KMP search for `needle` (`ln >= 2`) in `hay[at..lh]` over UTF-16 code units.
+priv fn str_kmp_index_of(tbl: StrTable, hay: u32, needle: u32, at: u64, lh: u64, ln: u64) -> i64 {
+    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
+    let k: u64 = 0u64
+    let q: u64 = 1u64
+    while q < ln {
+        let pq: u16 = str_unit(tbl, needle, q)
+        while k > 0u64 && str_unit(tbl, needle, k) != pq {
+            k = pi[k - 1u64].to_u64()
+        }
+        if str_unit(tbl, needle, k) == pq {
+            k += 1u64
+        }
+        pi[q] = k.to_u32()
+        q += 1u64
+    }
+    k = 0u64
+    let i: u64 = at
+    while i < lh {
+        let ti: u16 = str_unit(tbl, hay, i)
+        while k > 0u64 && str_unit(tbl, needle, k) != ti {
+            k = pi[k - 1u64].to_u64()
+        }
+        if str_unit(tbl, needle, k) == ti {
+            k += 1u64
+        }
+        if k == ln {
+            return (i - (ln - 1u64)).to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Linear-time reversed KMP search for the last `needle` (`ln >= 2`) starting at or before `hi`.
+priv fn str_kmp_last_index_of(tbl: StrTable, hay: u32, needle: u32, hi: u64, ln: u64) -> i64 {
+    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
+    let k: u64 = 0u64
+    let q: u64 = 1u64
+    while q < ln {
+        let pq: u16 = str_unit(tbl, needle, ln - 1u64 - q)
+        while k > 0u64 && str_unit(tbl, needle, ln - 1u64 - k) != pq {
+            k = pi[k - 1u64].to_u64()
+        }
+        if str_unit(tbl, needle, ln - 1u64 - k) == pq {
+            k += 1u64
+        }
+        pi[q] = k.to_u32()
+        q += 1u64
+    }
+    k = 0u64
+    let i: u64 = hi + ln - 1u64
     loop {
-        if str_unit(tbl, hay, i) == head && str_units_match_at(tbl, hay, needle, i) {
+        let ti: u16 = str_unit(tbl, hay, i)
+        while k > 0u64 && str_unit(tbl, needle, ln - 1u64 - k) != ti {
+            k = pi[k - 1u64].to_u64()
+        }
+        if str_unit(tbl, needle, ln - 1u64 - k) == ti {
+            k += 1u64
+        }
+        if k == ln {
             return i.to_i64()
         }
         if i == 0u64 { break }
-        i = i - 1u64
+        i -= 1u64
+    }
+    -1i64
+}
+
+/// Linear-time KMP search for ASCII `e` (`ln >= 2`) in `d[at..lh]`.
+priv fn str_kmp_index_of_bytes(d: [u8], e: [u8], at: u64, lh: u64, ln: u64) -> i64 {
+    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
+    let k: u64 = 0u64
+    let q: u64 = 1u64
+    while q < ln {
+        let pq: u8 = e[q]
+        while k > 0u64 && e[k] != pq {
+            k = pi[k - 1u64].to_u64()
+        }
+        if e[k] == pq {
+            k += 1u64
+        }
+        pi[q] = k.to_u32()
+        q += 1u64
+    }
+    k = 0u64
+    let i: u64 = at
+    while i < lh {
+        let ti: u8 = d[i]
+        while k > 0u64 && e[k] != ti {
+            k = pi[k - 1u64].to_u64()
+        }
+        if e[k] == ti {
+            k += 1u64
+        }
+        if k == ln {
+            return (i - (ln - 1u64)).to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Linear-time reversed KMP search for the last ASCII `e` (`ln >= 2`) starting at or before `hi`.
+priv fn str_kmp_last_index_of_bytes(d: [u8], e: [u8], hi: u64, ln: u64) -> i64 {
+    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
+    let k: u64 = 0u64
+    let q: u64 = 1u64
+    while q < ln {
+        let pq: u8 = e[ln - 1u64 - q]
+        while k > 0u64 && e[ln - 1u64 - k] != pq {
+            k = pi[k - 1u64].to_u64()
+        }
+        if e[ln - 1u64 - k] == pq {
+            k += 1u64
+        }
+        pi[q] = k.to_u32()
+        q += 1u64
+    }
+    k = 0u64
+    let i: u64 = hi + ln - 1u64
+    loop {
+        let ti: u8 = d[i]
+        while k > 0u64 && e[ln - 1u64 - k] != ti {
+            k = pi[k - 1u64].to_u64()
+        }
+        if e[ln - 1u64 - k] == ti {
+            k += 1u64
+        }
+        if k == ln {
+            return i.to_i64()
+        }
+        if i == 0u64 { break }
+        i -= 1u64
     }
     -1i64
 }
