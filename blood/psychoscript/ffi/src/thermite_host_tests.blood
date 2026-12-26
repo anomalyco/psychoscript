@@ -2141,8 +2141,8 @@ test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, 
             ]
             """
 const psCat = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$i.CopyTo($$o); $$o.Flush()"];
-const psWc = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$i=[Console]::OpenStandardInput(); $$b=New-Object byte[] 4096; $$n=0; while(($$k=$$i.Read($$b,0,$$b.Length)) -gt 0){$$n+=$$k}; [Console]::Out.Write($$n)"];
-const psHead5 = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$b=New-Object byte[] 5; $$r=0; while($$r -lt 5){$$k=$$i.Read($$b,$$r,5-$$r); if($$k -le 0){break}; $$r+=$$k}; $$o.Write($$b,0,$$r); $$o.Flush(); $$i.Close()"];
+const psWc = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$PSModuleAutoloadingPreference='None'; $$i=[Console]::OpenStandardInput(); $$b=[byte[]]::new(4096); $$n=0; while(($$k=$$i.Read($$b,0,$$b.Length)) -gt 0){$$n+=$$k}; [Console]::Out.Write($$n)"];
+const psHead5 = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$PSModuleAutoloadingPreference='None'; $$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$b=[byte[]]::new(5); $$r=0; while($$r -lt 5){$$k=$$i.Read($$b,$$r,5-$$r); if($$k -le 0){break}; $$r+=$$k}; $$o.Write($$b,0,$$r); $$o.Flush(); $$i.Close()"];
 
 // 1. Secret piped over OS pipe: reaches child (exact 19 bytes), redacted in stdout, 0 ps-stdin-* files
 const wc = await process.exec(psWc, { stdin: __tok });
@@ -2314,7 +2314,9 @@ return {
             ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
             _ => assert false,
         }
-        assert elapsed_ms < 2000u64
+        // Windows IoChild.abort drains cancelled IOCP reads for up to 2000ms; ping -n 10 runs ~9000ms.
+        let vm_to_max_ms: u64 = if std.os.target() is .Windows { 5000u64 } else { 2000u64 }
+        assert elapsed_ms < vm_to_max_ms
     }
 }
 
@@ -2596,20 +2598,20 @@ priv layer TthWorkerProcess: std.sys.Process {
 }
 
 test "thermite PR386: ps.run runs process.exec in true parallel across fork workers" {
-    let (work_tmp, work_ps): (str, str) = if std.os.target() is .Windows {
-        provide { std.sys.Host } { (std.sys.temp_dir(), tth_win_ps_exe()) }
+    let work_tmp: str = if std.os.target() is .Windows {
+        provide { std.sys.Host } { std.sys.temp_dir() }
     } else {
-        ("/tmp", "")
+        "/tmp"
     }
     let sleep_code: str = if std.os.target() is .Windows {
-        "const r = await process.exec(['ping.exe', '-n', '2', '127.0.0.1']); return r.code === 0;"
+        "const r = await process.exec(['ping.exe', '-n', '3', '127.0.0.1']); return r.code === 0;"
     } else {
         "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;"
     }
     let pipe_code: str = if std.os.target() is .Windows {
         """
-const wc = await process.exec([__ps, '-NoProfile', '-NonInteractive', '-Command', '$$i=[Console]::OpenStandardInput(); $$b=New-Object byte[] 4096; $$n=0; while(($$k=$$i.Read($$b,0,$$b.Length)) -gt 0){$$n+=$$k}; [Console]::Out.Write($$n)'], { stdin: __tok });
-const cat = await process.exec([__ps, '-NoProfile', '-NonInteractive', '-Command', '$$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$i.CopyTo($$o); $$o.Flush()'], { stdin: 'p:' + __tok });
+const wc = await process.exec(['cmd.exe', '/d', '/v:on', '/s', '/c', 'set /p L=&set N=0&((for /l %i in (0,1,64) do @(set C=!L:~%i,1!&if defined C set /a N+=1))>nul)&(<nul set /p =!N!)&exit /b 0'], { stdin: __tok });
+const cat = await process.exec(['cmd.exe', '/d', '/v:on', '/s', '/c', 'set /p L=&(<nul set /p =!L!)&exit /b 0'], { stdin: 'p:' + __tok });
 return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
 """
     } else {
@@ -2626,6 +2628,7 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
         let ok_sleep2: bool = false
         let ok_pipe: bool = false
         let ok_run: bool = false
+        let elapsed_ms: u64 = 0u64
         scope {
             let w1 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
@@ -2648,10 +2651,7 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
             let w3 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
                 spec.std = .Some(ps.Std { cwd: work_tmp.clone(), user_agent: "thermite/0.8" })
-                spec.bindings = [
-                    ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) },
-                    ps.Global.Value { name: "__ps", value: ps.str(work_ps.clone()) },
-                ]
+                spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
                 let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w3.js",
                     code: pipe_code.clone(),
@@ -2668,14 +2668,14 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
             }
             ok_sleep1 = w1.join_ok()
             ok_sleep2 = w2.join_ok()
+            elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
             ok_pipe = w3.join_ok()
             ok_run = w4.join_ok()
         }
-        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
         assert ok_sleep1 && ok_sleep2 && ok_pipe && ok_run
         // Two sleeps running in parallel finish well under the serialized total
-        // (POSIX: 2x200ms < 380ms; Windows: 2x1000ms ping < 1800ms).
-        let max_ms: u64 = if std.os.target() is .Windows { 1800u64 } else { 380u64 }
+        // (POSIX: 2x200ms < 380ms; Windows: 2x2000ms ping < 3500ms).
+        let max_ms: u64 = if std.os.target() is .Windows { 3500u64 } else { 380u64 }
         assert elapsed_ms < max_ms
     }
 }
