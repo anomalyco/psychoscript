@@ -943,6 +943,8 @@ test("unloaded closure over an orphan TDZ cell still works after the cell is lat
   expect(out.unloaded).toEqual(["escaped"])
   // Promote orphan to live binding while `escaped` is unloaded.
   await evalOk(session, "let laterInit = 777")
+  // A later declaration gets a fresh cell; the unloaded closure keeps the one it closed over.
+  await evalOk(session, "let laterInit = 888")
   expect(await evalOk(session, "escaped()")).toBe(777)
 })
 test("zero-capture functions unload as separate islands without pinning each other via EMPTY_CELLS", async () => {
@@ -954,6 +956,34 @@ test("zero-capture functions unload as separate islands without pinning each oth
   expect([...out.unloaded].sort()).toEqual(["f1", "f2"])
   expect(out.keys).toHaveLength(2)
   expect(await evalOk(session, "f1() + f2() + hot()")).toBe(6)
+})
+
+test("an unloaded closure keeps the binding it closed over when that name is redeclared", async () => {
+  for (const unload of [["f"], undefined]) {
+    for (const restore of [false, true]) {
+      const { store } = makeMemoryStore(0)
+      const runtime = Runtime.make()
+      let session = runtime.experimental.session({ store })
+      await evalOk(session, "let a = 1")
+      await evalOk(session, "const f = () => ++a")
+      expect((await session.unload(unload)).unloaded).toContain("f")
+      if (restore) session = runtime.experimental.restore(toBytes(session.save()), { store })
+      await evalOk(session, "let a = 10")
+      expect(await evalOk(session, "[f(), a]")).toEqual([2, 10])
+    }
+  }
+})
+
+test("a redeclaration after a restore loads only the groups that refer to the name", async () => {
+  const { store, gets } = makeMemoryStore(0)
+  const runtime = Runtime.make()
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "let a = 1; const cold = [42]")
+  await session.unload(["cold"])
+  const restored = runtime.experimental.restore(toBytes(session.save()), { store })
+  await evalOk(restored, "let a = 2")
+  expect(gets).toEqual([])
+  expect(await evalOk(restored, "[a, cold[0]]")).toEqual([2, 42])
 })
 
 test("corrupted store blob rejects with SnapshotError instead of leaking into guest try/catch", async () => {

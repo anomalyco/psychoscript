@@ -2,15 +2,19 @@
 
 ## Unreleased
 
+- Fix (sessions): a closure that `unload()` or `trim()` paged out keeps the binding it closed over when a later cell
+  redeclares that name with `let`, `const` or `class`, as it does when nothing is unloaded. Before, it loaded against
+  the new binding, so `let a = 1; const f = () => ++a`, an unload, then `let a = 10` gave `[f(), a]` as `[11, 11]`
+  instead of `[2, 10]`. A cell that replaces a binding now also loads the unloaded groups that refer to it, and a
+  session snapshot records which names each unloaded group refers to. Snapshot format 7: saved runs, sessions and
+  unloaded groups from earlier builds don't restore.
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the
   aborted session VM. Ordinary exceptions thrown after a resume still keep the session alive.
-
 - Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
   `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
   while settling the call (its promise jobs) is now charged instead of being dropped.
-
 - Blood: a promise rejected and never awaited after a suspended host call was answered with `rt_resume_call` now
   becomes a `warnings` diagnostic, as it already did before the first suspension and does in the TypeScript engine.
   Before, the run ended `ok` with no warning.
