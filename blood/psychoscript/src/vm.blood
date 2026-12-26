@@ -3518,9 +3518,14 @@ priv fn vm_define_global(mut vm: Vm, name: str, val: Slot) {
 // Console output, clocks and randomness
 // ---------------------------------------------------------------------------
 
-/// Appends one console line unless its UTF-8 bytes plus terminating newline would exceed
+/// Appends one console line unless an earlier line in this call was already dropped (preserving
+/// prefix truncation) or its UTF-8 bytes plus terminating newline would exceed
 /// `max_output_bytes` (matching `diag_fit_logs`); counted when dropped.
 priv fn vm_push_log(mut vm: Vm, line: str) {
+    if vm.dropped_logs > 0u64 {
+        vm.dropped_logs = gc_add_saturating(vm.dropped_logs, 1u64)
+        return
+    }
     if vm.limits.has_max_output_bytes {
         let next: u64 = gc_add_saturating(vm.log_bytes, line.len())
         let newlines: u64 = gc_add_saturating(vm.logs.len(), 1u64)
