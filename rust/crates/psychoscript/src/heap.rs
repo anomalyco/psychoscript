@@ -70,13 +70,14 @@ pub(crate) struct HeapMeter {
 
 impl HeapMeter {
     fn due(&self) -> bool {
-        let Some(limit) = self.limit else {
-            return false;
-        };
-        match self.live {
-            None => true,
-            Some(live) => self.debt >= limit.saturating_sub(live).max(limit / 16),
-        }
+        self.limit.is_some() && self.live.is_none() || self.filled()
+    }
+
+    /// The bytes made since the last measurement reach what the limit leaves.
+    fn filled(&self) -> bool {
+        let live = self.live.unwrap_or(0);
+        self.limit
+            .is_some_and(|limit| self.debt >= limit.saturating_sub(live).max(limit / 16))
     }
 
     /// At a wait for the host: once the run allocated a sixteenth of what it last reached, the pacing of a limit's
@@ -250,12 +251,25 @@ impl Vm {
         }
     }
 
-    /// Charges the heap meter with `bytes` an instruction or built-in adds to an existing array or object, which
-    /// allocates no object or string the arenas' growth would count.
+    /// Charges the heap meter with `bytes` of text, elements or storage a program makes, which the arenas' growth does
+    /// not count.
     #[inline]
     pub(crate) fn charge_heap(&mut self, bytes: u64) {
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += bytes;
+        if self.heap_meter.is_some() {
+            self.charge_metered(bytes);
+        }
+    }
+
+    /// Once they reach what the limit leaves, the next back-edge measures: a few of them can make more than the limit
+    /// before the fuel runs out.
+    #[inline(never)]
+    fn charge_metered(&mut self, bytes: u64) {
+        let Some(m) = self.heap_meter.as_deref_mut() else {
+            return;
+        };
+        m.debt += bytes;
+        if m.filled() && self.replay_meter.is_none() {
+            self.stop_soon();
         }
     }
 
@@ -323,6 +337,8 @@ impl Vm {
         if self.fatal.is_some() {
             return false;
         }
+        self.gc_whole_cycle();
+        self.stop_soon();
         let live = self.heap_meter.as_deref().and_then(|m| m.live).unwrap_or(0);
         let projected = live.saturating_add(bytes);
         if projected <= limit {
@@ -375,6 +391,7 @@ impl Vm {
         self.heap_charge(fuel);
         if self.heap_meter.as_deref().is_some_and(HeapMeter::due) {
             self.heap_measure();
+            self.gc_whole_cycle();
         }
     }
 
@@ -390,6 +407,7 @@ impl Vm {
             push_roots(self);
             self.heap_measure();
             self.stack.truncate(base);
+            self.gc_whole_cycle();
         }
     }
 

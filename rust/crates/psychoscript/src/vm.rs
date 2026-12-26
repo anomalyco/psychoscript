@@ -1458,9 +1458,7 @@ impl Vm {
 
     #[inline(always)]
     fn new_array_slots_inner(&mut self, items: Vec<Slot>, contained: bool) -> Value {
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += crate::heap::ELEMENT_BYTES * items.len() as u64;
-        }
+        self.charge_heap(crate::heap::ELEMENT_BYTES * items.len() as u64);
         let proto = self.realm.array_proto;
         Value::Obj(self.alloc(Obj::new_contained(
             Some(proto),
@@ -1523,9 +1521,7 @@ impl Vm {
         if self.labels_live() {
             self.heap.mark_contained_slots(&items);
         }
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += crate::heap::ELEMENT_BYTES * items.len() as u64;
-        }
+        self.charge_heap(crate::heap::ELEMENT_BYTES * items.len() as u64);
         let proto = self.realm.array_proto;
         self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(items), false))
     }
@@ -1539,9 +1535,7 @@ impl Vm {
         }
         let mut slots = Vec::with_capacity(items.len());
         slots.extend(items.into_iter().map(Slot::pack));
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += crate::heap::ELEMENT_BYTES * slots.len() as u64;
-        }
+        self.charge_heap(crate::heap::ELEMENT_BYTES * slots.len() as u64);
         let proto = self.realm.array_proto;
         self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(slots), false))
     }
@@ -1612,9 +1606,7 @@ impl Vm {
         if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.strings_full();
         }
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Value::Str(self.atoms.alloc(s))
     }
 
@@ -1624,9 +1616,7 @@ impl Vm {
     #[inline]
     pub(crate) fn string_id_checked(&mut self, s: String) -> Result<StrId, Value> {
         self.check_string_room()?;
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Ok(self.atoms.alloc(s))
     }
 
@@ -1634,9 +1624,7 @@ impl Vm {
     #[inline]
     pub(crate) fn string_id_units_checked(&mut self, units: &[u16]) -> Result<StrId, Value> {
         self.check_string_room()?;
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * units.len() as u64;
-        }
+        self.charge_heap(2 * units.len() as u64);
         Ok(self.atoms.alloc_units(units))
     }
 
@@ -1667,9 +1655,7 @@ impl Vm {
     #[inline(never)]
     fn intern_key_slow(&mut self, s: &str) -> Result<Atom, Value> {
         self.check_string_room()?;
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Ok(self.atoms.intern(s))
     }
 
@@ -1678,9 +1664,7 @@ impl Vm {
     #[inline]
     pub(crate) fn string_of_str_checked(&mut self, s: &str) -> Result<StrId, Value> {
         self.check_string_room()?;
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Ok(self.atoms.alloc_inline_str(s))
     }
 
@@ -1689,9 +1673,7 @@ impl Vm {
         if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.strings_full();
         }
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Value::Str(self.atoms.alloc_inline_str(s))
     }
 
@@ -3138,8 +3120,8 @@ impl Vm {
     }
 
     /// `push_closure_frame` past its step budget: the budget's slow path, then the push again with the step spent. A
-    /// suspend someone wants (not the collector) puts an `EntryPause` frame above the new one, so loop-free recursion
-    /// stops too, and the dispatch loop takes no step of its own for it.
+    /// suspend someone wants (not the collector, unless for a whole cycle) puts an `EntryPause` frame above the new
+    /// one, so loop-free recursion stops too, and the dispatch loop takes no step of its own for it.
     #[cold]
     #[inline(never)]
     fn push_closure_frame_out(
@@ -3158,7 +3140,7 @@ impl Vm {
             self.constructing = true;
         }
         self.push_closure_frame(id, fpos, argc, is_base)?;
-        if self.suspend_wanted && !self.gc.owns_suspend() {
+        if self.suspend_wanted && (self.gc.wants_whole_cycle() || !self.gc.owns_suspend()) {
             self.push_entry_pause();
         }
         Ok(())
