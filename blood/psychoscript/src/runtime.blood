@@ -350,7 +350,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     }
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
     lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
-    rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
+    rt_rebind_hosts(mut vm, rt.host_fns, rt.host_nss)
     rt.is_session = !val_is_undef(vm.session_exports)
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
@@ -553,7 +553,7 @@ priv fn rt_boot_vm(mut rt: Runtime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi,
     if vm.std_state.cfg.enabled {
         std_install_globals(mut vm)
     }
-    let installed: Option<str> = host_install_all(mut vm, rt.host_fns.clone(), rt.host_nss.clone(), rt.bindings_json)
+    let installed: Option<str> = host_install_all(mut vm, rt.host_fns, rt.host_nss, rt.bindings_json)
     if installed is .Some(msg) {
         vm.has_fatal = true
         vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg)
