@@ -617,7 +617,8 @@ priv fn rt_apply_limits(mut vm: Vm, lim: VmLimits) {
     vm.meter.limit = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
 }
 
-/// Resets the per-call step, timeout and slice clocks and clears a previous call's error state.
+/// Resets the per-call step, timeout and slice clocks and clears a previous call's logs and error
+/// state.
 priv fn rt_reset_call_budget(mut vm: Vm) needs { std.sys.Clock } {
     let now: u64 = vm_mono_ns()
     vm.steps = 0u64
@@ -625,6 +626,9 @@ priv fn rt_reset_call_budget(mut vm: Vm) needs { std.sys.Clock } {
     vm.slice_start_ns = now
     vm.carried_active_us = 0u64
     vm.carried_slice_us = 0u64
+    vm.logs = []
+    vm.log_bytes = 0u64
+    vm.dropped_logs = 0u64
     vm.has_fatal = false
     vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
     vm.has_exception = false

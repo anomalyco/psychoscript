@@ -1064,3 +1064,35 @@ return {
         assert !rsus_out.ok && rsus_out.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
     }
 }
+
+test "runtime: rt_reset_call_budget clears session logs and dropped_logs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, trt_output(10u64)) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+return {
+    noisy() { console.log("12345"); console.log("overflow-line"); return 1; },
+    quiet() { console.log("ok"); return 2; },
+};
+""")
+        assert started.ok
+        let first: OutcomeData = rt_session_call(mut rt, "noisy", "[]")
+        assert first.ok
+        assert rt.active_vm.dropped_logs == 1u64
+        assert rt.active_vm.log_bytes == 5u64
+
+        let second: OutcomeData = rt_session_call(mut rt, "quiet", "[]")
+        assert second.ok
+        assert !second.truncated
+        assert second.logs.len() == 1u64
+        assert second.logs[0u64] == "ok"
+        assert rt.active_vm.dropped_logs == 0u64
+        assert rt.active_vm.log_bytes == 2u64
+
+        let mod_out: OutcomeData = rt_session_eval_module(mut rt, "m.js", "console.log('m');")
+        assert mod_out.ok
+        assert mod_out.logs.len() == 1u64
+        assert mod_out.logs[0u64] == "m"
+        assert rt.active_vm.log_bytes == 1u64
+    }
+}

@@ -80,6 +80,12 @@ priv const BI_CORE_PROTO_HOPS: u32 = 1024u32
 /// Maximum `console.group` nesting depth; deeper calls stop indenting instead of overflowing.
 priv const BI_CORE_MAX_INDENT: u32 = 64u32
 
+/// Maximum distinct labels stored in `console.count` and `console.time` maps.
+priv const BI_CORE_MAX_CONSOLE_KEYS: u64 = 1024u64
+
+/// Maximum UTF-8 byte length of a stored `console.count` or `console.time` label.
+priv const BI_CORE_MAX_CONSOLE_LABEL: u64 = 256u64
+
 // Function.prototype operations.
 priv const BI_FP_TO_STRING: u64 = 0u64
 priv const BI_FP_CALL: u64 = 1u64
@@ -4704,19 +4710,33 @@ priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.
 @overflow(wrap)
 priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let label: str = bi_core_console_label(mut vm, args, "default")
-    let prev: u64 = vm.console.counts.lookup(label) ?? 0u64
+    let prev_opt: Option<u64> = vm.console.counts.lookup_str(label)
+    if prev_opt is .None && vm.console.counts.len() >= BI_CORE_MAX_CONSOLE_KEYS { return }
+    let prev: u64 = prev_opt ?? 0u64
     let next: u64 = prev + 1u64
     vm.console.counts.insert(label.clone(), next)
     bi_core_log_line(mut vm, "", "${label}: ${bi_core_dec_u64(next)}")
 }
 
-/// The label argument of the counting and timing methods.
+/// The label argument of the counting and timing methods, capped to `BI_CORE_MAX_CONSOLE_LABEL`
+/// UTF-8 bytes.
 priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let v: Slot = bi_core_arg(args, 0u64)
     if val_is_undef(v) { return fallback.clone() }
-    if val_is_obj(v) { return ops_key_message_inner(mut vm, v, 0u32) }
+    if val_is_obj(v) {
+        let label: str = ops_key_message_inner(mut vm, v, 0u32)
+        if label.len() > BI_CORE_MAX_CONSOLE_LABEL {
+            return diag_utf8_truncate(label, BI_CORE_MAX_CONSOLE_LABEL)
+        }
+        return label
+    }
     let t: Option<str> = bi_core_to_text(mut vm, v)
-    if t is .Some(text) { return text }
+    if t is .Some(text) {
+        if text.len() > BI_CORE_MAX_CONSOLE_LABEL {
+            return diag_utf8_truncate(text, BI_CORE_MAX_CONSOLE_LABEL)
+        }
+        return text
+    }
     fallback.clone()
 }
 
@@ -4756,6 +4776,7 @@ priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Se
         bi_core_log_line(mut vm, "[warn] ", "Label '${label}' already exists for console.time()")
         return
     }
+    if vm.console.timers.len() >= BI_CORE_MAX_CONSOLE_KEYS { return }
     let now: i64 = vm_now_ms()
     vm.console.timers.insert(label, now)
     ()
