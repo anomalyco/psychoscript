@@ -1732,8 +1732,10 @@ impl Vm {
         }
         if let Some(v) = desc.value {
             let n = crate::builtins::builtin_number(self, &v)?;
-            if n != self.array_len(id) as f64 {
-                if self.heap[id as usize].flags & FROZEN != 0 {
+            let len = self.array_len(id) as f64;
+            if n != len {
+                let flags = self.heap[id as usize].flags;
+                if flags & FROZEN != 0 || (flags & SEALED != 0 && n < len) {
                     return Ok(false);
                 }
                 let lk = self.names.length;
