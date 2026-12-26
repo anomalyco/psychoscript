@@ -2239,6 +2239,10 @@ priv fn host_module_alias(mut vm: Vm, name: str) -> Option<Slot> needs { ps.Host
 }
 
 priv fn host_module(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !vm.modules_enabled {
+        vm_throw_err(mut vm, "Error", "Cannot import \"${spec}\": module imports are disabled.")
+        return .None
+    }
     let name: str = host_module_name(spec)
     let cached: Option<Slot> = vm.modules_loaded.lookup_str(name)
     if cached is .Some(v) { return .Some(v) }

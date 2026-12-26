@@ -434,3 +434,28 @@ test "esm: rejects escaped-ident and non-ident shorthand destructuring injection
     assert ok_spec.code.contains("\\u2029")
     tesm_parse_ok(ok_spec.code, TESM_MAX_SOURCE)
 }
+
+test "esm: dynamic import() calls are recorded in deps" {
+    let r1 = tesm_lower_ok("""
+import a from './static';
+export async function load(name) {
+    const m1 = await import('./lazy');
+    const m2 = await import(name);
+    const m3 = await import('./lazy');
+    if (m1) {
+        await import('./nested');
+    }
+    const ignore = "import('./not-a-dep')";
+    // import('./also-ignored')
+    return [a, m1, m2, m3, ignore];
+}
+""", false)
+    assert r1.deps.len() == 5u64
+    assert r1.deps[0u64].specifier == "./static"
+    assert r1.deps[1u64].specifier == "./lazy"
+    assert !r1.deps[1u64].is_require && !r1.deps[1u64].is_json
+    assert r1.deps[2u64].specifier == "<dynamic>"
+    assert !r1.deps[2u64].is_require && !r1.deps[2u64].is_json
+    assert r1.deps[3u64].specifier == "./lazy"
+    assert r1.deps[4u64].specifier == "./nested"
+}

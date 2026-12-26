@@ -1096,3 +1096,111 @@ return {
         assert rt.active_vm.log_bytes == 1u64
     }
 }
+
+test "runtime: rt_set_modules_enabled gates host_module across eval, session, and snapshot" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // Default is true.
+        let rt: Runtime = rt_new()
+        let ok_req: OutcomeData = rt_eval(mut rt, "const u = require('util'); return typeof u.TextEncoder;")
+        assert ok_req.ok && ok_req.value_json == "\"function\""
+
+        // Disabling blocks require() and dynamic import() (rejected promise), including globals.
+        rt_set_bindings_json(mut rt, "{\"secretMod\":{\"v\":42}}")
+        rt_set_modules_enabled(mut rt, false)
+        let bad_req: OutcomeData = rt_eval(mut rt, "return require('secretMod');")
+        assert !bad_req.ok
+        assert bad_req.error.message.contains("module imports are disabled")
+        let bad_ps: OutcomeData = rt_eval(mut rt, "return __ps_module('secretMod');")
+        assert !bad_ps.ok
+        assert bad_ps.error.message.contains("module imports are disabled")
+        let bad_dyn: OutcomeData = rt_eval(mut rt, """
+try {
+    await import('util');
+    return 'allowed';
+} catch (e) {
+    return e.message;
+}
+""")
+        assert bad_dyn.ok
+        assert bad_dyn.value_json.contains("module imports are disabled")
+
+        // Toggling on an active session gates even a previously cached module.
+        let sess: Runtime = trt_session("""
+return {
+    load() { return typeof require('util').TextEncoder; },
+};
+""")
+        assert trt_result(mut sess, "load", "[]") == "\"function\""
+        rt_set_modules_enabled(mut sess, false)
+        let blocked: OutcomeData = rt_session_call(mut sess, "load", "[]")
+        assert !blocked.ok
+        assert blocked.error.message.contains("module imports are disabled")
+
+        // Snapshot restored into a runtime with modules disabled stays gated.
+        let snap: Vec<u8> = trt_snapshot(sess)
+        let dst: Runtime = rt_new()
+        rt_set_modules_enabled(mut dst, false)
+        trt_restore(mut dst, snap)
+        let dst_blocked: OutcomeData = rt_session_call(mut dst, "load", "[]")
+        assert !dst_blocked.ok
+        assert dst_blocked.error.message.contains("module imports are disabled")
+
+        // Re-enabling restores access.
+        rt_set_modules_enabled(mut dst, true)
+        assert trt_result(mut dst, "load", "[]") == "\"function\""
+    }
+}
+
+test "runtime: rt_clear_global removes globals, globalThis properties, and clears cache" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // No-op when no VM is active.
+        let idle: Runtime = rt_new()
+        rt_clear_global(mut idle, "missing")
+
+        let rt: Runtime = rt_new()
+        rt_set_bindings_json(mut rt, "{\"tempToken\":\"abc\",\"keep\":9}")
+        let started: OutcomeData = rt_session_start(mut rt, """
+return {
+    readToken() { return typeof tempToken === 'undefined' ? 'gone' : tempToken; },
+    readKeep() { return keep; },
+};
+""")
+        assert started.ok
+        assert trt_result(mut rt, "readToken", "[]") == "\"abc\""
+        let via_key: u32 = str_intern(mut rt.active_vm.strs, "viaGlobalThis")
+        let gobj: u32 = rt.active_vm.global_obj
+        assert gobj != TV_NO_OID
+        obj_define_prop(mut rt.active_vm.heap, gobj, via_key, false, val_num(123.0), PROP_DEFAULT)
+        assert obj_get_own(rt.active_vm.heap, gobj, via_key, false) is .Some(_)
+
+        // Clearing a nonexistent key does not intern a new atom.
+        let intern_before: u64 = rt.active_vm.strs.intern.len()
+        rt_clear_global(mut rt, "__never_interned_global_name__")
+        assert rt.active_vm.strs.intern.len() == intern_before
+
+        // Clearing removes both vm.globals and globalThis own properties and invalidates glob_cache.
+        rt.active_vm.glob_cache_idx = 0u32
+        rt.active_vm.glob_cache_val = SLOT_TRUE
+        rt_clear_global(mut rt, "tempToken")
+        assert rt.active_vm.glob_cache_idx == TV_NO_OID
+        assert val_is_undef(rt.active_vm.glob_cache_val)
+        rt_clear_global(mut rt, "viaGlobalThis")
+
+        assert trt_result(mut rt, "readToken", "[]") == "\"gone\""
+        assert obj_get_own(rt.active_vm.heap, gobj, via_key, false) is .None
+        assert trt_result(mut rt, "readKeep", "[]") == "9"
+
+        // Host bindings stay cleared across snapshot/restore; core built-ins are reinstalled.
+        rt_clear_global(mut rt, "require")
+        let req_key: u32 = str_intern(mut rt.active_vm.strs, "require")
+        assert rt.active_vm.globals.lookup(req_key) is .None
+        let snap: Vec<u8> = trt_snapshot(rt)
+        let restored: Runtime = rt_new()
+        trt_restore(mut restored, snap)
+        assert trt_result(mut restored, "readToken", "[]") == "\"gone\""
+        let r_req_key: u32 = str_intern(mut restored.active_vm.strs, "require")
+        assert restored.active_vm.globals.lookup(r_req_key) is .Some(_)
+        rt_clear_global(mut restored, "require")
+        assert restored.active_vm.globals.lookup(r_req_key) is .None
+    }
+}

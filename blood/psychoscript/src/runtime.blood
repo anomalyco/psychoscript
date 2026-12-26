@@ -38,6 +38,7 @@ pub struct Runtime {
     priv module_cb: u64
     priv module_user_data: u64
     priv typescript: bool
+    priv modules_enabled: bool
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
@@ -66,12 +67,22 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         module_cb: 0u64
         module_user_data: 0u64
         typescript: false
+        modules_enabled: true
     }
 }
 
 /// Enables or disables opt-in erasable TypeScript stripping for subsequent compilations.
 pub fn rt_set_typescript(mut rt: Runtime, enabled: bool) {
     rt.typescript = enabled
+}
+
+/// Enables or disables runtime module imports (`require()`, static `import`, dynamic `import()`,
+/// and `__ps_module()`) for this runtime and any active VM.
+pub fn rt_set_modules_enabled(mut rt: Runtime, enabled: bool) {
+    rt.modules_enabled = enabled
+    if rt.has_active_vm {
+        rt.active_vm.modules_enabled = enabled
+    }
 }
 
 /// Configures plan mode (disabled clock and random numbers) for subsequent runs.
@@ -171,6 +182,25 @@ priv fn rt_register_namespace(mut rt: Runtime, name: str, keys_cb: u64, resolve_
 /// Replaces the static bindings a fresh VM installs for this runtime.
 pub fn rt_set_bindings_json(mut rt: Runtime, json: str) {
     rt.bindings_json = json.clone()
+}
+
+/// Removes a top-level global binding (and any configurable own property of the same name on
+/// `globalThis`) from the active VM, if present, and clears the global cache. Does not alter
+/// `rt_set_bindings_json` or host registrations for future VMs. Host bindings stay removed across
+/// snapshots, while core built-in globals (such as `console` or `require`) are reinstalled by
+/// `rt_snapshot_from_bytes` and must be cleared again after restore.
+pub fn rt_clear_global(mut rt: Runtime, name: str) {
+    if !rt.has_active_vm { return }
+    let key_opt: Option<u32> = str_find_interned(rt.active_vm.strs, name)
+    if key_opt is .Some(key) {
+        let _ = rt.active_vm.globals.remove(key)
+        let gobj: u32 = rt.active_vm.global_obj
+        if gobj != TV_NO_OID && gobj.to_u64() < rt.active_vm.heap.objs.len() {
+            let _ = obj_delete_prop(mut rt.active_vm.heap, gobj, key, false)
+        }
+        rt.active_vm.glob_cache_idx = TV_NO_OID
+        rt.active_vm.glob_cache_val = SLOT_UNDEF
+    }
 }
 
 /// Compiles `source` into a program image and returns its id. A compile failure is stored as the
@@ -360,6 +390,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
     rt_apply_limits(mut vm, rt.limits)
+    vm.modules_enabled = rt.modules_enabled
     // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
     // program time, and carrying it would charge a restore for time nobody ran.
     rt_stamp_clocks(mut vm)
@@ -554,6 +585,7 @@ priv fn rt_boot_vm(mut rt: Runtime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi,
     vm.no_random_msg = rt.no_random_msg.clone()
     vm.module_cb = rt.module_cb
     vm.module_user_data = rt.module_user_data
+    vm.modules_enabled = rt.modules_enabled
     vm_init_builtins(mut vm)
     if vm.labels.cfg.enabled {
         bi_core_install_label_globals(mut vm)

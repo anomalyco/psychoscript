@@ -32,7 +32,7 @@ priv struct EsmState {
     error: str
 }
 
-/// Lowers one module source to CommonJS and collects its static dependencies.
+/// Lowers one module source to CommonJS and collects its static and dynamic import dependencies.
 pub fn ps_lower_esm_to_cjs(source: str, typescript: bool, max_source_bytes: u64) -> EsmLowered {
     if max_source_bytes > 0u64 && source.len() > max_source_bytes {
         return EsmLowered {
@@ -646,9 +646,31 @@ priv fn esm_walk_exprs(arena: AstArena, mut state: EsmState) {
             })
         } else if kind == EXPR_CALL {
             esm_maybe_require_dep(arena, i, mut state)
+        } else if kind == EXPR_IMPORT_CALL {
+            esm_record_import_call_dep(arena, i, mut state)
         }
         i = i + 1u64
     }
+}
+
+/// Records a dynamic `import()` call using its string-literal specifier when present, or
+/// `"<dynamic>"` otherwise.
+priv fn esm_record_import_call_dep(arena: AstArena, eid: u64, mut state: EsmState) {
+    let spec: str = "<dynamic>"
+    if arena.exprs[eid].d >= 1u32 {
+        let args_start: u32 = arena.exprs[eid].c
+        if args_start.to_u64() < arena.id_pool.len() {
+            let arg_id: u32 = arena.id_pool[args_start]
+            if arg_id != AST_NONE && arg_id.to_u64() < arena.exprs.len() && arena.exprs[arg_id].kind == EXPR_STR {
+                spec = arena.exprs[arg_id].str_val.clone()
+            }
+        }
+    }
+    state.deps.push(EsmDep {
+        specifier: spec,
+        is_require: false,
+        is_json: false,
+    })
 }
 
 priv fn esm_maybe_require_dep(arena: AstArena, eid: u64, mut state: EsmState) {

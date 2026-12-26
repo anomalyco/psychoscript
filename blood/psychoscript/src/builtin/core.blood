@@ -694,6 +694,10 @@ priv fn bi_core_ps_module(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
         return SLOT_UNDEF
     }
     let name: str = str_get_utf8(vm.strs, val_as_id(raw_arg))
+    if !vm.modules_enabled {
+        vm_throw_err(mut vm, "Error", "Cannot import \"${name}\": module imports are disabled.")
+        return SLOT_UNDEF
+    }
     if vm.module_cache.lookup_str(name) is .Some(cached) {
         return cached
     }

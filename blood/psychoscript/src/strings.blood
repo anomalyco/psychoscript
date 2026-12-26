@@ -274,6 +274,20 @@ priv fn str_intern(mut tbl: StrTable, s: str) -> u32 {
     str_intern_text(mut tbl, s)
 }
 
+/// Looks up an already-interned string id for `s` without inserting a new entry.
+priv fn str_find_interned(tbl: StrTable, s: str) -> Option<u32> {
+    if s.len() == 0u64 { return .Some(ATOM_EMPTY) }
+    let hit_opt: Option<u32> = if s.len() > MAX_STRING_LEN {
+        tbl.intern.lookup_str(str_clamp_utf8(s))
+    } else {
+        tbl.intern.lookup_str(s)
+    }
+    if hit_opt is .Some(hit) {
+        if str_entry_ok(tbl, hit) { return .Some(hit) }
+    }
+    .None
+}
+
 /// The intern step for text already inside the cap: the map hit, or a fresh entry and key.
 priv fn str_intern_text(mut tbl: StrTable, text: str) -> u32 {
     // The empty string is atom 0 and never a key: answering it here keeps every empty lookup O(1)
