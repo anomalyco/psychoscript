@@ -494,6 +494,8 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] Regular-expression integration: `match`, `matchAll` (an iterator over matches collected up front), `replace`, `replaceAll`, `split`, and `search`.
 - [x] `localeCompare`, with its locales and collator options (`numeric`, `sensitivity`, `caseFirst`,
       `ignorePunctuation`, and the rest) passed to the host collator; there is still no global `Intl`.
+      The Blood port uses ASCII case folding and compares runs of ASCII digits by value with `numeric: true`.
+      It ignores locale-specific ordering and other collator options.
 - [x] `isWellFormed` and `toWellFormed`.
 - [x] `toString`, `length`, numeric indexing, spread, `for...of`, and `[Symbol.iterator]` by Unicode code point.
 - [x] Static `String.fromCharCode` and `String.fromCodePoint`.

@@ -1,0 +1,64 @@
+namespace ps
+
+test "localeCompare compares ASCII digit runs without integer overflow when numeric is set" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        assert tbi_text(mut rt, """
+return ['file10', 'file9', 'file2'].sort((a,b) => a.localeCompare(b, undefined, {numeric:true})).join(',')
+""") == "file2,file9,file10"
+        assert tbi_json(mut rt, """
+const cmp = (a,b) => Math.sign(a.localeCompare(b, 'en', {numeric:true}));
+return [cmp('0','000'), cmp('a02a10','a2a9'), cmp('9'.repeat(50),'1'+'0'.repeat(50)),
+  cmp('v12','v012'), cmp('x2a','x2'), cmp('x2','x2a'), cmp('a2','A02'),
+  'file10'.localeCompare('file9') < 0, 'file9'.localeCompare('file10',undefined,{numeric:false}) > 0];
+""") == "[0,1,-1,0,1,-1,-1,true,true]"
+    }
+}
+
+test "localeCompare reads numeric once after coercion and keeps both strings across collection" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        assert rt_set_limits(mut rt, tvm_heap_limits(50000000u64, 67108864u64)) is .None
+        let started = rt_session_start(mut rt, """
+({ compare(n) {
+  let seen = '';
+  const a = { toString() { seen += 'a'; return 'file' + n } };
+  const b = { toString() { seen += 'b'; return 'file' + (n + 8) } };
+  const opts = Object.create({ get numeric() {
+    seen += 'n';
+    for (let i = 0; i < 6000; i++) { const t = { i, s: 'x' + i } }
+    return 1;
+  } });
+  return [Math.sign(String.prototype.localeCompare.call(a, b, undefined, opts)), seen];
+} })
+""")
+        assert started.ok
+        let before = rt.active_vm.gc.collections
+        let result = rt_session_call(mut rt, "compare", "[2]")
+        assert result.ok
+        assert result.value_json == "[-1,\"abn\"]"
+        assert rt.active_vm.gc.collections > before
+    }
+}
+
+test "localeCompare propagates numeric getter errors and rejects null options" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        assert tbi_text(mut rt, """
+try { 'a'.localeCompare('b', undefined, { get numeric(){ throw new Error('seen') } }) }
+catch (e) { return e.message }
+""") == "seen"
+        assert tbi_json(mut rt, "try { 'a'.localeCompare('b', undefined, null) } catch (e) { return e instanceof TypeError }") == "true"
+    }
+}
+
+test "localeCompare rejects null locales before reading numeric" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        assert tbi_json(mut rt, """
+let visited = false;
+try { 'a'.localeCompare('b', null, { get numeric() { visited = true } }) }
+catch (e) { return [e instanceof TypeError, visited] }
+""") == "[true,false]"
+    }
+}

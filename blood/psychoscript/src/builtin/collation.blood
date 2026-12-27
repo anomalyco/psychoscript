@@ -1,0 +1,47 @@
+namespace ps
+
+/// Compare ASCII digit runs by significant length and digits, without converting
+/// them to integers. Equal runs (including leading zeroes) resume at their ends.
+priv fn bi_str_compare_digits(a: str, b: str, mut i: u64, mut j: u64) -> i32 {
+    while i < a.len() && a.byte(i) == '0' { i += 1u64 }
+    while j < b.len() && b.byte(j) == '0' { j += 1u64 }
+    let diff: i32 = 0i32
+    while i < a.len() && val_is_digit(a.byte(i)) {
+        if j >= b.len() || !val_is_digit(b.byte(j)) { return 1i32 }
+        if diff == 0i32 && a.byte(i) != b.byte(j) {
+            diff = if a.byte(i) < b.byte(j) { -1i32 } else { 1i32 }
+        }
+        i += 1u64
+        j += 1u64
+    }
+    if j < b.len() && val_is_digit(b.byte(j)) { return -1i32 }
+    diff
+}
+
+/// Deterministic ASCII case folding with lowercase first as a tie breaker.
+/// Locale-specific ICU collation is unavailable in the Blood port.
+priv fn bi_str_compare(a: str, b: str, numeric: bool) -> i32 {
+    let la = bi_web_lower_ascii(a)
+    let lb = bi_web_lower_ascii(b)
+    let i = 0u64
+    let j = 0u64
+    let case_diff = 0i32
+    while i < la.len() && j < lb.len() {
+        let ca = la.byte(i)
+        let cb = lb.byte(j)
+        if numeric && val_is_digit(ca) && val_is_digit(cb) {
+            let diff = bi_str_compare_digits(la, lb, mut i, mut j)
+            if diff != 0i32 { return diff }
+            continue
+        }
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 } }
+        if case_diff == 0i32 && a.byte(i) != b.byte(j) {
+            case_diff = if a.byte(i) > b.byte(j) { -1i32 } else { 1i32 }
+        }
+        i += 1u64
+        j += 1u64
+    }
+    if i < la.len() { return 1i32 }
+    if j < lb.len() { return -1i32 }
+    case_diff
+}

@@ -407,6 +407,7 @@ globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigIn
 `console`.
 
 [`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
+The [Blood port](blood/README.md) supports numeric `localeCompare` for ASCII digit runs without a host collator.
 
 ## Not supported
 

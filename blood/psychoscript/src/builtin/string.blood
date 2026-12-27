@@ -1969,33 +1969,24 @@ priv fn bi_str_m_to_well_formed(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
     val_str(str_to_well_formed(mut vm.strs, this_id))
 }
 
-/// String.prototype.localeCompare: code-unit order, the collation a host without ICU can give.
+/// String.prototype.localeCompare with optional numeric ordering.
 priv fn bi_str_m_locale_compare(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "localeCompare") { .Some(v) => v, .None => return SLOT_UNDEF }
-    let that: u32 = match bi_str_arg_text_d(mut vm, args, 0u64, "localeCompare") { .Some(v) => v, .None => return SLOT_UNDEF }
+    // Coercion and the options getter can run user code and collect the arguments.
     let a: str = str_get_utf8(vm.strs, this_id)
+    let that: u32 = match bi_str_arg_text_d(mut vm, args, 0u64, "localeCompare") { .Some(v) => v, .None => return SLOT_UNDEF }
     let b: str = str_get_utf8(vm.strs, that)
-    let la: str = bi_web_lower_ascii(a)
-    let lb: str = bi_web_lower_ascii(b)
-    let n: u64 = if la.len() < lb.len() { la.len() } else { lb.len() }
-    let i: u64 = 0u64
-    while i < n {
-        let ca: u8 = la.byte(i)
-        let cb: u8 = lb.byte(i)
-        if ca != cb { return val_int(if ca < cb { -1i32 } else { 1i32 }) }
-        i += 1u64
+    if (args.len() > 1u64 && val_is_null(args[1])) || (args.len() > 2u64 && val_is_null(args[2])) {
+        vm_throw_type(mut vm, "String.localeCompare cannot take null locales or options; pass undefined for the defaults.")
+        return SLOT_UNDEF
     }
-    if la.len() != lb.len() { return val_int(if la.len() < lb.len() { -1i32 } else { 1i32 }) }
-    let j: u64 = 0u64
-    while j < n {
-        let ra: u8 = a.byte(j)
-        let rb: u8 = b.byte(j)
-        if ra != rb {
-            return val_int(if ra > rb { -1i32 } else { 1i32 })
-        }
-        j += 1u64
+    let numeric = false
+    if args.len() > 2u64 && !val_is_undef(args[2]) {
+        let key = str_intern(mut vm.strs, "numeric")
+        let .Some(value) = ops_get_prop(mut vm, args[2], key, false) else { return SLOT_UNDEF }
+        numeric = lbl_branch(mut vm, value, DEC_BRANCH, "String.prototype.localeCompare")
     }
-    val_int(0i32)
+    val_int(bi_str_compare(a, b, numeric))
 }
 
 // -- installation and dispatch ------------------------------------------------------------
