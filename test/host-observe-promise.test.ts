@@ -1345,7 +1345,7 @@ describe("Host.observe for namespaces, properties and plain functions (Promise A
         const name = path.join(".")
         if (name === "read") return Host.fn(() => "read")
         if (name === "nested.work") return Host.fn(() => "worked")
-        return Host.missing(`no ${name}`)
+        return Host.missing(`no ${name}`, ["ns.read", "ns.nested.work"])
       },
     })
     const runtime = Runtime.make({
@@ -1368,6 +1368,10 @@ describe("Host.observe for namespaces, properties and plain functions (Promise A
     expect(await runtime.execute("try { ns.nope() } catch (e) { return e.message }")).toMatchObject({
       ok: true,
       value: "no nope",
+    })
+    expect(await runtime.execute("ns.nope()")).toMatchObject({
+      ok: false,
+      error: { kind: "ExecutionFailure", suggestions: ["ns.read", "ns.nested.work"] },
     })
     expect(events).toHaveLength(4)
   })

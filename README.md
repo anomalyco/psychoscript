@@ -161,7 +161,9 @@ template's host tag receives both the cooked strings and their original `raw` st
 
 - **`Host.fn(f, options)`**: `f(args, call)` returns a value or a Promise, or throws. `call` has the call's `key`, a
   `signal`, and `suspending()`. `options.type`:
-  - `"sync"` (default): the program waits for the result.
+  - `"sync"` (default): the program waits for `f` to return, not for a returned Promise to settle.
+    `Host.fn(() => 7)` gives the program `7`. Both `Host.fn(() => Promise.resolve(7))` and
+    `Host.fn(() => Promise.resolve(7), { type: "sync" })` give it a promise. Use `await` in the program to get `7`.
   - `"async"`: the program gets a promise at once. Add `idempotent: true` if it is safe to run twice, so the run can
     be suspended while the call is in progress; `idempotent: (args) => ...` decides per call, from the arguments as
     they crossed to the host, once when the call is queued. A throwing predicate, or one that doesn't return `true`,
