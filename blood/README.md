@@ -25,7 +25,8 @@ rev=$(git rev-parse HEAD)
 dir=$(mktemp -d)
 (
     set -eu
-    cd "$dir"
+    mkdir "$dir/consumer"
+    cd "$dir/consumer"
     export BLOOD_PKG_CACHE="$dir/cache"
     cat > package.blood <<EOF
 Package {
