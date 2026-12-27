@@ -6093,7 +6093,13 @@ fn sort_and_to_sorted_refuse_labeled_unsortable_objects() {
         "#,
     );
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(sunk[0], (json!("TypeError"), vec![]));
+    assert_eq!(
+        sunk[0],
+        (
+            json!("TypeError"),
+            vec!["from:o".to_owned(), "from:p".to_owned()]
+        )
+    );
     assert!(
         sunk[1]
             .0
@@ -6104,7 +6110,13 @@ fn sort_and_to_sorted_refuse_labeled_unsortable_objects() {
         sunk[1].0
     );
     assert_eq!(sunk[2], (json!(1), vec!["from:o".to_owned()]));
-    assert_eq!(sunk[3], (json!("TypeError"), vec![]));
+    assert_eq!(
+        sunk[3],
+        (
+            json!("TypeError"),
+            vec!["from:o".to_owned(), "from:p".to_owned()]
+        )
+    );
     assert!(
         sunk[4]
             .0
@@ -6453,7 +6465,10 @@ fn sort_asks_sort_for_a_newly_labeled_converted_string() {
         "#,
     );
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(sunk[0], (json!("Sort on from:key"), vec![]));
+    assert_eq!(
+        sunk[0],
+        (json!("Sort on from:key"), vec!["from:lab".to_owned()])
+    );
     assert_eq!(sunk[1].0, json!([[2], "b"]));
     assert!(
         seen.iter()
@@ -6497,7 +6512,13 @@ fn sort_asks_sort_for_labels_from_nested_array_conversion() {
         "#,
     );
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(sunk[0], (json!("Sort on from:a,from:b"), vec![]));
+    assert_eq!(
+        sunk[0],
+        (
+            json!("Sort on from:a,from:b"),
+            vec!["from:a".to_owned(), "from:b".to_owned()]
+        )
+    );
     assert_eq!(sunk[1].0, json!([[2], [1]]));
 }
 
@@ -6636,7 +6657,10 @@ fn sort_asks_for_labels_from_a_labeled_objects_value_of_result() {
         "#,
     );
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(sunk[0], (json!("Sort on from:inner"), vec![]));
+    assert_eq!(
+        sunk[0],
+        (json!("Sort on from:inner"), vec!["from:lab".to_owned()])
+    );
     assert_eq!(sunk[1].0, json!([2, 1]));
     assert!(
         seen.iter()
@@ -7680,7 +7704,7 @@ fn refusing_a_promise_handler_on_a_labeled_rejection_leaves_no_unhandled_rejecti
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert_eq!(out.json().unwrap(), json!(1));
     let sunk = sunk.lock().unwrap();
-    assert_eq!(sunk[0].as_str(), Some("Callee on from:lab"));
+    assert_eq!(sunk[0].unlabeled().as_str(), Some("Callee on from:lab"));
     assert_eq!(sunk[1].unlabeled().as_str(), Some("boom"));
     assert!(names(&sunk[1].all_labels()).contains(&"from:lab"));
     assert!(
@@ -8020,10 +8044,11 @@ fn iterator_lazy_methods_take_a_labeled_iterator_directly() {
     assert_eq!(sunk[0], (json!(1), lab.clone()));
     assert_eq!(sunk[1], (json!(2), lab.clone()));
     assert_eq!(sunk[2], (json!([2, 4]), lab.clone()));
-    assert_eq!(sunk[3], (json!([2, 3]), lab));
+    assert_eq!(sunk[3], (json!([2, 3]), lab.clone()));
     assert_ne!(sunk[4].0, json!("no throw"));
-    assert_eq!(sunk[4], sunk[5]);
-    assert_eq!(sunk[6], (json!(true), vec![]));
+    assert_eq!(sunk[4], (sunk[5].0.clone(), vec![]));
+    assert_eq!(sunk[5].1, lab);
+    assert_eq!(sunk[6].0, json!(true));
     assert!(
         seen.iter().all(|(k, l)| matches!(
             k,
@@ -8543,4 +8568,57 @@ fn iterator_and_next_getters_returning_labeled_members_work_and_ask_callee() {
             .any(|(k, l)| *k == DecisionKind::Callee && l == &["from:n".to_owned()]),
         "{seen:?}"
     );
+}
+
+/// An error a built-in or a primitive write throws on a labeled operand carries its labels: its message can quote the
+/// operand, so `e.message` is labeled and a host sees it as such (#528).
+#[test]
+fn thrown_built_in_and_primitive_write_errors_carry_labels() {
+    let (rt, _, sunk) = runtime(&[]);
+    let out = rt.execute(
+        r#"
+        const s = secret("sk_live_CANARY")
+        try { JSON.parse(s) } catch (e) { sink(e.message) }
+        try { s.x = 1 } catch (e) { sink(e.message) }
+        try { "a".normalize(s) } catch (e) { sink(e.message) }
+        try { BigInt(s) } catch (e) { sink(e.message) }
+        try { new RegExp("(" + s) } catch (e) { sink(e.message) }
+        try { s.x += 1 } catch (e) { sink(e.message) }
+        try { s.x++ } catch (e) { sink(e.message) }
+        try { s["x"] = 1 } catch (e) { sink(e.message) }
+        const k = "x"
+        try { s[k] = 1 } catch (e) { sink(e.message) }
+        try { s.x ??= 1 } catch (e) { sink(e.message) }
+        try { JSON.parse("{") } catch (e) { sink(e.message) }
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 11);
+    for v in &sunk[..10] {
+        assert!(
+            v.unlabeled()
+                .as_str()
+                .is_some_and(|m| m.contains("sk_live_CANARY")),
+            "{v:?}"
+        );
+        assert_eq!(names(&v.all_labels()), ["secret:sk_live_CANARY"], "{v:?}");
+    }
+    assert!(sunk[10].all_labels().is_empty());
+}
+
+/// A refusing hook keeps such a message from reaching the host as the program's result or as an uncaught error.
+#[test]
+fn thrown_built_in_error_messages_ask_before_leaving() {
+    let (rt, _, _) = runtime(&["from:"]);
+    for code in [
+        r#"const s = known("k", "sk_live_CANARY"); try { JSON.parse(s) } catch (e) { return e.message }"#,
+        r#"const s = known("k", "sk_live_CANARY"); try { s.x = 1 } catch (e) { return e.message }"#,
+        r#"const s = known("k", "sk_live_CANARY"); JSON.parse(s)"#,
+    ] {
+        let out = rt.execute(code);
+        let shown = format!("{:?}", out.result);
+        assert!(!shown.contains("sk_live_CANARY"), "{code}: {shown}");
+        assert!(out.result.is_err(), "{code}: {shown}");
+    }
 }

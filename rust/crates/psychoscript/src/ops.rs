@@ -925,11 +925,12 @@ impl Vm {
         match v {
             Value::Obj(id) => self.set_obj_computed(*id, key, val, computed),
             // A write through a labeled object reaches the object: what reads it through the labeled value gets its
-            // labels.
+            // labels. What it throws carries the labels: a write to a primitive quotes it.
             #[cfg(feature = "labels")]
             Value::Lbl(_) => {
-                let inner = self.unlabel(v).0;
+                let (inner, set) = self.unlabel(v);
                 self.set_computed(&inner, key, val, computed)
+                    .map_err(|e| self.thrown_labeled(e, set))
             }
             // The reference resolves the base as a read does, so a nullish one fails as a read.
             Value::Undef | Value::Null | Value::Uninit => {
@@ -1005,10 +1006,12 @@ impl Vm {
                 };
                 Err(self.nullish_read(t, &k))
             }
+            // What it throws carries the labels: a write to a primitive quotes it.
             #[cfg(feature = "labels")]
             Value::Lbl(_) => {
-                let inner = self.unlabel(v).0;
+                let (inner, set) = self.unlabel(v);
                 self.check_writable(&inner, key)
+                    .map_err(|e| self.thrown_labeled(e, set))
             }
             // A primitive has no field to write: the write fails as it would.
             v => self.set(v, key, Value::Undef),

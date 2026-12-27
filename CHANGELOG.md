@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rust `labels`: an error a built-in or a write to a primitive throws while it works on labeled values now carries
+  their labels, so its `message` (which can quote the value, as in `JSON.parse`, `BigInt`, `new RegExp`, `normalize`
+  or a write such as `s.x = 1`, `s[k] = 1`, `s.x += 1`, `s.x++` or `s.x ??= 1` on a labeled string) is labeled when
+  the program reads it, and an uncaught one or a result holding it asks the hook (`DecisionKind::Result`). Before, the
+  error came back unlabeled and could carry the value out as plain text. A hook refusal thrown while a built-in runs on
+  labeled values carries those labels too.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

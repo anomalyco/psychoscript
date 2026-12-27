@@ -61,7 +61,7 @@ labeled	sink(JSON.stringify({ a: 1 }, (k, v) => (k === "a" ? secret("x") : v)))
 labeled	sink(JSON.parse(secret('{"a":{"b":[1]}}')).a.b[0]); sink(JSON.parse(secret("[1,2]")).length)
 labeled	sink(JSON.parse(secret('{"a":1}'), (k, v) => v))
 labeled	sink(JSON.parse('{"a":1}', (k, v) => (k === "a" ? secret("x") : v)))
-gap-throw	try { JSON.parse(secret("{bad")) } catch (e) { sink(e.message) }
+labeled	try { JSON.parse(secret("{bad")) } catch (e) { sink(e.message) }
 gap-throw	let ok = 1; try { JSON.parse(secret("{bad")) } catch { ok = 0 } sink(ok)
 labeled	sink(structuredClone({ a: secret("x") })); sink(structuredClone(known("r", { a: 1 })))
 # 5 strings, numbers, dates, regexps
@@ -135,14 +135,20 @@ threw	sink(await Promise.resolve(known("r", { then(res) { res(7) } })))
 labeled	try { throw new Error(secret("a")) } catch (e) { sink(e.message) }
 gap-throw	try { null[secret("a")] } catch (e) { sink(e.message) }
 gap-throw	try { undefined.x[secret("a")] } catch (e) { sink(e.message) }
-unlabeled-after-ask	try { BigInt(secret("abc")) } catch (e) { sink(e.message) }
-gap-throw	try { "x".repeat(known("n", -1)) } catch (e) { sink(e.message) }
-gap-throw	try { new Array(known("n", -1)) } catch (e) { sink(e.message) }
-unlabeled-after-ask	try { new RegExp(secret("(")) } catch (e) { sink(e.message) }
-gap-throw	try { decodeURIComponent(secret("%")) } catch (e) { sink(e.message) }
+labeled	try { BigInt(secret("abc")) } catch (e) { sink(e.message) }
+labeled	try { "x".repeat(known("n", -1)) } catch (e) { sink(e.message) }
+labeled	try { new Array(known("n", -1)) } catch (e) { sink(e.message) }
+labeled	try { new RegExp(secret("(")) } catch (e) { sink(e.message) }
+labeled	try { decodeURIComponent(secret("%")) } catch (e) { sink(e.message) }
 unlabeled-after-ask	try { secret("a")() } catch (e) { sink(e.message) }
 gap-throw	try { secret("a").nope() } catch (e) { sink(e.message) }
-gap-throw	try { known("n", 1).toFixed(known("d", 500)) } catch (e) { sink(e.message) }
+labeled	try { known("n", 1).toFixed(known("d", 500)) } catch (e) { sink(e.message) }
+labeled	const s = secret("ab"); try { s.x = 1 } catch (e) { sink(e.message) }
+labeled	const s = secret("ab"); try { s.x += 1 } catch (e) { sink(e.message) }
+labeled	const s = secret("ab"); try { s.x++ } catch (e) { sink(e.message) }
+labeled	const s = secret("ab"); try { s["x"] = 1 } catch (e) { sink(e.message) }
+labeled	const s = secret("ab"); const k = "x"; try { s[k] = 1 } catch (e) { sink(e.message) }
+labeled	const s = secret("ab"); try { s.x ??= 1 } catch (e) { sink(e.message) }
 gap-throw	try { known("o", { a: null }).a.b } catch (e) { sink(e.message) }
 gap-throw	let x = 0; try { known("o", { a: null }).a.b; x = 1 } catch { x = 2 } sink(x)
 gap-throw	let x = 0; try { known("n", null).foo; x = 1 } catch { x = 2 } sink(x)
@@ -432,7 +438,7 @@ labeled	const w = known("w", {}); w.t = { then(res) { sink(this.k); res(1) }, k:
 plain	const o = known("k", {}); try { o.self = o; sink("stored") } catch (e) { sink(e.message) }
 plain	const o = known("k", {}); try { o["self"] = o; sink("stored") } catch (e) { sink(e.message) }
 plain	const a = known("k", []); try { a[0] = a; sink("stored") } catch (e) { sink(e.message) }
-plain	const w = known("w", {}); w.p = Promise.reject(new Error("e")); try { sink(JSON.stringify({ a: w.p })) } catch (e) { sink(e.message) } return 1
+labeled	const w = known("w", {}); w.p = Promise.reject(new Error("e")); try { sink(JSON.stringify({ a: w.p })) } catch (e) { sink(e.message) } return 1
 # the second review's third round: a labeled then or toJSON
 labeled	const w = known("w", {}); w.t = { fn(res) { res(42) }, get then() { return this.fn } }; sink(await w.t)
 unlabeled-after-ask	const w = known("w", {}); w.f = (res) => res(42); const t = { then: w.f }; sink(await t)

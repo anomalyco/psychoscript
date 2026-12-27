@@ -3478,8 +3478,17 @@ impl Vm {
                 )?;
                 Ok(true)
             }
-            Err(e) => Err(e),
+            Err(e) => Err(self.thrown_labeled(e, set)),
         }
+    }
+
+    /// What a built-in or an operation running on values with the labels of `set` throws, with those labels: its
+    /// message can quote them (`JSON.parse`, `BigInt`, a write to a primitive). A run that is ending keeps its failure.
+    pub(crate) fn thrown_labeled(&mut self, e: Value, set: u32) -> Value {
+        if set == 0 || self.fatal.is_some() {
+            return e;
+        }
+        self.relabel(e, set)
     }
 
     /// `call_labeled` for a built-in called from native code (`Vm::call`): the result.
@@ -3535,7 +3544,7 @@ impl Vm {
         }
         self.native_depth -= 1;
         self.host.meter.bytecode = false;
-        let r = r?;
+        let r = r.map_err(|e| self.thrown_labeled(e, set))?;
         let parts = match class {
             FastMath::LabelJoin if set != 0 => self.join_parts(id, &inputs, &r),
             _ => None,
@@ -3588,7 +3597,7 @@ impl Vm {
             return Ok(true);
         }
         self.host.meter.bytecode = false;
-        let r = r?;
+        let r = r.map_err(|e| self.thrown_labeled(e, set))?;
         let v = self.native_derived(id, true, &inputs, r, set, None)?;
         self.push(v);
         Ok(false)
@@ -3767,7 +3776,7 @@ impl Vm {
             }
             Err(e) => {
                 self.set_wrapped(sub, None);
-                Err(e)
+                Err(self.thrown_labeled(e, set))
             }
             r => {
                 self.set_wrapped(sub, Some(w));
