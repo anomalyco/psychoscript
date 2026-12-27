@@ -3170,11 +3170,15 @@ impl Vm {
             }
             // `Object.assign`: a labeled source is copied with its labels on each value it gives; the target takes
             // them as they are, and a target that converts them (an array's length, a typed array) asks the hook.
+            // The keys it writes can't carry the source's labels on a target that isn't its own, so a labeled
+            // source asks `Key` first, as `t[k] = s[k]` with a labeled `k` does.
             FastMath::LabelAssign => {
                 let target = vals.len().min(2);
                 let set = unwrap_all(self, &mut vals[..target]);
                 for v in vals[target..].iter_mut() {
                     if let Value::Lbl(_) = v {
+                        let ss = self.set_of(v);
+                        self.decide(DecisionKind::Key, ss, Some("Object.assign"))?;
                         let copy = self.new_object();
                         self.copy_props_labeled(copy, v, &[])?;
                         *v = Value::Obj(copy);

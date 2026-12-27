@@ -30,6 +30,7 @@ threw	sink(Reflect.get(known("r", { a: 1 }), "a")); sink(Reflect.has(known("r", 
 labeled	sink(Object.getOwnPropertyDescriptor(known("r", { a: 1 }), "a"))
 labeled	const t = {}; Object.assign(t, known("r", { a: 1 })); sink(t.a)
 labeled	const t = {}; Object.assign(t, { a: secret("x") }); sink(t.a)
+unlabeled-after-ask	const t = Object.assign({}, known("r", { sk: 1 })); sink(Object.keys(t))
 labeled	const t = {}; Object.defineProperty(t, "a", { value: secret("x"), enumerable: true }); sink(t.a)
 unlabeled-after-ask	const t = {}; Object.defineProperty(t, secret("k"), { value: 1, enumerable: true }); sink(Object.keys(t))
 labeled	sink(Object.fromEntries([[secret("k"), 1]])); sink(Object.fromEntries([["k", secret("v")]]))

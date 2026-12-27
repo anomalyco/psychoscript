@@ -1421,6 +1421,28 @@ fn a_labeled_frame_suspended_in_its_callback_resumes() {
     assert_eq!(names(&sunk[0].all_labels()), ["from:r"]);
 }
 
+/// `Object.assign` writes a labeled source's keys onto a target that can't carry its labels: it asks `Key` first.
+#[test]
+fn object_assign_from_a_labeled_source_asks_key() {
+    let (rt, seen, _) = runtime(&["from:"]);
+    let out = rt.execute(
+        r#"const s = known("r", { sk_live: 1 }); try { return Object.keys(Object.assign({}, s)) } catch (e) { return e.message }"#,
+    );
+    assert_eq!(out.json().unwrap(), serde_json::json!("Key on from:r"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, DecisionKind::Key);
+
+    let (rt, seen, _) = runtime(&[]);
+    let out = rt.execute(
+        r#"const t = {}; Object.assign(t, known("r", { a: 1 }), { b: 2 }); return [Object.keys(t), t.a, t.b]"#,
+    );
+    assert_eq!(out.json().unwrap(), serde_json::json!([["a", "b"], 1, 2]));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, DecisionKind::Key);
+    assert_eq!(seen[0].1, ["from:r"]);
+}
+
 #[test]
 fn a_labeled_run_survives_odd_calls_without_panicking() {
     let (rt, _, _) = runtime(&[]);
