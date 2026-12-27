@@ -229,17 +229,18 @@ pub fn abi_set_bindings(mut held: Runtime, json: [u8]) -> i32 {
     0i32
 }
 
-/// Writes the runtime's current outcome envelope into `out_buf` and answers its byte length.
-///
-/// The stored envelope is copied straight from `last_outcome_json` into the caller's buffer:
-/// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
-/// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
-/// precedes the first run has no JSON text banked yet, and only that path builds it.
-pub fn abi_outcome_out(mut held: Runtime, mut out_buf: [u8]) -> i64 {
-    if held.last_outcome_json.len() == 0u64 {
-        held.last_outcome_json = diag_outcome_to_json(held.last_outcome)
+/// Borrow the current JSON envelope. A suspension names only the first unsettled
+/// call. Batch hosts must read the full list with `rt_pending_calls_json`.
+/// Materialize it once, without copying a large result for the CLI or the C ABI.
+pub fn rt_outcome_json(mut rt: Runtime) -> view str {
+    if rt.last_outcome_json.is_empty() {
+        rt.last_outcome_json = rt_outcome_envelope(rt)
     }
-    abi_write_out(held.last_outcome_json, mut out_buf)
+    rt.last_outcome_json
+}
+
+pub fn abi_outcome_out(mut held: Runtime, mut out_buf: [u8]) -> i64 {
+    abi_write_out(rt_outcome_json(mut held), mut out_buf)
 }
 
 pub fn abi_eval(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -509,15 +510,6 @@ priv fn ps_fuzz_rng(mut s: u64) -> u64 {
 /// Internal embedding helpers for `psychoscript-cli` (keeps `Vm` and `Runtime` fields private).
 pub fn rt_register_bench_tools(mut rt: Runtime) {
     rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
-}
-
-pub fn rt_write_outcome_line(rt: Runtime) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if rt.last_outcome_json.len() > 0u64 {
-        std.sys.Stdio.write_out(rt.last_outcome_json)?
-    } else {
-        std.sys.Stdio.write_out(rt_outcome_envelope(rt))?
-    }
-    std.sys.Stdio.write_out("\n")?
 }
 
 pub fn bench_vm_init_once() -> u64 needs { std.sys.Clock } {

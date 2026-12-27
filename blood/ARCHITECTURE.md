@@ -6,8 +6,8 @@ The `blood/` workspace is split along real capability and FFI boundaries. Use `b
 
 | Package | Path | Namespace | Capabilities | FFI | Role |
 | --- | --- | --- | --- | --- | --- |
-| `psychoscript` | `psychoscript/` | `ps` | `[]` (`test_caps: [.Clock]`) | none | Pure-Blood VM, compiler, parser, GC, snapshots, `ps.run_pure*`, `ps.compile_*`, `ps.OsAbi`, `ps.NoOs`, and internal `ps.abi_*` helpers (`Runtime` stays opaque). |
-| `psychoscript.host` | `psychoscript/host/` | `ps.host` | `[.Fs, .Env, .Random, .Process, .Net]` | none | Pure-Blood `std.sys.*` OS leaves, `ps.StdSysOs`, and `ps.run*` entry points. |
+| `ps` | `psychoscript/` | `ps` | `[.Clock]` (`test_caps: [.Clock]`) | none | Pure-Blood VM, compiler, parser, GC, snapshots, `ps.run_pure*`, `ps.compile_*`, `ps.OsAbi`, `ps.NoOs`, and internal `ps.abi_*` helpers (`Runtime` stays opaque). |
+| `psychoscript.host` | `psychoscript/host/` | `ps.host` | `[.Fs, .Env, .Random, .Process, .Net, .Clock]` | none | Pure-Blood `std.sys.*` OS leaves, `ps.StdSysOs`, and `ps.run*` entry points. |
 | `psychoscript.ffi` | `psychoscript/ffi/` | `ps.ffi` | `[.Fs, .Env, .Random, .Net, .Process, .Clock]` | `ps_*` (`c/host_trampoline.c`, Linux/macOS/Windows) | C11 shared library (`ps_*`), `ps.PsHostAbi`, and `ps.CAbiOs`. |
 | `psychoscript-cli` | `psychoscript-cli/` | `ps_cli` | `[.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]` | none | Native CLI (`ps_cli.main`) wired to `ps.StdSysOs`. |
 

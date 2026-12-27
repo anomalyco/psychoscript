@@ -1,0 +1,26 @@
+namespace ps
+
+test "runtime: the borrowed envelope follows a suspended batch through both replies" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        let flags = HOST_FLAG_ASYNC | HOST_FLAG_DURABLE
+        rt_register_host_fn(mut rt, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        let first = rt_eval_resumable_batch(mut rt, "return await Promise.all([job(1), job(2)])")
+        assert first.ok
+        assert rt_pending_calls_json(rt).contains("\"call_id\":2")
+        assert rt_outcome_json(mut rt).contains("\"suspended\":true")
+        assert rt_outcome_json(mut rt).contains("\"call_id\":1")
+        assert !rt_outcome_json(mut rt).contains("\"call_id\":2")
+        let next = rt_resume_call(mut rt, 1u64, false, "", "10")
+        assert next.ok
+        assert rt_outcome_json(mut rt).contains("\"call_id\":2")
+        let done = rt_resume_call(mut rt, 2u64, false, "", "20")
+        assert done.ok
+        assert rt_outcome_json(mut rt).contains("\"value\":[10,20]")
+        assert !rt_outcome_json(mut rt).contains("\"suspended\"")
+        let bad = rt_eval(mut rt, "throw new Error('next run')")
+        assert !bad.ok
+        assert rt_outcome_json(mut rt).contains("next run")
+        assert !rt_outcome_json(mut rt).contains("[10,20]")
+    }
+}

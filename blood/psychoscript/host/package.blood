@@ -2,7 +2,7 @@
 Package {
     name: "psychoscript.host"
     src: "src"
-    deps: [Dep { name: "psychoscript", caps: [] }]
-    caps: [.Fs, .Env, .Random, .Process, .Net]
+    deps: [Dep { name: "ps", caps: [.Clock] }]
+    caps: [.Fs, .Env, .Random, .Process, .Net, .Clock]
     test_caps: [.Fs, .Env, .Random, .Process, .Net, .Clock]
 }

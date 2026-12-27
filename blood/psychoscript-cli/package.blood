@@ -4,8 +4,8 @@ Package {
     src: "src"
     entry: "ps_cli.main"
     deps: [
-        Dep { name: "psychoscript", caps: [] }
-        Dep { name: "psychoscript.host", caps: [.Fs, .Env, .Random, .Process, .Net] }
+        Dep { name: "ps", caps: [.Clock] }
+        Dep { name: "psychoscript.host", caps: [.Fs, .Env, .Random, .Process, .Net, .Clock] }
     ]
     caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]
 }

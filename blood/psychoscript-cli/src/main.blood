@@ -427,25 +427,17 @@ priv fn cli_read(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 priv fn cli_write_line(line: str) needs { std.sys.Stdio } {
-    let text: str = "${line}\n"
     try {
-        std.sys.Stdio.write_out(text)?
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out("\n")?
     } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("psychoscript: cannot write to stdout"),
     }
 }
 
-/// Writes the runtime's current outcome envelope, straight out of `last_outcome_json` when the run
-/// banked one: `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole
-/// envelope (megabytes for a large result) only to write it once. `abi_outcome_out` takes the same
-/// path for the C11 ABI. Only the blank outcome that precedes the first run has no JSON text banked
-/// yet, and only that path builds it.
-priv fn cli_write_envelope(rt: ps.Runtime) needs { std.sys.Stdio } {
-    try {
-        ps.rt_write_outcome_line(rt)?
-    } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("psychoscript: cannot write to stdout"),
-    }
+/// Print the borrowed envelope while the runtime still owns it.
+priv fn cli_write_envelope(mut rt: ps.Runtime) needs { std.sys.Stdio } {
+    cli_write_line(ps.rt_outcome_json(mut rt))
 }
 
 /// A non-negative millisecond count at exactly three decimal places, so a reported `0` reads
@@ -472,7 +464,7 @@ priv fn cli_fixed3(x: f64) -> str {
 priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio } {
     let rt: ps.Runtime = ps.rt_new()
     let outcome: ps.OutcomeData = ps.rt_eval(mut rt, source)
-    cli_write_envelope(rt)
+    cli_write_envelope(mut rt)
     if outcome.ok { 0u8 } else { 1u8 }
 }
 
@@ -485,7 +477,7 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
     let rt: ps.Runtime = ps.rt_new()
     ps.rt_register_bench_tools(mut rt)
     let outcome: ps.OutcomeData = ps.rt_eval(mut rt, source)
-    cli_write_envelope(rt)
+    cli_write_envelope(mut rt)
     if outcome.ok { 0u8 } else { 1u8 }
 }
 
@@ -504,14 +496,14 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
         match ps.rt_compile(mut rt, source) {
             .Ok(id) => prog_id = id,
             .Err(_) => {
-                cli_write_envelope(rt)
+                cli_write_envelope(mut rt)
                 return 1u8
             },
         }
     }
     let warm: ps.OutcomeData = if compiled { ps.rt_eval_compiled(mut rt, prog_id) } else { ps.rt_eval(mut rt, source) }
     if !warm.ok {
-        cli_write_envelope(rt)
+        cli_write_envelope(mut rt)
         return 1u8
     }
     let times: Vec<u64> = []
@@ -529,7 +521,7 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
         i += 1
     }
     if broke {
-        cli_write_envelope(rt)
+        cli_write_envelope(mut rt)
         return 1u8
     }
     let median_ms: f64 = 0.0f64

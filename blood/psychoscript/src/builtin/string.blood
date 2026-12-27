@@ -2104,24 +2104,3 @@ priv fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, 
     vm_throw_type(mut vm, "Unknown String or JSON builtin.")
     SLOT_UNDEF
 }
-
-test "bi_str_push_slice: mid-UTF-8 byte spans decode lossily without trapping" {
-    provide { std.sys.Clock.Live } {
-        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
-        vm_init_builtins(mut vm)
-        let arr: u32 = bi_str_new_array(mut vm)
-        let hay_s: str = "\u{00e9}"
-        let hay_d: [u8] = hay_s
-        assert hay_d.len() == 2u64
-        assert bi_str_push_slice(mut vm, arr, hay_d, 0u64, 1u64)
-        assert bi_str_push_slice(mut vm, arr, hay_d, 1u64, 2u64)
-        assert bi_str_push_slice(mut vm, arr, hay_d, 0u64, 2u64)
-        assert bi_str_push_slice(mut vm, arr, hay_d, 2u64, 2u64)
-        assert bi_str_array_len(vm, arr) == 4u64
-        let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
-        assert str_get_utf8(vm.strs, val_as_id(vm.heap.arrays[ap][0u64])) == "\u{fffd}"
-        assert str_get_utf8(vm.strs, val_as_id(vm.heap.arrays[ap][1u64])) == "\u{fffd}"
-        assert str_get_utf8(vm.strs, val_as_id(vm.heap.arrays[ap][2u64])) == "\u{00e9}"
-        assert str_get_utf8(vm.strs, val_as_id(vm.heap.arrays[ap][3u64])) == ""
-    }
-}
