@@ -629,6 +629,60 @@ test "host: host_pending_calls_json handles empty lists, settled calls, and esca
     }
 }
 
+test "runtime: plan mode guards clock and random reads after a durable call resumes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let flags: u32 = HOST_FLAG_ASYNC | HOST_FLAG_DURABLE
+        let rt: Runtime = rt_new()
+        rt_set_plan_mode(mut rt, true, "original clock", "original random")
+        rt_register_host_fn(mut rt, "job", 0u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        let paused: OutcomeData = rt_eval_resumable(mut rt, """
+await job();
+const errors = [];
+try { Date.now() } catch (e) { errors.push(e.message) }
+try { Math.random() } catch (e) { errors.push(e.message) }
+return errors;
+""")
+        assert paused.ok
+        assert rt_pending_call_json(rt) != ""
+        let bytes: Vec<u8> = trt_snapshot(rt)
+
+        let resident: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "null")
+        assert resident.ok
+        assert resident.value_json == "[\"original clock\",\"original random\"]"
+
+        let restored: Runtime = rt_new()
+        rt_set_plan_mode(mut restored, true, "restored clock", "restored random")
+        rt_register_host_fn(mut restored, "job", 0u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        trt_restore(mut restored, bytes)
+        let resumed: OutcomeData = rt_resume_call(mut restored, 1u64, false, "", "null")
+        assert resumed.ok
+        assert resumed.value_json == "[\"restored clock\",\"restored random\"]"
+
+        let plain: Runtime = rt_new()
+        rt_register_host_fn(mut plain, "job", 0u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        trt_restore(mut plain, bytes)
+        let allowed: OutcomeData = rt_resume_call(mut plain, 1u64, false, "", "null")
+        assert allowed.ok
+        assert allowed.value_json == "[]"
+    }
+}
+
+test "runtime: a saved session adopts the restoring runtime's plan mode" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = trt_session("({ clock() { return Date.now() }, random() { return Math.random() } })")
+        let bytes: Vec<u8> = trt_snapshot(rt)
+        let restored: Runtime = rt_new()
+        rt_set_plan_mode(mut restored, true, "clock denied", "random denied")
+        trt_restore(mut restored, bytes)
+        let clock: OutcomeData = rt_session_call(mut restored, "clock", "[]")
+        assert !clock.ok
+        assert clock.error.message.contains("clock denied")
+        let random: OutcomeData = rt_session_call(mut restored, "random", "[]")
+        assert !random.ok
+        assert random.error.message.contains("random denied")
+    }
+}
+
 test "runtime: rt_eval_resumable_batch queues concurrent Promise.all calls and survives snapshot" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
         let flags: u32 = HOST_FLAG_ASYNC | HOST_FLAG_DURABLE
