@@ -31,13 +31,44 @@ pub struct CompiledRegExp {
     pub regex: regress::Regex,
 }
 
-#[derive(Clone)]
+/// Cached UTF-16 code units for the active non-ASCII subject during a `g`/`y` scan.
+struct CachedUtf16 {
+    id: StrId,
+    sweep_gen: u64,
+    units: Box<[u16]>,
+}
+
 pub struct RegExpData {
     pub compiled: Arc<CompiledRegExp>,
     pub last_index: f64,
+    subject_utf16: Option<Box<CachedUtf16>>,
+}
+
+impl Clone for RegExpData {
+    fn clone(&self) -> Self {
+        Self {
+            compiled: Arc::clone(&self.compiled),
+            last_index: self.last_index,
+            subject_utf16: None,
+        }
+    }
 }
 
 impl RegExpData {
+    pub(crate) fn new(compiled: Arc<CompiledRegExp>, last_index: f64) -> Self {
+        Self {
+            compiled,
+            last_index,
+            subject_utf16: None,
+        }
+    }
+
+    pub(crate) fn subject_utf16_bytes(&self) -> usize {
+        self.subject_utf16.as_deref().map_or(0, |c| {
+            std::mem::size_of::<CachedUtf16>().saturating_add(std::mem::size_of_val(&*c.units))
+        })
+    }
+
     #[inline]
     pub(crate) fn source(&self) -> &str {
         &self.compiled.source
@@ -515,10 +546,7 @@ pub(crate) fn compile_cached_restored(
 
 fn alloc_regexp(vm: &mut Vm, compiled: Arc<CompiledRegExp>) -> Id {
     let proto = vm.realm.std.regexp;
-    let data = RegExpData {
-        compiled,
-        last_index: 0.0,
-    };
+    let data = RegExpData::new(compiled, 0.0);
     vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data))))
 }
 
@@ -656,9 +684,13 @@ pub fn prototype_prop(vm: &mut Vm, key: Atom) -> Option<Value> {
 
 pub fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(), Value>> {
     match vm.atoms.text(key) {
-        "lastIndex" => {
-            Some(super::builtin_number(vm, &val).map(|n| data_mut(vm, id).last_index = n))
-        }
+        "lastIndex" => Some(super::builtin_number(vm, &val).map(|n| {
+            let r = data_mut(vm, id);
+            r.last_index = n;
+            if n == 0.0 {
+                r.subject_utf16 = None;
+            }
+        })),
         "source" | "flags" | "hasIndices" | "global" | "ignoreCase" | "multiline" | "dotAll"
         | "unicode" | "unicodeSets" | "sticky" => Some(Err(vm.only_getter(&Value::Obj(id), key))),
         _ => None,
@@ -672,10 +704,7 @@ pub fn inspect(vm: &Vm, id: Id) -> String {
 
 pub fn clone_regexp(vm: &mut Vm, id: Id) -> Value {
     let compiled = Arc::clone(&data(vm, id).compiled);
-    let copy = RegExpData {
-        compiled,
-        last_index: 0.0,
-    };
+    let copy = RegExpData::new(compiled, 0.0);
     let proto = vm.realm.std.regexp;
     Value::Obj(vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(copy)))))
 }
@@ -691,9 +720,16 @@ pub struct Subject {
 impl Subject {
     pub fn new(vm: &Vm, s: StrId) -> Subject {
         let r = vm.atoms.sref(s);
-        Subject {
-            text: r.s.to_owned(),
-            units: if r.ascii { None } else { Some(r.utf16()) },
+        if r.ascii {
+            Subject {
+                text: r.s.to_owned(),
+                units: None,
+            }
+        } else {
+            Subject {
+                text: String::new(),
+                units: Some(r.utf16()),
+            }
         }
     }
 
@@ -728,6 +764,34 @@ impl Subject {
     }
 }
 
+/// The leftmost match starting at or after `start`, over borrowed text or UTF-16 code units.
+fn find_borrowed(
+    re: &regress::Regex,
+    unicode: bool,
+    text: &str,
+    units: Option<&[u16]>,
+    start: usize,
+) -> Option<regress::Match> {
+    match units {
+        None => {
+            if start > text.len() {
+                return None;
+            }
+            re.find_from(text, start).next()
+        }
+        Some(u) => {
+            if start > u.len() {
+                return None;
+            }
+            if unicode {
+                re.find_from_utf16(u, start).next()
+            } else {
+                re.find_from_ucs2(u, start).next()
+            }
+        }
+    }
+}
+
 /// The leftmost match starting at or after `start`.
 pub fn find(
     re: &regress::Regex,
@@ -735,14 +799,7 @@ pub fn find(
     subject: &Subject,
     start: usize,
 ) -> Option<regress::Match> {
-    if start > subject.len() {
-        return None;
-    }
-    match &subject.units {
-        None => re.find_from(&subject.text, start).next(),
-        Some(units) if unicode => re.find_from_utf16(units, start).next(),
-        Some(units) => re.find_from_ucs2(units, start).next(),
-    }
+    find_borrowed(re, unicode, &subject.text, subject.units.as_deref(), start)
 }
 
 /// RegExpBuiltinExec: one match honoring and updating `lastIndex`.
@@ -869,13 +926,297 @@ fn match_array(
     Ok(arr)
 }
 
-fn exec_value(vm: &mut Vm, id: Id, s: StrId) -> Res {
-    let subject = Subject::new(vm, s);
-    let indices = data(vm, id).has('d');
-    match exec_raw(vm, id, &subject)? {
-        Some(m) => match_array(vm, &subject, s, &m, indices),
-        None => Ok(Value::Null),
+fn slice_str_units(
+    vm: &Vm,
+    id: Id,
+    s: StrId,
+    local_units: Option<&[u16]>,
+    a: usize,
+    b: usize,
+) -> String {
+    if let Some(u) = local_units {
+        let (a, b) = (a.min(u.len()), b.min(u.len()));
+        return if a >= b {
+            String::new()
+        } else {
+            crate::strings::from_units(&u[a..b])
+        };
     }
+    let r = vm.atoms.sref(s);
+    if r.ascii {
+        let (a, b) = (a.min(r.s.len()), b.min(r.s.len()));
+        return if a >= b {
+            String::new()
+        } else {
+            r.s[a..b].to_owned()
+        };
+    }
+    if let Some(u) = r.units {
+        let (a, b) = (a.min(u.len()), b.min(u.len()));
+        return if a >= b {
+            String::new()
+        } else {
+            crate::strings::from_units(&u[a..b])
+        };
+    }
+    let u = &data(vm, id)
+        .subject_utf16
+        .as_deref()
+        .expect("cached UTF-16 subject")
+        .units;
+    let (a, b) = (a.min(u.len()), b.min(u.len()));
+    if a >= b {
+        String::new()
+    } else {
+        crate::strings::from_units(&u[a..b])
+    }
+}
+
+fn opt_str_borrowed(
+    vm: &mut Vm,
+    id: Id,
+    s: StrId,
+    local_units: Option<&[u16]>,
+    r: Option<regress::Range>,
+) -> Result<Value, Value> {
+    match r {
+        Some(r) => {
+            let text = slice_str_units(vm, id, s, local_units, r.start, r.end);
+            Ok(Value::Str(vm.string_id_checked(text)?))
+        }
+        None => Ok(Value::Undef),
+    }
+}
+
+fn groups_object_borrowed(
+    vm: &mut Vm,
+    id: Id,
+    s: StrId,
+    local_units: Option<&[u16]>,
+    m: &regress::Match,
+) -> Result<Value, Value> {
+    let gid = vm.alloc(Obj::new(None, Kind::Ordinary));
+    let named: Vec<(String, Option<regress::Range>)> =
+        m.named_groups().map(|(n, r)| (n.to_owned(), r)).collect();
+    for (name, range) in named {
+        let k = vm.intern_key(&name)?;
+        let v = opt_str_borrowed(vm, id, s, local_units, range)?;
+        vm.define(gid, k, v);
+    }
+    Ok(Value::Obj(gid))
+}
+
+fn match_array_borrowed(
+    vm: &mut Vm,
+    id: Id,
+    input: StrId,
+    local_units: Option<&[u16]>,
+    m: &regress::Match,
+    indices: bool,
+) -> Result<Value, Value> {
+    let items: Vec<Value> = m
+        .groups()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|g| opt_str_borrowed(vm, id, input, local_units, g))
+        .collect::<Result<Vec<_>, Value>>()?;
+    let arr = vm.new_array(items);
+    let Value::Obj(aid) = arr else {
+        return Ok(arr);
+    };
+    let ik = vm.atoms.intern_static("index");
+    vm.define(aid, ik, Value::Num(m.start() as f64));
+    let ink = vm.atoms.intern_static("input");
+    vm.define(aid, ink, Value::Str(input));
+    let named = has_named_groups(m);
+    let g = match named {
+        true => groups_object_borrowed(vm, id, input, local_units, m)?,
+        false => Value::Undef,
+    };
+    let gk = vm.atoms.intern_static("groups");
+    vm.define(aid, gk, g);
+    if indices {
+        let pairs: Vec<Option<regress::Range>> = m.groups().collect();
+        let items: Vec<Value> = pairs
+            .into_iter()
+            .map(|r| match r {
+                Some(r) => vm.new_array(vec![Value::Num(r.start as f64), Value::Num(r.end as f64)]),
+                None => Value::Undef,
+            })
+            .collect();
+        let ind = vm.new_array(items);
+        let groups = if named {
+            let gid = vm.alloc(Obj::new(None, Kind::Ordinary));
+            let named: Vec<(String, Option<regress::Range>)> =
+                m.named_groups().map(|(n, r)| (n.to_owned(), r)).collect();
+            for (name, r) in named {
+                let k = vm.intern_key(&name)?;
+                let v = match r {
+                    Some(r) => {
+                        vm.new_array(vec![Value::Num(r.start as f64), Value::Num(r.end as f64)])
+                    }
+                    None => Value::Undef,
+                };
+                vm.define(gid, k, v);
+            }
+            Value::Obj(gid)
+        } else {
+            Value::Undef
+        };
+        if let Value::Obj(iid) = ind {
+            let gk = vm.atoms.intern_static("groups");
+            vm.define(iid, gk, groups);
+        }
+        let k = vm.atoms.intern_static("indices");
+        vm.define(aid, k, ind);
+    }
+    Ok(arr)
+}
+
+/// Runs `RegExpBuiltinExec` directly against `s` without cloning ASCII or lone-surrogate strings,
+/// and caching UTF-16 code units across `g`/`y` scans of non-ASCII strings.
+fn exec_str(vm: &mut Vm, id: Id, s: StrId, build_array: bool) -> Res {
+    let r = data(vm, id);
+    let li = to_integer(r.last_index).max(0.0);
+    let (global, sticky, unicode, indices) = (r.global(), r.sticky(), r.full_unicode(), r.has('d'));
+    let start = if global || sticky { li } else { 0.0 };
+
+    let sref = vm.atoms.sref(s);
+    if sref.ascii || sref.units.is_some() {
+        let len = match sref.units {
+            Some(u) => u.len(),
+            None => sref.s.len(),
+        };
+        if start > len as f64 {
+            if global || sticky {
+                let rd = data_mut(vm, id);
+                rd.last_index = 0.0;
+                rd.subject_utf16 = None;
+            }
+            return Ok(if build_array {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            });
+        }
+        let start = start as usize;
+        let m = {
+            let sref = vm.atoms.sref(s);
+            let rd = match &vm.heap[id as usize].kind {
+                Kind::RegExp(r) => r,
+                _ => unreachable!("not a RegExp"),
+            };
+            find_borrowed(rd.regex(), unicode, sref.s, sref.units, start)
+        };
+        let m = match m {
+            Some(m) if !sticky || m.start() == start => m,
+            _ => {
+                if global || sticky {
+                    let rd = data_mut(vm, id);
+                    rd.last_index = 0.0;
+                    rd.subject_utf16 = None;
+                }
+                return Ok(if build_array {
+                    Value::Null
+                } else {
+                    Value::Bool(false)
+                });
+            }
+        };
+        if global || sticky {
+            let rd = data_mut(vm, id);
+            rd.last_index = m.end() as f64;
+            rd.subject_utf16 = None;
+        }
+        return if build_array {
+            match_array_borrowed(vm, id, s, None, &m, indices)
+        } else {
+            Ok(Value::Bool(true))
+        };
+    }
+
+    // Non-ASCII UTF-8 string without pre-existing UTF-16 units.
+    if global || sticky {
+        let sweep_gen = vm.atoms.gc.sweep_gen;
+        let hit = data(vm, id)
+            .subject_utf16
+            .as_deref()
+            .is_some_and(|c| c.id == s && c.sweep_gen == sweep_gen);
+        if !hit {
+            let units = vm.atoms.sref(s).utf16().into_boxed_slice();
+            data_mut(vm, id).subject_utf16 = Some(Box::new(CachedUtf16 {
+                id: s,
+                sweep_gen,
+                units,
+            }));
+        }
+        let len = data(vm, id)
+            .subject_utf16
+            .as_deref()
+            .expect("cached UTF-16 subject")
+            .units
+            .len();
+        if start > len as f64 {
+            let rd = data_mut(vm, id);
+            rd.last_index = 0.0;
+            rd.subject_utf16 = None;
+            return Ok(if build_array {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            });
+        }
+        let start = start as usize;
+        let m = {
+            let rd = data(vm, id);
+            let units = &rd
+                .subject_utf16
+                .as_deref()
+                .expect("cached UTF-16 subject")
+                .units;
+            find_borrowed(rd.regex(), unicode, "", Some(units), start)
+        };
+        let m = match m {
+            Some(m) if !sticky || m.start() == start => m,
+            _ => {
+                let rd = data_mut(vm, id);
+                rd.last_index = 0.0;
+                rd.subject_utf16 = None;
+                return Ok(if build_array {
+                    Value::Null
+                } else {
+                    Value::Bool(false)
+                });
+            }
+        };
+        data_mut(vm, id).last_index = m.end() as f64;
+        return if build_array {
+            match_array_borrowed(vm, id, s, None, &m, indices)
+        } else {
+            Ok(Value::Bool(true))
+        };
+    }
+
+    let units = vm.atoms.sref(s).utf16();
+    let m = find_borrowed(data(vm, id).regex(), unicode, "", Some(&units), 0);
+    match m {
+        Some(m) => {
+            if build_array {
+                match_array_borrowed(vm, id, s, Some(&units), &m, indices)
+            } else {
+                Ok(Value::Bool(true))
+            }
+        }
+        None => Ok(if build_array {
+            Value::Null
+        } else {
+            Value::Bool(false)
+        }),
+    }
+}
+
+fn exec_value(vm: &mut Vm, id: Id, s: StrId) -> Res {
+    exec_str(vm, id, s, true)
 }
 
 // ---------- RegExp ----------
@@ -1005,8 +1346,7 @@ fn re_exec(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 fn re_test(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_regexp(vm, &this, "test")?;
     let s = subject_str(vm, arg(args, 0))?;
-    let subject = Subject::new(vm, s);
-    Ok(Value::Bool(exec_raw(vm, id, &subject)?.is_some()))
+    exec_str(vm, id, s, false)
 }
 
 fn re_to_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
@@ -1036,10 +1376,7 @@ fn pattern_arg(vm: &mut Vm, v: &Value, method: &str, flags: &str) -> Result<Id, 
     match compile_cached(vm, &source, flags) {
         Ok(compiled) => {
             let proto = vm.realm.std.regexp;
-            let data = RegExpData {
-                compiled,
-                last_index: 0.0,
-            };
+            let data = RegExpData::new(compiled, 0.0);
             Ok(vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data)))))
         }
         Err(e) => {
@@ -1158,10 +1495,21 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
 
 pub fn string_search(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     let id = pattern_arg(vm, pat, "search", "")?;
-    let subject = Subject::new(vm, s);
-    let r = data(vm, id);
-    let (sticky, unicode) = (r.sticky(), r.full_unicode());
-    let m = find(r.regex(), unicode, &subject, 0);
+    let (sticky, unicode) = {
+        let r = data(vm, id);
+        (r.sticky(), r.full_unicode())
+    };
+    let sref = vm.atoms.sref(s);
+    let m = if sref.ascii || sref.units.is_some() {
+        let rd = match &vm.heap[id as usize].kind {
+            Kind::RegExp(r) => r,
+            _ => unreachable!("not a RegExp"),
+        };
+        find_borrowed(rd.regex(), unicode, sref.s, sref.units, 0)
+    } else {
+        let units = sref.utf16();
+        find_borrowed(data(vm, id).regex(), unicode, "", Some(&units), 0)
+    };
     Ok(Value::Num(match m {
         Some(m) if !sticky || m.start() == 0 => m.start() as f64,
         _ => -1.0,
@@ -1498,4 +1846,152 @@ fn finish_split_array(vm: &mut Vm, out: Vec<Value>) -> Res {
         }
     }
     Ok(arr)
+}
+
+#[cfg(all(test, feature = "compiler"))]
+mod tests {
+    use crate::{ProgramOptions, Runtime};
+
+    #[test]
+    fn exec_and_test_borrowed_and_cached_utf16_semantics() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // ASCII + non-ASCII + emoji + lone surrogate with /g, /y, /u, /d, named groups.
+            const s1 = "café 🚀 alpha beta";
+            const re = /(?<w>[a-z]+)/gd;
+            const found = [];
+            let m;
+            while ((m = re.exec(s1)) !== null) {
+                found.push([m[0], m.index, m.groups.w, m.indices[0][0], m.indices[0][1]]);
+            }
+            if (re.lastIndex !== 0) throw new Error("lastIndex not reset");
+
+            // Switch subjects mid-scan on the same RegExp instance.
+            const s2 = "é123 foo";
+            const s3 = "é456 bar";
+            const re2 = /\w+/g;
+            const a = re2.exec(s2);
+            const b = re2.exec(s3);
+            re2.lastIndex = 0;
+            const c = re2.test(s3);
+
+            // Lone surrogate subject.
+            const lone = "\uD800abc\uD800def";
+            const re3 = /[a-z]+/g;
+            const loneHits = [];
+            while ((m = re3.exec(lone)) !== null) loneHits.push([m[0], m.index]);
+
+            // String.prototype.search on ASCII and non-ASCII.
+            const searchRes = [
+                "hello world".search(/world/),
+                "café 🚀 world".search(/world/),
+                "café 🚀 world".search(/world/y),
+            ];
+
+            return { found, a: a[0], b: b[0], c, loneHits, searchRes };
+            "#,
+        );
+        let val = outcome.result.expect("script should succeed").to_json();
+        assert_eq!(
+            val,
+            serde_json::json!({
+                "found": [
+                    ["caf", 0, "caf", 0, 3],
+                    ["alpha", 8, "alpha", 8, 13],
+                    ["beta", 14, "beta", 14, 18],
+                ],
+                "a": "123",
+                "b": "bar",
+                "c": true,
+                "loneHits": [["abc", 1], ["def", 5]],
+                "searchRes": [6, 8, -1],
+            })
+        );
+    }
+
+    #[test]
+    fn cached_utf16_clears_on_exhaustion_and_reset() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+
+        let (step_root, drain_root, reset_root) = session
+            .enter(|ctx| {
+                let api = ctx
+                    .eval_module(
+                        r#"
+                        const re = /\w+/g;
+                        const s = "é " + "word ".repeat(64);
+                        return {
+                            step() { return re.exec(s) !== null; },
+                            drain() { while (re.exec(s) !== null) {} return re.lastIndex; },
+                            reset() { re.lastIndex = 0; },
+                        };
+                        "#,
+                        "cache.js",
+                    )
+                    .unwrap();
+                let step_fn = ctx.get(api, "step").unwrap();
+                let drain_fn = ctx.get(api, "drain").unwrap();
+                let reset_fn = ctx.get(api, "reset").unwrap();
+                let step = ctx.root(step_fn).unwrap();
+                let drain = ctx.root(drain_fn).unwrap();
+                let reset = ctx.root(reset_fn).unwrap();
+                (step, drain, reset)
+            })
+            .unwrap();
+
+        let sum_cached = |session: &crate::LiveSession| -> usize {
+            session
+                .vm()
+                .heap
+                .iter()
+                .map(|o| match &o.kind {
+                    crate::object::Kind::RegExp(r) => r.subject_utf16_bytes(),
+                    _ => 0,
+                })
+                .sum()
+        };
+
+        let hit = session
+            .enter(|ctx| {
+                let f = ctx.get_root(step_root).unwrap();
+                ctx.call(f, crate::Val::undefined(), &[]).unwrap().as_bool()
+            })
+            .unwrap();
+        assert_eq!(hit, Some(true));
+        assert!(
+            sum_cached(&session) > 0,
+            "expected UTF-16 subject cache mid-scan"
+        );
+
+        let last = session
+            .enter(|ctx| {
+                let f = ctx.get_root(drain_root).unwrap();
+                ctx.call(f, crate::Val::undefined(), &[]).unwrap().as_f64()
+            })
+            .unwrap();
+        assert_eq!(last, Some(0.0));
+        assert_eq!(
+            sum_cached(&session),
+            0,
+            "UTF-16 subject cache must clear when scan finishes"
+        );
+
+        session
+            .enter(|ctx| {
+                let step = ctx.get_root(step_root).unwrap();
+                ctx.call(step, crate::Val::undefined(), &[]).unwrap();
+                let reset = ctx.get_root(reset_root).unwrap();
+                ctx.call(reset, crate::Val::undefined(), &[]).unwrap();
+            })
+            .unwrap();
+        assert_eq!(
+            sum_cached(&session),
+            0,
+            "UTF-16 subject cache must clear when lastIndex is reset to 0"
+        );
+    }
 }

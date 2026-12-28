@@ -498,7 +498,8 @@ fn obj_payload_bytes(
         Kind::HostItems(_) => size_of::<[Value; 3]>(),
         Kind::Combinator(c) => size_of::<Combinator>().saturating_add(vec_bytes(&c.values)),
         Kind::RegExp(r) => size_of::<crate::builtins::regexp::RegExpData>()
-            .saturating_add(compiled_regexp_bytes(&r.compiled, seen_shared)),
+            .saturating_add(compiled_regexp_bytes(&r.compiled, seen_shared))
+            .saturating_add(r.subject_utf16_bytes()),
         Kind::Bytes(_) => size_of::<crate::builtins::bytes::Bytes>(),
         Kind::Storage(data) => vec_bytes(data),
         Kind::TextDecoder(d) => {

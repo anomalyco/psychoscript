@@ -1708,6 +1708,8 @@ pub struct StrGc {
     aux_trim_mode: GcShrinkMode,
     /// Active post-sweep arena trim state machine (`Vm::gc_aux_trim`).
     aux_trim: Option<Box<AuxTrim>>,
+    /// Incremented whenever a `StrId` is freed so cached per-`StrId` data cannot go stale on reuse.
+    pub(crate) sweep_gen: u64,
 }
 
 impl StrGc {
@@ -1729,6 +1731,7 @@ impl StrGc {
             wtf_free: Vec::new(),
             aux_trim_mode: GcShrinkMode::Compute,
             aux_trim: None,
+            sweep_gen: 0,
         }
     }
 }
@@ -1909,6 +1912,7 @@ impl Strings {
                 };
                 self.release(d);
                 self.gc.free.push(i as StrId);
+                self.gc.sweep_gen = self.gc.sweep_gen.wrapping_add(1);
                 1 + work
             }
             BLACK => {
