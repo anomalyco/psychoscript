@@ -1,0 +1,108 @@
+name: check-blood
+
+# Checks blood/, the Blood implementation of PsychoScript, plus its C11 smoke test and Rust FFI
+# parity suite against the published anomalyco/blood release.
+on:
+  pull_request:
+    paths:
+      - blood/**
+      - .github/workflows/check-blood.yml
+  push:
+    branches: [dev]
+    paths:
+      - blood/**
+      - .github/workflows/check-blood.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_RELEASE_REPO: anomalyco/blood
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_SHA256_LINUX_X86_64: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+  BLOOD_TOOLCHAIN: local
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/${BLOOD_RELEASE_REPO}/releases/download/v${BLOOD_VERSION}/${archive}"
+          dir="${RUNNER_TEMP}/blood"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${dir}/${archive}" "$url"
+          echo "${BLOOD_SHA256_LINUX_X86_64}  ${dir}/${archive}" | sha256sum -c -
+          tar -xzf "${dir}/${archive}" -C "$dir"
+          if [ -d "${dir}/std-store" ]; then
+            chmod -R u+rwX "${dir}/std-store"
+          fi
+          rm -f "${dir}/${archive}"
+          echo "$dir" >> "$GITHUB_PATH"
+          "${dir}/blood" --version
+
+      - name: Stage dependencies, check, and lint Blood sources
+        working-directory: blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./psychoscript/deps.sh
+          blood load --stage-only .
+          blood check --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
+          blood lint --json psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/ > "${RUNNER_TEMP}/blood-lint.json"
+          python3 - "${RUNNER_TEMP}/blood-lint.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          print(f"blood lint: {data['warnings']} warnings, {data['advice']} advice")
+          if data["warnings"] > 0:
+              for f in data["findings"]:
+                  if f.get("severity") == "warning":
+                      print(f)
+              sys.exit(1)
+          PY
+
+      - name: Run Blood unit tests
+        working-directory: blood
+        shell: bash
+        run: blood test psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
+
+      - name: Build shared library, CLI, and run C11 smoke test
+        working-directory: blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          blood build ps.ffi.entry --cdylib --emit-header bin/psychoscript_blood.h -o bin/libpsychoscript_blood.so
+          blood build ps_cli.main -o bin/psychoscript-blood
+          cc -std=c11 -Wall -Wextra -Werror -pthread -Ibin \
+            examples/c_smoke.c bin/libpsychoscript_blood.so '-Wl,-rpath,$ORIGIN' -o bin/c_smoke
+          ./bin/c_smoke
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: blood/crates/psychoscript-blood -> target
+          shared-key: psychoscript-blood
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+
+      - name: Run Rust FFI parity tests
+        working-directory: blood/crates/psychoscript-blood
+        run: cargo test --test parity
