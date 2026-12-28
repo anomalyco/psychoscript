@@ -1629,6 +1629,33 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
             }
         }
+        // `a[0]`: the member read raises any error, so the fused instruction is at the member expression.
+        if op == Op::GetElem
+            && f.barrier != f.code.len()
+            && let Some(&Op::Int(k)) = f.code.last()
+            && let Ok(k) = u32::try_from(k)
+        {
+            let at = f.code.len() - 1;
+            f.code[at] = Op::GetElemI(k);
+            f.pos[at] = pos;
+            if at >= 1 && f.barrier < at {
+                match f.code[at - 1] {
+                    Op::GetLocal(l) => {
+                        f.code.truncate(at);
+                        f.pos.truncate(at);
+                        f.code[at - 1] = Op::GetElemLocalI(l, k);
+                        f.pos[at - 1] = pos;
+                        return at - 1;
+                    }
+                    Op::GetLocal2(a, b) => {
+                        f.code[at - 1] = Op::GetLocal(a);
+                        f.code[at] = Op::GetElemLocalI(b, k);
+                    }
+                    _ => {}
+                }
+            }
+            return at;
+        }
         if f.barrier != f.code.len()
             && let Some(prev) = f.code.last_mut()
         {

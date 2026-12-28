@@ -6277,6 +6277,29 @@ impl Vm {
                             }
                         }
                     }
+                    Op::GetElemI(k) | Op::GetElemLocalI(_, k) => {
+                        let o = match op {
+                            Op::GetElemLocalI(l, _) => self.stack[base + l as usize],
+                            _ => {
+                                let n = self.stack.len() - 1;
+                                let o = self.stack[n];
+                                self.stack.truncate(n);
+                                o
+                            }
+                        };
+                        if let Some(id) = o.obj()
+                            && let Kind::Array(items) = &self.heap[id as usize].kind
+                            && let Some(&s) = items.get(k as usize)
+                            && !s.is_uninit()
+                        {
+                            self.stack.push(s);
+                            continue;
+                        }
+                        self.frames[fi].pc = pc;
+                        if tri!(self.get_elem_i_slow(o, k)) {
+                            continue 'outer;
+                        }
+                    }
                     Op::GetElemLocalOff(off, arr_l, idx_l) => {
                         let arr_s = self.stack[base + arr_l as usize];
                         let idx_s = self.stack[base + idx_l as usize];
@@ -8255,6 +8278,31 @@ impl Vm {
         self.frames[fi].pc = pc;
         self.locate(&e, func, pc);
         self.handle_throw(e).err()
+    }
+
+    /// `GetElemI` and `GetElemLocalI` past a plain array's element: pushes `o[k]`, or a getter's frame (`true`).
+    #[inline(never)]
+    fn get_elem_i_slow(&mut self, o: Slot, k: u32) -> Result<bool, Value> {
+        if let Some(id) = o.obj()
+            && let Kind::Bytes(b) = &self.heap[id as usize].kind
+            && b.elem.has_elements()
+            && !b.elem.is_big()
+        {
+            let v = b.num(self, k as usize).map_or(Slot::UNDEF, Slot::num);
+            self.stack.push(v);
+            return Ok(false);
+        }
+        if o.is_str() {
+            self.atoms.clear_builder(o.payload());
+        }
+        let o = o.get();
+        match self.op_read_elem(&o, &Value::Num(k as f64))? {
+            Read::Value(v) => {
+                self.push(v);
+                Ok(false)
+            }
+            Read::Getter(g) => self.enter_getter(g, o),
+        }
     }
 
     #[cold]
