@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: `x++` / `--x` on an undeclared name no longer pops one value too many off the VM stack when the error is
+  caught. Before, repeating it (for example in a loop with `try`/`catch`) read past the end of the stack and trapped
+  the host process; now each update throws a catchable `ReferenceError` (or `TypeError` for built-in globals such as
+  `Math`), as in the TypeScript engine.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

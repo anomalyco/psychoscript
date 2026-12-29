@@ -233,6 +233,21 @@ ok
     }
 }
 
+test "vm: a caught update of an undeclared name keeps the stack balanced" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+let n = 0;
+for (let i = 0; i < 8; i++) {
+  try { nope++ } catch (e) { if (e instanceof ReferenceError) n++ }
+  try { --nope } catch (e) { if (e instanceof ReferenceError) n++ }
+  try { Math++ } catch (e) { if (e instanceof TypeError) n++ }
+}
+n
+""")
+        assert got == "24"
+    }
+}
+
 test "vm: nested array and object destructuring applies defaults" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let got: str = tvm_value("""
