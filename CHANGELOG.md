@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: assigning to or updating something that is not a name, a property or a destructuring pattern (`4 = 1`,
+  `f() = 1`, `[4] = x`, `(4) => 1`, `4++`) is now a `SyntaxError: Assigning to rvalue` when the program is parsed,
+  as in the TypeScript and Rust engines. Before, it compiled and threw an unrelated `TypeError` at run time.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

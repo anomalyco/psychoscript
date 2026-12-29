@@ -964,6 +964,7 @@ priv fn pe_parse_unary(mut p: Parser) -> u32 {
         let _ = pe_take(mut p)
         let arg: u32 = pe_parse_unary(mut p)
         pe_leave(mut p)
+        pe_check_update_target(mut p, arg)
         let n: ExprNode = pe_expr_shell(EXPR_UPDATE, pos)
         n.op = k
         n.flag_a = true
@@ -1065,6 +1066,7 @@ priv fn pe_parse_postfix_body(mut p: Parser) -> u32 {
             expr = pe_parse_tagged(mut p, expr)
         } else if (k == TOK_PLUSPLUS || k == TOK_MINUSMINUS) && !p.lex.cur.had_newline {
             let up_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+            pe_check_update_target(mut p, expr)
             let _ = pe_take(mut p)
             let n: ExprNode = pe_expr_shell(EXPR_UPDATE, up_pos)
             n.op = k
@@ -2033,7 +2035,20 @@ priv fn pe_expr_to_pat(mut p: Parser, expr_id: u32) -> u32 {
         let n: PatNode = pe_pat_shell(PAT_HOLE, pos)
         return ast_push_pat(mut p.arena, move n)
     }
+    if kind != EXPR_MEMBER && kind != EXPR_OPT_MEMBER {
+        // `4 = 1`, `f() = 1`, `[4] = x`: only a name, a property or a pattern can be assigned.
+        pe_error(mut p, "Assigning to rvalue", pos)
+        return pe_bad_pat(mut p, pos)
+    }
     let n: PatNode = pe_pat_shell(PAT_EXPR, pos)
     n.a = expr_id
     return ast_push_pat(mut p.arena, move n)
+}
+
+/// `4++` and `--f()`: an update needs a name or a property to write back to.
+priv fn pe_check_update_target(mut p: Parser, expr_id: u32) {
+    if expr_id == AST_NONE { return }
+    let kind: u8 = p.arena.exprs[expr_id].kind
+    if kind == EXPR_IDENT || kind == EXPR_MEMBER || kind == EXPR_OPT_MEMBER { return }
+    pe_error(mut p, "Assigning to rvalue", p.arena.exprs[expr_id].pos)
 }
