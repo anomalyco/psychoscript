@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) reached in a getter while the result
+  is converted to JSON now reports its own diagnostic kind and message (for example `Execution exceeded the configured
+  timeoutMs budget.`) instead of an `ExecutionFailure` with an empty message.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the
