@@ -2877,6 +2877,8 @@ priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32
         if lv.is_const {
             comp_throw_const(mut c, mut strs, pos)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+            // A short-circuit never assigns, so it keeps the constant's value and goes on.
+            comp_patch_here(mut c, end)
             return
         }
         comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)

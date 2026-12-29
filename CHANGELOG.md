@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: a logical assignment to a `const` that short-circuits (`c ||= x` with `c` truthy, `c &&= x` with `c` falsy,
+  `c ??= x` with `c` not nullish) now evaluates to the constant's value and the program continues, as in JavaScript.
+  Before, the jump left the program and it ended with `undefined`. Cases that would assign still throw
+  `TypeError: Assignment to constant variable.`
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the
