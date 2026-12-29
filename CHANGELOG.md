@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: object spread and object rest of a string (`{ ...s }`, `const { ...r } = s`) now make one index key at a time
+  while copying, checking `timeout_ms` and `max_heap_bytes` as they go. Before, every key was made up front, so a
+  long string could use about 1 GB under a 64 MiB limit and end with `TimeoutExceeded`, or rest could finish over the
+  limit. Spread with a labeled source and object rest now also check the time and heap limits during the copy.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the
