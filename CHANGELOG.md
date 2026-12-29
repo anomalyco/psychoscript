@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: an arrow function with a block body now ends its statement when the next line starts with `(`, `[`, a
+  template, a regular expression or an operator such as `+`, as in JavaScript. Before, `a = (x) => { return x }`
+  followed by a line `(() => { b = 7 })()` called the arrow function and stored its result in `a`. Calling, reading a
+  property of or applying a binary operator to an arrow function without parentheses around it is now a syntax error.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the
