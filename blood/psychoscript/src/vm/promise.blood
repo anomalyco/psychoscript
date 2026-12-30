@@ -127,7 +127,12 @@ priv fn prom_ctor_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_ctor: boo
     let call_args: Vec<Slot> = []
     call_args.push(resolve_fn)
     call_args.push(reject_fn)
+    // The new promise and the pair are only locals here, and the executor can run a collection.
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
+    vm.stack.push(resolve_fn)
     let out: Option<Slot> = vm_call(mut vm, executor, SLOT_UNDEF, call_args)
+    vm.stack.truncate(mark)
     if vm.has_fatal { return val_obj(pid) }
     let threw: bool = !(out is .Some(_))
     if threw {
@@ -630,7 +635,11 @@ priv fn prom_static_try(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
         call_args.push(args[i])
         i += 1u64
     }
+    // The new promise is only a local here, and the callback can run a collection.
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
     let out: Option<Slot> = vm_call(mut vm, callback, SLOT_UNDEF, call_args)
+    vm.stack.truncate(mark)
     if vm.has_fatal { return val_obj(pid) }
     let fulfilled: bool = false
     let value: Slot = SLOT_UNDEF
@@ -859,7 +868,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             return
         }
         if prom_is_thenable(vm, inner) {
-            let then_fn: Slot = prom_read_then(mut vm, inner)
+            let then_fn: Slot = prom_read_then(mut vm, pid, val, inner)
             if vm.has_exception {
                 let err: Slot = vm.exception
                 vm.has_exception = false
@@ -924,7 +933,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
         return
     }
     if prom_is_thenable(vm, val) {
-        let then_fn: Slot = prom_read_then(mut vm, val)
+        let then_fn: Slot = prom_read_then(mut vm, pid, val, val)
         if vm.has_exception {
             let err: Slot = vm.exception
             vm.has_exception = false
@@ -1164,9 +1173,14 @@ priv fn prom_is_thenable(vm: Vm, val: Slot) -> bool {
 }
 
 /// Reads the then method of an object. A getter that throws is reported through vm.has_exception and
-/// vm.exception for the caller to reject with.
-priv fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+/// vm.exception for the caller to reject with. The getter can run a collection, so the promise being
+/// settled and `held`, the value as it was given, stay on the VM stack for the read.
+priv fn prom_read_then(mut vm: Vm, pid: u32, held: Slot, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(pid))
+    vm.stack.push(held)
     let found: Option<Slot> = ops_get_prop(mut vm, val, ATOM_THEN, false)
+    vm.stack.truncate(mark)
     let then_fn: Slot = SLOT_UNDEF
     if found is .Some(fn_slot) { then_fn = fn_slot }
     then_fn
@@ -1354,7 +1368,10 @@ priv fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) n
     let call_args: Vec<Slot> = []
     call_args.push(resolve_fn)
     call_args.push(reject_fn)
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(resolve_fn)
     let out: Option<Slot> = vm_call(mut vm, then_fn, thenable, call_args)
+    vm.stack.truncate(mark)
     if vm.has_fatal { return }
     if out is .Some(_) { return }
     let err: Slot = vm.exception

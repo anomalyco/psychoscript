@@ -8400,10 +8400,24 @@ priv fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { 
     raw
 }
 
+/// Puts two operands a cold opcode popped back on the VM stack while program code can still run
+/// (a key's or an operand's conversion, a getter), so a collection there cannot free them. Answers
+/// the mark to truncate to. Plain primitives run no program code and are left off.
+priv fn vm_hold_pair(mut vm: Vm, x: Slot, y: Slot) -> u64 {
+    let mark: u64 = vm.stack.len()
+    if val_is_obj(x) || val_is_lbl(x) || val_is_obj(y) || val_is_lbl(y) {
+        vm.stack.push(x)
+        vm.stack.push(y)
+    }
+    mark
+}
+
 /// `obj[key]` through the general property path, pushing the receiver first when the site asked for
 /// it (`OP_GET_ELEM` with `b == 1`).
 priv fn vm_slow_elem_get(mut vm: Vm, obj: Slot, key: Slot, keep: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark: u64 = vm_hold_pair(mut vm, obj, key)
     let out: Option<Slot> = ops_get_elem(mut vm, obj, key)
+    vm.stack.truncate(mark)
     if out is .Some(r) {
         if keep {
             vm.stack.push(obj)
@@ -8414,7 +8428,10 @@ priv fn vm_slow_elem_get(mut vm: Vm, obj: Slot, key: Slot, keep: bool) needs { p
 
 /// `obj[key] = value` through the general property path.
 priv fn vm_slow_elem_set(mut vm: Vm, obj: Slot, key: Slot, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark: u64 = vm_hold_pair(mut vm, obj, key)
+    vm.stack.push(value)
     let _: bool = ops_set_elem(mut vm, obj, key, value)
+    vm.stack.truncate(mark)
 }
 
 // ---------------------------------------------------------------------------
@@ -9063,7 +9080,9 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
     } else if op == OP_DEL_ELEM {
         let key: Slot = vm_pop(mut vm)
         let obj: Slot = vm_pop(mut vm)
+        let mark: u64 = vm_hold_pair(mut vm, obj, key)
         let out: Option<bool> = ops_del_elem(mut vm, obj, key)
+        vm.stack.truncate(mark)
         let r: bool = if out is .Some(b) { b } else { false }
         if !vm.has_exception && !vm.has_fatal {
             if val_is_lbl(obj) || val_is_lbl(key) {
@@ -9077,7 +9096,9 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
     } else if op == OP_IN {
         let obj: Slot = vm_pop(mut vm)
         let key: Slot = vm_pop(mut vm)
+        let mark: u64 = vm_hold_pair(mut vm, key, obj)
         let out: Option<bool> = ops_in(mut vm, key, obj)
+        vm.stack.truncate(mark)
         if out is .Some(r) {
             if val_is_lbl(obj) || val_is_lbl(key) {
                 let set: u32 = lbl_union(mut vm, lbl_set_of(vm, key), lbl_set_of(vm, obj))
@@ -9496,7 +9517,9 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
     } else if op == OP_EQ {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
+        let mark: u64 = vm_hold_pair(mut vm, lhs, rhs)
         let out: Option<bool> = ops_loose_eq(mut vm, lhs, rhs)
+        vm.stack.truncate(mark)
         if out is .Some(r) {
             if val_is_lbl(lhs) || val_is_lbl(rhs) {
                 let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
@@ -9509,7 +9532,9 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
     } else if op == OP_NE {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
+        let mark: u64 = vm_hold_pair(mut vm, lhs, rhs)
         let out: Option<bool> = ops_loose_eq(mut vm, lhs, rhs)
+        vm.stack.truncate(mark)
         if out is .Some(r) {
             if val_is_lbl(lhs) || val_is_lbl(rhs) {
                 let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
@@ -9659,9 +9684,15 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
     } else if op == OP_CONCAT {
         let rhs: Slot = vm_pop(mut vm)
         let lhs: Slot = vm_pop(mut vm)
+        // Both operands stay on the stack while their `toString` runs, and so does the text the
+        // left one gave: only the table entry `lid` names it.
+        let mark: u64 = vm_hold_pair(mut vm, lhs, rhs)
         let left: Option<u32> = ops_to_string(mut vm, lhs)
+        if left is .None { vm.stack.truncate(mark) }
         if left is .Some(lid) {
+            vm.stack.push(val_str(lid))
             let right: Option<u32> = ops_to_string(mut vm, rhs)
+            vm.stack.truncate(mark)
             if right is .Some(rid) {
                 let joined_opt: Option<u32> = vm_str_concat_checked(mut vm, lid, rid)
                 if joined_opt is .None { return 0u8 }
@@ -10255,7 +10286,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let value: Slot = vm_pop(mut vm)
         let key: Slot = vm_pop(mut vm)
         let obj: Slot = vm_pop(mut vm)
-        let _: bool = ops_set_elem(mut vm, obj, key, value)
+        vm_slow_elem_set(mut vm, obj, key, value)
     }
     0u8
 }

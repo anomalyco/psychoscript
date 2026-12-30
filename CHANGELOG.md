@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Blood: a collection that ran while an operator or a built-in was running program code could free values it still
+  needed, giving a wrong value or ending the process with a `bounds_check` trap. Fixed for `+`, `|`, `==`, `in`,
+  computed member access and template literals (operands and already converted primitives), `new Promise`,
+  `Promise.try` and a `then` getter (the promise and its value), the typed array constructors, `of`, `set`, `sort` and
+  `toSorted`, and `Buffer.from` of a list and `Buffer.prototype.write`.
+
+- Blood: the `Unknown encoding` error of `Buffer.prototype.toString` and `Buffer.from` now names the encoding.
+  `Buffer.from("abc", "nope")` said `Unknown encoding: abc`, and a non-string encoding showed an unrelated string.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

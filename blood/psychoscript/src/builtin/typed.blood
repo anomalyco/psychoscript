@@ -1086,13 +1086,33 @@ priv fn bi_typed_ta_of_bytes(mut vm: Vm, kind: u8, proto: u32, move bytes: Vec<u
 
 /// Every value an object describes, in iteration order when it is iterable and by index
 /// otherwise. `.None` means the walk threw.
+///
+/// `src`, its iterator and the values read so far stay on the VM stack for the walk, which runs
+/// program code. A caller that runs more of it afterwards holds the answer with `bi_typed_hold_all`.
 priv fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(src)
+    let out: Option<Vec<Slot>> = bi_typed_collect_held(mut vm, src)
+    vm.stack.truncate(mark)
+    out
+}
+
+/// Pushes every one of `items` on the VM stack and answers the mark to truncate to.
+priv fn bi_typed_hold_all(mut vm: Vm, items: Vec<Slot>) -> u64 {
+    let mark: u64 = vm.stack.len()
+    for v in items { vm.stack.push(v) }
+    mark
+}
+
+/// The walk of `bi_typed_collect`: it leaves what it holds on the VM stack for its caller to drop.
+priv fn bi_typed_collect_held(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<Slot> = []
     let itfn: Option<Slot> = ops_get_prop(mut vm, src, SYM_ITERATOR, true)
     if itfn is .Some(f) {
         if ops_is_callable(vm, f) {
             let it: Option<Slot> = iter_get(mut vm, src)
             if it is .Some(iter) {
+                vm.stack.push(iter)
                 if iter_known_array_len(vm, iter) is .Some(rem) {
                     if rem > vm.limits.max_array_length {
                         vm_throw_range(mut vm, "Invalid array length")
@@ -1106,6 +1126,7 @@ priv fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.
                     if st is .Some(p) {
                         if p.1 { break }
                         out.push(p.0)
+                        vm.stack.push(p.0)
                         if out.len() > vm.limits.max_array_length {
                             vm_throw_range(mut vm, "Invalid array length")
                             return .None
@@ -1131,7 +1152,12 @@ priv fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.
             let i: u64 = 0
             while i < len {
                 let ev: Option<Slot> = ops_get_elem(mut vm, src, val_num(i.to_f64()))
-                if ev is .Some(v) { out.push(v) } else { return .None }
+                if ev is .Some(v) {
+                    out.push(v)
+                    vm.stack.push(v)
+                } else {
+                    return .None
+                }
                 i += 1u64
             }
             return .Some(out)
@@ -1141,15 +1167,20 @@ priv fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.
     .Some(out)
 }
 
-/// Write `items` into `dest` from element 0. `.false` on a conversion throw.
-priv fn bi_typed_store_items(mut vm: Vm, dest: u32, items: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+/// Write `items` into `dest` from element `at`. `.false` on a conversion throw. An item's `valueOf`
+/// can run a collection, so `dest` and the items stay on the VM stack until all are written.
+priv fn bi_typed_store_items(mut vm: Vm, dest: u32, at: u64, items: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark: u64 = bi_typed_hold_all(mut vm, items)
+    vm.stack.push(val_obj(dest))
     let i: u64 = 0
     let n: u64 = items.len()
-    while i < n {
-        if !bi_typed_set_elem(mut vm, dest, i, items[i]) { return false }
+    let ok: bool = true
+    while ok && i < n {
+        ok = bi_typed_set_elem(mut vm, dest, at + i, items[i])
         i += 1u64
     }
-    true
+    vm.stack.truncate(mark)
+    ok
 }
 
 /// Throw the "not a function" TypeError naming `what`.
@@ -1208,7 +1239,7 @@ priv fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bo
         if items is .Some(got) {
             let made2: Option<u32> = bi_typed_new_ta(mut vm, kind, got.len(), proto)
             if made2 is .Some(dest2) {
-                if bi_typed_store_items(mut vm, dest2, got) { return val_obj(dest2) }
+                if bi_typed_store_items(mut vm, dest2, 0u64, got) { return val_obj(dest2) }
             }
         }
         return SLOT_UNDEF
@@ -1337,13 +1368,7 @@ priv fn bi_typed_ta_of_static(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot nee
     let proto: u32 = bi_typed_proto_of(vm, kind)
     let made: Option<u32> = bi_typed_new_ta(mut vm, kind, args.len(), proto)
     if made is .Some(dest) {
-        let i: u64 = 0
-        let n: u64 = args.len()
-        while i < n {
-            if !bi_typed_set_elem(mut vm, dest, i, args[i]) { return SLOT_UNDEF }
-            i += 1u64
-        }
-        return val_obj(dest)
+        if bi_typed_store_items(mut vm, dest, 0u64, args) { return val_obj(dest) }
     }
     SLOT_UNDEF
 }
@@ -1710,8 +1735,13 @@ priv fn bi_typed_reverse_view(mut vm: Vm, view: TypedViewObj) {
 /// `sort`/`toSorted` on a typed array in place. `.false` when the comparator threw.
 priv fn bi_typed_sort_view(mut vm: Vm, id: u32, view: TypedViewObj, cmp: Slot, has_cmp: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let items: Vec<Slot> = bi_typed_read_all(mut vm, id)
+    // The comparator can run a collection: `toSorted`'s copy and the BigInts just made for a
+    // BigInt64Array's elements are only locals.
+    let mark: u64 = bi_typed_hold_all(mut vm, items)
+    vm.stack.push(val_obj(id))
     let sorted: Option<Vec<Slot>> = bi_typed_merge_sort(mut vm, mut items, view.elem_kind, cmp, has_cmp)
-    if sorted is .Some(got) { return bi_typed_store_items(mut vm, id, got) }
+    vm.stack.truncate(mark)
+    if sorted is .Some(got) { return bi_typed_store_items(mut vm, id, 0u64, got) }
     false
 }
 
@@ -1828,11 +1858,7 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
                         vm_throw_range(mut vm, "${kname}.set: the source does not fit at that offset.")
                         return SLOT_UNDEF
                     }
-                    let i2: u64 = 0
-                    while i2 < got.len() {
-                        if !bi_typed_set_elem(mut vm, id, offset + i2, got[i2]) { return SLOT_UNDEF }
-                        i2 += 1u64
-                    }
+                    let _: bool = bi_typed_store_items(mut vm, id, offset, got)
                     return SLOT_UNDEF
                 }
                 return SLOT_UNDEF
@@ -2150,10 +2176,13 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
     }
     if op == 1u32 {
         let kept: Vec<Slot> = []
+        let mark: u64 = vm.stack.len()
         let i: u64 = 0
         while i < n {
             let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
             if e is .Some(v) {
+                // A BigInt64Array element is a new BigInt only this walk names.
+                if val_is_big(v) { vm.stack.push(v) }
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2168,9 +2197,10 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
                 if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
             }
         }
+        vm.stack.truncate(mark)
         let made2: Option<u32> = bi_typed_new_like(mut vm, id, kind, kept.len())
         if made2 is .Some(dest2) {
-            if bi_typed_store_items(mut vm, dest2, kept) { return val_obj(dest2) }
+            if bi_typed_store_items(mut vm, dest2, 0u64, kept) { return val_obj(dest2) }
         }
         return SLOT_UNDEF
     }
@@ -3105,14 +3135,21 @@ priv fn bi_typed_buf_view(mut vm: Vm, store_id: u32, buf_obj: i32, offset: u64, 
     id
 }
 
-/// The encoding label of argument `i`: 0 utf8, 255 unknown. `.None` when ToString threw.
+/// The encoding code of argument `i`: 0 utf8, 255 unknown. `.None` when ToString threw.
 priv fn bi_typed_enc_arg(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if i >= args.len() { return .Some(0u8) }
-    if val_is_undef(args[i]) { return .Some(0u8) }
+    if bi_typed_enc_label(mut vm, args, i) is .Some(p) { return .Some(p.0) }
+    .None
+}
+
+/// `bi_typed_enc_arg` with the text the argument converted to, for the "unknown encoding" error.
+priv fn bi_typed_enc_label(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<(u8, str)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if i >= args.len() { return .Some((0u8, "utf8")) }
+    if val_is_undef(args[i]) { return .Some((0u8, "utf8")) }
     let sid: Option<u32> = ops_to_string(mut vm, args[i])
     if sid is .Some(s) {
         let text: str = str_get_utf8(vm.strs, s)
-        return .Some(bi_typed_encoding_code(text))
+        let code: u8 = bi_typed_encoding_code(text)
+        return .Some((code, text))
     }
     .None
 }
@@ -3271,7 +3308,9 @@ priv fn bi_typed_buf_alloc(mut vm: Vm, args: Vec<Slot>, mode: u32) -> Slot needs
         let made: Option<u32> = bi_typed_new_buf(mut vm, move data)
         if made is .Some(id) {
             if mode == 0u32 && args.len() > 1u64 && !val_is_undef(args[1]) {
+                let keep: u8 = bi_typed_hold(mut vm, id)
                 let enc: Option<u8> = bi_typed_enc_arg(mut vm, args, 2u64)
+                bi_typed_release(mut vm, id, keep)
                 if enc is .Some(code) {
                     let pat: Vec<u8> = bi_typed_pattern(mut vm, args[1], code)
                     if pat.len() > 0u64 { bi_typed_fill_with(mut vm, id, pat, 0u64, n) }
@@ -3293,11 +3332,11 @@ priv fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
     }
     let src: Slot = args[0]
     if val_is_str(src) {
-        let enc: Option<u8> = bi_typed_enc_arg(mut vm, args, 1u64)
-        if enc is .Some(code) {
+        let enc: Option<(u8, str)> = bi_typed_enc_label(mut vm, args, 1u64)
+        if enc is .Some(ep) {
+            let code: u8 = ep.0
             if code == 255u8 {
-                let label: str = str_get_utf8(vm.strs, val_as_id(src))
-                bi_typed_throw_encoding(mut vm, label)
+                bi_typed_throw_encoding(mut vm, ep.1)
                 return SLOT_UNDEF
             }
             let bytes: Option<Vec<u8>> = bi_typed_encode_str(mut vm, val_as_id(src), code)
@@ -3350,6 +3389,7 @@ priv fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
         let target: Slot = bi_typed_buffer_payload(mut vm, src)
         let items: Option<Vec<Slot>> = bi_typed_collect(mut vm, target)
         if items is .Some(got) {
+            let mark: u64 = bi_typed_hold_all(mut vm, got)
             let bytes3: Vec<u8> = Vec.with_capacity<u8>(got.len())
             let i: u64 = 0
             while i < got.len() {
@@ -3357,10 +3397,12 @@ priv fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
                 if nv is .Some(x) {
                     bytes3.push((val_to_uint32(x) & 0xffu32).to_u8())
                 } else {
+                    vm.stack.truncate(mark)
                     return SLOT_UNDEF
                 }
                 i += 1u64
             }
+            vm.stack.truncate(mark)
             let made3: Option<u32> = bi_typed_new_buf(mut vm, move bytes3)
             if made3 is .Some(id4) { return val_obj(id4) }
         }
@@ -3486,7 +3528,9 @@ priv fn bi_typed_buf_concat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     }
     let items: Option<Vec<Slot>> = bi_typed_collect(mut vm, args[0])
     if items is .Some(got) {
+        let mark: u64 = bi_typed_hold_all(mut vm, got)
         let ti: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 1u64)
+        vm.stack.truncate(mark)
         let has_total: bool = if ti is .Some(tp) { tp.0 } else { false }
         let want_raw: f64 = if ti is .Some(tp) { tp.1 } else { 0.0f64 }
         if has_total && (want_raw < 0.0f64 || want_raw > vm.limits.max_array_length.to_f64()) {
@@ -3674,11 +3718,11 @@ priv fn bi_typed_buf_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> S
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
         if vopt is .Some(view) {
-            let enc: Option<u8> = bi_typed_enc_arg(mut vm, args, 0u64)
-            if enc is .Some(code) {
+            let enc: Option<(u8, str)> = bi_typed_enc_label(mut vm, args, 0u64)
+            if enc is .Some(ep) {
+                let code: u8 = ep.0
                 if code == 255u8 {
-                    let label: str = str_get_utf8(vm.strs, val_as_id(args[0]))
-                    bi_typed_throw_encoding(mut vm, label)
+                    bi_typed_throw_encoding(mut vm, ep.1)
                     return SLOT_UNDEF
                 }
                 let r: Option<(u64, u64)> = bi_typed_range2(mut vm, args, 1u64, view.byte_len)
@@ -3881,6 +3925,9 @@ priv fn bi_typed_buf_write(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
             let total: u64 = view.byte_len
             let sid_opt: Option<u32> = if args.len() > 0u64 { ops_to_string(mut vm, args[0]) } else { .Some(ATOM_EMPTY) }
             if sid_opt is .Some(sid) {
+                // The text to write, until the native call returns: `offset`, `length` and
+                // `encoding` still convert, which can run a collection.
+                vm.stack.push(val_str(sid))
                 let oi: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 1u64)
                 if oi is .Some(op) {
                     let offset: u64 = if op.0 && op.1 > 0.0f64 { op.1.to_u64() } else { 0u64 }
