@@ -1442,4 +1442,62 @@ describe("Host.observe for namespaces, properties and plain functions", () => {
     })
     expect(events).toEqual(["before ", "before twice"])
   })
+
+  test("an observed plain function and its members may return Effects, and async calls see context on ObservedCall", async () => {
+    class Tag extends Context.Service<Tag, { readonly prefix: string }>()("Tag") {}
+    const events: Array<string> = []
+    let seenContext: unknown
+    const plain = Object.assign((s: string) => Effect.map(Tag, (t) => `${t.prefix}:${s}`), {
+      upper: (s: string) => Effect.map(Tag, (t) => `${t.prefix}:${s.toUpperCase()}`),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        plain: Host.observe(plain as unknown as (...args: Array<unknown>) => unknown, {
+          after: (c, e) => Effect.sync(() => void events.push(`${c.path.join(".")}:${e.status}:${result(e)?.value}`)),
+        }),
+        asyncFn: Host.observe(Host.fn(() => Effect.succeed("ok"), { type: "async" }), {
+          before: (c) => Effect.sync(() => void (seenContext = c.context)),
+        }),
+      }),
+    })
+    const out = await run(Effect.provideService(runtime.execute("return [plain('a'), plain.upper('b'), await asyncFn()]"), Tag, { prefix: "t" }))
+    expect(out).toMatchObject({ ok: true, value: ["t:a", "t:B", "ok"] })
+    expect(events).toEqual([":success:t:a", "upper:success:t:B"])
+    expect(seenContext).toBeDefined()
+  })
+
+  test("an async after hook holds non-idempotent calls against suspend and finishes uninterruptibly on idempotent suspend", async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const events: Array<string> = []
+    const program = Runtime.make({
+      globals: () => ({
+        work: Host.observe(Host.fn(() => Effect.succeed("v"), { type: "async" }), {
+          after: () => Effect.promise(async () => (events.push("start"), started.resolve(), await release.promise, void events.push("end"))),
+        }),
+      }),
+    }).program("return await work()", { runId: "r" })
+    const fiber = Effect.runFork(program.run())
+    await started.promise
+    const refused = await run(Effect.flip(program.suspend()))
+    expect(refused.running).toEqual([{ key: "r:0", path: "work" }])
+    release.resolve()
+    expect(await run(Fiber.join(fiber))).toMatchObject({ ok: true, value: "v" })
+    expect(events).toEqual(["start", "end"])
+
+    const idemStarted = Promise.withResolvers<void>()
+    const idemEvents: Array<string> = []
+    const idemProgram = Runtime.make({
+      globals: () => ({
+        step: Host.observe(Host.fn(() => Effect.succeed("ok"), { type: "async", idempotent: true }), {
+          after: () => Effect.gen(function* () { idemEvents.push("start"); idemStarted.resolve(); yield* Effect.sleep(20); idemEvents.push("end") }),
+        }),
+      }),
+    }).program("return await step()", { runId: "r2" })
+    const idemFiber = Effect.runFork(idemProgram.run())
+    await idemStarted.promise
+    const suspended = await run(idemProgram.suspend())
+    expect(await run(Fiber.join(idemFiber))).toBe(suspended)
+    expect(idemEvents).toEqual(["start", "end"])
+  })
 })
