@@ -584,14 +584,14 @@ priv fn bi_arr_rel_index(x: f64, len: u64) -> u64 {
 
 /// `at`-style resolution: `None` when the index is outside `0..len`.
 priv fn bi_arr_at_index(x: f64, len: u64) -> Option<u64> {
-    if x == std.f64.NEG_INFINITY { return Option.None }
+    if x == std.f64.NEG_INFINITY { return .None }
     if x < 0.0 {
         let at: f64 = len.to_f64() + x
-        if at < 0.0 { return Option.None }
-        return Option.Some(at.to_u64())
+        if at < 0.0 { return .None }
+        return .Some(at.to_u64())
     }
-    if x >= len.to_f64() { return Option.None }
-    Option.Some(x.to_u64())
+    if x >= len.to_f64() { return .None }
+    .Some(x.to_u64())
 }
 
 /// The length of a receiver, or 0 with a TypeError set when it is `null`/`undefined`.
@@ -612,9 +612,9 @@ priv fn bi_arr_len_ok(mut vm: Vm, s: Slot) -> Option<u64> needs { ps.Host, ps.Se
     let n: u64 = bi_arr_len(mut vm, s)
     if n > vm.limits.max_array_length {
         vm_throw_range(mut vm, "Invalid array length")
-        return Option.None
+        return .None
     }
-    Option.Some(n)
+    .Some(n)
 }
 
 /// Refuses a non-callable callback with the message `label` names, e.g. `Array.map`.
@@ -844,7 +844,7 @@ priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_
         return true
     }
     let keep_value: u8 = if val_is_obj(value) { bi_arr_hold(mut vm, value) } else { 0u8 }
-    let mapped: Option<Slot> = Option.None
+    let mapped: Option<Slot> = .None
     if fast_cb.valid {
         mapped = vm_call_fast2(mut vm, fast_cb, value, val_u32(index.to_u32()))
     } else {
@@ -984,7 +984,7 @@ priv fn bi_arr_from_async_into(mut vm: Vm, items: Slot, mapper: Slot, has_map: b
     let idx: u64 = 0
     if !val_is_nullish(ai) || !val_is_nullish(si) {
         let use_async: bool = !val_is_nullish(ai)
-        let got: Option<Slot> = Option.None
+        let got: Option<Slot> = .None
         if use_async {
             got = iter_get_async(mut vm, items)
         } else {
@@ -1120,21 +1120,21 @@ priv fn bi_arr_reject_unsettled(mut vm: Vm, pid: u32) {
 /// A failed charge answers `.Some(undefined)` rather than `.None`: `vm.has_fatal` is already set,
 /// so the general `push` must not run and retry the same allocation.
 priv fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Slot> {
-    if val_is_obj(v) || !val_is_obj(this_val) { return Option.None }
+    if val_is_obj(v) || !val_is_obj(this_val) { return .None }
     let at: u64 = val_as_id(this_val).to_u64()
-    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return Option.None }
-    if vm.heap.objs[at].kind != KIND_ARRAY { return Option.None }
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return .None }
+    if vm.heap.objs[at].kind != KIND_ARRAY { return .None }
     let flags: u8 = vm.heap.objs[at].flags
-    if (flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 { return Option.None }
+    if (flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 { return .None }
     let p: u64 = vm.heap.objs[at].payload.to_u64()
-    if p >= vm.heap.arrays.len() { return Option.None }
+    if p >= vm.heap.arrays.len() { return .None }
     let len: u64 = vm.heap.arrays[p].len()
-    if len + 1u64 > vm.limits.max_array_length { return Option.None }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) { return Option.Some(SLOT_UNDEF) }
+    if len + 1u64 > vm.limits.max_array_length { return .None }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) { return .Some(SLOT_UNDEF) }
     vm.heap.arrays[p].push(v)
     let new_len: u64 = len + 1u64
-    if new_len >= 4294967296u64 { return Option.Some(val_num(new_len.to_f64())) }
-    Option.Some(val_u32(new_len.to_u32()))
+    if new_len >= 4294967296u64 { return .Some(val_num(new_len.to_f64())) }
+    .Some(val_u32(new_len.to_u32()))
 }
 
 /// `push(...items)`: appends to the end and answers the new length.
@@ -1935,8 +1935,8 @@ priv fn bi_arr_concat_len(vm: Vm, this_val: Slot, self_spread: bool, args: Vec<S
         }
         i += 1u64
     }
-    if total > vm.limits.max_array_length { return Option.None }
-    Option.Some(total)
+    if total > vm.limits.max_array_length { return .None }
+    .Some(total)
 }
 
 /// `flat(depth)`: a new array with nested arrays flattened up to `depth`, holes removed.
@@ -2605,14 +2605,14 @@ priv fn bi_arr_to_locale_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> 
 /// One element's `toLocaleString(locales, options)` text, falling back to `String(value)`.
 priv fn bi_arr_locale_text(mut vm: Vm, v: Slot, lname: u32, locales: Slot, options: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found_opt: Option<Slot> = ops_get_prop(mut vm, v, lname, false)
-    if found_opt is .None { return Option.None }
+    if found_opt is .None { return .None }
     let found: Slot = if found_opt is .Some(x) { x } else { SLOT_UNDEF }
     if ops_is_callable(vm, found) {
         let call_args: Vec<Slot> = []
         call_args.push(locales)
         call_args.push(options)
         let res: Option<Slot> = vm_call(mut vm, found, v, call_args)
-        if !(res is .Some(_)) { return Option.None }
+        if !(res is .Some(_)) { return .None }
         let rv: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         return ops_to_string(mut vm, rv)
     }
@@ -2651,7 +2651,7 @@ priv fn bi_arr_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
-            let res: Option<Slot> = Option.None
+            let res: Option<Slot> = .None
             if fast_cb.valid {
                 res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
             } else {
@@ -2709,7 +2709,7 @@ priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
-            let res: Option<Slot> = Option.None
+            let res: Option<Slot> = .None
             if fast_cb.valid {
                 res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
             } else {
@@ -2774,7 +2774,7 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
-            let res: Option<Slot> = Option.None
+            let res: Option<Slot> = .None
             if fast_cb.valid {
                 res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
             } else {
@@ -2866,7 +2866,7 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
         if val_is_uninit(v) {
             bi_arr_drop(mut vm, acc, keep_acc)
         } else {
-            let res: Option<Slot> = Option.None
+            let res: Option<Slot> = .None
             if fast_cb.valid {
                 res = vm_call_fast4(mut vm, fast_cb, acc, v, val_u32(idx.to_u32()), this_val)
             } else {
@@ -3371,7 +3371,7 @@ priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_ke
 @inline
 priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, ka: u32, kb: u32, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_undef(cmp) {
-        let res: Option<Slot> = Option.None
+        let res: Option<Slot> = .None
         if fast_cb.valid {
             res = vm_call_fast2(mut vm, fast_cb, a, b)
         } else {
@@ -3379,46 +3379,46 @@ priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, 
             call_args[1u64] = b
             res = vm_call(mut vm, cmp, SLOT_UNDEF, call_args)
         }
-        if !(res is .Some(_)) { return Option.None }
+        if !(res is .Some(_)) { return .None }
         let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         // The usual comparator answers with a number: compare it as one, with no conversion.
         if val_is_lbl(r) {
             let _ = lbl_decide(mut vm, DEC_SORT, lbl_set_of(vm, r), "Array.prototype.sort")
-            if vm.has_exception || vm.has_fatal { return Option.None }
+            if vm.has_exception || vm.has_fatal { return .None }
         }
         if val_is_num(r) {
             let d: f64 = val_as_num(r)
-            return Option.Some(d <= 0.0 || std.f64.is_nan(d))
+            return .Some(d <= 0.0 || std.f64.is_nan(d))
         }
         let nx: Option<f64> = ops_to_number(mut vm, r)
-        if !(nx is .Some(_)) { return Option.None }
+        if !(nx is .Some(_)) { return .None }
         let x: f64 = if nx is .Some(v) { v } else { 0.0 }
-        if std.f64.is_nan(x) { return Option.Some(true) }
-        return Option.Some(x <= 0.0)
+        if std.f64.is_nan(x) { return .Some(true) }
+        return .Some(x <= 0.0)
     }
     if numeric {
         let a_big: bool = val_is_big(a)
         let b_big: bool = val_is_big(b)
         if a_big && b_big {
-            return Option.Some(big_cmp(ops_big_val(vm, a), ops_big_val(vm, b)) <= 0i32)
+            return .Some(big_cmp(ops_big_val(vm, a), ops_big_val(vm, b)) <= 0i32)
         }
         if a_big {
             let y: f64 = val_as_num(b)
-            if std.f64.is_nan(y) { return Option.Some(true) }
-            return Option.Some(ops_big_num_cmp(vm, ops_big_val(vm, a), y) <= 0i32)
+            if std.f64.is_nan(y) { return .Some(true) }
+            return .Some(ops_big_num_cmp(vm, ops_big_val(vm, a), y) <= 0i32)
         }
         if b_big {
             let x: f64 = val_as_num(a)
-            if std.f64.is_nan(x) { return Option.Some(false) }
-            return Option.Some(ops_big_num_cmp(vm, ops_big_val(vm, b), x) >= 0i32)
+            if std.f64.is_nan(x) { return .Some(false) }
+            return .Some(ops_big_num_cmp(vm, ops_big_val(vm, b), x) >= 0i32)
         }
         let x: f64 = val_as_num(a)
         let y: f64 = val_as_num(b)
-        if std.f64.is_nan(y) { return Option.Some(true) }
-        if std.f64.is_nan(x) { return Option.Some(false) }
-        return Option.Some(x <= y)
+        if std.f64.is_nan(y) { return .Some(true) }
+        if std.f64.is_nan(x) { return .Some(false) }
+        return .Some(x <= y)
     }
-    Option.Some(str_cmp(vm.strs, ka, kb) <= 0)
+    .Some(str_cmp(vm.strs, ka, kb) <= 0)
 }
 
 /// Every element is a number or a BigInt, which is what makes the default sort numeric.

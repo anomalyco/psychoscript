@@ -205,7 +205,7 @@ test "std proxy: NO_PROXY loopback bypass and HTTP_PROXY selection" {
 }
 
 test "std FsScope: Windows path confinement and POSIX parity" {
-    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let win: std.path.PathFlavor = .Windows
     let wcfg: StdConfig = std_config_default()
     wcfg.fs_restricted = true
     wcfg.cwd = "C:\\sandbox\\root"
@@ -248,7 +248,7 @@ test "std FsScope: Windows path confinement and POSIX parity" {
     assert std_fs_resolve_in(wempty, "\\sandbox\\root\\a.txt", win) is .Err(_)
 
     // POSIX flavor keeps backslash as a literal filename character and stays case-sensitive
-    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let posix: std.path.PathFlavor = .Posix
     let pcfg: StdConfig = std_config_default()
     pcfg.fs_restricted = true
     pcfg.cwd = "/srv/root"

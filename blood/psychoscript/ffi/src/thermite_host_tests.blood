@@ -136,16 +136,16 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         TthMockCtrl.record_call(name)
         if name == "__h_echo" {
-            let v: ps.Value = if args.len() > 0u64 { args[0u64].clone() } else { ps.Value.Undefined }
-            return ps.Return.Value { value: v }
+            let v: ps.Value = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+            return .Value { value: v }
         }
         if name == "__h_pending_num" {
-            return ps.Return.Value {
+            return .Value {
                 value: ps.labeled(ps.num(4.2000000000007e-300), ps.labels(["pending:bucket.port"])),
             }
         }
         if name == "__h_pending_str" {
-            return ps.Return.Value {
+            return .Value {
                 value: ps.labeled(ps.str("placeholder"), ps.labels(["pending:bucket.arn"])),
             }
         }
@@ -154,13 +154,13 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
             let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
             for _i in 0..131_072u64 { b.push_byte(65u8) }
             let big: str = std.text.from_utf8_lossy(b.view_of())
-            return ps.Return.Value { value: ps.str(big) }
+            return .Value { value: ps.str(big) }
         }
         if name == "__h_throw" {
-            return ps.Return.Throw { value: ps.str("thrown-by-host") }
+            return .Throw { value: ps.str("thrown-by-host") }
         }
         if name == "__h_fail" {
-            return ps.Return.Fail {
+            return .Fail {
                 failure: ps.Failure {
                     kind: "E_CUSTOM_HOST",
                     message: "host failure detail",
@@ -169,7 +169,7 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
             }
         }
         if name == "__h_fail_ehost" {
-            return ps.Return.Fail {
+            return .Fail {
                 failure: ps.Failure {
                     kind: "E_HOST",
                     message: "boom failed",
@@ -178,39 +178,39 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
             }
         }
         if name == "__h_interrupt" {
-            return ps.Return.Interrupt
+            return .Interrupt
         }
         if name == "__h_inspect_labeled" {
             // Verify caller's labeled text arrived with its UTF-16 parts intact!
             if args.len() > 0u64 {
                 match args[0u64].clone() {
-                    ps.Value.Labeled { value, labels, parts } => {
+                    .Labeled { value, labels, parts } => {
                         let txt: str = ps.Value.text(value) ?? ""
                         let info: str = "${txt}|nlabels=${labels.items.len()}|nparts=${parts.len()}"
-                        return ps.Return.Value { value: ps.str(info) }
+                        return .Value { value: ps.str(info) }
                     }
-                    _ => return ps.Return.Value { value: ps.str("unlabeled") },
+                    _ => return .Value { value: ps.str("unlabeled") },
                 }
             }
-            return ps.Return.Value { value: ps.str("empty") }
+            return .Value { value: ps.str("empty") }
         }
-        ps.Return.Fail { failure: ps.failure("UnknownHostFn", "unknown: ${name}") }
+        .Fail { failure: ps.failure("UnknownHostFn", "unknown: ${name}") }
     }
 
     fn decide(d: ps.Decision) -> ps.Verdict {
         TthMockCtrl.record_decision(d)
         // Prelude decisions always pass, just like Thermite's eval/decide.rs!
         if d.at.module is .Some(m) {
-            if m == "thermite:prelude" { return ps.Verdict.Allow }
+            if m == "thermite:prelude" { return .Allow }
         }
         let mode: u8 = TthMockCtrl.get_decide_mode()
-        if mode == 1u8 { return ps.Verdict.Take { answer: true } }
-        if mode == 2u8 { return ps.Verdict.Take { answer: false } }
+        if mode == 1u8 { return .Take { answer: true } }
+        if mode == 2u8 { return .Take { answer: false } }
         if mode == 3u8 {
-            return ps.Verdict.Throw { failure: ps.failure("E_CUT_THROW", "caught cut") }
+            return .Throw { failure: ps.failure("E_CUT_THROW", "caught cut") }
         }
         if mode == 4u8 {
-            return ps.Verdict.Abort {
+            return .Abort {
                 failure: ps.Failure {
                     kind: "ThermiteCut",
                     message: "cannot branch on pending value",
@@ -218,8 +218,8 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
                 },
             }
         }
-        if mode == 5u8 && (d.kind is ps.DecisionKind.Branch) {
-            return ps.Verdict.Abort {
+        if mode == 5u8 && (d.kind is .Branch) {
+            return .Abort {
                 failure: ps.Failure {
                     kind: "ThermiteCut",
                     message: "cannot branch outside prelude",
@@ -227,22 +227,22 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
                 },
             }
         }
-        ps.Verdict.Allow
+        .Allow
     }
 
     fn derive(d: ps.Derivation) -> ps.Derived {
         TthMockCtrl.record_derivation(d)
         let mode: u8 = TthMockCtrl.get_derive_mode()
         if mode == 1u8 && d.op == "typeof" {
-            return ps.Derived.Give { value: ps.str("number") }
+            return .Give { value: ps.str("number") }
         }
         if mode == 2u8 {
-            return ps.Derived.Throw { failure: ps.failure("E_SECRET_OP", "cannot derive from secret") }
+            return .Throw { failure: ps.failure("E_SECRET_OP", "cannot derive from secret") }
         }
         if mode == 3u8 {
-            return ps.Derived.Abort { failure: ps.failure("ThermiteCut", "aborted derivation") }
+            return .Abort { failure: ps.failure("ThermiteCut", "aborted derivation") }
         }
-        ps.Derived.Allow
+        .Allow
     }
 
     fn resolve(ns: str, path: Vec<str>) -> ps.Resolved {
@@ -253,13 +253,13 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
         }
         TthMockCtrl.record_resolve(joined)
         if path.len() == 3u64 && path[1u64] == "s3" && path[2u64] == "Bucket" {
-            return ps.Resolved.Bind {
+            return .Bind {
                 global: "__t",
                 member: "declare",
                 leading: [ps.str(path[0u64]), ps.str("s3.Bucket")],
             }
         }
-        ps.Resolved.Missing {
+        .Missing {
             failure: ps.Failure {
                 kind: "E_UNKNOWN_TYPE",
                 message: "unknown resource type ${joined}",
@@ -271,7 +271,7 @@ priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
     fn module(name: str) -> ps.ModuleSource {
         TthMockCtrl.record_module(name)
         if name == "thermite:prelude" {
-            return ps.ModuleSource.Code {
+            return .Code {
                 name: "thermite:prelude",
                 code: """
 globalThis.__prelude_loads = (globalThis.__prelude_loads || 0) + 1;
@@ -297,18 +297,18 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             }
         }
         if name == "lib/math.js" {
-            return ps.ModuleSource.Code {
+            return .Code {
                 name: "lib/math.js",
                 code: "const base = 40; return { add(x) { return base + x; } };",
             }
         }
         if name == "lib/bad_await.js" {
-            return ps.ModuleSource.Code {
+            return .Code {
                 name: "lib/bad_await.js",
                 code: "const v = await 1; return v;",
             }
         }
-        ps.ModuleSource.Missing {
+        .Missing {
             failure: ps.Failure {
                 kind: "E_MODULE_MISSING",
                 message: "cannot find module ${name}",
@@ -324,7 +324,7 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             let rb: [u8] = body_s
             let out: Vec<u8> = []
             for i in 0..rb.len() { out.push(rb[i]) }
-            return ps.FetchResponse.Ok {
+            return .Ok {
                 status: 200u32,
                 status_text: "OK",
                 headers: [ps.FetchHeader { name: "content-type", value: "multipart/form-data; boundary=cfBnd42" }],
@@ -336,7 +336,7 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             let rb: [u8] = body_s
             let out: Vec<u8> = []
             for i in 0..rb.len() { out.push(rb[i]) }
-            return ps.FetchResponse.Ok {
+            return .Ok {
                 status: 200u32,
                 status_text: "OK",
                 headers: [ps.FetchHeader { name: "content-type", value: "application/x-www-form-urlencoded" }],
@@ -358,14 +358,14 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             let rb: [u8] = resp_json
             let out: Vec<u8> = []
             for i in 0..rb.len() { out.push(rb[i]) }
-            return ps.FetchResponse.Ok {
+            return .Ok {
                 status: 200u32,
                 status_text: "OK",
                 headers: [ps.FetchHeader { name: "content-type", value: "application/json" }],
                 body: move out,
             }
         }
-        ps.FetchResponse.Unhandled
+        .Unhandled
     }
 }
 
@@ -437,7 +437,7 @@ priv layer TthSecretsCtrlMem: TthSecretsCtrl {
                     .None => {
                         let tail: Vec<u8> = []
                         for k in pos..d.len() { tail.push(d[k]) }
-                        pieces.push(ps.Piece.Text { bytes: move tail })
+                        pieces.push(.Text { bytes: move tail })
                         break
                     }
                     .Some(at) => {
@@ -451,7 +451,7 @@ priv layer TthSecretsCtrlMem: TthSecretsCtrl {
                         if digits == 0u64 || !closed {
                             let seg: Vec<u8> = []
                             for k in pos..after { seg.push(d[k]) }
-                            pieces.push(ps.Piece.Text { bytes: move seg })
+                            pieces.push(.Text { bytes: move seg })
                             pos = after
                             continue
                         }
@@ -463,9 +463,9 @@ priv layer TthSecretsCtrlMem: TthSecretsCtrl {
                         if at > pos {
                             let pre: Vec<u8> = []
                             for k in pos..at { pre.push(d[k]) }
-                            pieces.push(ps.Piece.Text { bytes: move pre })
+                            pieces.push(.Text { bytes: move pre })
                         }
-                        pieces.push(ps.Piece.Secret { bytes: s.values[idx].clone(), json: layers })
+                        pieces.push(.Secret { bytes: s.values[idx].clone(), json: layers })
                         pos = close_at + close.len()
                     }
                 }
@@ -493,17 +493,17 @@ test "thermite: ps.run structured Values, >128KiB host reply, labels, decide/der
         spec.labels = true
         spec.derive_prefixes = ["pending:"]
         spec.globals = [
-            ps.Global.HostFn { name: "__h_echo" },
-            ps.Global.HostFn { name: "__h_pending_num" },
-            ps.Global.HostFn { name: "__h_pending_str" },
-            ps.Global.HostFn { name: "__h_big_reply" },
-            ps.Global.HostFn { name: "__h_throw" },
-            ps.Global.HostFn { name: "__h_fail" },
-            ps.Global.HostFn { name: "__h_interrupt" },
-            ps.Global.HostFn { name: "__h_inspect_labeled" },
+            .HostFn { name: "__h_echo" },
+            .HostFn { name: "__h_pending_num" },
+            .HostFn { name: "__h_pending_str" },
+            .HostFn { name: "__h_big_reply" },
+            .HostFn { name: "__h_throw" },
+            .HostFn { name: "__h_fail" },
+            .HostFn { name: "__h_interrupt" },
+            .HostFn { name: "__h_inspect_labeled" },
         ]
         spec.bindings = [
-            ps.Global.Value { name: "__stage", value: ps.str("prod") },
+            .Value { name: "__stage", value: ps.str("prod") },
         ]
         let out1: ps.Outcome = ps.run(spec, ps.Script {
             name: "thermite.js",
@@ -533,26 +533,26 @@ return {
         // Single call for __h_big_reply (no retry!): echo(0), big_reply(1), pending_str(1), inspect(1), throw(1), fail(1) = 5 calls
         assert TthMockCtrl.calls_count() == 5u64
         match out1.result {
-            ps.RunResult.Done { value: ps.Value.Object { keys, values } } => {
+            .Done { value: .Object { keys, values } } => {
                 assert keys.len() == 7u64
                 // Exact -0.0 bit preservation
                 match values[0u64] {
-                    ps.Value.Number { value: x } => assert std.f64.to_bits(x) == std.f64.to_bits(-0.0f64),
+                    .Number { value: x } => assert std.f64.to_bits(x) == std.f64.to_bits(-0.0f64),
                     _ => assert false,
                 }
-                match values[1u64] { ps.Value.Number { value: n } => assert n == 131072.0f64, _ => assert false }
+                match values[1u64] { .Number { value: n } => assert n == 131072.0f64, _ => assert false }
                 assert (ps.Value.text(values[2u64]) ?? "") == "arn:placeholder:end|nlabels=1|nparts=1"
                 assert (ps.Value.text(values[3u64]) ?? "") == "thrown-by-host"
                 assert (ps.Value.text(values[4u64]) ?? "") == "Error:host failure detail"
                 match values[5u64] {
-                    ps.Value.Array { items } => {
+                    .Array { items } => {
                         assert items.len() == 3u64
-                        assert items[1u64] is ps.Value.Hole
+                        assert items[1u64] is .Hole
                     }
                     _ => assert false,
                 }
                 match values[6u64] {
-                    ps.Value.Bytes { data } => assert data.len() == 3u64 && data[0u64] == 10u8 && data[2u64] == 30u8,
+                    .Bytes { data } => assert data.len() == 3u64 && data[0u64] == 10u8 && data[2u64] == 30u8,
                     _ => assert false,
                 }
             }
@@ -574,7 +574,7 @@ return { t, branch };
 """,
         })
         match out2.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+            .Done { value: .Object { values, .. } } => {
                 assert (ps.Value.text(values[0u64]) ?? "") == "number"
                 assert (ps.Value.text(values[1u64]) ?? "") == "took-true"
             }
@@ -582,7 +582,7 @@ return { t, branch };
         }
         let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
         assert decs.len() >= 1u64
-        assert decs[0u64].kind is ps.DecisionKind.Branch
+        assert decs[0u64].kind is .Branch
         assert decs[0u64].at.module is .Some(m) && m == "prog.js"
         assert decs[0u64].origin is .Some(orig) && orig.op == "!=="
 
@@ -604,7 +604,7 @@ try {
         })
         assert out_abort.logs.len() == 0u64
         match out_abort.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ThermiteCut"
                 assert error.suggestions.len() == 1u64 && error.suggestions[0u64] == "move branch after apply"
             }
@@ -628,7 +628,7 @@ try {
         })
         assert out_int.logs.len() == 0u64
         match out_int.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ExecutionFailure"
                 assert error.message == "The run was interrupted."
                 assert !error.located
@@ -640,13 +640,13 @@ try {
         TthMockCtrl.reset()
         let nolbl: ps.RunSpec = ps.run_spec_default()
         nolbl.labels = false
-        nolbl.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        nolbl.globals = [.HostFn { name: "__h_pending_str" }]
         let out_nl: ps.Outcome = ps.run(nolbl, ps.Script {
             name: "<program>",
             code: "return __h_pending_str();",
         })
         match out_nl.result {
-            ps.RunResult.Failed { error } => assert error.message.contains("TypeError"),
+            .Failed { error } => assert error.message.contains("TypeError"),
             _ => assert false,
         }
     }
@@ -663,9 +663,9 @@ test "thermite: namespaces Bind { global, member, leading } preserves identity &
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = true
         spec.globals = [
-            ps.Global.Namespace { name: "__thermite_ns" },
-            ps.Global.HostFn { name: "__h_pending_str" },
-            ps.Global.HostFn { name: "__h_inspect_labeled" },
+            .Namespace { name: "__thermite_ns" },
+            .HostFn { name: "__h_pending_str" },
+            .HostFn { name: "__h_inspect_labeled" },
         ]
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "ns.js",
@@ -699,12 +699,12 @@ return { isFn, r1, r2, r3, lastIdentityOk, lastLabelInfo, missingErr };
         // s3.Bucket called 3 times -> resolved ONCE; NotAResource -> resolved ONCE => total 2 resolves!
         assert TthMockCtrl.resolves_count() == 2u64
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[1u64]) ?? "") == "aws~1a2b|s3.Bucket|b1"
                 assert (ps.Value.text(values[2u64]) ?? "") == "aws~1a2b|s3.Bucket|b2"
                 assert (ps.Value.text(values[3u64]) ?? "") == "aws~1a2b|s3.Bucket|b3"
-                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[5u64]) ?? "") == "placeholder|nlabels=1|nparts=0"
                 assert (ps.Value.text(values[6u64]) ?? "") == "Error:unknown resource type __thermite_ns.aws~1a2b.s3.NotAResource"
             }
@@ -724,7 +724,7 @@ test "thermite: __ps_module caching/frames, __ps_items read-site location, and _
         TthMockCtrl.set_decide_mode(5u8) // Abort Branch decisions outside thermite:prelude!
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = true
-        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        spec.globals = [.HostFn { name: "__h_pending_str" }]
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "app.js",
             code: """
@@ -768,18 +768,18 @@ return { sameCache, loads, sum, fromPrelude, preludeStack, missingMod, sameId, w
         // thermite:prelude loaded ONCE (cached on 2nd call), lib/math.js ONCE, does/not/exist.js ONCE = 3
         assert TthMockCtrl.modules_count() == 3u64
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[1u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
-                match values[2u64] { ps.Value.Number { value: n } => assert n == 42.0f64, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match values[2u64] { .Number { value: n } => assert n == 42.0f64, _ => assert false }
                 assert (ps.Value.text(values[3u64]) ?? "") == "prelude-yes"
                 let pstk: str = ps.Value.text(values[4u64]) ?? ""
                 assert pstk.contains("thermite:prelude:") && pstk.contains("app.js:")
                 assert (ps.Value.text(values[5u64]) ?? "") == "Error:cannot find module does/not/exist.js"
-                match values[6u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[6u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[7u64]) ?? "") == "meta-1"
                 assert (ps.Value.text(values[8u64]) ?? "") == "{\"id\":\"bucket-1\",\"region\":\"us-east-1\"}"
-                assert values[9u64] is ps.Value.Undefined
+                assert values[9u64] is .Undefined
                 let ma: str = ps.Value.text(values[10u64]) ?? ""
                 assert ma.contains("E_NO_SUCH_ATTR:typoField@") && ma.contains("app.js:")
             }
@@ -794,7 +794,7 @@ return { sameCache, loads, sum, fromPrelude, preludeStack, missingMod, sameId, w
             code: "return [typeof __ps_items, typeof __ps_label, typeof __ps_module];",
         })
         match out_p.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert (ps.Value.text(items[0u64]) ?? "") == "undefined"
                 assert (ps.Value.text(items[1u64]) ?? "") == "undefined"
                 assert (ps.Value.text(items[2u64]) ?? "") == "function"
@@ -813,7 +813,7 @@ test "thermite: plan mode matches thermite planmode.rs UTC dates and located clo
         let no_clock: str = "there is no clock here: this code runs many times per plan, and it has to give the same answer every time"
         let no_random: str = "there are no random numbers here: this code runs many times per plan, and it has to give the same answer every time"
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.mode = ps.Mode.Plan { no_clock: no_clock.clone(), no_random: no_random.clone() }
+        spec.mode = .Plan { no_clock: no_clock.clone(), no_random: no_random.clone() }
 
         // 1. Explicit date is UTC and does not read the clock
         let out_date: ps.Outcome = ps.run(spec, ps.Script {
@@ -825,14 +825,14 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
 """,
         })
         match out_date.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert items.len() == 6u64
-                match items[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match items[1u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
-                match items[2u64] { ps.Value.Number { value: n } => assert n == 12.0f64, _ => assert false }
+                match items[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match items[1u64] { .Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match items[2u64] { .Number { value: n } => assert n == 12.0f64, _ => assert false }
                 assert (ps.Value.text(items[3u64]) ?? "") == "1/1/2026, 12:00:00 PM"
                 assert (ps.Value.text(items[4u64]) ?? "") == "1970-01-01T00:00:00.000Z"
-                match items[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match items[5u64] { .Bool { value: b } => assert b, _ => assert false }
             }
             _ => assert false,
         }
@@ -848,7 +848,7 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
         for i in 0..clock_cases.len() {
             let o: ps.Outcome = ps.run(spec, ps.Script { name: "<program>", code: clock_cases[i].clone() })
             match o.result {
-                ps.RunResult.Failed { error } => {
+                .Failed { error } => {
                     assert error.message == "Error: ${no_clock}\n    at ${clock_ats[i]}"
                 }
                 _ => assert false,
@@ -865,7 +865,7 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
         for i in 0..rand_cases.len() {
             let o: ps.Outcome = ps.run(spec, ps.Script { name: "<program>", code: rand_cases[i].clone() })
             match o.result {
-                ps.RunResult.Failed { error } => {
+                .Failed { error } => {
                     assert error.message == "Error: ${no_random}\n    at ${rand_ats[i]}"
                 }
                 _ => assert false,
@@ -883,7 +883,7 @@ return caught
 """,
         })
         match caught.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert items.len() == 2u64
                 assert (ps.Value.text(items[0u64]) ?? "") == no_random
                 assert (ps.Value.text(items[1u64]) ?? "") == no_clock
@@ -904,7 +904,7 @@ test "thermite: Limits.max_array_length (default 10M, raised to 2^30) and exact 
             name: "<program>",
             code: "return new Array(20000000).length;",
         })
-        assert def_out.result is ps.RunResult.Failed { .. }
+        assert def_out.result is .Failed { .. }
 
         // Raised to 2^30 (1_073_741_824) succeeds in O(1) memory, rejects 2^30 + 1
         let big_spec: ps.RunSpec = ps.run_spec_default()
@@ -919,9 +919,9 @@ return [a.length, tooBig];
 """,
         })
         match big_out.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
-                match items[0u64] { ps.Value.Number { value: n } => assert n == 1073741824.0f64, _ => assert false }
-                match items[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            .Done { value: .Array { items } } => {
+                match items[0u64] { .Number { value: n } => assert n == 1073741824.0f64, _ => assert false }
+                match items[1u64] { .Bool { value: b } => assert b, _ => assert false }
             }
             _ => assert false,
         }
@@ -934,7 +934,7 @@ return [a.length, tooBig];
             code: "while (true) {}",
         })
         match to_out.result {
-            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            .Failed { error } => assert error.kind == "TimeoutExceeded",
             _ => assert false,
         }
     }
@@ -956,9 +956,9 @@ test "thermite: host-owned ps.Secrets (split with json layers + seal) and HTTPS 
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
         spec.bindings = [
-            ps.Global.Value { name: "__tok", value: ps.str(tok) },
+            .Value { name: "__tok", value: ps.str(tok) },
             // Token with 1 JSON string escape layer (`j`)
-            ps.Global.Value { name: "__tok_j", value: ps.str("__sTEST_0j__") },
+            .Value { name: "__tok_j", value: ps.str("__sTEST_0j__") },
         ]
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "driver.js",
@@ -994,12 +994,12 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         let sent_body: str = std.text.from_utf8_lossy(fetches[0u64].body.view_of())
         assert sent_body == "{\"pwd\":\"my\\\"secret\\\\val\"}"
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Number { value: n } => assert n == 200.0f64, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Number { value: n } => assert n == 200.0f64, _ => assert false }
                 assert (ps.Value.text(values[1u64]) ?? "").starts_with("__sTEST_")
                 assert (ps.Value.text(values[2u64]) ?? "").starts_with("__sTEST_")
                 assert (ps.Value.text(values[3u64]) ?? "").starts_with("__sTEST_")
-                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { .Bool { value: b } => assert b, _ => assert false }
             }
             _ => assert false,
         }
@@ -1013,9 +1013,9 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         let drv_code: str = if std.os.target() is .Windows {
             let ps_exe: str = tth_win_ps_exe()
             drv_spec.bindings = [
-                ps.Global.Value { name: "__tok", value: ps.str(tok) },
-                ps.Global.Value { name: "__file", value: ps.str(drv_file) },
-                ps.Global.Value { name: "__ps", value: ps.str(ps_exe) },
+                .Value { name: "__tok", value: ps.str(tok) },
+                .Value { name: "__file", value: ps.str(drv_file) },
+                .Value { name: "__ps", value: ps.str(ps_exe) },
             ]
             """
 await fs.write(__file, "hello-stdsys:" + __tok);
@@ -1026,8 +1026,8 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
 """
         } else {
             drv_spec.bindings = [
-                ps.Global.Value { name: "__tok", value: ps.str(tok) },
-                ps.Global.Value { name: "__file", value: ps.str(drv_file) },
+                .Value { name: "__tok", value: ps.str(tok) },
+                .Value { name: "__file", value: ps.str(drv_file) },
             ]
             """
 await fs.write(__file, "hello-stdsys:" + __tok);
@@ -1042,9 +1042,9 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
             code: drv_code,
         })
         match drv_out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+            .Done { value: .Object { values, .. } } => {
                 assert (ps.Value.text(values[0u64]) ?? "") == "hello-stdsys:my\"secret\\val"
-                match values[1u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[1u64] { .Number { value: n } => assert n == 0.0f64, _ => assert false }
                 assert (ps.Value.text(values[2u64]) ?? "") == "piped:[secret]"
             }
             _ => assert false,
@@ -1056,7 +1056,7 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
             code: "return 6 * 7;",
         })
         match pure_out.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 42.0f64,
+            .Done { value: .Number { value: n } } => assert n == 42.0f64,
             _ => assert false,
         }
     }
@@ -1078,7 +1078,7 @@ test "thermite: shareable ps.PsHostAbi runs ps.run and ps.rt_eval concurrently o
                     code: "let s = 0; for (let i = 1; i <= 100; i++) s += i; return s;",
                 })
                 match out.result {
-                    ps.RunResult.Done { value: ps.Value.Number { value: x } } => x.to_u64(),
+                    .Done { value: .Number { value: x } } => x.to_u64(),
                     _ => 0u64,
                 }
             }
@@ -1106,9 +1106,9 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
         spec.labels = true
         spec.derive_prefixes = ["pending:"]
         spec.globals = [
-            ps.Global.HostFn { name: "__h_pending_num" },
-            ps.Global.HostFn { name: "__h_pending_str" },
-            ps.Global.HostFn { name: "__h_interrupt" },
+            .HostFn { name: "__h_pending_num" },
+            .HostFn { name: "__h_pending_str" },
+            .HostFn { name: "__h_interrupt" },
         ]
 
         // 1. Dax's exact wrap(pend()) repro:
@@ -1120,7 +1120,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
             name: "<program>",
             code: "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nwrap(__h_pending_num())",
         })
-        assert out_wrap.result is ps.RunResult.Done { .. }
+        assert out_wrap.result is .Done { .. }
         let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
         assert drvs.len() == 3u64
@@ -1132,8 +1132,8 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
         assert drvs[2u64].op == "!==" && drvs[2u64].at.line == 2u32 && drvs[2u64].at.column == 25u32
         // decide Logical at 2:7, decide Branch at 2:3
         assert decs.len() >= 2u64
-        assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
-        assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
+        assert (decs[0u64].kind is .Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
+        assert (decs[1u64].kind is .Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
 
         // 2. Fused if (p > 2) and while (p < 0): both derive >/< AND decide Branch at comparison start (matching Rust 0.8.0)!
         TthMockCtrl.reset()
@@ -1141,15 +1141,15 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
             name: "<program>",
             code: "const p = __h_pending_num()\n  if (p > 2) {}\n  while (p < 0) {}",
         })
-        assert out_cmp.result is ps.RunResult.Done { .. }
+        assert out_cmp.result is .Done { .. }
         let drvs2: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         let decs2: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
         assert drvs2.len() == 2u64
         assert drvs2[0u64].op == ">" && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
         assert drvs2[1u64].op == "<" && drvs2[1u64].at.line == 3u32 && drvs2[1u64].at.column == 10u32
         assert decs2.len() == 2u64
-        assert (decs2[0u64].kind is ps.DecisionKind.Branch) && decs2[0u64].at.line == 2u32 && decs2[0u64].at.column == 7u32
-        assert (decs2[1u64].kind is ps.DecisionKind.Branch) && decs2[1u64].at.line == 3u32 && decs2[1u64].at.column == 10u32
+        assert (decs2[0u64].kind is .Branch) && decs2[0u64].at.line == 2u32 && decs2[0u64].at.column == 7u32
+        assert (decs2[1u64].kind is .Branch) && decs2[1u64].at.line == 3u32 && decs2[1u64].at.column == 10u32
 
         // 3. String(p).slice(0, 1) and other constructor/static/prototype derivation op names
         TthMockCtrl.reset()
@@ -1157,7 +1157,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
             name: "<program>",
             code: "const p = __h_pending_num(); const s = String(p).slice(0, 1); const b = Boolean(p); const n = Number(s); const a = Array.isArray(p); const c = String.fromCharCode(p); return [s, b, n, a, c];",
         })
-        assert out_str.result is ps.RunResult.Done { .. }
+        assert out_str.result is .Done { .. }
         let drvs3: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         assert drvs3.len() == 6u64
         assert drvs3[0u64].op == "String"
@@ -1175,7 +1175,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
         })
         assert out_int.logs.len() == 0u64
         match out_int.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ExecutionFailure"
                 assert error.message == "The run was interrupted."
                 assert !error.located
@@ -1196,7 +1196,7 @@ test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = (seed & 1u64) == 1u64
         if (seed & 2u64) != 0u64 {
-            spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+            spec.mode = .Plan { no_clock: "no clock", no_random: "no random" }
         }
         spec.limits.timeout_ms = .Some(50u64)
         spec.limits.max_source_bytes = .Some(65536u64)
@@ -1206,8 +1206,8 @@ test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
         let out: ps.Outcome = ps.run(spec, ps.Script { name: "<fuzz>", code: code })
         // Any valid Done or clean Failed diagnostic proves 0 traps!
         match out.result {
-            ps.RunResult.Done { .. } => assert true,
-            ps.RunResult.Failed { error } => assert error.kind.len() > 0u64,
+            .Done { .. } => assert true,
+            .Failed { error } => assert error.kind.len() > 0u64,
         }
     }
 }
@@ -1222,7 +1222,7 @@ test "thermite PR386: R2/R3 optional computed member, R1 catch lexicals, R4 rege
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = true
         spec.derive_prefixes = ["pending:"]
-        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }, ps.Global.HostFn { name: "__h_inspect_labeled" }]
+        spec.globals = [.HostFn { name: "__h_pending_str" }, .HostFn { name: "__h_inspect_labeled" }]
 
         // R2: o?.["a"] (was a bounds_check trap!)
         let r2: ps.Outcome = ps.run(spec, ps.Script {
@@ -1230,7 +1230,7 @@ test "thermite PR386: R2/R3 optional computed member, R1 catch lexicals, R4 rege
             code: "const o = { a: 1 }\nconst r = o?.[\"a\"]\nreturn r",
         })
         match r2.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            .Done { value: .Number { value: n } } => assert n == 1.0f64,
             _ => assert false,
         }
 
@@ -1271,18 +1271,18 @@ return {
 """,
         })
         match r3.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Number { value: n } => assert n == 1.0f64, _ => assert false }
                 assert (ps.Value.text(values[1u64]) ?? "") == "1"
-                match values[2u64] { ps.Value.Number { value: n } => assert n == 99.0f64, _ => assert false }
-                match values[3u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
-                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[6u64] { ps.Value.Number { value: n } => assert n == 11.0f64, _ => assert false }
-                match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[9u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[10u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { .Number { value: n } => assert n == 99.0f64, _ => assert false }
+                match values[3u64] { .Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[4u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[5u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[6u64] { .Number { value: n } => assert n == 11.0f64, _ => assert false }
+                match values[7u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[9u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[10u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[11u64]) ?? "") == "placeholder|nlabels=2|nparts=0"
             }
             _ => assert false,
@@ -1310,11 +1310,11 @@ return [a, inFn(), noBind];
 """,
         })
         match r1.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert items.len() == 3u64
-                match items[0u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
-                match items[1u64] { ps.Value.Number { value: n } => assert n == 33.0f64, _ => assert false }
-                match items[2u64] { ps.Value.Number { value: n } => assert n == 2.0f64, _ => assert false }
+                match items[0u64] { .Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match items[1u64] { .Number { value: n } => assert n == 33.0f64, _ => assert false }
+                match items[2u64] { .Number { value: n } => assert n == 2.0f64, _ => assert false }
             }
             _ => assert false,
         }
@@ -1327,7 +1327,7 @@ return "a.b[0]".match(/[^.[\\]]+|\\[[^\\]]*\\]/g)
 """,
         })
         match r4.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert items.len() == 3u64
                 assert (ps.Value.text(items[0u64]) ?? "") == "a"
                 assert (ps.Value.text(items[1u64]) ?? "") == "b"
@@ -1348,7 +1348,7 @@ return [m1, m2, m3];
 """,
         })
         match tdz.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert (ps.Value.text(items[0u64]) ?? "") == "Cannot access 'webUrl' before initialization."
                 assert (ps.Value.text(items[1u64]) ?? "") == "Cannot access 'letVal' before initialization."
                 assert (ps.Value.text(items[2u64]) ?? "") == "Cannot access 'upVar' before initialization."
@@ -1382,9 +1382,9 @@ return {
 """,
         })
         match out_a7.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[1u64] { ps.Value.Number { value: ms } => assert ms >= 3.0f64, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Number { value: ms } => assert ms >= 3.0f64, _ => assert false }
             }
             _ => assert false,
         }
@@ -1415,7 +1415,7 @@ return {
             code: "await time.sleep(5000); return 1",
         })
         match out_to.result {
-            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            .Failed { error } => assert error.kind == "TimeoutExceeded",
             _ => assert false,
         }
 
@@ -1424,30 +1424,30 @@ return {
         let lbl_spec: ps.RunSpec = ps.run_spec_default()
         lbl_spec.labels = true
         lbl_spec.derive_prefixes = ["pending:"]
-        lbl_spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        lbl_spec.globals = [.HostFn { name: "__h_pending_str" }]
         let out_a11: ps.Outcome = ps.run(lbl_spec, ps.Script {
             name: "<program>",
             code: "const d = { stdout: __h_pending_str() }\nif (d.stdout === \"yes\") { 1 }",
         })
-        assert out_a11.result is ps.RunResult.Done { .. }
+        assert out_a11.result is .Done { .. }
         let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
         assert drvs.len() == 1u64
         assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 5u32
         assert decs.len() == 1u64
-        assert (decs[0u64].kind is ps.DecisionKind.Branch) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 5u32
+        assert (decs[0u64].kind is .Branch) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 5u32
 
         // A8: Return.Fail { kind: "E_HOST", message: "boom failed" }
         TthMockCtrl.reset()
         let fail_spec: ps.RunSpec = ps.run_spec_default()
-        fail_spec.globals = [ps.Global.HostFn { name: "__h_fail_ehost" }]
+        fail_spec.globals = [.HostFn { name: "__h_fail_ehost" }]
         // 1) Uncaught: kind == "E_HOST", message == "Error: boom failed\n    at <program>:1:1"
         let out_uncaught: ps.Outcome = ps.run(fail_spec, ps.Script {
             name: "<program>",
             code: "__h_fail_ehost()",
         })
         match out_uncaught.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "E_HOST"
                 assert error.message == "Error: boom failed\n    at <program>:1:1"
             }
@@ -1459,7 +1459,7 @@ return {
             code: "try { __h_fail_ehost() } catch (e) { return [e.name, e.message] }",
         })
         match out_caught.result {
-            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+            .Done { value: .Array { items } } => {
                 assert (ps.Value.text(items[0u64]) ?? "") == "Error"
                 assert (ps.Value.text(items[1u64]) ?? "") == "boom failed"
             }
@@ -1471,7 +1471,7 @@ return {
             code: "try { __h_fail_ehost() } catch (e) { throw e }",
         })
         match out_rethrow.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "E_HOST"
                 assert error.message.starts_with("Error: boom failed\n")
             }
@@ -1484,7 +1484,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
     provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
         let base_spec: ps.RunSpec = ps.run_spec_default()
         let check_spec: ps.RunSpec = ps.run_spec_default()
-        check_spec.purpose = ps.Purpose.Check
+        check_spec.purpose = .Check
 
         // 1. Duplicate parameter in strict mode ("use strict" directive in body)
         let e1: ps.Outcome = ps.run(base_spec, ps.Script {
@@ -1492,7 +1492,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function f(a, a) { \"use strict\"; }",
         })
         match e1.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: ")
                 assert error.message.contains("Code must be plain JavaScript written as a program body.")
@@ -1508,7 +1508,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "const r = /(/",
         })
         match e2.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: Invalid regular expression: /(/: Unterminated group. Code must be plain JavaScript written as a program body.\n    at re.js:1:12")
             }
@@ -1519,7 +1519,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function never() { const r = /(/ }\nreturn 1",
         })
         match e2b.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.contains("Unterminated group")
             }
@@ -1532,7 +1532,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "const v = await 1",
         })
         match e3.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: Top-level `await` is not supported in synchronous modules.")
                 assert error.message.contains("at mod.js:1:11")
@@ -1545,7 +1545,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "return __ps_module(\"lib/bad_await.js\")",
         })
         match e3b.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.message.contains("SyntaxError:")
                 assert error.message.contains("Top-level `await` is not supported in synchronous modules.")
             }
@@ -1558,7 +1558,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "class A { constructor() { super() } }\nreturn 1",
         })
         match e4.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: ")
             }
@@ -1571,7 +1571,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function f() { break }",
         })
         match e5.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: Unsyntactic break. Code must be plain JavaScript written as a program body.\n    at brk.js:1:16")
             }
@@ -1582,7 +1582,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function f() { continue }",
         })
         match e5c.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: Unsyntactic continue. Code must be plain JavaScript written as a program body.\n    at cnt.js:1:16")
             }
@@ -1595,7 +1595,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "let a = 1\nlet a = 2",
         })
         match e6.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: ")
                 assert error.line == 2u32
@@ -1609,7 +1609,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function f() { \"use strict\"; return 017 }",
         })
         match e7.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: Invalid number. Code must be plain JavaScript written as a program body.\n    at oct.js:1:37")
             }
@@ -1620,7 +1620,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "return 017",
         })
         match sloppy_oct.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 15.0f64,
+            .Done { value: .Number { value: n } } => assert n == 15.0f64,
             _ => assert false,
         }
 
@@ -1630,7 +1630,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "var let = 0; function f() { let = 3; return let; } return f()",
         })
         match sloppy_let.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 3.0f64,
+            .Done { value: .Number { value: n } } => assert n == 3.0f64,
             _ => assert false,
         }
         let sloppy_let_only: ps.Outcome = ps.run(base_spec, ps.Script {
@@ -1638,7 +1638,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function f() { let = 3 } return 1",
         })
         match sloppy_let_only.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            .Done { value: .Number { value: n } } => assert n == 1.0f64,
             _ => assert false,
         }
         let strict_let: ps.Outcome = ps.run(base_spec, ps.Script {
@@ -1646,7 +1646,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             code: "function f() { \"use strict\"; let = 3 }",
         })
         match strict_let.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ParseError"
                 assert error.message.starts_with("SyntaxError: ")
             }
@@ -1660,7 +1660,7 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
         let lbl_spec: ps.RunSpec = ps.run_spec_default()
         lbl_spec.labels = true
         lbl_spec.derive_prefixes = ["p"]
-        lbl_spec.globals = [ps.Global.HostFn { name: "__h_inspect_labeled" }]
+        lbl_spec.globals = [.HostFn { name: "__h_inspect_labeled" }]
 
         // 1. Object.fromEntries with labeled value: keeps label "p" on .host, ZERO Builtin decisions!
         TthMockCtrl.reset()
@@ -1669,7 +1669,7 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
             code: "const x = __ps_label(\"blue\", \"p\")\nconst obj = Object.fromEntries([[\"host\", x]])\nreturn __h_inspect_labeled(obj.host)",
         })
         match fe_val.result {
-            ps.RunResult.Done { value } => assert (ps.Value.text(value) ?? "") == "blue|nlabels=1|nparts=0",
+            .Done { value } => assert (ps.Value.text(value) ?? "") == "blue|nlabels=1|nparts=0",
             _ => assert false,
         }
         let fe_val_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
@@ -1681,10 +1681,10 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
             name: "<program>",
             code: "const x = __ps_label(\"blue\", \"p\")\nreturn Object.fromEntries([[x, 1]])",
         })
-        assert fe_key.result is ps.RunResult.Done { .. }
+        assert fe_key.result is .Done { .. }
         let fe_key_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
         assert fe_key_decs.len() == 1u64
-        assert fe_key_decs[0u64].kind is ps.DecisionKind.Key
+        assert fe_key_decs[0u64].kind is .Key
         assert fe_key_decs[0u64].labels.contains("p")
 
         // 3. switch branch & comparison stamped at switch statement line (line 2), NOT case line (line 3)!
@@ -1694,7 +1694,7 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
             code: "const x = __ps_label(\"blue\", \"p\")\nswitch (x) {\n  case \"blue\": return 1\n  default: return 0\n}",
         })
         match sw_out.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            .Done { value: .Number { value: n } } => assert n == 1.0f64,
             _ => assert false,
         }
         let sw_drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
@@ -1702,7 +1702,7 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
         assert sw_drvs.len() == 1u64
         assert sw_drvs[0u64].op == "===" && sw_drvs[0u64].at.line == 2u32 && sw_drvs[0u64].at.column == 1u32
         assert sw_decs.len() == 1u64
-        assert (sw_decs[0u64].kind is ps.DecisionKind.Branch) && sw_decs[0u64].at.line == 2u32 && sw_decs[0u64].at.column == 1u32
+        assert (sw_decs[0u64].kind is .Branch) && sw_decs[0u64].at.line == 2u32 && sw_decs[0u64].at.column == 1u32
     }
 }
 
@@ -1785,10 +1785,10 @@ return {
 """,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+            .Done { value: .Object { values, .. } } => {
                 // info = ["boolean", "object", "function"]
                 match values[0u64] {
-                    ps.Value.Array { items } => {
+                    .Array { items } => {
                         assert items.len() == 3u64
                         assert (ps.Value.text(items[0u64]) ?? "") == "boolean"
                         assert (ps.Value.text(items[1u64]) ?? "") == "object"
@@ -1796,26 +1796,26 @@ return {
                     }
                     _ => assert false,
                 }
-                match values[1u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
-                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Bool { value: b } => assert !b, _ => assert false }
+                match values[2u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[3u64]) ?? "") == "TypeError:The body was already read."
-                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[5u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[6u64]) ?? "") == "TypeError:The body was already read."
-                match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[7u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[9u64]) ?? "") == "{\"main_module\":\"worker.js\"}"
                 assert (ps.Value.text(values[10u64]) ?? "") == "worker.js"
                 assert (ps.Value.text(values[11u64]) ?? "") == "application/javascript+module"
-                match values[12u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[12u64] { .Number { value: n } => assert n == 39.0f64, _ => assert false }
                 assert (ps.Value.text(values[13u64]) ?? "") == "export default { fetch() { return 1 } }"
-                match values[14u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
-                match values[15u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
-                match values[16u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[17u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
-                match values[18u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match values[14u64] { .Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[15u64] { .Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[16u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[17u64] { .Bool { value: b } => assert !b, _ => assert false }
+                match values[18u64] { .Number { value: n } => assert n == 1.0f64, _ => assert false }
                 match values[19u64] {
-                    ps.Value.Array { items } => {
+                    .Array { items } => {
                         assert items.len() == 2u64
                         assert (ps.Value.text(items[0u64]) ?? "") == "metadata"
                         assert (ps.Value.text(items[1u64]) ?? "") == "worker.js"
@@ -1823,14 +1823,14 @@ return {
                     _ => assert false,
                 }
                 match values[20u64] {
-                    ps.Value.Array { items } => {
+                    .Array { items } => {
                         assert items.len() == 2u64
                         assert (ps.Value.text(items[1u64]) ?? "") == "worker.js:worker.js"
                     }
                     _ => assert false,
                 }
                 match values[21u64] {
-                    ps.Value.Array { items } => assert items.len() == 2u64,
+                    .Array { items } => assert items.len() == 2u64,
                     _ => assert false,
                 }
                 assert (ps.Value.text(values[22u64]) ?? "") == "hello world"
@@ -1946,14 +1946,14 @@ return {
         let destr_script: ps.Script = ps.Script { name: "destr.js", code: script_code }
         // Run in: (0) Plan mode labels OFF, (1) World mode labels OFF, (2) Plan mode labels ON
         let plan_off: ps.RunSpec = ps.run_spec_default()
-        plan_off.purpose = ps.Purpose.Plan
-        plan_off.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        plan_off.purpose = .Plan
+        plan_off.mode = .Plan { no_clock: "no clock", no_random: "no random" }
 
         let world_off: ps.RunSpec = ps.run_spec_default()
 
         let plan_on: ps.RunSpec = ps.run_spec_default()
-        plan_on.purpose = ps.Purpose.Plan
-        plan_on.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        plan_on.purpose = .Plan
+        plan_on.mode = .Plan { no_clock: "no clock", no_random: "no random" }
         plan_on.labels = true
 
         let outs: Vec<ps.Outcome> = [
@@ -1963,11 +1963,11 @@ return {
         ]
         for idx in 0..outs.len() {
             match outs[idx].result {
-                ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                    match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                .Done { value: .Object { values, .. } } => {
+                    match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
                     assert (ps.Value.text(values[1u64]) ?? "") == "[null,null]"
                     for k in 2u64..values.len() {
-                        match values[k] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                        match values[k] { .Bool { value: b } => assert b, _ => assert false }
                     }
                 }
                 _ => assert false,
@@ -1976,8 +1976,8 @@ return {
 
         // Also check labeled empty & 1-element arrays with labels ON
         let lbl_spec: ps.RunSpec = ps.run_spec_default()
-        lbl_spec.purpose = ps.Purpose.Plan
-        lbl_spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        lbl_spec.purpose = .Plan
+        lbl_spec.mode = .Plan { no_clock: "no clock", no_random: "no random" }
         lbl_spec.labels = true
         let lbl_out: ps.Outcome = ps.run_pure(lbl_spec, ps.Script {
             name: "destr_lbl.js",
@@ -1993,9 +1993,9 @@ return {
 """,
         })
         match lbl_out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Bool { value: b } => assert b, _ => assert false }
             }
             _ => assert false,
         }
@@ -2028,7 +2028,7 @@ test "thermite PR386: StdSysOs fs.write honors explicit mode atomically and fs.s
         let dir: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-mode-test-${pid}")
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: tmp.clone(), user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir) }]
+        spec.bindings = [.Value { name: "__dir", value: ps.str(dir) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "fs_mode.js",
@@ -2072,17 +2072,17 @@ return {
 """,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+            .Done { value: .Object { values, .. } } => {
                 // Windows has no POSIX mode bits and reports 0o644 for writable files (matching Rust psychoscript-std).
                 let want_755: f64 = if std.os.target() is .Windows { 420.0f64 } else { 493.0f64 }
                 let want_600: f64 = if std.os.target() is .Windows { 420.0f64 } else { 384.0f64 }
                 let want_400: f64 = if std.os.target() is .Windows { 420.0f64 } else { 256.0f64 }
-                match values[0u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
-                match values[1u64] { ps.Value.Number { value: n } => assert n == want_755, _ => assert false } // 0o755
-                match values[2u64] { ps.Value.Number { value: n } => assert n == want_600, _ => assert false } // 0o600
-                match values[3u64] { ps.Value.Number { value: n } => assert n == want_400, _ => assert false } // 0o400
+                match values[0u64] { .Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
+                match values[1u64] { .Number { value: n } => assert n == want_755, _ => assert false } // 0o755
+                match values[2u64] { .Number { value: n } => assert n == want_600, _ => assert false } // 0o600
+                match values[3u64] { .Number { value: n } => assert n == want_400, _ => assert false } // 0o400
                 match values[4u64] {
-                    ps.Value.Number { value: n } => {
+                    .Number { value: n } => {
                         let m: u64 = n.to_u64()
                         // Must be masked to 0o7777 (no S_IFREG bits) and owner rw (0o600) set
                         assert m <= 4095u64 && (m & 384u64) == 384u64
@@ -2090,10 +2090,10 @@ return {
                     _ => assert false,
                 }
                 assert (ps.Value.text(values[5u64]) ?? "") == "readonly-data"
-                match values[6u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
+                match values[6u64] { .Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
                 assert (ps.Value.text(values[7u64]) ?? "") == "now-public"
             }
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.message == "UNEXPECTED_OK"
             }
             _ => assert false,
@@ -2134,10 +2134,10 @@ test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, 
             let ps_exe: str = tth_win_ps_exe()
             let echo_ps1: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-echo-args-${std.sys.Process.pid()}.ps1")
             spec.bindings = [
-                ps.Global.Value { name: "__tok", value: ps.str(tok) },
-                ps.Global.Value { name: "__tmp", value: ps.str(tmp) },
-                ps.Global.Value { name: "__ps", value: ps.str(ps_exe) },
-                ps.Global.Value { name: "__echoPs1", value: ps.str(echo_ps1) },
+                .Value { name: "__tok", value: ps.str(tok) },
+                .Value { name: "__tmp", value: ps.str(tmp) },
+                .Value { name: "__ps", value: ps.str(ps_exe) },
+                .Value { name: "__echoPs1", value: ps.str(echo_ps1) },
             ]
             """
 const psCat = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$i.CopyTo($$o); $$o.Flush()"];
@@ -2207,7 +2207,7 @@ return {
 };
 """
         } else {
-            spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
+            spec.bindings = [.Value { name: "__tok", value: ps.str(tok) }]
             """
 // 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
 const wc = await process.exec(["/usr/bin/wc", "-c"], { stdin: __tok });
@@ -2275,23 +2275,23 @@ return {
             code: pipe_code,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Number { value: n } => assert n == 19.0f64, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Number { value: n } => assert n == 19.0f64, _ => assert false }
                 assert (ps.Value.text(values[1u64]) ?? "") == "got:[secret]"
-                match values[2u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
-                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[4u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
-                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { .Bool { value: b } => assert !b, _ => assert false }
+                match values[3u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { .Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[5u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[6u64]) ?? "") == "$$HOME $$(id) a b 'q'"
                 assert (ps.Value.text(values[7u64]) ?? "") == "ENOENT"
-                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[9u64] { ps.Value.Number { value: n } => assert n == 5.0f64, _ => assert false }
-                match values[10u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[11u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[9u64] { .Number { value: n } => assert n == 5.0f64, _ => assert false }
+                match values[10u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[11u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[12u64]) ?? "") == "TimeoutError"
-                match values[13u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[13u64] { .Bool { value: b } => assert b, _ => assert false }
             }
-            ps.RunResult.Failed { error } => assert error.message == "EXPECT_OK",
+            .Failed { error } => assert error.message == "EXPECT_OK",
             _ => assert false,
         }
 
@@ -2311,7 +2311,7 @@ return {
         })
         let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
         match vm_to_out.result {
-            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            .Failed { error } => assert error.kind == "TimeoutExceeded",
             _ => assert false,
         }
         // Windows IoChild.abort drains cancelled IOCP reads for up to 2000ms; ping -n 10 runs ~9000ms.
@@ -2326,7 +2326,7 @@ test "thermite PR386: FormData, Blob, File globals and fetch multipart body with
         let sec: str = ps.Secrets.seal(std.bytes.of_str("cf_secret\"token\\42"))
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__sec", value: ps.str(sec) }]
+        spec.bindings = [.Value { name: "__sec", value: ps.str(sec) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "formdata_upload.js",
@@ -2368,23 +2368,23 @@ return {
 """,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[3u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[4u64]) ?? "") == "export default"
                 assert (ps.Value.text(values[5u64]) ?? "") == "text/plain"
-                match values[6u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[7u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[6u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[7u64] { .Bool { value: b } => assert !b, _ => assert false }
                 match values[8u64] {
-                    ps.Value.Array { items } => {
+                    .Array { items } => {
                         assert items.len() == 1u64 && (ps.Value.text(items[0u64]) ?? "") == "replaced"
                     }
                     _ => assert false,
                 }
                 match values[9u64] {
-                    ps.Value.Array { items } => assert items.len() == 4u64,
+                    .Array { items } => assert items.len() == 4u64,
                     _ => assert false,
                 }
             }
@@ -2420,7 +2420,7 @@ test "thermite PR386: fs.read multiline regex seal on CRLF INI file strips CR id
         let dir: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-crlf-seal-${pid}")
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: tmp, user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir) }]
+        spec.bindings = [.Value { name: "__dir", value: ps.str(dir) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "crlf_seal.js",
@@ -2475,12 +2475,12 @@ return {
 """,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[2u64]) ?? "") == "super_secret_key_xyz"
                 assert (ps.Value.text(values[3u64]) ?? "") == "super_secret_key_xyz"
-                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[5u64]) ?? "") == "tok_abc_123"
             }
             _ => assert false,
@@ -2499,10 +2499,10 @@ test "thermite PR386: deterministic zip.create and zip.read verified with Python
         let ps_exe: str = if is_win { tth_win_ps_exe() } else { "" }
         let sys_root: str = if is_win { tth_win_sys_root() } else { "" }
         spec.bindings = [
-            ps.Global.Value { name: "__zipPath", value: ps.str(zip_path) },
-            ps.Global.Value { name: "__isWin", value: ps.Value.Bool { value: is_win } },
-            ps.Global.Value { name: "__ps", value: ps.str(ps_exe) },
-            ps.Global.Value { name: "__sysRoot", value: ps.str(sys_root) },
+            .Value { name: "__zipPath", value: ps.str(zip_path) },
+            .Value { name: "__isWin", value: .Bool { value: is_win } },
+            .Value { name: "__ps", value: ps.str(ps_exe) },
+            .Value { name: "__sysRoot", value: ps.str(sys_root) },
         ]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
@@ -2561,11 +2561,11 @@ return {
 """,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
-                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            .Done { value: .Object { values, .. } } => {
+                match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { .Bool { value: b } => assert b, _ => assert false }
+                match values[3u64] { .Bool { value: b } => assert b, _ => assert false }
                 assert (ps.Value.text(values[4u64]) ?? "") == "code=0|out=PY_ZIP_OK|err="
             }
             _ => assert false,
@@ -2581,17 +2581,17 @@ priv layer TthWorkerEnv: std.sys.Env {
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
     fn arg(_i: u64) -> Option<str> { .None }
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
 }
 
 /// Mock worker-shareable `std.sys.Process` layer (mirrors Thermite's `WorkerProcess` in `apply_worker_host.blood`)
 /// proving `ps.run` (no stdin) also compiles with zero `worker_violation`.
 priv layer TthWorkerProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+        fail std.sys.io(.Invalid, cmd.program)
     }
     fn pid() -> u32 { std.os.current_pid() }
-    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
     fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
     fn ignore_sigpipe() { () }
     fn exit(_code: u8) { () }
@@ -2637,7 +2637,7 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
                     name: "w1.js",
                     code: sleep_code.clone(),
                 })
-                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+                match out.result { .Done { value: .Bool { value: b } } => b, _ => false }
             }
             let w2 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
@@ -2646,17 +2646,17 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
                     name: "w2.js",
                     code: sleep_code.clone(),
                 })
-                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+                match out.result { .Done { value: .Bool { value: b } } => b, _ => false }
             }
             let w3 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
                 spec.std = .Some(ps.Std { cwd: work_tmp.clone(), user_agent: "thermite/0.8" })
-                spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+                spec.bindings = [.Value { name: "__tok", value: ps.str(tok.clone()) }]
                 let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w3.js",
                     code: pipe_code.clone(),
                 })
-                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+                match out.result { .Done { value: .Bool { value: b } } => b, _ => false }
             }
             // Also verify `ps.run` itself compiles with zero `worker_violation` inside `fork`.
             let w4 = fork {
@@ -2664,7 +2664,7 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
                     name: "w4.js",
                     code: "return 21 * 2 === 42;",
                 })
-                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+                match out.result { .Done { value: .Bool { value: b } } => b, _ => false }
             }
             ok_sleep1 = w1.join_ok()
             ok_sleep2 = w2.join_ok()
@@ -2685,11 +2685,11 @@ test "thermite PR386: native label hooks skip JSON when record_events is false w
     provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
         TthMockCtrl.reset()
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.purpose = ps.Purpose.Plan
-        spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        spec.purpose = .Plan
+        spec.mode = .Plan { no_clock: "no clock", no_random: "no random" }
         spec.labels = true
         spec.derive_prefixes = ["pending:"]
-        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        spec.globals = [.HostFn { name: "__h_pending_str" }]
 
         let out: ps.Outcome = ps.run_pure(spec, ps.Script {
             name: "fast_hooks.js",
@@ -2701,7 +2701,7 @@ return 2;
 """,
         })
         match out.result {
-            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 2.0f64,
+            .Done { value: .Number { value: n } } => assert n == 2.0f64,
             _ => assert false,
         }
         let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
@@ -2710,7 +2710,7 @@ return 2;
         assert drvs[0u64].op == "+" && drvs[0u64].at.line == 2u32
         assert drvs[1u64].op == "===" && drvs[1u64].at.line == 3u32
         assert decs.len() == 1u64
-        assert (decs[0u64].kind is ps.DecisionKind.Branch) && decs[0u64].at.line == 3u32
+        assert (decs[0u64].kind is .Branch) && decs[0u64].at.line == 3u32
         match decs[0u64].origin {
             .Some(orig) => assert orig.op == "===" && orig.inputs.len() == 2u64,
             .None => assert false,
@@ -2728,7 +2728,7 @@ test "compiled: labels false vs true preserve exact decision/derivation places w
         TthMockCtrl.reset()
         let spec_off: ps.RunSpec = ps.run_spec_default()
         spec_off.labels = false
-        spec_off.globals = [ps.Global.HostFn { name: "__h_echo" }]
+        spec_off.globals = [.HostFn { name: "__h_echo" }]
         let _ = ps.run_pure_cached(spec_off, ps.Script { name: "wrap.js", code: wrap_src.clone() })
 
         // Now run EXACT same script with labels: true -> must hit/compile labels=true version with exact places!
@@ -2736,9 +2736,9 @@ test "compiled: labels false vs true preserve exact decision/derivation places w
         let spec_on: ps.RunSpec = ps.run_spec_default()
         spec_on.labels = true
         spec_on.derive_prefixes = ["pending:"]
-        spec_on.globals = [ps.Global.HostFn { name: "__h_pending_num" }]
+        spec_on.globals = [.HostFn { name: "__h_pending_num" }]
         let out_on: ps.Outcome = ps.run_pure_cached(spec_on, script)
-        assert out_on.result is ps.RunResult.Done { .. }
+        assert out_on.result is .Done { .. }
         let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
         assert drvs.len() == 3u64
@@ -2746,14 +2746,14 @@ test "compiled: labels false vs true preserve exact decision/derivation places w
         assert drvs[1u64].op == "typeof" && drvs[1u64].at.line == 2u32 && drvs[1u64].at.column == 25u32
         assert drvs[2u64].op == "!==" && drvs[2u64].at.line == 2u32 && drvs[2u64].at.column == 25u32
         assert decs.len() >= 2u64
-        assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
-        assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
+        assert (decs[0u64].kind is .Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
+        assert (decs[1u64].kind is .Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
 
         // Also test ps.run_pure_compiled when compiled with labels:false and run with spec.labels:true!
         TthMockCtrl.reset()
         let pre_off: ps.Compiled = match ps.compile_script(script, false, .None) { .Ok(c) => c, .Err(_) => { assert false; return } }
         let out_mismatch: ps.Outcome = ps.run_pure_compiled(spec_on, pre_off)
-        assert out_mismatch.result is ps.RunResult.Done { .. }
+        assert out_mismatch.result is .Done { .. }
         let drvs2: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         assert drvs2.len() == 3u64 && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
     }

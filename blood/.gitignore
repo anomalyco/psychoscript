@@ -11,6 +11,3 @@ crates/psychoscript-blood/Cargo.lock
 *.a
 *.o
 *.obj
-/pkg/regex/
-/pkg/verify/
-/pkg/.regex.*/

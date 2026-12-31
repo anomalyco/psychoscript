@@ -152,13 +152,13 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
     let secrets: Vec<Vec<u8>> = []
     for i in 0..pieces.len() {
         match pieces[i].clone() {
-            ps.Piece.Text { bytes } => {
+            .Text { bytes } => {
                 for k in 0..bytes.len() {
                     out.push(bytes[k])
                     seen.push(bytes[k])
                 }
             }
-            ps.Piece.Secret { bytes, json } => {
+            .Secret { bytes, json } => {
                 secrets.push(bytes.clone())
                 let cur: Vec<u8> = bytes
                 let layers: u64 = 0u64

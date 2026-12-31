@@ -1699,7 +1699,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                 body: move fbody,
             }
             match ps.Host.fetch(req) {
-                ps.FetchResponse.Ok { status, status_text, headers, body } => {
+                .Ok { status, status_text, headers, body } => {
                     let rk: Vec<str> = []
                     let rv: Vec<str> = []
                     for i in 0..headers.len() {
@@ -1717,11 +1717,11 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                         body: body,
                     })
                 }
-                ps.FetchResponse.Err { kind, message } => {
+                .Err { kind, message } => {
                     let ek: str = if kind.len() > 0u64 { kind } else { "TypeError" }
                     .Some(StdHttpResp { ok: false, err_kind: ek, err_msg: message, status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] })
                 }
-                ps.FetchResponse.Unhandled => .None,
+                .Unhandled => .None,
             }
         } else {
             .None

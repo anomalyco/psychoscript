@@ -2,18 +2,19 @@
 namespace ps.host
 priv fn os_io_errno(e: std.sys.IoError) -> i64 {
     match e.kind {
-        std.sys.IoKind.NotFound => 2i64,
-        std.sys.IoKind.Denied => 13i64,
-        std.sys.IoKind.Exists => 17i64,
-        std.sys.IoKind.NotDir => 20i64,
-        std.sys.IoKind.IsDir => 21i64,
-        std.sys.IoKind.Invalid => 22i64,
-        std.sys.IoKind.NotEmpty => 39i64,
-        std.sys.IoKind.TimedOut => 110i64,
-        std.sys.IoKind.BrokenPipe => 32i64,
-        std.sys.IoKind.UnexpectedEof => 5i64,
-        std.sys.IoKind.WouldBlock => 11i64,
-        std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
+        .NotFound => 2i64,
+        .Denied => 13i64,
+        .NotPermitted => 1i64,
+        .Exists => 17i64,
+        .NotDir => 20i64,
+        .IsDir => 21i64,
+        .Invalid => 22i64,
+        .NotEmpty => 39i64,
+        .TimedOut => 110i64,
+        .BrokenPipe => 32i64,
+        .UnexpectedEof => 5i64,
+        .WouldBlock => 11i64,
+        .Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
     }
 }
 
@@ -66,16 +67,16 @@ pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sy
         let tmp: str = std.os.temp_name(dir, leaf, seed.0, std.u64.wrapping_add(seed.1, attempt))
         let opened: Result<std.os.Fd, std.sys.IoError> = try {
             if mode >= 0i32 {
-                .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, (mode & 4095i32).to_u32())?)
+                .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, (mode & 4095i32).to_u32())?)
             } else {
-                .Ok(std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?)
+                .Ok(std.sys.Fs.open(tmp, .CreateNew)?)
             }
         } catch {
             e => .Err(e),
         }
         match opened {
             .Err(e) => {
-                if !(e.kind is std.sys.IoKind.Exists) {
+                if !(e.kind is .Exists) {
                     return os_io_errno(e)
                 }
             }
@@ -148,7 +149,7 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
         try { std.sys.Fs.remove_tree(path)? } catch { e => return -(1000i64 + os_io_errno(e)) }
         return 1i64
     }
-    if st.kind is std.sys.FileKind.Dir {
+    if st.kind is .Dir {
         let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(path)?) } catch { e => .Err(e) }
         match entries_res {
             .Err(e) => return -(1000i64 + os_io_errno(e)),
@@ -198,7 +199,7 @@ pub fn os_sys_fs_read_impl(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64
     match st_res {
         .Err(e) => return -(1000i64 + os_io_errno(e)),
         .Ok(st) => {
-            if st.kind is std.sys.FileKind.Dir { return -1021i64 }
+            if st.kind is .Dir { return -1021i64 }
             if max_bytes > 0u64 && st.len > max_bytes { return -2i64 }
         }
     }
@@ -218,15 +219,15 @@ pub fn os_sys_fs_stat_impl(path: [u8], mut out_buf: [u8]) -> i64 needs { std.sys
     let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(p)?) } catch { e => .Err(e) }
     match st_res {
         .Err(e) => {
-            if e.kind is std.sys.IoKind.NotFound { return -2i64 }
+            if e.kind is .NotFound { return -2i64 }
             -(1000i64 + os_io_errno(e))
         }
         .Ok(st) => {
             let kind: str = match st.kind {
-                std.sys.FileKind.File => "file",
-                std.sys.FileKind.Dir => "directory",
-                std.sys.FileKind.Symlink => "symlink",
-                std.sys.FileKind.Other => "other",
+                .File => "file",
+                .Dir => "directory",
+                .Symlink => "symlink",
+                .Other => "other",
             }
             let mtime_ms: i64 = st.modified.ns / 1_000_000i64
             let perm: u16 = st.mode & 4095u16
@@ -247,10 +248,10 @@ pub fn os_sys_fs_list_impl(path: [u8], mut out_buf: [u8]) -> i64 needs { std.sys
             let b: std.bytes.Bytes = std.bytes.Bytes.new()
             for i in 0..entries.len() {
                 let kind: str = match entries[i].kind {
-                    std.sys.FileKind.File => "file",
-                    std.sys.FileKind.Dir => "directory",
-                    std.sys.FileKind.Symlink => "symlink",
-                    std.sys.FileKind.Other => "other",
+                    .File => "file",
+                    .Dir => "directory",
+                    .Symlink => "symlink",
+                    .Other => "other",
                 }
                 b.push_str("${kind}\t${entries[i].name}\n")
             }
@@ -269,7 +270,7 @@ pub fn os_sys_fs_remove_impl(path: [u8], recursive: i32) -> i64 needs { std.sys.
     let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(p)?) } catch { e => .Err(e) }
     match st_res {
         .Err(e) => {
-            if e.kind is std.sys.IoKind.NotFound { return 0i64 }
+            if e.kind is .NotFound { return 0i64 }
             return -(1000i64 + os_io_errno(e))
         }
         .Ok(_) => ()
@@ -353,7 +354,7 @@ pub fn os_sys_http_exchange_impl(
     }
     let fd: std.os.Fd = match fd_res {
         .Ok(f) => f,
-        .Err(e) => return if e.kind is std.sys.IoKind.TimedOut { -3i64 } else { -1i64 },
+        .Err(e) => return if e.kind is .TimedOut { -3i64 } else { -1i64 },
     }
     let send_ok: bool = try { std.sys.Net.send(fd, req)?; true } catch { std.sys.IoError { .. } => false }
     if !send_ok {
@@ -370,7 +371,7 @@ pub fn os_sys_http_exchange_impl(
         }
         match chunk_res {
             .Err(e) => {
-                failed = if e.kind is std.sys.IoKind.TimedOut { -3i64 } else { -1i64 }
+                failed = if e.kind is .TimedOut { -3i64 } else { -1i64 }
                 break
             }
             .Ok(n) => {
@@ -390,7 +391,7 @@ pub fn os_sys_http_exchange_impl(
 }
 
 priv fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
-    if e.kind is std.sys.IoKind.TimedOut {
+    if e.kind is .TimedOut {
         out_buf[0u64] = 1u8
     } else {
         out_buf[0u64] = 2u8
@@ -410,15 +411,15 @@ priv fn os_pack_exec_ok(
     out_buf[1u64] = if out_total <= cap_bytes { 0u8 } else if out_total <= keep_limit { 1u8 } else { 2u8 }
     out_buf[2u64] = if err_total <= cap_bytes { 0u8 } else if err_total <= keep_limit { 1u8 } else { 2u8 }
     match status {
-        std.sys.Exit.Code { code } => {
+        .Code { code } => {
             out_buf[3u64] = 1u8
             os_store_u32_le(mut out_buf, 4u64, code.to_u32())
         }
-        std.sys.Exit.Signal { number } => {
+        .Signal { number } => {
             out_buf[3u64] = 2u8
             os_store_u32_le(mut out_buf, 8u64, number.to_u32())
         }
-        std.sys.Exit.Unknown => {
+        .Unknown => {
             out_buf[3u64] = 0u8
         }
     }
@@ -463,8 +464,8 @@ priv fn os_exec_build_cmd(
         args: move cmd_args,
         cwd: move cwd_s,
         env: move env_opt,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
+        stdout: .Capture,
+        stderr: .Capture,
         timeout_ns: timeout_ns,
     })
 }
@@ -527,9 +528,9 @@ pub fn os_exec_std_impl(
     }
     let keep_limit: u64 = cap_bytes + lookahead_bytes
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
-        stdin: if has_stdin != 0i32 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
+        stdin: if has_stdin != 0i32 { .Pipe } else { .Null },
+        stdout: .Capture,
+        stderr: .Capture,
         own_group: true,
         reset_sigpipe: true,
     }
@@ -546,7 +547,7 @@ pub fn os_exec_std_impl(
             e => .Err(e),
         }
         if wres is .Err(e) {
-            if !(e.kind is std.sys.IoKind.BrokenPipe) {
+            if !(e.kind is .BrokenPipe) {
                 std.sys.IoChild.abort(move child)
                 return os_pack_exec_err(e, mut out_buf)
             }

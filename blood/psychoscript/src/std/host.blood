@@ -371,17 +371,17 @@ priv fn std_win_is_reserved_device(seg: [u8]) -> bool {
 priv fn std_win_has_bad_restricted_syntax(rb: [u8]) -> bool {
     let wp: std.path.WinPrefix = std.path.parse_win_prefix(rb)
     match wp.kind {
-        std.path.WinPrefixKind.Relative
-        | std.path.WinPrefixKind.Rooted
-        | std.path.WinPrefixKind.DriveAbs => ()
-        std.path.WinPrefixKind.Unc => {
+        .Relative
+        | .Rooted
+        | .DriveAbs => ()
+        .Unc => {
             if !std.path.win_prefix_is_complete(rb, wp) { return true }
         }
-        std.path.WinPrefixKind.DriveRel
-        | std.path.WinPrefixKind.VerbatimDrive
-        | std.path.WinPrefixKind.VerbatimUnc
-        | std.path.WinPrefixKind.Verbatim
-        | std.path.WinPrefixKind.Device => return true
+        .DriveRel
+        | .VerbatimDrive
+        | .VerbatimUnc
+        | .Verbatim
+        | .Device => return true
     }
     let pos: u64 = wp.root_end
     while pos < rb.len() {
@@ -407,8 +407,8 @@ priv fn std_win_has_bad_restricted_syntax(rb: [u8]) -> bool {
 
 priv fn std_win_prefix_allowed_root(b: [u8], wp: std.path.WinPrefix) -> bool {
     match wp.kind {
-        std.path.WinPrefixKind.DriveAbs => true,
-        std.path.WinPrefixKind.Unc => std.path.win_prefix_is_complete(b, wp),
+        .DriveAbs => true,
+        .Unc => std.path.win_prefix_is_complete(b, wp),
         _ => false,
     }
 }
@@ -419,7 +419,7 @@ priv fn std_fs_resolve_in(cfg: StdConfig, raw: str, flavor: std.path.PathFlavor)
     for i in 0..rb.len() {
         if rb[i] == 0u8 { return .Err("${raw}: outside the run's file system scope") }
     }
-    if flavor is std.path.PathFlavor.Windows {
+    if flavor is .Windows {
         if cfg.fs_restricted && std_win_has_bad_restricted_syntax(rb) {
             return .Err("${raw}: outside the run's file system scope")
         }

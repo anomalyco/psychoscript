@@ -72,41 +72,41 @@ priv layer CliLabelBenchHost: ps.Host {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         if name == "__pending" {
             let tag: str = if args.len() > 0u64 { ps.Value.text(args[0u64]) ?? "pending:x" } else { "pending:x" }
-            return ps.Return.Value {
-                value: ps.Value.Labeled {
-                    value: ps.Value.Str { value: "", utf16: [] },
+            return .Value {
+                value: .Labeled {
+                    value: .Str { value: "", utf16: [] },
                     labels: ps.Labels { items: [tag] },
                     parts: [],
                 },
             }
         }
-        ps.Return.Value { value: ps.Value.Undefined }
+        .Value { value: .Undefined }
     }
-    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
-    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
-        ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
+        .Missing { failure: ps.failure("NotFound", "none") }
     }
     fn module(_name: str) -> ps.ModuleSource {
-        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "none") }
+        .Missing { failure: ps.failure("ModuleNotFound", "none") }
     }
-    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
 }
 
 priv fn cli_bench_label_plan_one(sc: ps.Script) -> f64 needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
     let spec: ps.RunSpec = ps.run_spec_default()
-    spec.purpose = ps.Purpose.Plan
-    spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+    spec.purpose = .Plan
+    spec.mode = .Plan { no_clock: "no clock", no_random: "no random" }
     spec.labels = true
     spec.derive_prefixes = ["pending:"]
-    spec.globals = [ps.Global.HostFn { name: "__pending" }]
+    spec.globals = [.HostFn { name: "__pending" }]
     let _ = ps.run_pure_cached(spec, sc)
     let best: f64 = 1e9f64
     for _r in 0..5u64 {
         let t0: u64 = std.sys.Clock.now()
         let o: ps.Outcome = ps.run_pure_cached(spec, sc)
         let dt: f64 = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0f64
-        if o.result is ps.RunResult.Done { .. } && dt < best { best = dt }
+        if o.result is .Done { .. } && dt < best { best = dt }
     }
     best
 }
@@ -157,16 +157,16 @@ priv fn cli_bench_label_plan(creates: u64) -> u8 needs { std.sys.Clock, std.sys.
 
 priv layer CliPlanBenchHost: ps.Host {
     fn call(_name: str, _args: Vec<ps.Value>) -> ps.Return {
-        ps.Return.Fail { failure: ps.failure("HostFailure", "unused") }
+        .Fail { failure: ps.failure("HostFailure", "unused") }
     }
-    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
-    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
-        ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
+        .Missing { failure: ps.failure("NotFound", "none") }
     }
     fn module(name: str) -> ps.ModuleSource {
         if name == "lib/schema.js" {
-            return ps.ModuleSource.Code {
+            return .Code {
                 name: "lib/schema.js",
                 code: """
 function isPlainObj(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
@@ -214,7 +214,7 @@ return { isPlainObj, normalizeTags, validateName, diffObject, buildLifecycleRule
             }
         }
         if name == "lib/plan.js" {
-            return ps.ModuleSource.Code {
+            return .Code {
                 name: "lib/plan.js",
                 code: """
 const schema = __ps_module("lib/schema.js");
@@ -239,9 +239,9 @@ return { planBucket };
 """,
             }
         }
-        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+        .Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
     }
-    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
 }
 
 /// Benchmarks `runs` (default 100) distinct bucket plan inputs across uncached `ps.run_pure`,
@@ -258,19 +258,19 @@ return planBucket(__prev, __next);
     let inputs: Vec<ps.RunSpec> = []
     for i in 0..n {
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.purpose = ps.Purpose.Plan
-        spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
-        let tags: ps.Value = ps.Value.Object {
+        spec.purpose = .Plan
+        spec.mode = .Plan { no_clock: "no clock", no_random: "no random" }
+        let tags: ps.Value = .Object {
             keys: ["env", "owner", "idx"],
             values: [ps.str("prod"), ps.str("team-a"), ps.str("${i}")],
         }
-        let next_v: ps.Value = ps.Value.Object {
+        let next_v: ps.Value = .Object {
             keys: ["bucket", "region", "acl", "versioning", "tags"],
-            values: [ps.str("thermite-bucket-${i}"), ps.str("us-east-1"), ps.str("private"), ps.Value.Bool { value: (i & 1u64) == 0u64 }, tags],
+            values: [ps.str("thermite-bucket-${i}"), ps.str("us-east-1"), ps.str("private"), .Bool { value: (i & 1u64) == 0u64 }, tags],
         }
         spec.bindings = [
-            ps.Global.Value { name: "__prev", value: ps.Value.Null },
-            ps.Global.Value { name: "__next", value: next_v },
+            .Value { name: "__prev", value: .Null },
+            .Value { name: "__next", value: next_v },
         ]
         inputs.push(move spec)
     }
@@ -281,7 +281,7 @@ return planBucket(__prev, __next);
         let ok1: u64 = 0u64
         for i in 0..n {
             let o: ps.Outcome = ps.run_pure(inputs[i], harness)
-            if o.result is ps.RunResult.Done { .. } { ok1 += 1u64 }
+            if o.result is .Done { .. } { ok1 += 1u64 }
         }
         let dt_uncached: f64 = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0f64
 
@@ -290,7 +290,7 @@ return planBucket(__prev, __next);
         let ok2: u64 = 0u64
         for i in 0..n {
             let o: ps.Outcome = ps.run_pure_cached(inputs[i], harness)
-            if o.result is ps.RunResult.Done { .. } { ok2 += 1u64 }
+            if o.result is .Done { .. } { ok2 += 1u64 }
         }
         let dt_cached: f64 = (std.sys.Clock.now() - t1).to_f64() / 1_000_000.0f64
 
@@ -303,7 +303,7 @@ return planBucket(__prev, __next);
         let ok3: u64 = 0u64
         for i in 0..n {
             let o: ps.Outcome = ps.run_pure_compiled_cached(inputs[i], compiled_h)
-            if o.result is ps.RunResult.Done { .. } { ok3 += 1u64 }
+            if o.result is .Done { .. } { ok3 += 1u64 }
         }
         let dt_precompiled: f64 = (std.sys.Clock.now() - t2).to_f64() / 1_000_000.0f64
 
@@ -335,7 +335,7 @@ return r;
         let bok1: u64 = 0u64
         for i in 0..n {
             let o: ps.Outcome = ps.run_pure(inputs[i], big_script)
-            if o.result is ps.RunResult.Done { .. } { bok1 += 1u64 }
+            if o.result is .Done { .. } { bok1 += 1u64 }
         }
         let dt_big_uncached: f64 = (std.sys.Clock.now() - tb0).to_f64() / 1_000_000.0f64
 
@@ -343,7 +343,7 @@ return r;
         let bok2: u64 = 0u64
         for i in 0..n {
             let o: ps.Outcome = ps.run_pure_cached(inputs[i], big_script)
-            if o.result is ps.RunResult.Done { .. } { bok2 += 1u64 }
+            if o.result is .Done { .. } { bok2 += 1u64 }
         }
         let dt_big_cached: f64 = (std.sys.Clock.now() - tb1).to_f64() / 1_000_000.0f64
 
@@ -355,7 +355,7 @@ return r;
         let bok3: u64 = 0u64
         for i in 0..n {
             let o: ps.Outcome = ps.run_pure_compiled_cached(inputs[i], big_comp)
-            if o.result is ps.RunResult.Done { .. } { bok3 += 1u64 }
+            if o.result is .Done { .. } { bok3 += 1u64 }
         }
         let dt_big_compiled: f64 = (std.sys.Clock.now() - tb2).to_f64() / 1_000_000.0f64
 
@@ -379,7 +379,7 @@ priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, std.
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.labels = (seed & 1u64) == 1u64
         if (seed & 2u64) != 0u64 {
-            spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+            spec.mode = .Plan { no_clock: "no clock", no_random: "no random" }
         }
         spec.limits.timeout_ms = .Some(25u64)
         spec.limits.max_source_bytes = .Some(65536u64)
@@ -388,8 +388,8 @@ priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, std.
         let code: str = ps.fuzz_gen_hostile_js(seed)
         let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "<fuzz>", code: code })
         match out.result {
-            ps.RunResult.Done { .. } => { ok_done += 1u64 }
-            ps.RunResult.Failed { .. } => { ok_fail += 1u64 }
+            .Done { .. } => { ok_done += 1u64 }
+            .Failed { .. } => { ok_fail += 1u64 }
         }
         i += 1u64
     }

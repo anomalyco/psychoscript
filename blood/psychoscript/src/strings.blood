@@ -446,21 +446,21 @@ priv fn str_ascii_view(tbl: StrTable, id: u32) -> [u8] {
 
 /// The code unit at `idx`, or `None` past the end.
 priv fn str_code_unit_at(tbl: StrTable, id: u32, idx: u64) -> Option<u16> {
-    if idx >= str_len_utf16(tbl, id) { return Option.None }
-    Option.Some(str_unit(tbl, id, idx))
+    if idx >= str_len_utf16(tbl, id) { return .None }
+    .Some(str_unit(tbl, id, idx))
 }
 
 /// The code point starting at `idx`: a surrogate pair reads as one scalar, and a lone
 /// surrogate reads as itself, exactly `String.prototype.codePointAt`.
 priv fn str_code_point_at(tbl: StrTable, id: u32, idx: u64) -> Option<u32> {
     let n: u64 = str_len_utf16(tbl, id)
-    if idx >= n { return Option.None }
+    if idx >= n { return .None }
     let hi: u16 = str_unit(tbl, id, idx)
     if str_is_high_surrogate(hi) && idx + 1u64 < n {
         let lo: u16 = str_unit(tbl, id, idx + 1u64)
-        if str_is_low_surrogate(lo) { return Option.Some(str_surrogates_to_cp(hi, lo)) }
+        if str_is_low_surrogate(lo) { return .Some(str_surrogates_to_cp(hi, lo)) }
     }
-    Option.Some(hi.to_u32())
+    .Some(hi.to_u32())
 }
 
 /// The substring over code units `start..end`, clamped to the string's length.
@@ -981,40 +981,40 @@ priv fn str_to_well_formed(mut tbl: StrTable, id: u32) -> u32 {
 /// leading zero whose value is below `0xFFFF_FFFF`, or `None`.
 priv fn str_parse_array_index(tbl: StrTable, id: u32) -> Option<u32> {
     let n: u64 = str_len_utf16(tbl, id)
-    if n == 0u64 || n > 10u64 { return Option.None }
+    if n == 0u64 || n > 10u64 { return .None }
     let g: u32 = str_grow_buf(tbl, id)
     if g != STR_NO_GROW {
         // Read the digits straight out of the buffer: no code-unit walk for a grow-backed id.
         let off: u64 = str_grow_off(tbl, id)
         let d: [u8] = tbl.grow_bufs[g.to_u64()].view_range(off, off + n)
         if d[0] == 0x30u8 {
-            if n == 1u64 { return Option.Some(0u32) }
-            return Option.None
+            if n == 1u64 { return .Some(0u32) }
+            return .None
         }
         let v: u64 = 0u64
         let i: u64 = 0
         while i < n {
             let c: u8 = d[i]
-            if c < 0x30u8 || c > 0x39u8 { return Option.None }
+            if c < 0x30u8 || c > 0x39u8 { return .None }
             v = v * 10u64 + (c.to_u64() - 0x30u64)
             i = i + 1u64
         }
-        if v > 4_294_967_294u64 { return Option.None }
-        return Option.Some(v.to_u32())
+        if v > 4_294_967_294u64 { return .None }
+        return .Some(v.to_u32())
     }
     let first: u16 = str_unit(tbl, id, 0u64)
     if first == 0x30u16 {
-        if n == 1u64 { return Option.Some(0u32) }
-        return Option.None
+        if n == 1u64 { return .Some(0u32) }
+        return .None
     }
     let v: u64 = 0u64
     for i: u64 in 0..n {
         let u: u16 = str_unit(tbl, id, i)
-        if u < 0x30u16 || u > 0x39u16 { return Option.None }
+        if u < 0x30u16 || u > 0x39u16 { return .None }
         v = v * 10u64 + (u.to_u64() - 0x30u64)
     }
-    if v > 4_294_967_294u64 { return Option.None }
-    Option.Some(v.to_u32())
+    if v > 4_294_967_294u64 { return .None }
+    .Some(v.to_u32())
 }
 
 /// Every code unit of the UTF-8 text `s`, with a surrogate pair for each scalar above

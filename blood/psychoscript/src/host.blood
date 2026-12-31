@@ -1580,20 +1580,20 @@ priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { 
     }
     let ret: ps.Return = ps.Host.call(name, val_args)
     match ret {
-        ps.Return.Value { value } => api_value_to_slot(mut vm, value, "Host function '${name}'"),
-        ps.Return.Throw { value } => {
+        .Value { value } => api_value_to_slot(mut vm, value, "Host function '${name}'"),
+        .Throw { value } => {
             let thrown: Slot = api_value_to_slot(mut vm, value, "Host function '${name}'")
             if !vm.has_exception && !vm.has_fatal {
                 vm_throw(mut vm, thrown)
             }
             SLOT_UNDEF
         }
-        ps.Return.Fail { failure } => {
+        .Fail { failure } => {
             let err: Slot = api_make_failure_error(mut vm, failure)
             vm_throw(mut vm, err)
             SLOT_UNDEF
         }
-        ps.Return.Interrupt => {
+        .Interrupt => {
             vm_interrupt(mut vm)
             SLOT_UNDEF
         }
@@ -1636,12 +1636,12 @@ priv fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<S
         }
     }
     match resolved {
-        ps.Resolved.Missing { failure } => {
+        .Missing { failure } => {
             let err: Slot = api_make_failure_error(mut vm, failure)
             vm_throw(mut vm, err)
             .None
         }
-        ps.Resolved.Bind { global, member, leading } => {
+        .Bind { global, member, leading } => {
             let g_key: u32 = str_intern(mut vm.strs, global)
             let g_slot: Slot = match vm.globals.lookup(g_key) {
                 .Some(v) => v,

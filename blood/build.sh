@@ -63,7 +63,8 @@ esac
 
 HEADER_OUT="bin/psychoscript_blood.h"
 
-BLOOD_REPO=${BLOOD_REPO:-../../blood} ./psychoscript/deps.sh
+echo "==> blood pkg fetch"
+blood pkg fetch
 
 echo "==> blood load --stage-only ."
 blood load --stage-only .

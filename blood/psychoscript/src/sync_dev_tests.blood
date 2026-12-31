@@ -76,7 +76,7 @@ test "sync_dev #407: core erasable TypeScript & export default interface" {
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.typescript = true
         let pout: ps.Outcome = ps.run_pure(spec, ps.Script { name: "ok.ts", code: "type N = number; const x: N = 9; return x;" })
-        assert pout.result is ps.RunResult.Done
+        assert pout.result is .Done
     }
 }
 

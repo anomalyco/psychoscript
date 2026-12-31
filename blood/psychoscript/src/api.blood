@@ -72,35 +72,35 @@ pub fn ps.Labels.union(a: ps.Labels, b: ps.Labels) -> ps.Labels {
 }
 
 pub fn ps.str(text: str) -> ps.Value {
-    ps.Value.Str { value: text.clone(), utf16: [] }
+    .Str { value: text.clone(), utf16: [] }
 }
 
 pub fn ps.num(value: f64) -> ps.Value {
-    ps.Value.Number { value: value }
+    .Number { value: value }
 }
 
 pub fn ps.labeled(move value: ps.Value, move labels: ps.Labels) -> ps.Value {
     match move value {
-        ps.Value.Labeled { value: inner, labels: own, parts } => ps.Value.Labeled {
+        .Labeled { value: inner, labels: own, parts } => .Labeled {
             value: move inner,
             labels: ps.Labels.union(own, labels),
             parts: move parts,
         },
-        other => ps.Value.Labeled { value: move other, labels: move labels, parts: [] },
+        other => .Labeled { value: move other, labels: move labels, parts: [] },
     }
 }
 
 pub fn ps.Value.unlabeled(v: ps.Value) -> ps.Value {
     match v {
-        ps.Value.Labeled { value, .. } => value.clone(),
+        .Labeled { value, .. } => value.clone(),
         other => other.clone(),
     }
 }
 
 pub fn ps.Value.text(v: ps.Value) -> Option<str> {
     match v {
-        ps.Value.Str { value, .. } => .Some(value.clone()),
-        ps.Value.Labeled { value, .. } => ps.Value.text(value),
+        .Str { value, .. } => .Some(value.clone()),
+        .Labeled { value, .. } => ps.Value.text(value),
         _ => .None,
     }
 }
@@ -247,22 +247,22 @@ pub service ps.Secrets {
 
 pub layer ps.NoHost: ps.Host {
     fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
-        ps.Return.Fail { failure: ps.failure("HostFailure", "no host handler registered for '${name}'") }
+        .Fail { failure: ps.failure("HostFailure", "no host handler registered for '${name}'") }
     }
-    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
-    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
     fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
-        ps.Resolved.Missing { failure: ps.failure("NotFound", "no resolver registered for namespace '${ns}'") }
+        .Missing { failure: ps.failure("NotFound", "no resolver registered for namespace '${ns}'") }
     }
     fn module(name: str) -> ps.ModuleSource {
-        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
+        .Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
     }
-    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
 }
 
 pub layer ps.InternalSecrets: ps.Secrets {
     fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>> {
-        .Some([ps.Piece.Text { bytes: data.clone() }])
+        .Some([.Text { bytes: data.clone() }])
     }
     fn seal(_bytes: Vec<u8>) -> str { "" }
 }
@@ -353,8 +353,8 @@ pub fn ps.limits_default() -> ps.Limits {
 
 pub fn ps.run_spec_default() -> ps.RunSpec {
     ps.RunSpec {
-        purpose: ps.Purpose.Program,
-        mode: ps.Mode.World,
+        purpose: .Program,
+        mode: .World,
         labels: false,
         derive_prefixes: [],
         globals: [],
@@ -369,17 +369,17 @@ pub fn ps.run_spec_default() -> ps.RunSpec {
 // ---------------------------------------------------------------------------
 
 priv fn api_decision_kind_from_u8(kind: u8) -> ps.DecisionKind {
-    if kind == DEC_BRANCH { return ps.DecisionKind.Branch }
-    if kind == DEC_LOGICAL { return ps.DecisionKind.Logical }
-    if kind == DEC_NULLISH { return ps.DecisionKind.Nullish }
-    if kind == DEC_ITERATE { return ps.DecisionKind.Iterate }
-    if kind == DEC_KEY { return ps.DecisionKind.Key }
-    if kind == DEC_MAP_KEY { return ps.DecisionKind.MapKey }
-    if kind == DEC_CALLEE { return ps.DecisionKind.Callee }
-    if kind == DEC_THROW { return ps.DecisionKind.Throw }
-    if kind == DEC_SORT { return ps.DecisionKind.Sort }
-    if kind == DEC_BUILTIN { return ps.DecisionKind.Builtin }
-    ps.DecisionKind.Result
+    if kind == DEC_BRANCH { return .Branch }
+    if kind == DEC_LOGICAL { return .Logical }
+    if kind == DEC_NULLISH { return .Nullish }
+    if kind == DEC_ITERATE { return .Iterate }
+    if kind == DEC_KEY { return .Key }
+    if kind == DEC_MAP_KEY { return .MapKey }
+    if kind == DEC_CALLEE { return .Callee }
+    if kind == DEC_THROW { return .Throw }
+    if kind == DEC_SORT { return .Sort }
+    if kind == DEC_BUILTIN { return .Builtin }
+    .Result
 }
 
 priv fn api_place_from_site(site: ReadSite) -> ps.Place {
@@ -453,11 +453,11 @@ priv fn api_slot_to_value_rec(
 ) -> Result<ps.Value, str> {
     if depth > max_depth {
         if strict { return .Err("Value exceeds maximum depth of ${max_depth}.") }
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     if budget < 24u64 {
         if strict { return .Err("Value exceeds maximum copy-out byte budget.") }
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     budget -= 24u64
 
@@ -487,26 +487,26 @@ priv fn api_slot_to_value_rec(
                 }
             }
         }
-        return .Ok(ps.Value.Labeled {
+        return .Ok(.Labeled {
             value: inner,
             labels: ps.Labels { items: move ls },
             parts: move parts,
         })
     }
     if val_is_undef(s) || val_is_sym(s) || val_is_big(s) {
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     if val_is_uninit(s) {
-        return .Ok(ps.Value.Hole)
+        return .Ok(.Hole)
     }
     if val_is_null(s) {
-        return .Ok(ps.Value.Null)
+        return .Ok(.Null)
     }
     if val_is_bool(s) {
-        return .Ok(ps.Value.Bool { value: val_as_bool(s) })
+        return .Ok(.Bool { value: val_as_bool(s) })
     }
     if val_is_num(s) {
-        return .Ok(ps.Value.Number { value: val_as_num(s) })
+        return .Ok(.Number { value: val_as_num(s) })
     }
     if val_is_str(s) {
         let sid: u32 = val_as_id(s)
@@ -514,25 +514,25 @@ priv fn api_slot_to_value_rec(
         if text.len() > budget {
             budget = 0u64
             if strict { return .Err("Value exceeds maximum copy-out byte budget.") }
-            return .Ok(ps.Value.Undefined)
+            return .Ok(.Undefined)
         }
         budget -= text.len()
         let units: Vec<u16> = if str_is_well_formed(vm.strs, sid) { [] } else { str_to_utf16(vm.strs, sid) }
-        return .Ok(ps.Value.Str { value: move text, utf16: move units })
+        return .Ok(.Str { value: move text, utf16: move units })
     }
     if !val_is_obj(s) {
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     let oid: u32 = val_as_id(s)
     if oid.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[oid.to_u64()].alive {
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     let kind: u8 = vm.heap.objs[oid.to_u64()].kind
     if ops_is_callable_kind(kind) {
-        return .Ok(ps.Value.Function)
+        return .Ok(.Function)
     }
     if kind == KIND_NAMESPACE {
-        return .Ok(ps.Value.Function)
+        return .Ok(.Function)
     }
     if kind == KIND_ERROR {
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
@@ -540,9 +540,9 @@ priv fn api_slot_to_value_rec(
             let name: str = str_get_utf8(vm.strs, vm.heap.errors[p].kind_name)
             let msg: str = str_get_utf8(vm.strs, vm.heap.errors[p].message)
             let stk: str = str_get_utf8(vm.strs, vm.heap.errors[p].stack_str)
-            return .Ok(ps.Value.Error { name: move name, message: move msg, stack: move stk })
+            return .Ok(.Error { name: move name, message: move msg, stack: move stk })
         }
-        return .Ok(ps.Value.Error { name: "Error", message: "", stack: "" })
+        return .Ok(.Error { name: "Error", message: "", stack: "" })
     }
     if kind == KIND_STORAGE {
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
@@ -551,14 +551,14 @@ priv fn api_slot_to_value_rec(
             if d.len() > budget {
                 budget = 0u64
                 if strict { return .Err("Bytes value exceeds copy-out budget.") }
-                return .Ok(ps.Value.Undefined)
+                return .Ok(.Undefined)
             }
             budget -= d.len()
             let out: Vec<u8> = []
             for i in 0..d.len() { out.push(d[i]) }
-            return .Ok(ps.Value.Bytes { data: move out })
+            return .Ok(.Bytes { data: move out })
         }
-        return .Ok(ps.Value.Bytes { data: [] })
+        return .Ok(.Bytes { data: [] })
     }
     if kind == KIND_TYPED_VIEW {
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
@@ -572,24 +572,24 @@ priv fn api_slot_to_value_rec(
                     if tv.byte_len > budget {
                         budget = 0u64
                         if strict { return .Err("Bytes value exceeds copy-out budget.") }
-                        return .Ok(ps.Value.Undefined)
+                        return .Ok(.Undefined)
                     }
                     budget -= tv.byte_len
                     let out: Vec<u8> = []
                     for i in tv.byte_offset..end { out.push(d[i]) }
-                    return .Ok(ps.Value.Bytes { data: move out })
+                    return .Ok(.Bytes { data: move out })
                 }
             }
         }
-        return .Ok(ps.Value.Bytes { data: [] })
+        return .Ok(.Bytes { data: [] })
     }
     if api_visited_has(visited, oid) {
         if strict { return .Err("Value contains a circular reference.") }
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     if depth == max_depth {
         if strict { return .Err("Value exceeds maximum depth of ${max_depth}.") }
-        return .Ok(ps.Value.Undefined)
+        return .Ok(.Undefined)
     }
     visited.push(oid)
     let res: Result<ps.Value, str> = if kind == KIND_ARRAY {
@@ -615,7 +615,7 @@ priv fn api_slot_to_value_rec(
                             .Err(e) => { let _ = visited.pop() ?? 0u32; return .Err(e) },
                         }
                     }
-                    .None => items.push(ps.Value.Hole),
+                    .None => items.push(.Hole),
                 }
             }
         } else {
@@ -626,7 +626,7 @@ priv fn api_slot_to_value_rec(
                     if budget < 24u64 { break }
                     let it: Slot = vm.heap.arrays[p][i]
                     if val_is_uninit(it) {
-                        items.push(ps.Value.Hole)
+                        items.push(.Hole)
                     } else {
                         match api_slot_to_value_rec(vm, it, depth + 1u32, max_depth, strict, mut budget, mut visited) {
                             .Ok(v) => items.push(move v),
@@ -636,7 +636,7 @@ priv fn api_slot_to_value_rec(
                 }
             }
         }
-        .Ok(ps.Value.Array { items: move items })
+        .Ok(.Array { items: move items })
     } else if kind == KIND_MAP {
         let keys: Vec<ps.Value> = []
         let vals: Vec<ps.Value> = []
@@ -658,7 +658,7 @@ priv fn api_slot_to_value_rec(
                 vals.push(move vv)
             }
         }
-        .Ok(ps.Value.Map { keys: move keys, values: move vals })
+        .Ok(.Map { keys: move keys, values: move vals })
     } else if kind == KIND_SET {
         let items: Vec<ps.Value> = []
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
@@ -674,7 +674,7 @@ priv fn api_slot_to_value_rec(
                 items.push(move kv)
             }
         }
-        .Ok(ps.Value.Set { items: move items })
+        .Ok(.Set { items: move items })
     } else {
         let keys: Vec<str> = []
         let vals: Vec<ps.Value> = []
@@ -695,7 +695,7 @@ priv fn api_slot_to_value_rec(
             keys.push(move ktxt)
             vals.push(move vv)
         }
-        .Ok(ps.Value.Object { keys: move keys, values: move vals })
+        .Ok(.Object { keys: move keys, values: move vals })
     }
     let _ = visited.pop() ?? 0u32
     res
@@ -717,11 +717,11 @@ priv fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
         let inp: OriginInput = vm.heap.labeled[p].inputs[i]
         let base_v: ps.Value = match api_slot_to_value_rec(vm, inp.val, 0u32, cap_d, false, mut budget, mut visited) {
             .Ok(v) => v,
-            .Err(_) => ps.Value.Undefined,
+            .Err(_) => .Undefined,
         }
         if inp.set != 0u32 {
             let ls: Vec<str> = lbl_labels_of(vm, inp.set)
-            inputs.push(ps.Value.Labeled { value: base_v, labels: ps.Labels { items: move ls }, parts: [] })
+            inputs.push(.Labeled { value: base_v, labels: ps.Labels { items: move ls }, parts: [] })
         } else {
             inputs.push(base_v)
         }
@@ -741,12 +741,12 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
         return SLOT_UNDEF
     }
     match v {
-        ps.Value.Undefined => SLOT_UNDEF,
-        ps.Value.Null => SLOT_NULL,
-        ps.Value.Hole => SLOT_UNINIT,
-        ps.Value.Bool { value } => val_bool(value),
-        ps.Value.Number { value } => val_num(value),
-        ps.Value.Str { value, utf16 } => {
+        .Undefined => SLOT_UNDEF,
+        .Null => SLOT_NULL,
+        .Hole => SLOT_UNINIT,
+        .Bool { value } => val_bool(value),
+        .Number { value } => val_num(value),
+        .Str { value, utf16 } => {
             if utf16.len() > 0u64 {
                 let units: Vec<u16> = []
                 for i in 0..utf16.len() { units.push(utf16[i]) }
@@ -761,12 +761,12 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
                 }
             }
         }
-        ps.Value.Bytes { data } => {
+        .Bytes { data } => {
             let bytes: Vec<u8> = []
             for i in 0..data.len() { bytes.push(data[i]) }
             std_make_uint8_array(mut vm, move bytes)
         }
-        ps.Value.Array { items } => {
+        .Array { items } => {
             if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
             let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
             let p: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
@@ -777,7 +777,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             }
             val_obj(aid)
         }
-        ps.Value.Object { keys, values } => {
+        .Object { keys, values } => {
             if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
             let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
             let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
@@ -789,7 +789,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             }
             val_obj(oid)
         }
-        ps.Value.Map { keys, values } => {
+        .Map { keys, values } => {
             let mid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
             let mp: u64 = vm.heap.objs[mid.to_u64()].payload.to_u64()
             let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
@@ -802,7 +802,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             }
             val_obj(mid)
         }
-        ps.Value.Set { items } => {
+        .Set { items } => {
             let sid: u32 = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
             let sp: u64 = vm.heap.objs[sid.to_u64()].payload.to_u64()
             for i in 0..items.len() {
@@ -812,7 +812,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             }
             val_obj(sid)
         }
-        ps.Value.Labeled { value, labels, parts } => {
+        .Labeled { value, labels, parts } => {
             let _ = parts
             if !vm.labels.cfg.enabled {
                 vm_throw_type(mut vm, "${origin_label} produced a labeled value, which a runtime without labels cannot hold.")
@@ -824,7 +824,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             for i in 0..labels.items.len() { ls.push(labels.items[i].clone()) }
             lbl_make_with_labels(mut vm, inner, ls)
         }
-        ps.Value.Error { name, message, stack } => {
+        .Error { name, message, stack } => {
             let kname: str = if name.len() > 0u64 { name.clone() } else { "Error" }
             let err: Slot = vm_make_error(mut vm, kname, message)
             if stack.len() > 0u64 && val_is_obj(err) {
@@ -838,7 +838,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             }
             err
         }
-        ps.Value.Function => SLOT_UNDEF,
+        .Function => SLOT_UNDEF,
     }
 }
 
@@ -910,17 +910,17 @@ priv fn api_run_error_from_diag(d: Diagnostic) -> ps.RunError {
 
 priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
     match g {
-        ps.Global.HostFn { name } => {
+        .HostFn { name } => {
             let idx: u32 = host_register_fn(mut vm, name, 0u32, HOST_FLAG_SYNC | HOST_FLAG_BLOOD, 0u64, 0u64)
             let slot: Slot = host_make_fn_slot(mut vm, idx)
             vm_define_global(mut vm, name, slot)
         }
-        ps.Global.Value { name, value } => {
+        .Value { name, value } => {
             let slot: Slot = api_value_to_slot(mut vm, value, "Binding '${name}'")
             if vm.has_exception || vm.has_fatal { return }
             vm_define_global(mut vm, name, slot)
         }
-        ps.Global.Namespace { name } => {
+        .Namespace { name } => {
             let ns_idx: u32 = host_register_ns(mut vm, name, 0u64, 0u64, 0u64, HOST_BLOOD_NS_TAG)
             let slot: Slot = host_make_ns(mut vm, ns_idx, -1i64, name)
             vm_define_global(mut vm, name, slot)
@@ -956,7 +956,7 @@ priv fn api_source_too_large_outcome(src: str, name: str, max_bytes: u64, logs: 
     let raw_d: Diagnostic = diag_parse(msg, src, 0u32)
     let formatted: Diagnostic = diag_format_parse_error(raw_d, src, name)
     ps.Outcome {
-        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+        result: .Failed { error: api_run_error_from_diag(formatted) },
         logs: logs.clone(),
     }
 }
@@ -966,7 +966,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     let lim: VmLimits = api_vm_limits_from_ps(spec.limits)
     if diag_limits_validate(lim) is .Some(msg) {
         return ps.Outcome {
-            result: ps.RunResult.Failed {
+            result: .Failed {
                 error: ps.RunError {
                     kind: "InvalidLimit",
                     message: msg,
@@ -985,7 +985,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     if precompiled is .Some(pc) {
         if pc.is_module {
             return ps.Outcome {
-                result: ps.RunResult.Failed {
+                result: .Failed {
                     error: ps.RunError {
                         kind: "InvalidCompiled",
                         message: "Cannot run a compiled module as a top-level script; pass a script compiled with ps.compile_script.",
@@ -1007,7 +1007,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     }
 
     // Purpose.Check: syntax/compile check of a synchronous module.
-    if spec.purpose is ps.Purpose.Check {
+    if spec.purpose is .Check {
         let check_src: str = match precompiled {
             .Some(pc) => pc.program.source.clone(),
             .None => script.code.clone(),
@@ -1018,17 +1018,17 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
         }
         if use_code_store {
             if ps.CodeStore.get(true, false, check_name, check_src) is .Some(_) {
-                return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
+                return ps.Outcome { result: .Done { value: .Undefined }, logs: [] }
             }
             match compiled_build(check_name, check_src, true, false, lim.max_source_bytes) {
                 .Ok(built) => {
                     ps.CodeStore.put(built)
-                    return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
+                    return ps.Outcome { result: .Done { value: .Undefined }, logs: [] }
                 }
                 .Err(err_d) => {
                     let formatted: Diagnostic = diag_format_parse_error(err_d, check_src, check_name)
                     return ps.Outcome {
-                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        result: .Failed { error: api_run_error_from_diag(formatted) },
                         logs: [],
                     }
                 }
@@ -1039,12 +1039,12 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
         if !comp.ok {
             let formatted: Diagnostic = diag_format_parse_error(comp.error, check_src, check_name)
             return ps.Outcome {
-                result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                result: .Failed { error: api_run_error_from_diag(formatted) },
                 logs: [],
             }
         }
         return ps.Outcome {
-            result: ps.RunResult.Done { value: ps.Value.Undefined },
+            result: .Done { value: .Undefined },
             logs: [],
         }
     }
@@ -1053,12 +1053,12 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     vm.use_blood_host = true
     vm.use_code_store = use_code_store
     match spec.mode {
-        ps.Mode.Plan { no_clock, no_random } => {
+        .Plan { no_clock, no_random } => {
             vm.plan_mode = true
             vm.no_clock_msg = no_clock.clone()
             vm.no_random_msg = no_random.clone()
         }
-        ps.Mode.World => {
+        .World => {
             vm.plan_mode = false
         }
     }
@@ -1114,7 +1114,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                 if !comp.ok {
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, pc.program.source, eff_n)
                     return ps.Outcome {
-                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        result: .Failed { error: api_run_error_from_diag(formatted) },
                         logs: vm.logs.clone(),
                     }
                 }
@@ -1136,7 +1136,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                             .Err(err_d) => {
                                 let formatted: Diagnostic = diag_format_parse_error(err_d, script.code, script_name)
                                 return ps.Outcome {
-                                    result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                                    result: .Failed { error: api_run_error_from_diag(formatted) },
                                     logs: vm.logs.clone(),
                                 }
                             }
@@ -1148,7 +1148,7 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                 if !comp.ok {
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
                     return ps.Outcome {
-                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        result: .Failed { error: api_run_error_from_diag(formatted) },
                         logs: vm.logs.clone(),
                     }
                 }
@@ -1163,13 +1163,13 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
 priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.labels.has_aborted {
         return ps.Outcome {
-            result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
+            result: .Failed { error: api_run_error_from_diag(vm.labels.aborted) },
             logs: vm.logs.clone(),
         }
     }
     if vm.has_fatal {
         return ps.Outcome {
-            result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.fatal) },
+            result: .Failed { error: api_run_error_from_diag(vm.fatal) },
             logs: vm.logs.clone(),
         }
     }
@@ -1187,7 +1187,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             if !lbl_result_crossing(mut vm, "uncaught") {
                 if vm.labels.has_aborted {
                     return ps.Outcome {
-                        result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
+                        result: .Failed { error: api_run_error_from_diag(vm.labels.aborted) },
                         logs: vm.logs.clone(),
                     }
                 }
@@ -1195,7 +1195,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
                 let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
                 vm.has_exception = false
                 return ps.Outcome {
-                    result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
+                    result: .Failed { error: api_run_error_from_diag(ref_err) },
                     logs: vm.logs.clone(),
                 }
             }
@@ -1207,14 +1207,14 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             rt_thrown_diag(mut vm, thrown)
         }
         return ps.Outcome {
-            result: ps.RunResult.Failed { error: api_run_error_from_diag(err) },
+            result: .Failed { error: api_run_error_from_diag(err) },
             logs: vm.logs.clone(),
         }
     }
     if !vm.program_done {
         let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, "The program stopped with an unresolved promise.")
         return ps.Outcome {
-            result: ps.RunResult.Failed { error: api_run_error_from_diag(err) },
+            result: .Failed { error: api_run_error_from_diag(err) },
             logs: vm.logs.clone(),
         }
     }
@@ -1225,7 +1225,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
         if !lbl_result_crossing(mut vm, "") {
             if vm.labels.has_aborted {
                 return ps.Outcome {
-                    result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
+                    result: .Failed { error: api_run_error_from_diag(vm.labels.aborted) },
                     logs: vm.logs.clone(),
                 }
             }
@@ -1233,7 +1233,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
             vm.has_exception = false
             return ps.Outcome {
-                result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
+                result: .Failed { error: api_run_error_from_diag(ref_err) },
                 logs: vm.logs.clone(),
             }
         }
@@ -1245,7 +1245,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
                     let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
                     let msg: str = "The result is ${jtext.len()} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
                     return ps.Outcome {
-                        result: ps.RunResult.Failed {
+                        result: .Failed {
                             error: api_run_error_from_diag(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg)),
                         },
                         logs: vm.logs.clone(),
@@ -1254,7 +1254,7 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             }
             .Err(je) => {
                 return ps.Outcome {
-                    result: ps.RunResult.Failed { error: api_run_error_from_diag(je) },
+                    result: .Failed { error: api_run_error_from_diag(je) },
                     logs: vm.logs.clone(),
                 }
             }
@@ -1262,11 +1262,11 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
     }
     match api_slot_to_value(vm, result_slot, lim.max_value_depth, true) {
         .Ok(val) => ps.Outcome {
-            result: ps.RunResult.Done { value: val },
+            result: .Done { value: val },
             logs: vm.logs.clone(),
         },
         .Err(msg) => ps.Outcome {
-            result: ps.RunResult.Failed {
+            result: .Failed {
                 error: api_run_error_from_diag(diag_new(DIAG_INVALID_DATA_VALUE, msg)),
             },
             logs: vm.logs.clone(),

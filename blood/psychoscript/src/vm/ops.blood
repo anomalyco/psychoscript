@@ -2581,7 +2581,7 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
         i += 1u64
     }
     idxs.sort_by(|a: u32, b: u32| -> std.Ordering {
-        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
     })
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(obj_id))

@@ -38,7 +38,7 @@ test "align010 #397: default max_value_depth is 256 across rt_eval and ps.run_pu
             name: "depth256.js",
             code: "let o = 1; for (let i = 0; i < 256; i++) o = { o }; return o;",
         })
-        assert pout.result is ps.RunResult.Done
+        assert pout.result is .Done
     }
 }
 
@@ -126,7 +126,7 @@ test "align010 #379 #383: OBJECT_BYTES, STRING_BYTES, max_result_bytes, and max_
         spec.limits.names = .Some(ps.LimitNames { max_objects: .None, max_strings: .None, max_heap_bytes: .None, max_result_bytes: .Some("api.maxResult") })
         let pout: ps.Outcome = ps.run_pure(spec, ps.Script { name: "r.js", code: "return 'too_big_string';" })
         match pout.result {
-            ps.RunResult.Failed { error } => {
+            .Failed { error } => {
                 assert error.kind == "ResultLimitExceeded"
                 assert error.message.contains("raise api.maxResult.")
             }

@@ -1,3 +1,4 @@
 Workspace {
-    members: ["psychoscript", "psychoscript/host", "psychoscript/ffi", "psychoscript-cli", "pkg/*"]
+    members: ["psychoscript", "psychoscript/host", "psychoscript/ffi", "psychoscript-cli"]
+    toolchain: "0.0.28"
 }

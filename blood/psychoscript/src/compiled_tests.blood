@@ -115,12 +115,12 @@ priv layer TccModCtrlMem(): TccModCtrl {
     fn resolve_mod(name: str) -> ps.ModuleSource {
         std.sync.Shared.with_mutex<TccModCfg, ps.ModuleSource>(st, |mut c: TccModCfg| -> ps.ModuleSource {
             if name == "mod_a" {
-                return ps.ModuleSource.Code { name: c.mod_a_name.clone(), code: c.mod_a_code.clone() }
+                return .Code { name: c.mod_a_name.clone(), code: c.mod_a_code.clone() }
             }
             if name == "mod_b" {
-                return ps.ModuleSource.Code { name: c.mod_b_name.clone(), code: c.mod_b_code.clone() }
+                return .Code { name: c.mod_b_name.clone(), code: c.mod_b_code.clone() }
             }
-            ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+            .Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
         })
     }
 }
@@ -128,17 +128,17 @@ priv layer TccModCtrlMem(): TccModCtrl {
 priv layer TccModHost: ps.Host needs { TccModCtrl } {
     fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
         if name == "pend" {
-            return ps.Return.Value { value: ps.labeled(ps.num(3.0f64), ps.labels(["pending:x"])) }
+            return .Value { value: ps.labeled(ps.num(3.0f64), ps.labels(["pending:x"])) }
         }
-        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown: ${name}") }
+        .Fail { failure: ps.failure("HostFailure", "unknown: ${name}") }
     }
-    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
-    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
     fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
-        ps.Resolved.Missing { failure: ps.failure("NotFound", "none") }
+        .Missing { failure: ps.failure("NotFound", "none") }
     }
     fn module(name: str) -> ps.ModuleSource { TccModCtrl.resolve_mod(name) }
-    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
 }
 
 // ---------------------------------------------------------------------------
@@ -208,21 +208,21 @@ return {
         for i in 0..100u64 {
             let spec: ps.RunSpec = ps.run_spec_default()
             spec.bindings = [
-                ps.Global.Value { name: "__bucket", value: ps.str("bucket-${i}") },
-                ps.Global.Value { name: "__idx", value: ps.num(i.to_f64()) },
+                .Value { name: "__bucket", value: ps.str("bucket-${i}") },
+                .Value { name: "__idx", value: ps.num(i.to_f64()) },
             ]
             let out: ps.Outcome = ps.run_pure_cached(spec, script)
             match out.result {
-                ps.RunResult.Done { value } => match value {
-                    ps.Value.Object { values, .. } => {
-                        match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                        match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                        match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
-                        match values[3u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
-                        match values[4u64] { ps.Value.Number { value: n } => assert n == 3.0f64, _ => assert false }
-                        match values[5u64] { ps.Value.Number { value: n } => assert n == 3.0f64, _ => assert false }
-                        match values[6u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
-                        match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                .Done { value } => match value {
+                    .Object { values, .. } => {
+                        match values[0u64] { .Bool { value: b } => assert b, _ => assert false }
+                        match values[1u64] { .Bool { value: b } => assert b, _ => assert false }
+                        match values[2u64] { .Bool { value: b } => assert b, _ => assert false }
+                        match values[3u64] { .Number { value: n } => assert n == 1.0f64, _ => assert false }
+                        match values[4u64] { .Number { value: n } => assert n == 3.0f64, _ => assert false }
+                        match values[5u64] { .Number { value: n } => assert n == 3.0f64, _ => assert false }
+                        match values[6u64] { .Number { value: n } => assert n == 0.0f64, _ => assert false }
+                        match values[7u64] { .Bool { value: b } => assert b, _ => assert false }
                         assert (ps.Value.text(values[8u64]) ?? "") == "bucket-${i}#${i}"
                     }
                     _ => assert false,
@@ -251,25 +251,25 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
         // 1. Source change under same name compiles & runs new code (both script and __ps_module)
         TccModCtrl.set("helper.js", "return 10;", "other.js", "return 0;")
         let o1: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "app.js", code: "return __ps_module('mod_a') + 1;" })
-        match o1.result { ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 11.0f64, _ => assert false }
+        match o1.result { .Done { value: .Number { value: n } } => assert n == 11.0f64, _ => assert false }
 
         TccModCtrl.set("helper.js", "return 20;", "other.js", "return 0;")
         let o2: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "app.js", code: "return __ps_module('mod_a') + 2;" })
-        match o2.result { ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 22.0f64, _ => assert false }
+        match o2.result { .Done { value: .Number { value: n } } => assert n == 22.0f64, _ => assert false }
 
         // 2. Module name change under identical source produces exact new stack trace file name
         let stack_src: str = "function boom() { throw new Error('boom'); } return boom();"
         let s_a: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "first.js", code: stack_src.clone() })
         let s_b: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "second.js", code: stack_src })
-        match s_a.result { ps.RunResult.Failed { error } => assert error.message.contains("first.js:") && !error.message.contains("second.js:"), _ => assert false }
-        match s_b.result { ps.RunResult.Failed { error } => assert error.message.contains("second.js:") && !error.message.contains("first.js:"), _ => assert false }
+        match s_a.result { .Failed { error } => assert error.message.contains("first.js:") && !error.message.contains("second.js:"), _ => assert false }
+        match s_b.result { .Failed { error } => assert error.message.contains("second.js:") && !error.message.contains("first.js:"), _ => assert false }
 
         TccModCtrl.set("alpha.js", "throw new Error('mboom');", "other.js", "return 0;")
         let m_a: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "main.js", code: "return __ps_module('mod_a');" })
         TccModCtrl.set("beta.js", "throw new Error('mboom');", "other.js", "return 0;")
         let m_b: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "main.js", code: "return __ps_module('mod_a');" })
-        match m_a.result { ps.RunResult.Failed { error } => assert error.message.contains("alpha.js:"), _ => assert false }
-        match m_b.result { ps.RunResult.Failed { error } => assert error.message.contains("beta.js:"), _ => assert false }
+        match m_a.result { .Failed { error } => assert error.message.contains("alpha.js:"), _ => assert false }
+        match m_b.result { .Failed { error } => assert error.message.contains("beta.js:"), _ => assert false }
 
         // 3. Mode.Plan vs Mode.World on the EXACT SAME pre-compiled script
         let compiled_clock: ps.Compiled = match ps.compile_script(ps.Script { name: "clk.js", code: "const t = Date.now(); const r = Math.random(); return t > 0 && r >= 0;" }, false, .None) {
@@ -277,56 +277,56 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
             .Err(_) => { assert false; return },
         }
         let world_out: ps.Outcome = ps.run_pure_compiled(ps.run_spec_default(), compiled_clock)
-        match world_out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => assert b, _ => assert false }
+        match world_out.result { .Done { value: .Bool { value: b } } => assert b, _ => assert false }
 
         let plan_spec: ps.RunSpec = ps.run_spec_default()
-        plan_spec.mode = ps.Mode.Plan { no_clock: "no-clock-msg", no_random: "no-rand-msg" }
+        plan_spec.mode = .Plan { no_clock: "no-clock-msg", no_random: "no-rand-msg" }
         let plan_out: ps.Outcome = ps.run_pure_compiled(plan_spec, compiled_clock)
         match plan_out.result {
-            ps.RunResult.Failed { error } => assert error.message.contains("no-clock-msg") && error.message.contains("clk.js:1:11"),
+            .Failed { error } => assert error.message.contains("no-clock-msg") && error.message.contains("clk.js:1:11"),
             _ => assert false,
         }
 
         // 4. Limits respected even on cache hit & pre-compiled script (max_source_bytes, max_array_length, timeout_ms)
         let lim_src: ps.Script = ps.Script { name: "lim.js", code: "const x = '012345678901234567890123456789'; return x.length;" }
         let ok_lim: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), lim_src)
-        assert ok_lim.result is ps.RunResult.Done { .. }
+        assert ok_lim.result is .Done { .. }
 
         let small_spec: ps.RunSpec = ps.run_spec_default()
         small_spec.limits.max_source_bytes = .Some(16u64)
         let rej_cached: ps.Outcome = ps.run_pure_cached(small_spec, lim_src)
         match rej_cached.result {
-            ps.RunResult.Failed { error } => assert error.kind == "ParseError" && error.message.contains("larger than 16 bytes"),
+            .Failed { error } => assert error.kind == "ParseError" && error.message.contains("larger than 16 bytes"),
             _ => assert false,
         }
         let pre_lim: ps.Compiled = match ps.compile_script(lim_src, false, .None) { .Ok(c) => c, .Err(_) => { assert false; return } }
         let rej_pre: ps.Outcome = ps.run_pure_compiled(small_spec, pre_lim)
         match rej_pre.result {
-            ps.RunResult.Failed { error } => assert error.kind == "ParseError" && error.message.contains("larger than 16 bytes"),
+            .Failed { error } => assert error.kind == "ParseError" && error.message.contains("larger than 16 bytes"),
             _ => assert false,
         }
 
         // Also max_source_bytes enforced on cached __ps_module!
         TccModCtrl.set("bigmod.js", "const s = 'abcdefghijklmnopqrstuvwxyz0123456789'; return s.length;", "other.js", "return 0;")
         let mod_ok: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "m1.js", code: "return __ps_module('mod_a');" })
-        assert mod_ok.result is ps.RunResult.Done { .. }
+        assert mod_ok.result is .Done { .. }
         let mod_small: ps.RunSpec = ps.run_spec_default()
         mod_small.limits.max_source_bytes = .Some(40u64)
         let mod_rej: ps.Outcome = ps.run_pure_cached(mod_small, ps.Script { name: "m2.js", code: "return __ps_module('mod_a');" })
         match mod_rej.result {
-            ps.RunResult.Failed { error } => assert error.message.contains("larger than 40 bytes"),
+            .Failed { error } => assert error.message.contains("larger than 40 bytes"),
             _ => assert false,
         }
 
         // 5. Script vs sync module separation (identical name & source containing top-level await)
         let await_code: str = "const v = await Promise.resolve(99); return v;"
         let as_script: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "same.js", code: await_code.clone() })
-        match as_script.result { ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 99.0f64, _ => assert false }
+        match as_script.result { .Done { value: .Number { value: n } } => assert n == 99.0f64, _ => assert false }
 
         TccModCtrl.set("same.js", await_code, "other.js", "return 0;")
         let as_mod: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "caller.js", code: "return __ps_module('mod_a');" })
         match as_mod.result {
-            ps.RunResult.Failed { error } => assert error.message.contains("await"),
+            .Failed { error } => assert error.message.contains("await"),
             _ => assert false,
         }
 
@@ -334,7 +334,7 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
         let cmod: ps.Compiled = match ps.compile_module("only_mod.js", "return 1;", false, .None) { .Ok(c) => c, .Err(_) => { assert false; return } }
         let wrong_use: ps.Outcome = ps.run_pure_compiled(ps.run_spec_default(), cmod)
         match wrong_use.result {
-            ps.RunResult.Failed { error } => assert error.kind == "InvalidCompiled",
+            .Failed { error } => assert error.kind == "InvalidCompiled",
             _ => assert false,
         }
     }
@@ -411,21 +411,21 @@ return {
         // Run 5 times on fresh VMs (1st compiles & caches; 2nd..5th instantiate from CodeStore!)
         for k in 1..6u64 {
             let spec: ps.RunSpec = ps.run_spec_default()
-            spec.bindings = [ps.Global.Value { name: "__n", value: ps.num(k.to_f64()) }]
+            spec.bindings = [.Value { name: "__n", value: ps.num(k.to_f64()) }]
             let out: ps.Outcome = ps.run_pure_cached(spec, main_script)
             match out.result {
-                ps.RunResult.Done { value } => match value {
-                    ps.Value.Array { items } => {
+                .Done { value } => match value {
+                    .Array { items } => {
                         assert items.len() == 9u64
                         assert (ps.Value.text(items[0u64]) ?? "") == "hi:${k}!${k * 2u64}:child-field"
-                        match items[1u64] { ps.Value.Number { value: n } => assert n == (k + 5u64).to_f64(), _ => assert false }
-                        match items[2u64] { ps.Value.Number { value: n } => assert n == 55296.0f64, _ => assert false }
+                        match items[1u64] { .Number { value: n } => assert n == (k + 5u64).to_f64(), _ => assert false }
+                        match items[2u64] { .Number { value: n } => assert n == 55296.0f64, _ => assert false }
                         assert (ps.Value.text(items[3u64]) ?? "") == "${9007199254740993u64 + k}"
                         assert (ps.Value.text(items[4u64]) ?? "") == "${k}"
                         assert (ps.Value.text(items[5u64]) ?? "") == "undefined"
                         assert (ps.Value.text(items[6u64]) ?? "") == "a\\nb|c::${k}"
                         assert (ps.Value.text(items[7u64]) ?? "").contains("secretBinding")
-                        match items[8u64] { ps.Value.Number { value: n } => assert n == (k + k + 1u64).to_f64(), _ => assert false }
+                        match items[8u64] { .Number { value: n } => assert n == (k + k + 1u64).to_f64(), _ => assert false }
                     }
                     _ => assert false,
                 }
