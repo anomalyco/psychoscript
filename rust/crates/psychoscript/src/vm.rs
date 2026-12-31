@@ -6845,6 +6845,12 @@ impl Vm {
                                 throw!(self.range_error("Invalid array length"));
                             }
                             self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
+                            // Copying the elements costs by their number, not as one instruction
+                            // (opencode/psychoscript#534): a spread past the safe interval looks at the clock.
+                            if !items.is_empty() {
+                                self.check_time()?;
+                            }
+                            self.spend((items.len() as i32 / 256).clamp(0, i32::MAX / 2));
                             self.heap.mark_contained_slice(&items);
                             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
                                 arr.extend(items.into_iter().map(Slot::pack));
