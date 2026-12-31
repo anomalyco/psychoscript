@@ -573,6 +573,26 @@ test "parser refuses empty oversized and too deep sources" {
     assert nested.error.message == "maximum parse depth exceeded"
 }
 
+test "parser refuses assigning to something that is not a reference" {
+    let bad: Vec<str> = ["4 = 1;", "try { 4 = 1 } catch (e) {}", "f() = 1;", "a + b += 1;", "[4] = [1];", "({ a: 4 } = {});", "[...f()] = [];", "for ([4] of []) {}", "(4) => 1;", "4++;", "--f();", "(a, b)++;"]
+    for src in bad {
+        let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE)
+        if r.ok || r.error.kind != DIAG_PARSE_ERROR || r.error.message != "Assigning to rvalue" {
+            assert "${src} -> ${r.ok}:${r.error.message}" == ""
+        }
+    }
+    let at: ParseResult = ps_parse_program("try { 4 = 1 } catch (e) {}", TC_MAX_SOURCE)
+    assert at.error.line == 1u32
+    assert at.error.col == 7u32
+    let good: Vec<str> = ["a = 1;", "(a) = 1;", "a.b = 1;", "a[0] += 1;", "(a.b) = 1;", "[a, b.c, ...d[0]] = x;", "({ a, b: c.d = 1, ...e } = x);", "for ([a.b] of x) {}", "a++;", "--a.b;", "(a)++;"]
+    for src in good {
+        let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE)
+        if !r.ok {
+            assert "${src} -> ${r.error.message}" == ""
+        }
+    }
+}
+
 test "parser reports exact line and column" {
     let r: ParseResult = ps_parse_program("let a = 1;\nlet b = ;\n", TC_MAX_SOURCE)
     assert r.ok == false
