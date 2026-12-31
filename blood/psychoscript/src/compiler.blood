@@ -3027,6 +3027,8 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         let nm: u32 = str_intern(mut strs, a.exprs[target].str_val)
         let hit: RefHit = comp_find(c, nm)
         if hit.found == false {
+            // comp_throw_undeclared pops the value being assigned; an update has not pushed one.
+            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
             comp_throw_undeclared(mut c, mut strs, a.exprs[target].str_val, pos)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
             return
