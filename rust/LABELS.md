@@ -55,7 +55,7 @@ doesn't call `Runtime::labels` makes no labeled value; its only cost is the code
 | Labels on what a host function gets | each labeled value of its arguments arrives as `HostValue::Labeled`, wherever it is; `labels()` (its own), `unlabeled()` (also without the feature, where it is the value itself), `all_labels()` (its own and everything it holds). `as_str`, `as_f64`, `get` and `to_json` don't see through labels: `to_json` of a value that holds a labeled one is `None` |
 | Explicit declassification | `HostValue::declassify(pick)`: the labels `pick` chooses taken off the value and all it holds, an error's cause and fields too, in a loop (a deep value can't overflow the stack). A host function the program calls to declassify returns that. For a direct function (`HostFunction::direct`), `HostCtx::labels`, `HostCtx::label` and `HostCtx::unlabel` work on the program's value in place |
 | A direct function's view | `HostCtx`'s methods read a labeled value as the value itself (`text`, `bytes`, `keys`, `is_array`, a call of it, a write to it); what `get`, `get_index` and `for_each_own` read from a labeled object carries its labels, as in the program. `Val`'s own methods don't see through labels |
-| The decision | `Decision { kind, labels, location, module, detail }`: `location` is the 1-based line and column, as `Call::location` gives it, in the named module `module` (`Session::eval_module`, `HostCtx::eval_module`) or, when that is `None`, the program; `detail` names the built-in for `DecisionKind::Builtin` |
+| The decision | `Decision { kind, labels, location, module, detail }`: `location` is the 1-based line and column, as `Call::location` gives it, in the named module `module` (`Session::eval_module`, `HostCtx::eval_module`) or, when that is `None`, the program; `detail` names the built-in for `DecisionKind::Builtin`, and is `Object.assign` for the `DecisionKind::Key` it asks of a labeled source |
 | Ask about derivations too | `Runtime::derivations(pick, hook)`, `pick: Fn(&Label) -> bool`, `hook: Fn(&Derivation) -> Result<Derived, Failure>` (see Derivations) |
 | What made a decision's value | `Decision::origin()`: `Origin { op, inputs }`, for a value an allowed derivation made (see Derivations) |
 
@@ -184,7 +184,7 @@ the operands.
 | `delete o.k` through a labeled object, `delete o[k]` with `k` labeled | labeled boolean |
 | Destructuring (`const { a } = o`, `const [x, y] = arr`) | each binding labeled |
 | Object spread and rest (`{ ...o }`, `{ ...s }` of a labeled string, `const { a, ...rest } = o`) | the object it makes and each copied value labeled, also when nothing is copied |
-| `Object.assign` from a labeled source | each copied value labeled |
+| `Object.assign` from a labeled source | each copied value labeled; the keys it writes onto the target are not, after the hook allowed them (`Key`) |
 | `await` of a labeled promise or thenable, `then`, `catch` and `finally` on one | the value or reason, labeled |
 | `yield*`, `for await` over a labeled iterable | each value labeled |
 | An error whose `name` or `message` is labeled | its text (`String(e)`, `e.stack`, `JSON.stringify`) and the `HostValue::Error` a host gets carry the labels |
@@ -213,7 +213,7 @@ itself; refused, the failure is thrown there.
 | `??`, `?.`, a default value (`(a = 1) => a`, `const { a = 1 } = o`) | `Nullish` |
 | `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, a typed-array or iterator callback method on a labeled receiver, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
 | `Promise.all`/`allSettled`/`any`/`race` given a labeled iterable, `Array.from`/`Array.fromAsync` given any labeled source (iterable, array-like object or primitive), `Map.groupBy` and `Object.groupBy` given a labeled source, a typed array's `from` given a labeled source, `Iterator.prototype.flatMap`'s callback returning a labeled iterable | `Iterate` (a refusal rejects a promise combinator's or `Array.fromAsync`'s promise, or ends the run on `Abort`; the others throw) |
-| `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, an `Object.fromEntries` entry's key, with `k` labeled | `Key` |
+| `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, an `Object.fromEntries` entry's key, with `k` labeled, `Object.assign` from a labeled source (`detail` is `Object.assign`) | `Key` |
 | `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key, and a `new Map`/`new WeakMap` entry's labeled key | `MapKey` |
 | Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in (`map`, `forEach`, `Promise.prototype.then`/`catch`/`finally`, `Promise.try`, `Map`/`WeakMap` `getOrInsertComputed`, `Array.from`/`Array.fromAsync`, `Object`/`Map.groupBy`, typed-array and iterator callback methods, ...), `new Promise`'s labeled executor, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |

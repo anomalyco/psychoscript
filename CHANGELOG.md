@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rust `labels`: `Object.assign` from a labeled source now asks the hook (`DecisionKind::Key`, `detail`
+  `Object.assign`) before writing the source's keys onto the target, which can't carry the source's labels. Before,
+  `Object.keys(Object.assign({}, s))` gave the labeled source's keys as plain text with no decision.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

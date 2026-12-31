@@ -155,7 +155,9 @@ pub enum DecisionKind {
     /// Iterating a labeled value: `for-of`, `for-in`, `yield*`, a spread into a call, or a built-in that visits a
     /// labeled array or calls back for each of its elements.
     Iterate,
-    /// A computed property key: `o[k]`, `k in o`, `delete o[k]`, a computed key in a literal or class.
+    /// A computed property key: `o[k]`, `k in o`, `delete o[k]`, a computed key in a literal or class; or
+    /// `Object.assign` from a labeled source, whose keys it writes onto a target that can't carry its labels
+    /// ([`Decision::detail`] is `"Object.assign"`).
     Key,
     /// A `Map`, `Set`, `WeakMap` or `WeakSet` key.
     MapKey,
@@ -186,7 +188,7 @@ pub struct Decision<'a> {
     /// `location` counts; `None` in the program itself.
     pub module: Option<&'a str>,
     /// What decides, where the kind alone doesn't say: the built-in's name for [`DecisionKind::Builtin`] and the
-    /// callback built-ins' branches.
+    /// callback built-ins' branches, and `"Object.assign"` for the [`DecisionKind::Key`] it asks of a labeled source.
     pub detail: Option<&'a str>,
     pub(crate) vm: Option<&'a crate::vm::Vm>,
     pub(crate) value: Option<crate::value::Value>,
