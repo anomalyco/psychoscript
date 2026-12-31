@@ -3540,6 +3540,10 @@ priv fn ops_json_invalid(msg: str) -> Diagnostic {
 /// The diagnostic for a failure thrown by a toJSON call, carrying the thrown error's message when
 /// it is an Error object. The exception itself stays in the VM for the caller.
 priv fn ops_json_thrown(vm: Vm) -> Diagnostic {
+    // A limit that fires inside a getter stops the run with a fatal, not an exception.
+    if vm.has_fatal {
+        return vm.fatal.clone()
+    }
     if vm.has_exception && val_is_obj(vm.exception) {
         let id: u32 = val_as_id(vm.exception)
         if ops_obj_kind(vm, id) == KIND_ERROR {

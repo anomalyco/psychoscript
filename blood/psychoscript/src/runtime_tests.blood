@@ -407,6 +407,28 @@ while (true) { }
     }
 }
 
+test "runtime: a limit reached in a getter of the result keeps its message (#551)" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, trt_steps(200000u64)) is .None
+        let steps: OutcomeData = rt_eval(mut rt, "return { get x() { for (;;) {} } }")
+        assert !steps.ok
+        assert steps.error.kind == DIAG_STEP_EXCEEDED
+        assert steps.error.message == "Execution exceeded the configured maxSteps budget."
+        let time: VmLimits = diag_limits_default()
+        time.has_timeout_ms = true
+        time.timeout_ms = 50u64
+        assert rt_set_limits(mut rt, time) is .None
+        let timed: OutcomeData = rt_eval(mut rt, "return { get x() { for (;;) {} } }")
+        assert !timed.ok
+        assert timed.error.kind == DIAG_TIMEOUT_EXCEEDED
+        assert timed.error.message == "Execution exceeded the configured timeoutMs budget."
+        let thrown: OutcomeData = rt_eval(mut rt, "return { get x() { throw new Error('why') } }")
+        assert !thrown.ok
+        assert thrown.error.message == "why"
+    }
+}
+
 test "runtime: max_source_bytes refuses oversized source with a parse error" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()
