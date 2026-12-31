@@ -319,6 +319,43 @@ test "parser accepts every arrow parameter form" {
     assert i.exprs[j].d == 0u32
 }
 
+test "parser ends a statement after an arrow with a block body" {
+    let two: Vec<str> = [
+        "a = (x) => { return x }\n(b)",
+        "a = () => {}\n[b]",
+        "a = () => {}\n`b`",
+        "a = () => {}\n/b/g",
+        "a = () => {}\n+b",
+        "a = x => {}\n(b)",
+        "a = async (x) => {}\n(b)",
+    ]
+    for i in 0..two.len() {
+        let r: ParseResult = ps_parse_program(two[i], TC_MAX_SOURCE)
+        assert r.ok
+        assert r.body_len == 2u32
+        let value: u32 = r.arena.exprs[r.arena.stmts[r.arena.id_pool[r.body_start]].a].b
+        assert r.arena.exprs[value].kind == EXPR_ARROW
+    }
+    let refused: Vec<str> = [
+        "() => {}(1)",
+        "() => {}.a",
+        "() => {}\n.a",
+        "() => {}\n?.a",
+        "() => {} || a",
+        "() => {} = a",
+    ]
+    for i in 0..refused.len() {
+        let r: ParseResult = ps_parse_program(refused[i], TC_MAX_SOURCE)
+        assert !r.ok
+    }
+    let (a, e) = tc_parse_first_expr("(() => {})\n(b)")
+    assert a.exprs[e].kind == EXPR_CALL
+    let (c, f) = tc_parse_first_expr("((x) => {}).name")
+    assert c.exprs[f].kind == EXPR_MEMBER
+    let (d, g) = tc_parse_first_expr("(() => {}) || b")
+    assert d.exprs[g].kind == EXPR_LOGICAL
+}
+
 test "parser builds destructuring patterns for declarations and params" {
     let r: ParseResult = ps_parse_program("let [a, , ...rest] = xs; let { b, c: d } = o;", TC_MAX_SOURCE)
     assert r.ok

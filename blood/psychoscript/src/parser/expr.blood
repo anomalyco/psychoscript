@@ -56,7 +56,8 @@ namespace ps
 // PAT_HOLE    -
 //
 // A parenthesized logical expression carries flag_a = true on its EXPR_LOGICAL node;
-// only the ?? / || / && mixing rule reads that bit.
+// only the ?? / || / && mixing rule reads that bit. A parenthesized arrow carries op = 1 on
+// its EXPR_ARROW node; without it no binary operator, call or member access may follow the arrow.
 
 priv const AST_NONE: u32 = 0xffff_ffffu32
 priv const MAX_PARSE_DEPTH: u32 = 256u32
@@ -653,7 +654,7 @@ priv fn pe_parse_assign(mut p: Parser) -> u32 {
         return pe_parse_async_ident_arrow(mut p)
     }
     let left: u32 = pe_parse_cond(mut p)
-    if p.has_err { return left }
+    if p.has_err || pe_is_bare_arrow(p, left) { return left }
     if p.lex.cur.kind == TOK_ARROW {
         return pe_parse_arrow_from(mut p, left, pos)
     }
@@ -779,6 +780,14 @@ priv fn pe_is_async_callee(p: Parser, id: u32) -> bool {
     return p.arena.exprs[callee].str_val == "async"
 }
 
+/// Whether `id` is an arrow function without parentheses around it. It is a whole
+/// assignment expression, so a `(`, `[`, template or binary operator after it is not part of it:
+/// on a new line it starts the next statement, on the same line it is a syntax error.
+priv fn pe_is_bare_arrow(p: Parser, id: u32) -> bool {
+    if id == AST_NONE { return false }
+    return p.arena.exprs[id].kind == EXPR_ARROW && p.arena.exprs[id].op == 0u8
+}
+
 priv fn pe_parse_arrow_from(mut p: Parser, params_expr: u32, pos: u32) -> u32 {
     let is_async: bool = pe_is_async_callee(p, params_expr)
     let params: Vec<u32> = pe_params_of_expr(mut p, params_expr, is_async)
@@ -875,7 +884,7 @@ priv fn pe_logical_group(p: Parser, id: u32) -> u8 {
 
 priv fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
     let left: u32 = pe_parse_unary(mut p)
-    if p.has_err { return left }
+    if p.has_err || pe_is_bare_arrow(p, left) { return left }
     let group: u8 = pe_logical_group(p, left)
     loop {
         let k: u8 = p.lex.cur.kind
@@ -997,6 +1006,7 @@ priv fn pe_parse_postfix(mut p: Parser) -> u32 {
 
 priv fn pe_parse_postfix_body(mut p: Parser) -> u32 {
     let expr: u32 = pe_parse_primary(mut p)
+    if pe_is_bare_arrow(p, expr) { return expr }
     loop {
         if p.has_err { break }
         let k: u8 = p.lex.cur.kind
@@ -1268,6 +1278,9 @@ priv fn pe_parse_paren(mut p: Parser) -> u32 {
     }
     if inner != AST_NONE && p.arena.exprs[inner].kind == EXPR_LOGICAL {
         p.arena.exprs[inner].flag_a = true
+    }
+    if inner != AST_NONE && p.arena.exprs[inner].kind == EXPR_ARROW {
+        p.arena.exprs[inner].op = 1u8
     }
     return inner
 }
