@@ -498,6 +498,90 @@ for (let i = 0; i < 2000; i++) { let t = { i: i }; wm.set(t, new Array(500).fill
     }
 }
 
+test "vm: gc while an operator converts its operands keeps both" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { const z = []; for (let i = 0; i < 150000; i++) z.push({ i, s: "s" + i }) };
+const str = (x) => ({ toString() { junk(); return "w" + x } });
+const num = (x) => ({ valueOf() { junk(); return x } });
+const both = (x) => ({ x, valueOf() { junk(); return {} }, toString() { junk(); return "w" + this.x } });
+const big = (x) => ({ valueOf() { junk(); return BigInt(x) * 100000000000000000000n } });
+[
+    str(1) + str(2),
+    both(1) + both(2),
+    (() => { let s = str(1); s += str(2); return s })(),
+    `$${str(1)}-$${str(2)}`,
+    `$${str(1)}$${str(2)}$${str(3)}`,
+    ("w" + 1) == str(1),
+    str(1) < str(2),
+    String(big(3) | big(1)),
+    ({ w1: { k: "v" + 1 } })[str(1)].k,
+    str(1) in { w1: 1 }
+].join("|")
+""")
+        assert got == "w1w2|w1w2|w1w2|w1-w2|w1w2w3|true|true|395152409328872325120|v1|true"
+    }
+}
+
+test "vm: gc while a typed array or Buffer converts its elements keeps the array and the elements" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { const z = []; for (let i = 0; i < 150000; i++) z.push({ i, s: "s" + i }) };
+const str = (x) => ({ toString() { junk(); return "w" + x } });
+const num = (x) => ({ valueOf() { junk(); return x } });
+const both = (x) => ({ x, valueOf() { junk(); return {} }, toString() { junk(); return "w" + this.x } });
+const big = (x) => ({ valueOf() { junk(); return BigInt(x) * 100000000000000000000n } });
+[
+    [...new Uint8Array([num(1), num(2)])],
+    [...Uint8Array.of(num(1), num(2))],
+    [...new Uint8Array({ length: 2, get 0() { junk(); return num(1) }, get 1() { junk(); return num(2) } })],
+    [...new Uint8Array([3, 1, 2]).toSorted((a, b) => { junk(); return a - b })],
+    new BigInt64Array([3n, 1n, 2n]).toSorted((a, b) => { junk(); return a < b ? -1 : 1 }).join(),
+    (() => { const t = new Uint8Array(3); t.set({ length: 2, get 0() { junk(); return num(1) }, get 1() { junk(); return num(2) } }, 1); return [...t] })(),
+    [...Buffer.from({ length: 2, get 0() { junk(); return num(1) }, get 1() { junk(); return num(2) } })],
+    (() => { const b = Buffer.alloc(3); b.write(str(1), num(1)); return [...b] })()
+].join("|")
+""")
+        assert got == "1,2|1,2|1,2|1,2,3|1,2,3|0,1,2|1,2|0,119,49"
+    }
+}
+
+test "vm: gc while a promise runs an executor, a callback or a then getter keeps the promise" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const junk = () => { const z = []; for (let i = 0; i < 150000; i++) z.push({ i, s: "s" + i }) };
+const str = (x) => ({ toString() { junk(); return "w" + x } });
+const num = (x) => ({ valueOf() { junk(); return x } });
+const both = (x) => ({ x, valueOf() { junk(); return {} }, toString() { junk(); return "w" + this.x } });
+const big = (x) => ({ valueOf() { junk(); return BigInt(x) * 100000000000000000000n } });
+[
+    (await Promise.try(() => { junk(); return { a: "x" + 1 } })).a,
+    await Promise.try(() => { junk(); throw new Error("b" + 1) }).catch((e) => e.message),
+    (await new Promise((r) => { junk(); r({ a: "x" + 2 }) })).a,
+    (await Promise.resolve({ get then() { junk(); return undefined }, a: "x" + 3 })).a,
+    (await Promise.try(() => ({ get then() { junk(); return undefined }, a: "x" + 4 }))).a
+].join("|")
+""")
+        assert got == "x1|b1|x2|x3|x4"
+    }
+}
+
+test "vm: an unknown Buffer encoding is named by its own text" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const message = (f) => { try { return f() } catch (e) { return e.message } };
+[
+    message(() => Buffer.from("a").toString("nope")),
+    message(() => Buffer.from("a").toString({ toString() { return "e" + 1 } })),
+    message(() => Buffer.from("a").toString(7)),
+    message(() => Buffer.from("abc", "nope")),
+    Buffer.from("616263", "hex").toString("latin1")
+].join("|")
+""")
+        assert got == "Unknown encoding: nope|Unknown encoding: e1|Unknown encoding: 7|Unknown encoding: nope|abc"
+    }
+}
+
 test "vm: max_steps stops an infinite loop with StepExceeded" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let kind: u8 = tvm_kind("""

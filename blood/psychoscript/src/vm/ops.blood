@@ -916,6 +916,17 @@ priv fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { 
     if !ops_obj_live(vm, id) { return .Some(s) }
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
     if ops_is_opaque_kind(kind) { return .Some(s) }
+    // Its conversion methods can drop the last other reference to `s`, and a second one may still
+    // have to run on it, so it stays on the VM stack until the conversion is done.
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(s)
+    let out: Option<Slot> = ops_obj_to_primitive(mut vm, s, kind, hint)
+    vm.stack.truncate(mark)
+    out
+}
+
+/// The conversion half of `ops_to_primitive`, for a live data object its caller keeps reachable.
+priv fn ops_obj_to_primitive(mut vm: Vm, s: Slot, kind: u8, hint: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let ex: Option<Slot> = ops_get_prop(mut vm, s, SYM_TO_PRIMITIVE, true)
     if ex is .None { return .None }
     let exv: Slot = if ex is .Some(x) { x } else { SLOT_UNDEF }
@@ -953,6 +964,35 @@ priv fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { 
     }
     vm_throw_type(mut vm, "Cannot convert object to primitive value.")
     .None
+}
+
+/// ToPrimitive of both operands of a binary operator, left first. Each conversion can run program
+/// code and with it a collection, so the operand still to convert and the primitive already made
+/// stay on the VM stack meanwhile.
+priv fn ops_to_primitive_pair(mut vm: Vm, a: Slot, b: Slot, hint: u8) -> Option<(Slot, Slot)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(a) && !val_is_obj(b) { return .Some((a, b)) }
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(b)
+    let pa: Option<Slot> = ops_to_primitive(mut vm, a, hint)
+    if pa is .Some(x) {
+        vm.stack.push(x)
+        let pb: Option<Slot> = ops_to_primitive(mut vm, b, hint)
+        vm.stack.truncate(mark)
+        if pb is .Some(y) { return .Some((x, y)) }
+        return .None
+    }
+    vm.stack.truncate(mark)
+    .None
+}
+
+/// `vm_gc_if_needed` for an operator that still needs `a` and `b`, which the dispatch loop may
+/// already have popped or a conversion just made.
+priv fn ops_gc_holding(mut vm: Vm, a: Slot, b: Slot) {
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(a)
+    vm.stack.push(b)
+    vm_gc_if_needed(mut vm)
+    vm.stack.truncate(mark)
 }
 
 /// The text `String(x)` shows for a value, without consulting a program's conversion methods.
@@ -1245,7 +1285,11 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
     if val_is_lbl(a) || val_is_lbl(b) {
         let ap: (Slot, u32) = lbl_unlabel(vm, a)
         let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let mark: u64 = vm.stack.len()
+        vm.stack.push(a)
+        vm.stack.push(b)
         let res: Option<Slot> = ops_arith(mut vm, ap.0, bp.0, op)
+        vm.stack.truncate(mark)
         if res is .None { return .None }
         let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         let set: u32 = lbl_union(mut vm, ap.1, bp.1)
@@ -1264,12 +1308,9 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
         if op == OP_MUL { return .Some(val_num(dx * dy)) }
         if op == OP_DIV { return .Some(val_num(dx / dy)) }
     }
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
-    if pb is .None { return .None }
-    let pa_v: Slot = if pa is .Some(x) { x } else { SLOT_UNDEF }
-    let pb_v: Slot = if pb is .Some(x) { x } else { SLOT_UNDEF }
+    let prims: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_NUMBER)
+    if prims is .None { return .None }
+    let (pa_v, pb_v): (Slot, Slot) = if prims is .Some(p) { p } else { (SLOT_UNDEF, SLOT_UNDEF) }
     if ops_is_opaque(vm, pa_v) || ops_is_opaque(vm, pb_v) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -1399,7 +1440,11 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
     if val_is_lbl(a) || val_is_lbl(b) {
         let ap: (Slot, u32) = lbl_unlabel(vm, a)
         let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let mark: u64 = vm.stack.len()
+        vm.stack.push(a)
+        vm.stack.push(b)
         let res: Option<Slot> = ops_add(mut vm, ap.0, bp.0)
+        vm.stack.truncate(mark)
         if res is .None { return .None }
         let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         let set: u32 = lbl_union(mut vm, ap.1, bp.1)
@@ -1429,7 +1474,7 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
                 return .None
             }
             if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
-                vm_gc_if_needed(mut vm)
+                ops_gc_holding(mut vm, a, b)
                 if vm.has_fatal { return .None }
             }
         }
@@ -1447,7 +1492,7 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
                 if !vm_check_str_limit(mut vm) { return .None }
                 if vm.limits.has_max_heap_bytes {
                     if gc_meter_charge(mut vm.meter, STRING_BYTES + 12u64) {
-                        vm_gc_if_needed(mut vm)
+                        ops_gc_holding(mut vm, a, b)
                         if vm.has_fatal { return .None }
                     }
                 }
@@ -1456,12 +1501,9 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
             }
         }
     }
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
-    if pb is .None { return .None }
-    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
-    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    let prims: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_DEFAULT)
+    if prims is .None { return .None }
+    let (x, y): (Slot, Slot) = if prims is .Some(p) { p } else { (SLOT_UNDEF, SLOT_UNDEF) }
     if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -1489,7 +1531,7 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
                 return .None
             }
             if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
-                vm_gc_if_needed(mut vm)
+                ops_gc_holding(mut vm, val_str(ia), val_str(ib))
                 if vm.has_fatal { return .None }
             }
         }
@@ -1530,7 +1572,11 @@ priv fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { 
     if val_is_lbl(a) || val_is_lbl(b) {
         let ap: (Slot, u32) = lbl_unlabel(vm, a)
         let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let mark: u64 = vm.stack.len()
+        vm.stack.push(a)
+        vm.stack.push(b)
         let res: Option<Slot> = ops_bitop(mut vm, op, ap.0, bp.0)
+        vm.stack.truncate(mark)
         if res is .None { return .None }
         let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         let set: u32 = lbl_union(mut vm, ap.1, bp.1)
@@ -1539,12 +1585,9 @@ priv fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { 
         if vm.has_exception || vm.has_fatal { return .None }
         return .Some(d)
     }
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
-    if pb is .None { return .None }
-    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
-    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    let prims: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_NUMBER)
+    if prims is .None { return .None }
+    let (x, y): (Slot, Slot) = if prims is .Some(p) { p } else { (SLOT_UNDEF, SLOT_UNDEF) }
     if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -2798,7 +2841,10 @@ priv fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Ho
             vm_throw_invalid_data(mut vm, "Binary operators require data values.")
             return .None
         }
+        let mark: u64 = vm.stack.len()
+        vm.stack.push(b)
         let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
+        vm.stack.truncate(mark)
         if pa is .None { return .None }
         let pv: Slot = if pa is .Some(x) { x } else { SLOT_UNDEF }
         return ops_loose_eq(mut vm, pv, b)
@@ -2808,7 +2854,10 @@ priv fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Ho
             vm_throw_invalid_data(mut vm, "Binary operators require data values.")
             return .None
         }
+        let mark: u64 = vm.stack.len()
+        vm.stack.push(a)
         let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
+        vm.stack.truncate(mark)
         if pb is .None { return .None }
         let pv: Slot = if pb is .Some(x) { x } else { SLOT_UNDEF }
         return ops_loose_eq(mut vm, a, pv)
@@ -2843,12 +2892,9 @@ priv fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Ho
 /// The result of one Abstract Relational Comparison: -1/0/1, or -2 for "undefined" (a NaN
 /// operand). The enclosing Option is None on a thrown failure.
 priv fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
-    if pb is .None { return .None }
-    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
-    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    let prims: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_NUMBER)
+    if prims is .None { return .None }
+    let (x, y): (Slot, Slot) = if prims is .Some(p) { p } else { (SLOT_UNDEF, SLOT_UNDEF) }
     if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
