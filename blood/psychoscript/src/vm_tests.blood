@@ -150,6 +150,22 @@ test "vm: ternary and short-circuit operators return an operand, not a boolean" 
     }
 }
 
+test "vm: logical assignment to a constant only throws when it would assign" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const a = 1; const b = 0; const n = null; let k = 0;
+const r = [a ||= 2, b &&= 2, a ??= 2];
+k = 7;
+let errs = [];
+try { b ||= 2 } catch (e) { errs.push(e instanceof TypeError) }
+try { a &&= 2 } catch (e) { errs.push(e instanceof TypeError) }
+try { n ??= 2 } catch (e) { errs.push(e instanceof TypeError) }
+[...r, k, ...errs].join(",")
+""")
+        assert got == "1,0,1,7,true,true,true"
+    }
+}
+
 test "vm: optional chaining and optional call stop at nullish" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let got: str = tvm_value("""
