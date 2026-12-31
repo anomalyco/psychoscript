@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rust: O(n) native built-ins (`Array.prototype.{fill,indexOf,lastIndexOf,includes,sort,toSorted}`, `String.prototype.{includes,indexOf,lastIndexOf,normalize}`, `JSON.stringify`, `console.table`) and large
+  (`> 128`-bit) `BigInt` binary operators now pace `timeout_ms` / `slice_ms` clock checks via a transient
+  `native_work_fuel` counter proportional to work done, without affecting `max_steps`, `handover`, or snapshots.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

@@ -285,7 +285,23 @@ impl Vm {
         {
             return Ok(self.big_small(r));
         }
-        let r = big_op(op, &self.big(x), &self.big(y));
+        let (xbits, ybits, r) = {
+            let xb = self.big(x);
+            let yb = self.big(y);
+            let r = big_op(op, &xb, &yb);
+            (xb.bits() as usize, yb.bits() as usize, r)
+        };
+        let rbits = r.as_ref().map_or(0, |n| n.bits() as usize);
+        let work = match op {
+            code::MUL | code::DIV | code::MOD => {
+                let xl = xbits.div_ceil(64).max(1);
+                let yl = ybits.div_ceil(64).max(1);
+                xl.saturating_mul(yl).saturating_mul(4)
+            }
+            code::POW => rbits.div_ceil(64).saturating_mul(64),
+            _ => xbits.max(ybits).max(rbits).div_ceil(64).saturating_mul(4),
+        };
+        self.charge_native_work(work)?;
         match r {
             Ok(n) => self.checked_big(n),
             Err(f) => Err(self.fail(f)),

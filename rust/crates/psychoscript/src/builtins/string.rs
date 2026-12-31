@@ -481,7 +481,9 @@ fn rfind16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
 
 fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let len = vm.atoms.sref(s).len16();
         let r = find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0);
+        vm.charge_native_work(r.unwrap_or(len))?;
         return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
     }
     simple(
@@ -494,7 +496,11 @@ fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             let n = arg_str(vm, "indexOf", args, 0)?;
             let len = vm.atoms.sref(s).len16() as f64;
             let from = pos_arg(vm, "indexOf", args, 1)?.clamp(0.0, len) as usize;
+            let hlen = vm.atoms.sref(s).len16();
             let r = find16(vm.atoms.sref(s), vm.atoms.sref(n), from);
+            vm.charge_native_work(r.map_or(hlen.saturating_sub(from), |idx| {
+                idx.saturating_sub(from) + 1
+            }))?;
             Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
         },
     )
@@ -502,7 +508,9 @@ fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn s_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let len = vm.atoms.sref(s).len16();
         let r = rfind16(vm.atoms.sref(s), vm.atoms.sref(*n), usize::MAX);
+        vm.charge_native_work(r.map_or(len, |idx| len.saturating_sub(idx)))?;
         return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
     }
     simple(
@@ -540,9 +548,10 @@ fn reject_regexp(vm: &mut Vm, args: &[Value], name: &str) -> Result<(), Value> {
 
 fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
-        return Ok(Value::Bool(
-            find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0).is_some(),
-        ));
+        let len = vm.atoms.sref(s).len16();
+        let r = find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0);
+        vm.charge_native_work(r.unwrap_or(len))?;
+        return Ok(Value::Bool(r.is_some()));
     }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "includes")?;
@@ -551,9 +560,12 @@ fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let n = arg_str(vm, "includes", &args, 0)?;
         let len = vm.atoms.sref(s).len16() as f64;
         let from = pos_arg(vm, "includes", &args, 1)?.clamp(0.0, len) as usize;
-        Ok(Value::Bool(
-            find16(vm.atoms.sref(s), vm.atoms.sref(n), from).is_some(),
-        ))
+        let hlen = vm.atoms.sref(s).len16();
+        let r = find16(vm.atoms.sref(s), vm.atoms.sref(n), from);
+        vm.charge_native_work(r.map_or(hlen.saturating_sub(from), |idx| {
+            idx.saturating_sub(from) + 1
+        }))?;
+        Ok(Value::Bool(r.is_some()))
     })
 }
 
@@ -1666,11 +1678,15 @@ fn normalize(vm: &mut Vm, s: StrId, args: &[Value]) -> Res {
         )));
     }
     let text = vm.text(s);
+    let byte_len = text.len();
     if text.is_ascii() {
+        vm.charge_native_work(byte_len)?;
         return Ok(Value::Str(s));
     }
     let out = normalize_text(text, &form);
-    if out == text {
+    let unchanged = out == text;
+    vm.charge_native_work(byte_len.saturating_mul(8))?;
+    if unchanged {
         return Ok(Value::Str(s));
     }
     Ok(vm.string_val(out))

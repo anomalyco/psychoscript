@@ -2247,7 +2247,9 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             .collect::<Vec<_>>()
             .join("\t"),
     ];
+    let cols_per_row = keys.len().max(1).saturating_mul(32);
     for (index, cells) in &rows {
+        vm.charge_native_work(cols_per_row)?;
         let mut line = vec![index.clone()];
         for k in &keys {
             let cell = match cells.iter().find(|(c, _)| c == k) {

@@ -1901,7 +1901,7 @@ fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let sparse = is_sparse(vm, id);
         let slice = items(vm, id);
         let r = if !sparse {
-            match slot_find_fwd(vm, slice, from, x, false) {
+            let found = match slot_find_fwd(vm, slice, from, x, false) {
                 Ok(found) => found,
                 Err(bail_at) => slice
                     .iter()
@@ -1909,7 +1909,10 @@ fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                     .skip(bail_at)
                     .find(|(_, s)| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
                     .map(|(i, _)| i),
-            }
+            };
+            let scanned = found.map_or(slice.len().saturating_sub(from), |idx| idx - from + 1);
+            vm.charge_native_work(scanned)?;
+            found
         } else {
             let r = slice
                 .iter()
@@ -1960,6 +1963,9 @@ fn a_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
                     .rev()
                     .find(|&i| !slice[i].is_uninit() && vm.strict_eq(&slice[i].get(), &x)),
             };
+            let start = from.min(slice.len().saturating_sub(1));
+            let scanned = r.map_or(start + 1, |idx| start.saturating_sub(idx) + 1);
+            vm.charge_native_work(scanned)?;
             return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
         }
         let tail = vm.sparse_tail(id);
@@ -1995,14 +2001,18 @@ fn a_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             return Ok(Value::Bool(includes_sparse(vm, id, &x, from, n)));
         }
         let slice = items(vm, id);
-        let found = match slot_find_fwd(vm, slice, from, x, true) {
-            Ok(hit) => hit.is_some(),
+        let hit = match slot_find_fwd(vm, slice, from, x, true) {
+            Ok(hit) => hit,
             Err(bail_at) => slice
                 .iter()
+                .enumerate()
                 .skip(bail_at)
-                .any(|&s| vm.same_value_zero(&undef_slot(s), &x)),
+                .find(|(_, s)| vm.same_value_zero(&undef_slot(**s), &x))
+                .map(|(i, _)| i),
         };
-        Ok(Value::Bool(found))
+        let scanned = hit.map_or(slice.len().saturating_sub(from), |idx| idx - from + 1);
+        vm.charge_native_work(scanned)?;
+        Ok(Value::Bool(hit.is_some()))
     })
 }
 
@@ -2627,6 +2637,7 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
         c.finish(vm, Ok(()))?;
         // Stable, as the reference's sort.
         keyed.sort_by_key(|k| k.0);
+        vm.charge_native_work(keyed.len().saturating_mul(16))?;
         let mut out: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
         out.extend(undefs);
         return Ok(out);
@@ -2660,6 +2671,7 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
                 },
             }
         });
+        vm.charge_native_work(keyed.len().saturating_mul(16))?;
         let mut out: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
         out.extend(undefs);
         return Ok(out);
@@ -2667,7 +2679,10 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
     let mut keys = Vec::with_capacity(primitives.len());
     // Equal BigInts, whose decimal text is slow to make, share one key.
     let mut texts = rustc_hash::FxHashMap::default();
-    for p in primitives.iter() {
+    for (i, p) in primitives.iter().enumerate() {
+        if i & 0xff == 0xff {
+            vm.charge_native_work(256 * 16)?;
+        }
         keys.push(match p {
             Value::Big(b) => match texts.get(b) {
                 Some(s) => *s,
@@ -2686,10 +2701,16 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
         sort_default_fuel(vm, &c, keyed.len());
     }
     c.finish(vm, Ok(()))?;
+    vm.charge_native_work(keyed.len().saturating_mul(8))?;
+    let mut cmps = 0usize;
     let mut sorted = merge_sort(
         vm,
         keyed,
         &mut |vm, a: &(StrId, Value), b: &(StrId, Value)| {
+            cmps += 1;
+            if cmps & 0x3ff == 0 {
+                vm.charge_native_work(1024 * 8)?;
+            }
             Ok(vm.atoms.sref(a.0).cmp16(vm.atoms.sref(b.0)).is_gt())
         },
     )?;
@@ -3304,6 +3325,7 @@ fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 && let Kind::Array(slots) = &mut vm.heap[id as usize].kind
             {
                 slots.fill(Slot::pack(v));
+                vm.charge_native_work(n)?;
             }
             return Ok(this);
         }
@@ -3327,6 +3349,7 @@ fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             if v.may_hold_obj() {
                 vm.heap.mark_contained(v);
             }
+            vm.charge_native_work(e - s)?;
         }
         Ok(this)
     })

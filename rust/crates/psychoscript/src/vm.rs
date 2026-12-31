@@ -2025,6 +2025,31 @@ impl Vm {
         self.spend(n);
     }
 
+    /// Charges bulk O(n) work performed inside a native built-in or large BigInt operation against a transient
+    /// clock-pacing counter so `timeout_ms` and `slice_ms` fire proportionally to work done, without affecting
+    /// `meter.handover`, `meter.steps`, `roundtrip_every`, or snapshots.
+    #[inline]
+    pub(crate) fn charge_native_work(&mut self, units: usize) -> Result<(), Value> {
+        if (self.limits.timeout_ms.is_none() && self.limits.slice_ms.is_none())
+            || self.replay_meter.is_some()
+        {
+            return Ok(());
+        }
+        let charge = i32::try_from((units >> 2).max(1)).unwrap_or(FUEL);
+        self.host.meter.native_work_fuel -= charge;
+        if self.host.meter.native_work_fuel <= 0 {
+            return self.native_time_check();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn native_time_check(&mut self) -> Result<(), Value> {
+        self.host.meter.native_work_fuel = FUEL;
+        self.check_time()
+    }
+
     /// Settles pending budget and accounts `extra` bulk steps against `Limits::max_steps`.
     #[inline(never)]
     fn settle_budget_plus(&mut self, extra: u64) {

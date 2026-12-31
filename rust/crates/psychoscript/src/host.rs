@@ -477,6 +477,9 @@ pub(crate) struct Meter {
     /// The steps spent against `Limits::max_steps` since the run, call or entry started: counted on the cold path
     /// (`Vm::budget_out`), so a run without the limit pays nothing for it.
     pub steps: u64,
+    /// Transient work counter that paces `timeout_ms` / `slice_ms` clock checks for O(n) native built-ins and
+    /// large BigInt operations without perturbing `handover`, `fuel`, `steps`, or snapshots.
+    pub native_work_fuel: i32,
 }
 
 impl RunHost {
@@ -524,6 +527,7 @@ impl RunHost {
                 bytecode: false,
                 counted: false,
                 steps: 0,
+                native_work_fuel: crate::vm::FUEL,
             },
             providers: None,
             extra: None,

@@ -487,6 +487,13 @@ fn stringify_in(vm: &mut Vm, v: &Value, opts: &Stringify, mode: &Mode) -> Result
     let empty = vm.atoms.intern_static("");
     vm.define(holder, empty, *v);
     let r = write_json(vm, &mut out, Key::Empty, *v, opts, mode, &mut stack, "");
+    if r.is_ok()
+        && !mode.restart.get()
+        && let Err(e) = vm.charge_native_work(out.len().saturating_mul(2))
+    {
+        restore_scratch(out);
+        return Err(e);
+    }
     match r {
         Ok(true) if !mode.restart.get() => {
             if out.capacity() <= SCRATCH_CAP {
@@ -793,6 +800,9 @@ fn write_items(
     }
     out.push('[');
     for i in 0..len {
+        if i & 0xff == 0xff {
+            vm.charge_native_work(256 * 16)?;
+        }
         if i > 0 {
             out.push(',');
         }
