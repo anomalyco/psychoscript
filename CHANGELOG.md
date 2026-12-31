@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: the first part of a `for` loop can be a comma expression (`for (a = 0, b = 3; a < b; a++, b--)`), as in the
+  TypeScript engine. Before, it was `SyntaxError: Expected ';'`. A `for...of` or `for...in` target that cannot be
+  assigned to, such as `for ((a, b) of xs)` or `for (4 of xs)`, is now `SyntaxError: Assigning to rvalue`.
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

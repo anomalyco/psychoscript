@@ -456,6 +456,49 @@ test "parser reads all for loop heads" {
     assert ar.stmts[await_loop].flag_a
 }
 
+test "parser reads a comma expression in a for loop's first part" {
+    let r: ParseResult = ps_parse_program("for (a = 0, b = 3; a < b; a++, b--) { }", TC_MAX_SOURCE)
+    assert r.ok
+    let ar: AstArena = r.arena
+    let sid: u32 = ar.id_pool[r.body_start]
+    assert ar.stmts[sid].kind == STMT_FOR
+    assert !ar.stmts[sid].flag_a
+    let init: u32 = ar.stmts[sid].a
+    assert ar.exprs[init].kind == EXPR_SEQ
+    assert ar.exprs[init].d == 2u32
+}
+
+test "parser refuses for-in and for-of targets that are not references" {
+    let bad: Vec<(str, u32)> = [
+        ("for (a, b of [1]) { }", 6u32),
+        ("for (a, b in {}) { }", 6u32),
+        ("for ((a, b) of [1]) { }", 7u32),
+        ("for (4 of [1]) { }", 6u32),
+        ("for (a = 1 of [1]) { }", 6u32),
+        ("for (f() in {}) { }", 6u32),
+    ]
+    for (src, col) in bad {
+        let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE)
+        assert !r.ok
+        assert r.error.kind == DIAG_PARSE_ERROR
+        assert r.error.message == "Assigning to rvalue"
+        assert r.error.line == 1u32
+        assert r.error.col == col
+    }
+    let good: Vec<str> = [
+        "for (a of [1]) { }",
+        "for ((a) of [1]) { }",
+        "for (a.b of [1]) { }",
+        "for (a[0] in {}) { }",
+        "for ([a, b.c] of [[1, 2]]) { }",
+        "for ({ a, b: c.d } of [{}]) { }",
+        "for (a of b, c) { }",
+    ]
+    for src in good {
+        assert ps_parse_program(src, TC_MAX_SOURCE).ok
+    }
+}
+
 test "parser reads switch cases including default" {
     let r: ParseResult = ps_parse_program("switch (x) { case 1: f(); break; default: g(); }", TC_MAX_SOURCE)
     assert r.ok
