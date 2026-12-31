@@ -451,6 +451,32 @@ a.length
     }
 }
 
+test "runtime: max_heap_bytes stops object spread and rest of a long string (#552)" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = trt_heap(67_108_864u64)
+        lim.has_timeout_ms = true
+        lim.timeout_ms = 10_000u64
+        let cases: Vec<str> = [
+            "try { ({ ...'ab'.repeat(2 ** 22) }) } catch (e) {} return 1",
+            "const { ...r } = 'ab'.repeat(2 ** 22); return Object.keys(r).length",
+            "const { a, ...r } = 'ab'.repeat(2 ** 22); return Object.keys(r).length",
+        ]
+        for i in 0..cases.len() {
+            let rt: Runtime = rt_new()
+            assert rt_set_limits(mut rt, lim) is .None
+            let out: OutcomeData = rt_eval(mut rt, cases[i])
+            if out.ok || out.error.kind != DIAG_MEMORY_LIMIT_EXCEEDED {
+                assert "case[${i}]:ok=${out.ok}:kind=${diag_kind_name(out.error)}:${out.error.message}" == ""
+            }
+        }
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, lim) is .None
+        let small: OutcomeData = rt_eval(mut rt, "const { 0: z, ...r } = 'xyz'; return JSON.stringify([{ ...'ab' }, z, r])")
+        assert small.ok
+        assert small.value_json == "\"[{\\\"0\\\":\\\"a\\\",\\\"1\\\":\\\"b\\\"},\\\"x\\\",{\\\"1\\\":\\\"y\\\",\\\"2\\\":\\\"z\\\"}]\""
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Persistent sessions
 // ---------------------------------------------------------------------------

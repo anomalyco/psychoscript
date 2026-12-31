@@ -3250,21 +3250,25 @@ priv fn ops_key_list_has(list: Vec<PropKey>, k: PropKey) -> bool {
 }
 
 /// The own enumerable keys a spread or rest copies from `src`, string keys and symbols included.
+/// A string's index keys are not listed here: there is one per code unit, so callers make them one
+/// at a time with `ops_spread_key_at` while the copy loop checks the time and heap budgets.
 priv fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> {
     let out: Vec<PropKey> = Vec.new<PropKey>()
-    if val_is_str(src) {
-        let sid: u32 = val_as_id(src)
-        let n: u64 = str_len_utf16(vm.strs, sid)
-        let i: u64 = 0u64
-        while i < n {
-            out.push(PropKey { key: str_from_u32(mut vm.strs, i.to_u32()), is_sym: false })
-            i += 1u64
-        }
-        return .Some(out)
-    }
     if !val_is_obj(src) { return .Some(out) }
     let id: u32 = val_as_id(src)
     .Some(ops_own_keys_full(mut vm, id, false, true))
+}
+
+/// How many keys a spread or rest copies from `src`: a string's length, otherwise `keys.len()`.
+priv fn ops_spread_count(vm: Vm, src: Slot, keys: Vec<PropKey>) -> u64 {
+    if val_is_str(src) { return str_len_utf16(vm.strs, val_as_id(src)) }
+    keys.len()
+}
+
+/// The `i`th key a spread or rest copies from `src`; a string's index key is made on demand.
+priv fn ops_spread_key_at(mut vm: Vm, src: Slot, keys: Vec<PropKey>, i: u64) -> PropKey {
+    if val_is_str(src) { return PropKey { key: str_from_u32(mut vm.strs, i.to_u32()), is_sym: false } }
+    keys[i]
 }
 
 /// Object rest in a destructuring pattern: a fresh object with every own enumerable property of
@@ -3284,17 +3288,27 @@ priv fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> 
         let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, plain_src)
         if keys_opt is .None { return .None }
         let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+        let n: u64 = ops_spread_count(vm, plain_src, keys)
         let oproto: i32 = vm.protos.object_proto.to_i32()
         let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
-        for i in 0..keys.len() {
-            let k: PropKey = keys[i]
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(val_obj(result))
+        vm.stack.push(src)
+        let i: u64 = 0u64
+        while i < n {
+            if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return .None }
+            let k: PropKey = ops_spread_key_at(mut vm, plain_src, keys, i)
             if !ops_key_list_has(skip, k) {
                 let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
-                if v_opt is .None { return .None }
+                if v_opt is .None { vm.stack.truncate(root_mark); return .None }
                 let v: Slot = if v_opt is .Some(x) { lbl_relabel(mut vm, x, src_set) } else { lbl_relabel(mut vm, SLOT_UNDEF, src_set) }
                 obj_define_prop(mut vm.heap, result, k.key, k.is_sym, v, PROP_DEFAULT)
+                if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES) }
             }
+            i += 1u64
         }
+        vm.stack.truncate(root_mark)
+        if !vm_heap_point_slot(mut vm, val_obj(result)) { return .None }
         return .Some(lbl_relabel(mut vm, val_obj(result), src_set))
     }
     if val_is_nullish(src) {
@@ -3318,19 +3332,27 @@ priv fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> 
     let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, src)
     if keys_opt is .None { return .None }
     let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+    let n: u64 = ops_spread_count(vm, src, keys)
     let oproto: i32 = vm.protos.object_proto.to_i32()
     let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(result))
+    vm.stack.push(src)
     let i: u64 = 0u64
-    while i < keys.len() {
-        let k: PropKey = keys[i]
+    while i < n {
+        if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return .None }
+        let k: PropKey = ops_spread_key_at(mut vm, src, keys, i)
         if !ops_key_list_has(skip, k) {
             let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
-            if v_opt is .None { return .None }
+            if v_opt is .None { vm.stack.truncate(root_mark); return .None }
             let v: Slot = if v_opt is .Some(x) { x } else { SLOT_UNDEF }
             obj_define_prop(mut vm.heap, result, k.key, k.is_sym, v, PROP_DEFAULT)
+            if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES) }
         }
         i += 1u64
     }
+    vm.stack.truncate(root_mark)
+    if !vm_heap_point_slot(mut vm, val_obj(result)) { return .None }
     .Some(val_obj(result))
 }
 
@@ -3346,11 +3368,17 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
         let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, inner)
         if keys_opt is .None { return false }
         let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+        let n: u64 = ops_spread_count(vm, inner, keys)
         let tid: u32 = val_as_id(plain_target)
-        for i in 0..keys.len() {
-            let k: PropKey = keys[i]
+        let root_mark: u64 = vm.stack.len()
+        vm.stack.push(target)
+        vm.stack.push(src)
+        let i: u64 = 0u64
+        while i < n {
+            if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return false }
+            let k: PropKey = ops_spread_key_at(mut vm, inner, keys, i)
             let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
-            if v_opt is .None { return false }
+            if v_opt is .None { vm.stack.truncate(root_mark); return false }
             let v: Slot = if v_opt is .Some(x) { lbl_relabel(mut vm, x, sset) } else { lbl_relabel(mut vm, SLOT_UNDEF, sset) }
             let own: Option<Prop> = obj_get_own(vm.heap, tid, k.key, k.is_sym)
             if own is .Some(prop) {
@@ -3359,9 +3387,12 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
                 }
             } else {
                 let _ = obj_define_prop(mut vm.heap, tid, k.key, k.is_sym, v, PROP_DEFAULT)
+                if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES) }
             }
+            i += 1u64
         }
-        return true
+        vm.stack.truncate(root_mark)
+        return vm_heap_point_slot(mut vm, target)
     }
     let dst: Slot = plain_target
     if val_is_nullish(src) { return true }
@@ -3381,14 +3412,15 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
     let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, src)
     if keys_opt is .None { return false }
     let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+    let n: u64 = ops_spread_count(vm, src, keys)
     let tid: u32 = val_as_id(dst)
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(dst)
     vm.stack.push(src)
     let i: u64 = 0u64
-    while i < keys.len() {
+    while i < n {
         if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return false }
-        let k: PropKey = keys[i]
+        let k: PropKey = ops_spread_key_at(mut vm, src, keys, i)
         let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
         if v_opt is .None { vm.stack.truncate(root_mark); return false }
         let v: Slot = if v_opt is .Some(x) { x } else { SLOT_UNDEF }
