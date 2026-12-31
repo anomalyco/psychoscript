@@ -23,25 +23,15 @@ priv fn std_norm_host(raw: str) -> str {
 }
 
 pub fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
-    let bs: [u8] = s
-    let octs: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
-    let part: u64 = 0u64
-    let pos: u64 = 0u64
-    while part < 4u64 {
-        let start: u64 = pos
-        while pos < bs.len() && bs[pos] != 46u8 { pos += 1u64 }
-        if pos == start { return .None }
-        let val: u64 = match std_parse_u64_strict(bs[start..pos]) { .Some(v) => v, .None => { return .None } }
-        if val > 255u64 { return .None }
-        octs[part] = val.to_u8()
-        part += 1u64
-        if part < 4u64 {
-            if pos >= bs.len() || bs[pos] != 46u8 { return .None }
-            pos += 1u64
-        }
+    let ip_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(s)?)
+    } catch {
+        std.Malformed { .. } => .None
     }
-    if pos != bs.len() { return .None }
-    .Some(octs)
+    match ip_opt {
+        .Some(ip) => .Some(ip.octets()),
+        .None => .None,
+    }
 }
 
 priv fn std_is_private_ipv4(ip: [u8; 4]) -> bool {
@@ -60,30 +50,76 @@ priv fn std_is_private_ipv4(ip: [u8; 4]) -> bool {
     false
 }
 
-priv fn std_is_private_ip_str(ip_raw: str) -> bool {
-    let s: str = std_norm_host(ip_raw)
-    if std_parse_ipv4(s) is .Some(v4) {
-        return std_is_private_ipv4(v4)
+priv fn std_ipv4_of_segs(high: u16, low: u16) -> [u8; 4] {
+    [
+        ((high >> 8u16) & 255u16).to_u8(),
+        (high & 255u16).to_u8(),
+        ((low >> 8u16) & 255u16).to_u8(),
+        (low & 255u16).to_u8()
+    ]
+}
+
+priv fn std_is_private_ipv6(ip: std.sys.Ipv6Addr) -> bool {
+    let octs: [u8; 16] = ip.octets()
+    let segs: [u16; 8] = [
+        std.bytes.load_u16_be(octs, 0u64),
+        std.bytes.load_u16_be(octs, 2u64),
+        std.bytes.load_u16_be(octs, 4u64),
+        std.bytes.load_u16_be(octs, 6u64),
+        std.bytes.load_u16_be(octs, 8u64),
+        std.bytes.load_u16_be(octs, 10u64),
+        std.bytes.load_u16_be(octs, 12u64),
+        std.bytes.load_u16_be(octs, 14u64)
+    ]
+    if segs[0u64] == 0u16 && segs[1u64] == 0u16 && segs[2u64] == 0u16 && segs[3u64] == 0u16 && segs[4u64] == 0u16 && segs[5u64] == 0u16 && segs[6u64] == 0u16 && (segs[7u64] == 0u16 || segs[7u64] == 1u16) {
+        return true
     }
-    if s.contains(":") {
-        // IPv6 private/reserved checks: ::, ::1, fc00::/7, fe80::/10, fec0::/10, ff00::/8,
-        // 2001:db8::/32, 2001::/32, 2002::/16, 64:ff9b::, ::ffff:a.b.c.d
-        if s == "::" || s == "::1" || s == "0:0:0:0:0:0:0:0" || s == "0:0:0:0:0:0:0:1" { return true }
-        if lbl_str_starts_with(s, "fc") || lbl_str_starts_with(s, "fd") { return true }
-        if lbl_str_starts_with(s, "fe8") || lbl_str_starts_with(s, "fe9") || lbl_str_starts_with(s, "fea") || lbl_str_starts_with(s, "feb") { return true }
-        if lbl_str_starts_with(s, "fec") || lbl_str_starts_with(s, "fed") || lbl_str_starts_with(s, "fee") || lbl_str_starts_with(s, "fef") { return true }
-        if lbl_str_starts_with(s, "ff") { return true }
-        if lbl_str_starts_with(s, "2001:db8:") || lbl_str_starts_with(s, "2001:0db8:") || lbl_str_starts_with(s, "2002:") || lbl_str_starts_with(s, "64:ff9b:") { return true }
-        if lbl_str_starts_with(s, "::ffff:") {
-            let sb: [u8] = s
-            let tail_b: std.bytes.Bytes = std.bytes.Bytes.new()
-            for i in 7u64..sb.len() { tail_b.push_byte(sb[i]) }
-            let tail: str = std.text.from_utf8_lossy(tail_b.view_of())
-            if std_parse_ipv4(tail) is .Some(v4) { return std_is_private_ipv4(v4) }
-            return true
+    if segs[0u64] == 0u16 && segs[1u64] == 0u16 && segs[2u64] == 0u16 && segs[3u64] == 0u16 && segs[4u64] == 0u16 && segs[5u64] == 0xffffu16 {
+        return std_is_private_ipv4(std_ipv4_of_segs(segs[6u64], segs[7u64]))
+    }
+    if (segs[0u64] & 0xfe00u16) == 0xfc00u16 || (segs[0u64] & 0xffc0u16) == 0xfe80u16 || (segs[0u64] & 0xffc0u16) == 0xfec0u16 || (segs[0u64] & 0xff00u16) == 0xff00u16 {
+        return true
+    }
+    if (segs[0u64] == 0x2001u16 && (segs[1u64] == 0x0db8u16 || segs[1u64] == 0u16)) || (segs[0u64] == 0x0100u16 && segs[1u64] == 0u16 && segs[2u64] == 0u16 && segs[3u64] == 0u16) {
+        return true
+    }
+    if (segs[0u64] == 0u16 && segs[1u64] == 0u16 && segs[2u64] == 0u16 && segs[3u64] == 0u16 && segs[4u64] == 0u16 && segs[5u64] == 0u16) || (segs[0u64] == 0u16 && segs[1u64] == 0u16 && segs[2u64] == 0u16 && segs[3u64] == 0u16 && segs[4u64] == 0xffffu16 && segs[5u64] == 0u16) {
+        return std_is_private_ipv4(std_ipv4_of_segs(segs[6u64], segs[7u64]))
+    }
+    if segs[0u64] == 0x0064u16 && segs[1u64] == 0xff9bu16 {
+        if segs[2u64] == 1u16 { return true }
+        if segs[2u64] == 0u16 && segs[3u64] == 0u16 && segs[4u64] == 0u16 && segs[5u64] == 0u16 {
+            return std_is_private_ipv4(std_ipv4_of_segs(segs[6u64], segs[7u64]))
         }
     }
+    if segs[0u64] == 0x2002u16 {
+        return std_is_private_ipv4(std_ipv4_of_segs(segs[1u64], segs[2u64]))
+    }
     false
+}
+
+priv fn std_is_private_ip_str(ip_raw: str) -> bool {
+    let s: str = std_norm_host(ip_raw)
+    if s.contains(":") {
+        let v6_opt: Option<std.sys.Ipv6Addr> = try {
+            .Some(std.sys.Ipv6Addr.parse(s)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match v6_opt {
+            .Some(ip) => return std_is_private_ipv6(ip)
+            .None => return true
+        }
+    }
+    let v4_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match v4_opt {
+        .Some(ip) => std_is_private_ipv4(ip.octets())
+        .None => false
+    }
 }
 
 priv fn std_host_matches_rule(host: str, rule_raw: str) -> bool {
@@ -93,7 +129,7 @@ priv fn std_host_matches_rule(host: str, rule_raw: str) -> bool {
         let suf_b: std.bytes.Bytes = std.bytes.Bytes.new()
         for i in 1u64..rb.len() { suf_b.push_byte(rb[i]) } // ".suffix"
         let dot_suf: str = std.text.from_utf8_lossy(suf_b.view_of())
-        return host.len() > dot_suf.len() && std_str_ends_with(host, dot_suf)
+        return host.len() > dot_suf.len() && std.text.ends_with(host, dot_suf)
     }
     host == rule
 }
@@ -147,9 +183,9 @@ priv fn std_parse_http_url(raw: str) -> StdParsedUrl {
     if colon >= bs.len() {
         return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: "", host: "", port: 0u32, path_query: "", origin: "" }
     }
-    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(colon)
     for i in 0..colon { sb.push_byte(bs[i]) }
-    let scheme: str = std_ascii_lower(std.text.from_utf8_lossy(sb.view_of()))
+    let scheme: str = std_ascii_lower(sb.into_str_lossy())
     if scheme != "http" && scheme != "https" {
         return StdParsedUrl { ok: false, err_msg: "fetch reaches http: and https: URLs, not ${scheme}:", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
     }
@@ -157,64 +193,43 @@ priv fn std_parse_http_url(raw: str) -> StdParsedUrl {
         return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
     }
     let auth_start: u64 = colon + 3u64
-    let auth_end: u64 = bs.len()
-    for i in auth_start..bs.len() {
-        if bs[i] == 47u8 || bs[i] == 63u8 || bs[i] == 35u8 { auth_end = i; break }
+    if auth_start >= bs.len() || bs[auth_start] == 47u8 || bs[auth_start] == 63u8 || bs[auth_start] == 35u8 {
+        return StdParsedUrl { ok: false, err_msg: "fetch URL has no host", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
     }
-    let frag_pos: u64 = bs.len()
-    for i in auth_end..bs.len() {
-        if bs[i] == 35u8 { frag_pos = i; break }
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(raw)?)
+    } catch {
+        std.Malformed { .. } => .None
     }
-    let pq: str = if auth_end < frag_pos {
-        let pqb: std.bytes.Bytes = std.bytes.Bytes.new()
-        if bs[auth_end] != 47u8 { pqb.push_byte(47u8) }
-        for i in auth_end..frag_pos { pqb.push_byte(bs[i]) }
-        std.text.from_utf8_lossy(pqb.view_of())
+    let u: std.url.Url = match parsed_opt {
+        .Some(v) => v
+        .None => { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }
+    }
+    let host_raw: str = u.host.clone()
+    let host_fixed: str = if host_raw.len() >= 2u64 && host_raw.byte(0u64) == 91u8 && host_raw.byte(host_raw.len() - 1u64) == 93u8 {
+        let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(host_raw.len() - 2u64)
+        for i in 1u64..(host_raw.len() - 1u64) { hb.push_byte(host_raw.byte(i)) }
+        hb.into_str_lossy()
     } else {
-        "/"
+        host_raw.clone()
     }
-    let host_start: u64 = auth_start
-    // Strip userinfo if present
-    for i in auth_start..auth_end {
-        if bs[i] == 64u8 { host_start = i + 1u64 }
-    }
-    let host: str = ""
-    let port: u32 = if scheme == "https" { 443u32 } else { 80u32 }
-    if host_start < auth_end && bs[host_start] == 91u8 {
-        // IPv6 literal [::1]:8080
-        let rb: u64 = auth_end
-        for i in (host_start + 1u64)..auth_end {
-            if bs[i] == 93u8 { rb = i; break }
-        }
-        if rb >= auth_end {
-            return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
-        }
-        let hb: std.bytes.Bytes = std.bytes.Bytes.new()
-        for i in (host_start + 1u64)..rb { hb.push_byte(bs[i]) }
-        host = std_ascii_lower(std.text.from_utf8_lossy(hb.view_of()))
-        if rb + 1u64 < auth_end && bs[rb + 1u64] == 58u8 {
-            match std_parse_u64_strict(bs[(rb + 2u64)..auth_end]) {
-                .Some(p) => { if p == 0u64 || p > 65535u64 { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }; port = p.to_u32() }
-                .None => { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }
-            }
-        }
-    } else {
-        let pcolon: u64 = auth_end
-        for i in host_start..auth_end {
-            if bs[i] == 58u8 { pcolon = i; break }
-        }
-        let hb: std.bytes.Bytes = std.bytes.Bytes.new()
-        for i in host_start..pcolon { hb.push_byte(bs[i]) }
-        host = std_ascii_lower(std.text.from_utf8_lossy(hb.view_of()))
-        if pcolon < auth_end {
-            match std_parse_u64_strict(bs[(pcolon + 1u64)..auth_end]) {
-                .Some(p) => { if p == 0u64 || p > 65535u64 { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }; port = p.to_u32() }
-                .None => { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }
-            }
-        }
-    }
+    let host: str = std_ascii_lower(host_fixed)
     if host.len() == 0u64 {
         return StdParsedUrl { ok: false, err_msg: "fetch URL has no host", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
+    }
+    let port: u32 = match u.port {
+        .Some(p) => {
+            if p == 0u16 {
+                return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
+            }
+            p.to_u32()
+        }
+        .None => if scheme == "https" { 443u32 } else { 80u32 }
+    }
+    let path0: str = if u.path.len() == 0u64 { "/" } else { u.path.clone() }
+    let pq: str = match u.query.clone() {
+        .Some(q) => "${path0}?${q}"
+        .None => path0
     }
     let orig: str = "${scheme}://${host}:${port}"
     StdParsedUrl {
@@ -230,21 +245,19 @@ priv fn std_parse_http_url(raw: str) -> StdParsedUrl {
 
 priv fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
     let trimmed: str = std.text.trim(loc)
-    let low: str = std_ascii_lower(trimmed)
-    if lbl_str_starts_with(low, "http://") || lbl_str_starts_with(low, "https://") {
-        return trimmed
-    }
-    let tb: [u8] = trimmed
     let host_part: str = if base.host.contains(":") { "[${base.host}]" } else { base.host.clone() }
     let def_port: bool = (base.scheme == "http" && base.port == 80u32) || (base.scheme == "https" && base.port == 443u32)
     let authority: str = if def_port { "${base.scheme}://${host_part}" } else { "${base.scheme}://${host_part}:${base.port}" }
-    if tb.len() >= 2u64 && tb[0u64] == 47u8 && tb[1u64] == 47u8 {
-        return "${base.scheme}:${trimmed}"
+    let base_str: str = "${authority}${base.path_query}"
+    let resolved_opt: Option<std.url.Url> = try {
+        .Some(std.url.resolve(base_str, trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
     }
-    if tb.len() > 0u64 && tb[0u64] == 47u8 {
-        return "${authority}${trimmed}"
+    match resolved_opt {
+        .Some(u) => u.href(),
+        .None => trimmed,
     }
-    "${authority}/${trimmed}"
 }
 
 
@@ -286,16 +299,16 @@ priv fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
                 let sb: std.bytes.Bytes = std.bytes.Bytes.new()
                 for j in 1u64..cb.len() { sb.push_byte(cb[j]) }
                 let dot_suf: str = std.text.from_utf8_lossy(sb.view_of())
-                if std_str_ends_with(host, dot_suf) { return true }
+                if std.text.ends_with(host, dot_suf) { return true }
             } else if lbl_str_starts_with(clean, ".") {
                 let cb: [u8] = clean
                 let bare_b: std.bytes.Bytes = std.bytes.Bytes.new()
                 for j in 1u64..cb.len() { bare_b.push_byte(cb[j]) }
                 let bare: str = std.text.from_utf8_lossy(bare_b.view_of())
-                if host == bare || std_str_ends_with(host, clean) { return true }
+                if host == bare || std.text.ends_with(host, clean) { return true }
             } else {
                 let dot_clean: str = ".${clean}"
-                if host == clean || std_str_ends_with(host, dot_clean) { return true }
+                if host == clean || std.text.ends_with(host, dot_clean) { return true }
             }
         }
         pos = if comma < bs.len() { comma + 1u64 } else { bs.len() }
@@ -727,10 +740,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs 
         }
     }
     out.push_str("--${boundary}--\r\n")
-    let bv: [u8] = out.view_of()
-    let vec: Vec<u8> = Vec.with_capacity<u8>(bv.len())
-    for k in 0..bv.len() { vec.push(bv[k]) }
-    (vec, "multipart/form-data; boundary=${boundary}")
+    (out.into_vec(), "multipart/form-data; boundary=${boundary}")
 }
 
 priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -987,20 +997,9 @@ priv fn std_op_fd_iter(mut vm: Vm, this_val: Slot, kind: i64) -> Slot {
 
 priv fn std_bytes_find(hay: [u8], needle: [u8], from: u64) -> i64 {
     if needle.len() == 0u64 { return from.to_i64() }
-    if hay.len() < needle.len() || from > hay.len() - needle.len() { return -1i64 }
-    let limit: u64 = hay.len() - needle.len()
-    let i: u64 = from
-    while i <= limit {
-        let ok: bool = true
-        let j: u64 = 0u64
-        while j < needle.len() {
-            if hay[i + j] != needle[j] { ok = false; break }
-            j += 1u64
-        }
-        if ok { return i.to_i64() }
-        i += 1u64
-    }
-    -1i64
+    if from > hay.len() { return -1i64 }
+    let at: u64 = std.bytes.find(hay, from, hay.len(), needle)
+    if at == hay.len() { -1i64 } else { at.to_i64() }
 }
 
 priv fn std_form_unescape_param(raw: str) -> str {
@@ -1614,7 +1613,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     let all_secrets: Vec<Vec<u8>> = []
     let url_rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw_url, SYNTAX_URL, "")
     if !url_rev.ok { return std_reject_coded(mut vm, "TypeError", url_rev.err_msg, "") }
-    if !std_bytes_is_valid_utf8(url_rev.bytes.view_of()) {
+    if !std.bytes.is_valid_utf8(url_rev.bytes.view_of()) {
         return std_reject_coded(mut vm, "TypeError", "the URL is not text", "")
     }
     let cur_url: str = std.text.from_utf8_lossy(url_rev.bytes.view_of())

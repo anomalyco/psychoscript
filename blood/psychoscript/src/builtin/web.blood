@@ -98,34 +98,17 @@ priv fn bi_web_concat3(a: str, b: str, c: str) -> str {
 
 // ASCII letter test.
 priv fn bi_web_is_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+    std.text.is_ascii_alpha(b)
 }
 
 // ASCII digit test.
 priv fn bi_web_is_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
+    std.text.is_ascii_digit(b)
 }
 
 // ASCII lowercase.
-@overflow(wrap)
 priv fn bi_web_lower_ascii(s: str) -> str {
-    let out: str = std.text.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-            i = i + 1u64
-        } else if b < 128u8 {
-            out.push_byte(b)
-            i = i + 1u64
-        } else {
-            let w: u64 = bi_web_utf8_width(b)
-            out.push(s[i..(i + w)].clone())
-            i = i + w
-        }
-    }
-    out
+    std.text.ascii_lower_str(s)
 }
 
 // UTF-8 sequence width from its lead byte (1..4).
@@ -135,22 +118,19 @@ priv fn bi_web_utf8_width(b: u8) -> u64 {
 
 // Index of byte b in s at or after from, or -1.
 priv fn bi_web_find_byte(s: str, b: u8, from: u64) -> i64 {
-    let i: u64 = from
-    while i < s.len() {
-        if s.byte(i) == b { return i.to_i64() }
-        i = i + 1u64
-    }
-    -1i64
+    let bs: [u8] = s
+    if from >= bs.len() { return -1i64 }
+    let at: u64 = std.bytes.find_byte(bs, from, bs.len(), b)
+    if at >= bs.len() { -1i64 } else { at.to_i64() }
 }
 
 // Index of the last byte b in s, or -1.
 priv fn bi_web_find_last(s: str, b: u8) -> i64 {
-    let i: u64 = s.len()
-    while i > 0u64 {
-        if s.byte(i - 1u64) == b { return (i - 1u64).to_i64() }
-        i = i - 1u64
+    let bs: [u8] = s
+    match std.bytes.rfind_byte(bs, b) {
+        .Some(i) => i.to_i64(),
+        .None => -1i64,
     }
-    -1i64
 }
 
 /// The uppercase hex digit of `v` (0..=15).
@@ -268,89 +248,17 @@ priv fn bi_web_escape_hash(s: str) -> str {
 }
 
 // application/x-www-form-urlencoded encoding.
-@overflow(wrap)
 priv fn bi_web_form_encode(s: str) -> str {
     let out: str = std.text.with_capacity(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        let plain: bool = bi_web_is_alpha(b) || bi_web_is_digit(b) || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8
-        if plain && b < 128u8 {
-            out.push_byte(b)
-        } else if b == 32u8 {
-            out.push_byte(43u8)
-        } else {
-            bi_web_push_pct(mut out, b)
-        }
-        i = i + 1u64
-    }
+    std.url.encode_form(mut out, s)
     out
 }
 
 // Forgiving form decoding: plus is a space, bad escapes stay literal, bad UTF-8 becomes U+FFFD.
-@overflow(wrap)
 priv fn bi_web_form_decode(s: str) -> str {
-    let bytes: Vec<u8> = Vec.with_capacity<u8>(s.len())
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b == 37u8 && i + 2u64 < s.len() {
-            let hi: i32 = bi_web_hex_val(s.byte(i + 1u64))
-            let lo: i32 = bi_web_hex_val(s.byte(i + 2u64))
-            if hi >= 0i32 && lo >= 0i32 {
-                bytes.push((hi * 16i32 + lo).to_u8())
-                i = i + 3u64
-                continue
-            }
-        }
-        if b == 43u8 {
-            bytes.push(32u8)
-            i = i + 1u64
-        } else if b < 128u8 {
-            bytes.push(b)
-            i = i + 1u64
-        } else {
-            let w: u64 = bi_web_utf8_width(b)
-            let k: u64 = 0u64
-            while k < w && i + k < s.len() {
-                bytes.push(s.byte(i + k))
-                k = k + 1u64
-            }
-            i = i + w
-        }
-    }
-    std.text.from_utf8_lossy(bytes)
-}
-
-// -- UTF-16 <-> UTF-8 offsets ------------------------------------------------------------
-
-// Byte offset of UTF-16 index target in text.
-@overflow(wrap)
-priv fn bi_web_u16_to_byte(text: str, target: u64) -> u64 {
-    let units: u64 = 0u64
-    let i: u64 = 0u64
-    while i < text.len() && units < target {
-        let b: u8 = text.byte(i)
-        let w: u64 = bi_web_utf8_width(b)
-        let add: u64 = if w == 4u64 { 2u64 } else { 1u64 }
-        if units + add > target { return i }
-        units = units + add
-        i = i + w
-    }
-    i
-}
-
-// UTF-16 index of byte offset target in text.
-@overflow(wrap)
-priv fn bi_web_byte_to_u16(text: str, target: u64) -> u64 {
-    let units: u64 = 0u64
-    let i: u64 = 0u64
-    while i < text.len() && i < target {
-        let w: u64 = bi_web_utf8_width(text.byte(i))
-        units = units + (if w == 4u64 { 2u64 } else { 1u64 })
-        i = i + w
-    }
-    units
+    let out: str = std.text.with_capacity(s.len())
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
 }
 
 // =======================================================================================
@@ -513,6 +421,7 @@ priv fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps
 
 // The components of a URL.
 priv struct BiWebUrlParts {
+    href: str,
     protocol: str,
     username: str,
     password: str,
@@ -523,9 +432,39 @@ priv struct BiWebUrlParts {
     hash: str,
 }
 
-// A copy of the parts.
-priv fn bi_web_parts_clone(p: BiWebUrlParts) -> BiWebUrlParts {
-    p.clone()
+// Build URL parts from a parsed standard-library URL.
+priv fn bi_web_parts_from_url(u: std.url.Url) -> BiWebUrlParts {
+    let href: str = u.href()
+    let protocol: str = "${u.scheme}:"
+    let username: str = u.username().to_owned()
+    let password: str = u.password().to_owned()
+    let hostname: str = u.host.clone()
+    let port: str = match u.port {
+        .Some(p) => "${p}",
+        .None => "",
+    }
+    let pathname: str = u.path.clone()
+    let query: Option<str> = u.query.clone()
+    let search: str = match query {
+        .Some(q) => if q.len() > 0u64 { "?${q}" } else { "" },
+        .None => "",
+    }
+    let fragment: Option<str> = u.fragment.clone()
+    let hash: str = match fragment {
+        .Some(f) => if f.len() > 0u64 { "#${f}" } else { "" },
+        .None => "",
+    }
+    BiWebUrlParts {
+        href: href,
+        protocol: protocol,
+        username: username,
+        password: password,
+        hostname: hostname,
+        port: port,
+        pathname: pathname,
+        search: search,
+        hash: hash,
+    }
 }
 
 // Whether a scheme is one of the special schemes.
@@ -539,39 +478,6 @@ priv fn bi_web_default_port(scheme: str) -> str {
     if scheme == "https" || scheme == "wss" { return "443" }
     if scheme == "ftp" { return "21" }
     ""
-}
-
-// Strip leading and trailing C0 controls and spaces, then all TAB/LF/CR.
-priv fn bi_web_clean(s: str) -> str {
-    let start: u64 = 0u64
-    while start < s.len() && s.byte(start) <= 32u8 { start = start + 1u64 }
-    let end: u64 = s.len()
-    while end > start && s.byte(end - 1u64) <= 32u8 { end = end - 1u64 }
-    let body: str = s[start..end].clone()
-    let dirty: bool = false
-    let i: u64 = 0u64
-    while i < body.len() {
-        let b: u8 = body.byte(i)
-        if b == 9u8 || b == 10u8 || b == 13u8 { dirty = true; break }
-        i = i + 1u64
-    }
-    if !dirty { return body }
-    let out: str = std.text.with_capacity(body.len())
-    i = 0u64
-    while i < body.len() {
-        let b: u8 = body.byte(i)
-        if b == 9u8 || b == 10u8 || b == 13u8 {
-            i = i + 1u64
-        } else if b < 128u8 {
-            out.push_byte(b)
-            i = i + 1u64
-        } else {
-            let w: u64 = bi_web_utf8_width(b)
-            out.push(body[i..(i + w)].clone())
-            i = i + w
-        }
-    }
-    out
 }
 
 // Index of a valid scheme colon, or -1.
@@ -589,20 +495,6 @@ priv fn bi_web_scheme_colon(s: str) -> i64 {
         }
     }
     -1i64
-}
-
-// Split off a trailing fragment.
-priv fn bi_web_take_hash(s: str) -> (str, str) {
-    let at: i64 = bi_web_find_byte(s, 35u8, 0u64)
-    if at < 0i64 { return (s.clone(), "") }
-    (s[0u64..at.to_u64()].clone(), s[at.to_u64()..s.len()].clone())
-}
-
-// Split off a trailing query.
-priv fn bi_web_take_query(s: str) -> (str, str) {
-    let at: i64 = bi_web_find_byte(s, 63u8, 0u64)
-    if at < 0i64 { return (s.clone(), "") }
-    (s[0u64..at.to_u64()].clone(), s[at.to_u64()..s.len()].clone())
 }
 
 // Replace backslashes with slashes.
@@ -624,13 +516,6 @@ priv fn bi_web_slashify(s: str) -> str {
         }
     }
     out
-}
-
-// s with every leading slash removed.
-priv fn bi_web_strip_leading_slashes(s: str) -> str {
-    let i: u64 = 0u64
-    while i < s.len() && (s.byte(i) == 47u8 || s.byte(i) == 92u8) { i = i + 1u64 }
-    s[i..s.len()].clone()
 }
 
 // Normalize dot segments in a path.
@@ -658,41 +543,6 @@ priv fn bi_web_normalize_path(path: str) -> str {
         i = i + 1u64
     }
     bi_web_join(out, "/")
-}
-
-// Everything up to and including the last slash of path.
-priv fn bi_web_base_dir(path: str) -> str {
-    let at: i64 = bi_web_find_last(path, 47u8)
-    if at < 0i64 { return "" }
-    path[0u64..(at.to_u64() + 1u64)].clone()
-}
-
-// Parse an authority and optional path into parts.
-priv fn bi_web_absolute_authority(protocol: str, scheme: str, special: bool, file: bool, rest: str, search_raw: str, hash_raw: str) -> Option<BiWebUrlParts> {
-    let slash: i64 = bi_web_find_byte(rest, 47u8, 0u64)
-    let auth: str = if slash < 0i64 { rest.clone() } else { rest[0u64..slash.to_u64()].clone() }
-    let path_raw: str = if slash < 0i64 { "" } else { rest[slash.to_u64()..rest.len()].clone() }
-    let people: Option<(str, str, str, str)> = bi_web_parse_authority(scheme, auth)
-    if people is .None { return .None }
-    let who: (str, str, str, str) = if people is .Some(v) { v } else { return .None }
-    if special && !file && who.2.len() == 0u64 { return .None }
-    let pathname: str = if special {
-        let norm: str = bi_web_normalize_path(bi_web_slashify(path_raw))
-        let esc: str = bi_web_escape(norm, 1u8)
-        if esc.len() == 0u64 { "/" } else { esc }
-    } else {
-        bi_web_escape(bi_web_normalize_path(path_raw), 1u8)
-    }
-    .Some(BiWebUrlParts {
-        protocol: protocol.clone(),
-        username: bi_web_escape(who.0, 0u8),
-        password: bi_web_escape(who.1, 0u8),
-        hostname: who.2.clone(),
-        port: who.3.clone(),
-        pathname: pathname,
-        search: bi_web_escape_query(search_raw),
-        hash: bi_web_escape_hash(hash_raw),
-    })
 }
 
 // Parse userinfo, host and port.
@@ -758,97 +608,25 @@ priv fn bi_web_parse_authority(scheme: str, auth: str) -> Option<(str, str, str,
     .Some((user, pass, lower, port))
 }
 
-// Resolve a reference against base parts.
-priv fn bi_web_parse_relative(base: BiWebUrlParts, r: str) -> Option<BiWebUrlParts> {
-    if r.len() == 0u64 {
-        let p: BiWebUrlParts = bi_web_parts_clone(base)
-        p.hash = ""
-        return .Some(p)
-    }
-    let (no_hash, hash_raw): (str, str) = bi_web_take_hash(r)
-    let (pre, search_raw): (str, str) = bi_web_take_query(no_hash)
-    if pre.len() >= 2u64 && pre.byte(0u64) == 47u8 && pre.byte(1u64) == 47u8 {
-        let scheme_text: str = if base.protocol.len() > 0u64 { base.protocol[0u64..(base.protocol.len() - 1u64)].clone() } else { "" }
-        return bi_web_parse_absolute(scheme_text, r, .Some(bi_web_parts_clone(base)))
-    }
-    let parts: BiWebUrlParts = bi_web_parts_clone(base)
-    let special: bool = base.protocol == "http:" || base.protocol == "https:" || base.protocol == "ws:" || base.protocol == "wss:" || base.protocol == "ftp:" || base.protocol == "file:"
-    let path: str = ""
-    if pre.len() > 0u64 && pre.byte(0u64) == 47u8 {
-        let norm: str = bi_web_normalize_path(if special { bi_web_slashify(pre) } else { pre.clone() })
-        path = bi_web_escape(norm, 1u8)
-    } else if pre.len() == 0u64 {
-        path = base.pathname.clone()
-    } else {
-        let merged: str = bi_web_concat2(bi_web_base_dir(base.pathname), pre)
-        let norm: str = bi_web_normalize_path(if special { bi_web_slashify(merged) } else { merged })
-        path = bi_web_escape(norm, 1u8)
-    }
-    let search: str = if pre.len() == 0u64 && search_raw.len() == 0u64 {
-        base.search.clone()
-    } else {
-        bi_web_escape_query(search_raw)
-    }
-    .Some(BiWebUrlParts {
-        protocol: parts.protocol,
-        username: parts.username,
-        password: parts.password,
-        hostname: parts.hostname,
-        port: parts.port,
-        pathname: path,
-        search: search,
-        hash: bi_web_escape_hash(hash_raw),
-    })
-}
-
-// Parse an absolute URL whose scheme is scheme and whose text after the colon is after.
-priv fn bi_web_parse_absolute(scheme: str, after: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlParts> {
-    let protocol: str = bi_web_concat2(scheme, ":")
-    let special: bool = bi_web_is_special(scheme)
-    let file: bool = scheme == "file"
-    let (no_hash, hash_raw): (str, str) = bi_web_take_hash(after)
-    let (pre_raw, search_raw): (str, str) = bi_web_take_query(no_hash)
-    let pre: str = if special { bi_web_slashify(pre_raw) } else { pre_raw }
-    let has_authority: bool = pre.len() >= 2u64 && pre.byte(0u64) == 47u8 && pre.byte(1u64) == 47u8
-    if special && !has_authority {
-        if pre.len() > 0u64 && pre.byte(0u64) == 47u8 {
-            let stripped: str = bi_web_strip_leading_slashes(pre)
-            return bi_web_absolute_authority(protocol, scheme, special, file, stripped, search_raw, hash_raw)
-        }
-        if base is .Some(b) {
-            if b.protocol == protocol {
-                return bi_web_parse_relative(b, after)
-            }
-        }
-        return .None
-    }
-    if has_authority {
-        return bi_web_absolute_authority(protocol, scheme, special, file, pre[2u64..pre.len()].clone(), search_raw, hash_raw)
-    }
-    let pathname: str = bi_web_escape(pre, 1u8)
-    .Some(BiWebUrlParts {
-        protocol: protocol,
-        username: "",
-        password: "",
-        hostname: "",
-        port: "",
-        pathname: pathname,
-        search: bi_web_escape_query(search_raw),
-        hash: bi_web_escape_hash(hash_raw),
-    })
-}
-
 // Parse input, resolving against base when present.
 priv fn bi_web_parse_url(input: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlParts> {
-    let s: str = bi_web_clean(input)
-    let colon: i64 = bi_web_scheme_colon(s)
-    if colon >= 0i64 {
-        let scheme_text: str = bi_web_lower_ascii(s[0u64..colon.to_u64()])
-        let after: str = s[(colon.to_u64() + 1u64)..s.len()].clone()
-        return bi_web_parse_absolute(scheme_text, after, base)
+    let parsed: Option<std.url.Url> = if base is .Some(b) {
+        try {
+            .Some(std.url.resolve(b.href, input)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    } else {
+        try {
+            .Some(std.url.parse(input)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
     }
-    if base is .Some(b) { return bi_web_parse_relative(b, s) }
-    .None
+    match parsed {
+        .Some(u) => .Some(bi_web_parts_from_url(u)),
+        .None => .None,
+    }
 }
 
 // Serialize the parts of `u` into an href.
@@ -887,6 +665,7 @@ priv fn bi_web_url_rebuild_at(mut vm: Vm, p: u64) {
 
 // Store parsed parts on the URL at arena index p.
 priv fn bi_web_url_store(mut vm: Vm, p: u64, parts: BiWebUrlParts) {
+    vm.heap.urls[p].href = parts.href.clone()
     vm.heap.urls[p].protocol = parts.protocol.clone()
     vm.heap.urls[p].username = parts.username.clone()
     vm.heap.urls[p].password = parts.password.clone()
@@ -895,7 +674,6 @@ priv fn bi_web_url_store(mut vm: Vm, p: u64, parts: BiWebUrlParts) {
     vm.heap.urls[p].pathname = parts.pathname.clone()
     vm.heap.urls[p].search = parts.search.clone()
     vm.heap.urls[p].hash = parts.hash.clone()
-    bi_web_url_rebuild_at(mut vm, p)
 }
 
 // The URL object id of s, or None.
@@ -1015,19 +793,14 @@ priv fn bi_web_url_static(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs 
     val_obj(oid)
 }
 
-// The origin of the URL component values.
-priv fn bi_web_origin_text(protocol: str, hostname: str, port: str) -> str {
-    let scheme: str = if protocol.len() > 0u64 { protocol[0u64..(protocol.len() - 1u64)].clone() } else { "" }
-    if !bi_web_is_special(scheme) || scheme == "file" { return "null" }
-    let out: str = std.text.with_capacity(protocol.len() + hostname.len() + port.len() + 4u64)
-    out.push(protocol)
-    out.push("//")
-    out.push(hostname)
-    if port.len() > 0u64 {
-        out.push(":")
-        out.push(port)
+// The origin of the URL with the given href.
+priv fn bi_web_origin_text(href: str) -> str {
+    try {
+        let u: std.url.Url = std.url.parse(href)?
+        u.origin()
+    } catch {
+        std.Malformed { .. } => "null",
     }
-    out
 }
 
 // A URL component getter.
@@ -1112,7 +885,7 @@ priv fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Sl
     if comp == BI_WEB_U_HREF {
         let parsed: Option<BiWebUrlParts> = bi_web_parse_url(text, .None)
         if parsed is .None {
-            vm_throw_type(mut vm, "Invalid URL")
+            vm_throw_type(mut vm, "URL.href received an invalid value.")
             return SLOT_UNDEF
         }
         let parts: BiWebUrlParts = if parsed is .Some(v) { v } else { return SLOT_UNDEF }
@@ -1126,7 +899,8 @@ priv fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Sl
         if colon < 0i64 || colon.to_u64() + 1u64 != candidate.len() {
             return SLOT_UNDEF
         }
-        let scheme_text: str = bi_web_lower_ascii(candidate[0u64..colon.to_u64()])
+        let scheme_part: str = candidate[0u64..colon.to_u64()].clone()
+        let scheme_text: str = bi_web_lower_ascii(scheme_part)
         vm.heap.urls[p].protocol = bi_web_concat2(scheme_text, ":")
         bi_web_url_rebuild_at(mut vm, p)
         return SLOT_UNDEF
@@ -1290,9 +1064,9 @@ priv fn bi_web_query_text(entries: Vec<KeyValPair>) -> str {
     let i: u64 = 0u64
     while i < entries.len() {
         if i > 0u64 { out.push_byte(38u8) }
-        out.push(bi_web_form_encode(entries[i].key))
+        std.url.encode_form(mut out, entries[i].key)
         out.push_byte(61u8)
-        out.push(bi_web_form_encode(entries[i].val))
+        std.url.encode_form(mut out, entries[i].val)
         i = i + 1u64
     }
     out
@@ -2679,7 +2453,7 @@ priv fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot
         }
         let oid: u32 = if oid_opt is .Some(v) { v } else { 0u32 }
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-        let origin: str = bi_web_origin_text(vm.heap.urls[p].protocol, vm.heap.urls[p].hostname, vm.heap.urls[p].port)
+        let origin: str = bi_web_origin_text(vm.heap.urls[p].href)
         return bi_web_str_slot(mut vm, origin)
     }
     if native_id == BI_WEB_URL_PARAMS { return bi_web_url_search_params(mut vm, this_val) }

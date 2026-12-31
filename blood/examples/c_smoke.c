@@ -44,6 +44,30 @@
 
 #ifdef _WIN32
 typedef HANDLE ps_thread_t;
+typedef struct {
+    HANDLE ready;
+    HANDLE done;
+} ps_gate_t;
+static int ps_gate_init(ps_gate_t *g) {
+    g->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g->done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (g->ready == NULL || g->done == NULL) {
+        if (g->ready != NULL) CloseHandle(g->ready);
+        if (g->done != NULL) CloseHandle(g->done);
+        g->ready = NULL;
+        g->done = NULL;
+        return -1;
+    }
+    return 0;
+}
+static void ps_gate_destroy(ps_gate_t *g) {
+    if (g->ready != NULL) CloseHandle(g->ready);
+    if (g->done != NULL) CloseHandle(g->done);
+}
+static void ps_gate_signal_ready(ps_gate_t *g) { (void)SetEvent(g->ready); }
+static void ps_gate_wait_ready(ps_gate_t *g) { (void)WaitForSingleObject(g->ready, INFINITE); }
+static void ps_gate_signal_done(ps_gate_t *g) { (void)SetEvent(g->done); }
+static void ps_gate_wait_done(ps_gate_t *g) { (void)WaitForSingleObject(g->done, INFINITE); }
 struct ps_thread_start {
     void *(*fn)(void *);
     void *arg;
@@ -76,6 +100,48 @@ static int ps_thread_join(ps_thread_t th) {
 }
 #else
 typedef pthread_t ps_thread_t;
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int ready;
+    int done;
+} ps_gate_t;
+static int ps_gate_init(ps_gate_t *g) {
+    g->ready = 0;
+    g->done = 0;
+    if (pthread_mutex_init(&g->mu, NULL) != 0) return -1;
+    if (pthread_cond_init(&g->cv, NULL) != 0) {
+        (void)pthread_mutex_destroy(&g->mu);
+        return -1;
+    }
+    return 0;
+}
+static void ps_gate_destroy(ps_gate_t *g) {
+    (void)pthread_cond_destroy(&g->cv);
+    (void)pthread_mutex_destroy(&g->mu);
+}
+static void ps_gate_signal_ready(ps_gate_t *g) {
+    (void)pthread_mutex_lock(&g->mu);
+    g->ready = 1;
+    (void)pthread_cond_broadcast(&g->cv);
+    (void)pthread_mutex_unlock(&g->mu);
+}
+static void ps_gate_wait_ready(ps_gate_t *g) {
+    (void)pthread_mutex_lock(&g->mu);
+    while (!g->ready) (void)pthread_cond_wait(&g->cv, &g->mu);
+    (void)pthread_mutex_unlock(&g->mu);
+}
+static void ps_gate_signal_done(ps_gate_t *g) {
+    (void)pthread_mutex_lock(&g->mu);
+    g->done = 1;
+    (void)pthread_cond_broadcast(&g->cv);
+    (void)pthread_mutex_unlock(&g->mu);
+}
+static void ps_gate_wait_done(ps_gate_t *g) {
+    (void)pthread_mutex_lock(&g->mu);
+    while (!g->done) (void)pthread_cond_wait(&g->cv, &g->mu);
+    (void)pthread_mutex_unlock(&g->mu);
+}
 static int ps_thread_create(ps_thread_t *out, void *(*fn)(void *), void *arg) {
     return pthread_create(out, NULL, fn, arg);
 }
@@ -95,6 +161,8 @@ static int ps_thread_join(ps_thread_t th) {
 #define HOST_FLAG_DURABLE 2u
 
 /* ABI error codes (abi.blood). */
+#define PS_ERR_HANDLE (-1)
+#define PS_ERR_BUSY (-2)
 #define PS_ERR_ARG (-3)
 
 /* Callback return codes (host.blood). */
@@ -102,6 +170,7 @@ static int ps_thread_join(ps_thread_t th) {
 #define PS_CB_ERR_NOT_FOUND (-3)
 #define PS_CB_ERR_GENERIC (-5)
 #define PS_CB_SUSPEND (-100)
+#define PS_CB_TLS_REPLY (-102)
 
 /* Limits bitmask for ps_runtime_set_limits. */
 #define LIM_STEPS 0x1u
@@ -753,6 +822,59 @@ static int64_t cb_ns_call(uint64_t user_data, uint64_t call_id,
     return PS_CB_ERR_NOT_FOUND;
 }
 
+typedef struct {
+    uint64_t rt;
+    ps_gate_t *gate;
+    int called;
+    int set_limits_rc;
+    int64_t eval_rc;
+    int set_typescript_rc;
+    int cross_set_limits_rc;
+    int64_t cross_eval_rc;
+} BusyObs;
+
+static int64_t cb_busy_probe(uint64_t user_data, uint64_t call_id,
+                             const uint8_t *path_ptr, size_t path_len,
+                             const uint8_t *args_ptr, size_t args_len,
+                             const uint8_t *lent_ptr, size_t lent_len,
+                             uint32_t lent_kind,
+                             uint8_t *out_ptr, size_t out_len) {
+    static const char *probe_src = "return 1;";
+    uint8_t scratch[16];
+    BusyObs *obs = (BusyObs *)(uintptr_t)user_data;
+
+    (void)call_id; (void)path_ptr; (void)path_len;
+    (void)args_ptr; (void)args_len; (void)lent_ptr; (void)lent_len; (void)lent_kind;
+    obs->called++;
+    obs->set_limits_rc = ps_runtime_set_limits(obs->rt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    obs->eval_rc = ps_runtime_eval(obs->rt, (const uint8_t *)probe_src, strlen(probe_src),
+                                   scratch, sizeof scratch);
+    obs->set_typescript_rc = ps_runtime_set_typescript(obs->rt, 0u);
+    if (obs->gate != NULL) {
+        ps_gate_signal_ready(obs->gate);
+        ps_gate_wait_done(obs->gate);
+    }
+    return write_out("42", 2, out_ptr, out_len);
+}
+
+typedef struct {
+    BusyObs *obs;
+} BusyThreadArg;
+
+static void *busy_peer_main(void *opaque) {
+    BusyThreadArg *arg = (BusyThreadArg *)opaque;
+    BusyObs *obs = arg->obs;
+    static const char *probe_src = "return 1;";
+    uint8_t scratch[16];
+
+    ps_gate_wait_ready(obs->gate);
+    obs->cross_set_limits_rc = ps_runtime_set_limits(obs->rt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    obs->cross_eval_rc = ps_runtime_eval(obs->rt, (const uint8_t *)probe_src, strlen(probe_src),
+                                         scratch, sizeof scratch);
+    ps_gate_signal_done(obs->gate);
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ */
 /* 1. ABI version and handle hygiene                                  */
 /* ------------------------------------------------------------------ */
@@ -900,8 +1022,45 @@ static void test_3_upload_lending(void) {
     check(g_upload.lent_len == 16, "lent_len == 16 bytes for four float32 values");
     check(g_upload.elem_kind == 4u, "lent_elem_kind == 4 (ELEM_F32)");
     check(g_upload.sum == 575u, "the borrowed bytes are exactly Float32Array([1,2,3,4])");
-
     free(o);
+
+    /* A nonzero-byteOffset subarray lends exactly its slice. */
+    memset(&g_upload, 0, sizeof g_upload);
+    o = eval_source(rt, "return upload(new Uint8Array([10, 20, 30, 40, 50, 60]).subarray(2, 5));");
+    check_ok("[3] subarray upload", o);
+    check_value("[3] subarray upload", o, 120.0);
+    check(g_upload.calls == 1, "subarray callback ran exactly once");
+    check(g_upload.lent_len == 3, "subarray lends its 3 bytes starting at byteOffset 2");
+    check(g_upload.elem_kind == 0u, "subarray lent_elem_kind == 0 (ELEM_U8)");
+    check(g_upload.sum == 120u, "subarray borrowed bytes are [30,40,50]");
+    free(o);
+
+    /* An ArrayBuffer lends its storage with kind 6 (ELEM_ARRAY_BUFFER). */
+    memset(&g_upload, 0, sizeof g_upload);
+    o = eval_source(rt,
+                    "const b = new ArrayBuffer(4);\n"
+                    "const u = new Uint8Array(b);\n"
+                    "u[0] = 1; u[1] = 2; u[2] = 3; u[3] = 4;\n"
+                    "return upload(b);");
+    check_ok("[3] ArrayBuffer upload", o);
+    check_value("[3] ArrayBuffer upload", o, 10.0);
+    check(g_upload.calls == 1, "ArrayBuffer callback ran exactly once");
+    check(g_upload.lent_len == 4, "ArrayBuffer lends its 4 bytes");
+    check(g_upload.elem_kind == 6u, "ArrayBuffer lent_elem_kind == 6 (ELEM_ARRAY_BUFFER)");
+    check(g_upload.sum == 10u, "ArrayBuffer borrowed bytes are [1,2,3,4]");
+    free(o);
+
+    /* An empty typed array still reaches the callback with a zero-byte loan. */
+    memset(&g_upload, 0, sizeof g_upload);
+    o = eval_source(rt, "return upload(new Uint8Array(0));");
+    check_ok("[3] empty typed array upload", o);
+    check_value("[3] empty typed array upload", o, 0.0);
+    check(g_upload.calls == 1, "empty typed array callback ran exactly once");
+    check(g_upload.lent_len == 0, "empty typed array lends zero bytes");
+    check(g_upload.elem_kind == 0u, "empty typed array still reports ELEM_U8");
+    check(g_upload.sum == 0u, "empty typed array has no borrowed bytes");
+    free(o);
+
     ps_runtime_free(rt);
     report("[3] upload/lending", before);
 }
@@ -1549,6 +1708,8 @@ static void test_10_trap_isolation(void) {
     uint8_t msg[512];
     int64_t mlen = ps_last_trap_error(msg, sizeof(msg) - 1);
     check(mlen > 0, "ps_last_trap_error returned trap diagnostic");
+    check(ps_last_trap_error(NULL, (size_t)0) == mlen,
+          "ps_last_trap_error(NULL, 0) probes the exact diagnostic length");
     if (mlen > 0) {
         msg[(size_t)(mlen < 511 ? mlen : 511)] = '\0';
         check(strstr((const char *)msg, "bounds") != NULL || strstr((const char *)msg, "trap:") != NULL,
@@ -1770,6 +1931,36 @@ static int64_t c_interrupt_cb(
     return -101; /* PS_CB_INTERRUPT */
 }
 
+static int64_t c_reply_boundary_cb(
+    uint64_t user_data, uint64_t call_id,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *args_ptr, size_t args_len,
+    const uint8_t *lent_ptr, size_t lent_len, uint32_t lent_kind,
+    uint8_t *out_ptr, size_t out_len) {
+    size_t want = (size_t)user_data;
+    (void)call_id; (void)path_ptr; (void)path_len;
+    (void)args_ptr; (void)args_len; (void)lent_ptr; (void)lent_len; (void)lent_kind;
+    if (out_ptr != NULL && out_len >= 2u) {
+        size_t fit = want < out_len ? want : out_len;
+        out_ptr[0] = '"';
+        memset(out_ptr + 1, 'B', fit - 2u);
+        out_ptr[fit - 1u] = '"';
+    }
+    return (int64_t)want;
+}
+
+static int64_t c_tls_reply_unstaged_cb(
+    uint64_t user_data, uint64_t call_id,
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *args_ptr, size_t args_len,
+    const uint8_t *lent_ptr, size_t lent_len, uint32_t lent_kind,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)user_data; (void)call_id; (void)path_ptr; (void)path_len;
+    (void)args_ptr; (void)args_len; (void)lent_ptr; (void)lent_len; (void)lent_kind;
+    (void)out_ptr; (void)out_len;
+    return PS_CB_TLS_REPLY;
+}
+
 static int64_t c_module_cb(
     uint64_t user_data,
     const uint8_t *name_ptr, size_t name_len,
@@ -1844,6 +2035,47 @@ static void test_13_dax_review_c_abi(void) {
     check(ctx.mod_calls == 1, "C module hook invoked exactly once");
     check(ctx.big_calls == 1, ">64KiB non-idempotent host callback invoked exactly once");
 
+    /* Exact 64 KiB direct-return boundary: 65536 bytes succeeds, 65537 is refused. */
+    check(ps_runtime_register_host_fn(rt, (const uint8_t *)"ok65536", 7, 0, HOST_FLAG_SYNC,
+                                      (uint64_t)(uintptr_t)&c_reply_boundary_cb, (uint64_t)65536u) == 0,
+          "register 65536-byte direct reply ok");
+    check(ps_runtime_register_host_fn(rt, (const uint8_t *)"bad65537", 8, 0, HOST_FLAG_SYNC,
+                                      (uint64_t)(uintptr_t)&c_reply_boundary_cb, (uint64_t)65537u) == 0,
+          "register 65537-byte direct reply ok");
+    const char *src_ok64 = "return ok65536().length;";
+    int64_t n_ok64 = ps_runtime_eval(rt, (const uint8_t *)src_ok64, strlen(src_ok64), out, sizeof(out) - 1);
+    check(n_ok64 > 0, "65536-byte direct reply eval returned envelope");
+    if (n_ok64 > 0) {
+        out[(size_t)(n_ok64 < 4095 ? n_ok64 : 4095)] = '\0';
+        check(strstr((const char *)out, "\"value\":65534") != NULL,
+              "65536-byte direct reply is accepted exactly at the boundary");
+    }
+    const char *src_bad65 = "return bad65537().length;";
+    int64_t n_bad65 = ps_runtime_eval(rt, (const uint8_t *)src_bad65, strlen(src_bad65), out, sizeof(out) - 1);
+    check(n_bad65 > 0, "65537-byte direct reply eval returned diagnostic envelope");
+    if (n_bad65 > 0) {
+        out[(size_t)(n_bad65 < 4095 ? n_bad65 : 4095)] = '\0';
+        check_error_kind("[13] 65537-byte reply", (const char *)out, "ExecutionFailure");
+        check(strstr((const char *)out, "RangeError") != NULL &&
+              strstr((const char *)out, "64 KiB") != NULL,
+              "65537-byte direct reply is refused as a 64 KiB RangeError");
+    }
+
+    /* -102 with nothing staged is still a successful undefined answer, not a trap. */
+    check(ps_runtime_register_host_fn(rt, (const uint8_t *)"unstaged", 8, 0, HOST_FLAG_SYNC,
+                                      (uint64_t)(uintptr_t)&c_tls_reply_unstaged_cb, 0) == 0,
+          "register unstaged -102 callback ok");
+    const char *src_unstaged = "const u = unstaged(); return typeof u;";
+    int64_t n_unstaged = ps_runtime_eval(rt, (const uint8_t *)src_unstaged, strlen(src_unstaged), out,
+                                        sizeof(out) - 1);
+    check(n_unstaged > 0, "unstaged -102 eval returned envelope");
+    if (n_unstaged > 0) {
+        out[(size_t)(n_unstaged < 4095 ? n_unstaged : 4095)] = '\0';
+        check(strstr((const char *)out, "\"ok\":true") != NULL &&
+              strstr((const char *)out, "\"value\":\"undefined\"") != NULL,
+              "-102 without a staged reply yields undefined without trapping");
+    }
+
     /* 4. Uncatchable PS_CB_INTERRUPT skips catch & finally */
     const char *src_int = "try { cutNow(); } catch (e) { console.log('c'); } finally { console.log('f'); }";
     int64_t nint = ps_runtime_eval(rt, (const uint8_t *)src_int, strlen(src_int), out, sizeof(out) - 1);
@@ -1883,6 +2115,100 @@ static void test_13_dax_review_c_abi(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* [14] Busy-handle PS_ERR_BUSY: callback re-entry and cross-thread   */
+/* ------------------------------------------------------------------ */
+
+static void test_14_busy_handle(void) {
+    int before = g_failures;
+    uint64_t rt;
+    BusyObs obs;
+    ps_gate_t gate;
+    BusyThreadArg targ;
+    ps_thread_t th;
+    int gate_ok;
+    int started = 0;
+    int rc;
+    char *o;
+
+    printf("\n[14] busy-handle PS_ERR_BUSY (-2): callback re-entry and cross-thread probe\n");
+
+    rt = ps_runtime_new();
+    check(rt != 0, "runtime for busy-handle probes");
+    if (rt == 0) {
+        report("[14] busy handle", before);
+        return;
+    }
+
+    memset(&obs, 0, sizeof obs);
+    obs.rt = rt;
+    gate_ok = ps_gate_init(&gate) == 0;
+    check(gate_ok, "portable rendezvous gate initialized");
+    if (gate_ok) {
+        obs.gate = &gate;
+    }
+
+    rc = ps_runtime_register_host_fn(rt, (const uint8_t *)"busyProbe", strlen("busyProbe"), 0u,
+                                     HOST_FLAG_SYNC, (uint64_t)(uintptr_t)&cb_busy_probe,
+                                     (uint64_t)(uintptr_t)&obs);
+    check(rc == 0, "register busyProbe host function");
+
+    targ.obs = &obs;
+    if (gate_ok) {
+        if (ps_thread_create(&th, busy_peer_main, &targ) == 0) {
+            started = 1;
+        } else {
+            check(0, "cross-thread busy probe thread created");
+            obs.gate = NULL;
+        }
+    }
+
+    o = eval_source(rt, "return busyProbe();");
+    check_ok("[14] reentrant busy probe", o);
+    check_value("[14] reentrant busy probe", o, 42.0);
+    free(o);
+
+    if (started) {
+        check(ps_thread_join(th) == 0, "cross-thread busy probe thread joined");
+    }
+    if (gate_ok) {
+        ps_gate_destroy(&gate);
+    }
+
+    check(obs.called == 1, "busy callback ran exactly once");
+    check(obs.set_limits_rc == PS_ERR_BUSY,
+          "reentrant ps_runtime_set_limits on a held runtime returns PS_ERR_BUSY (-2)");
+    check(obs.eval_rc == PS_ERR_BUSY,
+          "reentrant ps_runtime_eval on a held runtime returns PS_ERR_BUSY (-2)");
+    check(obs.set_typescript_rc == PS_ERR_BUSY,
+          "reentrant ps_runtime_set_typescript on a held runtime returns PS_ERR_BUSY (-2)");
+    if (started) {
+        check(obs.cross_set_limits_rc == PS_ERR_BUSY,
+              "cross-thread ps_runtime_set_limits while held returns PS_ERR_BUSY (-2)");
+        check(obs.cross_eval_rc == PS_ERR_BUSY,
+              "cross-thread ps_runtime_eval while held returns PS_ERR_BUSY (-2)");
+    }
+
+    check(ps_runtime_set_limits(rt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u) == 0,
+          "ps_runtime_set_limits works again after eval returns");
+    o = eval_source(rt, "return 6 * 7;");
+    check_ok("[14] runtime after busy release", o);
+    check_value("[14] runtime after busy release", o, 42.0);
+    free(o);
+
+    ps_runtime_free(rt);
+    check(ps_runtime_set_limits(rt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u) == PS_ERR_HANDLE,
+          "freed handle returns PS_ERR_HANDLE (-1), distinct from PS_ERR_BUSY (-2)");
+    {
+        const char *src = "return 1;";
+        uint8_t probe[16];
+        check(ps_runtime_eval(rt, (const uint8_t *)src, strlen(src), probe, sizeof probe) == PS_ERR_HANDLE,
+              "eval on a freed handle returns PS_ERR_HANDLE (-1)");
+    }
+
+    report("[14] busy handle", before);
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1903,6 +2229,7 @@ int main(void) {
     test_11_c_labels_and_hooks();
     test_12_c_std();
     test_13_dax_review_c_abi();
+    test_14_busy_handle();
 
     printf("\n---------------------------------------------\n");
     printf("%d checks, %d failure(s)\n", g_checks, g_failures);

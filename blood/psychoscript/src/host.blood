@@ -607,10 +607,9 @@ priv fn host_invoke_host_out_scratch(mut vm: Vm, cb_fn: u64, user_data: u64, cal
 }
 
 /// The next durable-call id. Ids are never reused, so a resume cannot settle a later call.
-@overflow(wrap)
 priv fn host_next_call_id(mut vm: Vm) -> u64 {
     let id: u64 = vm.next_call_id
-    let next: u64 = id + 1u64
+    let next: u64 = std.u64.wrapping_add(id, 1u64)
     vm.next_call_id = if next == 0u64 { 1u64 } else { next }
     id
 }

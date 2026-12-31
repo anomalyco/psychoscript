@@ -12,57 +12,46 @@ priv fn snap_w_bool(mut b: std.bytes.Bytes, x: bool) {
 }
 
 /// `\uXXXX` for a code unit.
-@overflow(wrap)
 priv fn snap_w_hex4(mut b: std.bytes.Bytes, v: u16) {
     b.push_str("\\u")
-    b.push_byte(std.enc.hex_digit_lower(((v >> 12u16) & 0x0fu16).to_u64()))
-    b.push_byte(std.enc.hex_digit_lower(((v >> 8u16) & 0x0fu16).to_u64()))
-    b.push_byte(std.enc.hex_digit_lower(((v >> 4u16) & 0x0fu16).to_u64()))
-    b.push_byte(std.enc.hex_digit_lower((v & 0x0fu16).to_u64()))
+    b.push_hex(v.to_u64(), 4u64, .Lower)
 }
 
 /// `s` as a quoted JSON string. Control characters, the quote and the backslash are escaped;
 /// UTF-8 text (which a Blood `str` always is) passes through byte for byte.
 priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
     b.push_byte(0x22u8)
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
     let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < s.len() {
-        let c: u8 = s.byte(i)
-        if c == 0x22u8 || c == 0x5cu8 || c < 0x20u8 {
-            if i > start {
-                b.push_str_range(s, start, i - start)
-            }
-            if c == 0x22u8 {
-                b.push_str("\\\"")
-            } else if c == 0x5cu8 {
-                b.push_str("\\\\")
-            } else {
-                snap_w_hex4(mut b, c.to_u16())
-            }
-            i += 1u64
-            start = i
-        } else {
-            i += 1u64
+    while start < n {
+        let stop: u64 = std.json.find_escape(bytes, start)
+        if stop >= n {
+            break
         }
+        if stop > start {
+            b.push_str_range(s, start, stop - start)
+        }
+        let c: u8 = bytes[stop]
+        if c == 0x22u8 {
+            b.push_str("\\\"")
+        } else if c == 0x5cu8 {
+            b.push_str("\\\\")
+        } else {
+            snap_w_hex4(mut b, c.to_u16())
+        }
+        start = stop + 1u64
     }
-    if s.len() > start {
-        b.push_str_range(s, start, s.len() - start)
+    if start < n {
+        b.push_str_range(s, start, n - start)
     }
     b.push_byte(0x22u8)
 }
 
 /// The bytes of `d` as a lowercase hex string, quoted.
-@overflow(wrap)
 priv fn snap_w_hex(mut b: std.bytes.Bytes, d: Vec<u8>) {
     b.push_byte(0x22u8)
-    let n: u64 = d.len()
-    let i: u64 = 0u64
-    while i < n {
-        b.push_byte(std.enc.hex_digit_lower((d[i] >> 4u8).to_u64()))
-        b.push_byte(std.enc.hex_digit_lower((d[i] & 0x0fu8).to_u64()))
-        i += 1u64
-    }
+    b.push_str(std.enc.hex_str(d.view_of()))
     b.push_byte(0x22u8)
 }
 
@@ -222,7 +211,7 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_str(",\"module_name\":")
     snap_w_escaped(mut b, vm.program.module_name)
     b.push_str(",\"source_hash\":")
-    b.push_u64(snap_fnv_str(vm.program.source))
+    b.push_u64(std.hash.fnv1a(vm.program.source))
     b.push_str(",\"steps\":")
     b.push_u64(vm.steps)
     b.push_str(",\"rng_state\":")

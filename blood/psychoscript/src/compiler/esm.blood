@@ -759,72 +759,20 @@ priv fn esm_sort_edit_indices(edits: Vec<EsmEdit>) -> Vec<u32> {
     if sorted || n < 2u64 {
         return order
     }
-    let tmp: Vec<u32> = Vec.with_capacity<u32>(n)
-    let t: u64 = 0u64
-    while t < n {
-        tmp.push(0u32)
-        t = t + 1u64
-    }
-    let width: u64 = 1u64
-    while width < n {
-        let lo: u64 = 0u64
-        while lo < n {
-            let mid: u64 = if lo + width < n { lo + width } else { n }
-            let hi: u64 = if mid + width < n { mid + width } else { n }
-            let l: u64 = lo
-            let r: u64 = mid
-            let w: u64 = lo
-            while l < mid && r < hi {
-                if esm_edit_le(edits, order[l], order[r]) {
-                    tmp[w] = order[l]
-                    l = l + 1u64
-                } else {
-                    tmp[w] = order[r]
-                    r = r + 1u64
-                }
-                w = w + 1u64
-            }
-            while l < mid {
-                tmp[w] = order[l]
-                l = l + 1u64
-                w = w + 1u64
-            }
-            while r < hi {
-                tmp[w] = order[r]
-                r = r + 1u64
-                w = w + 1u64
-            }
-            lo = hi
+    order.sort_by(|a: u32, b: u32| -> std.Ordering {
+        if esm_edit_le(edits, a, b) {
+            if esm_edit_le(edits, b, a) { .Equal } else { .Less }
+        } else {
+            .Greater
         }
-        let c: u64 = 0u64
-        while c < n {
-            order[c] = tmp[c]
-            c = c + 1u64
-        }
-        width = width * 2u64
-    }
+    })
     return order
 }
 
 priv fn esm_u64_str(v: u64) -> str {
-    if v == 0u64 {
-        return "0"
-    }
-    let table: str = "0123456789"
-    let digits: str = ""
-    let x: u64 = v
-    while x > 0u64 {
-        let digit: u64 = x % 10u64
-        digits.push(table[digit..digit + 1u64])
-        x = x / 10u64
-    }
-    let rev: str = ""
-    let i: u64 = digits.len()
-    while i > 0u64 {
-        i = i - 1u64
-        rev.push(digits[i..i + 1u64])
-    }
-    return rev
+    let out: str = std.text.with_capacity(20u64)
+    out.push_u64(v)
+    out
 }
 
 priv fn esm_u32_str(v: u32) -> str {

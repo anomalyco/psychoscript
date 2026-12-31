@@ -1,4 +1,4 @@
-/// PsychoScript C11 ABI: the 22 `ps_*` entry points a C host links against.
+/// PsychoScript C11 ABI: the 34 `ps_*` entry points a C host links against.
 ///
 /// A handle is a `std.hot` shared box around one `Runtime`, so any thread may claim the runtime
 /// exclusively for the duration of one call. Every function here is a service root: it validates
@@ -37,33 +37,8 @@ priv const ABI_DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144u64
 priv fn abi_write_out(src: [u8], mut out: [u8]) -> i64 {
     let need: u64 = src.len()
     if need > std.i64.MAX.to_u64() { return PS_ERR_OVERFLOW }
-    let count: u64 = if need < out.len() { need } else { out.len() }
-    abi_copy_bytes(mut out, src, count)
+    let _ = std.slice.copy_bytes(mut out, src)
     need.to_i64()
-}
-
-/// Copies `src[0..count]` over `dst[0..count]` a word at a time: whole `u64` moves in the body and a
-/// single overlapping word for a tail under eight bytes, so a 1 MiB envelope costs ~131k moves
-/// instead of a million byte stores. Both slices hold at least `count` bytes, so no move crosses
-/// either end, and every move is a safe `std.bytes` intrinsic.
-@inline
-@overflow(wrap)
-priv fn abi_copy_bytes(mut dst: [u8], src: [u8], count: u64) {
-    if count >= 8u64 {
-        let tail: u64 = count - 8u64
-        let i: u64 = 0u64
-        while i <= tail {
-            std.bytes.store_u64_le_slice(mut dst, i, std.bytes.load_u64_le(src, i))
-            i += 8u64
-        }
-        std.bytes.store_u64_le_slice(mut dst, tail, std.bytes.load_u64_le(src, tail))
-    } else {
-        let i: u64 = 0u64
-        while i < count {
-            dst[i] = src[i]
-            i += 1u64
-        }
-    }
 }
 
 /// The owned UTF-8 text of `src`, or `.None` when the bytes are not valid UTF-8.

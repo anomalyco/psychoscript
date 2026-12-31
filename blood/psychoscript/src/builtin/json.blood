@@ -437,7 +437,7 @@ priv fn bi_jr_is_digit(c: u8) -> bool {
 }
 
 priv fn bi_jr_is_hex(c: u8) -> bool {
-    std.enc.hex_nibble(c) is .Some(_)
+    std.text.is_ascii_hexdigit(c)
 }
 
 priv fn bi_jr_first_char(s: str, at: u64) -> str {
@@ -745,26 +745,17 @@ priv fn bi_json_a_skip_ws(mut p: BiJsonAsciiState) {
 /// Whether the ASCII word `w` sits at p.pos.
 priv fn bi_json_a_match_word(p: BiJsonAsciiState, w: str) -> bool {
     let n: u64 = w.len()
-    if p.pos + n > p.bytes.len() { return false }
-    let i: u64 = 0u64
-    while i < n {
-        if p.bytes.byte(p.pos + i) != w.byte(i) { return false }
-        i = i + 1u64
-    }
-    true
+    let blen: u64 = p.bytes.len()
+    if p.pos + n > blen { return false }
+    let bs: [u8] = p.bytes.view_of()
+    let wb: [u8] = w
+    std.bytes.starts_with(bs[p.pos..blen], wb)
 }
 
 /// Four hex digits as a code unit, or -1; p.pos advances past them on success.
 priv fn bi_json_a_hex4(mut p: BiJsonAsciiState) -> i32 {
-    if p.pos + 4u64 > p.bytes.len() { return -1i32 }
-    let v: u32 = 0u32
-    let k: u64 = 0u64
-    while k < 4u64 {
-        let d: i32 = bi_json_hex_digit(p.bytes.byte(p.pos + k).to_u16())
-        if d < 0i32 { return -1i32 }
-        v = v * 16u32 + d.to_u32()
-        k = k + 1u64
-    }
+    let got: Option<u32> = std.json.decode_hex4(p.bytes.view_of(), p.pos)
+    let v: u32 = match got { .Some(x) => x, .None => return -1i32 }
     p.pos = p.pos + 4u64
     v.to_i32()
 }
@@ -1685,8 +1676,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
         let nb: Vec<u8> = []
         let ni: u64 = start
         while ni < pos { nb.push(u[ni].to_u8()); ni += 1u64 }
-        let ntxt: str = std.text.from_utf8_lossy(nb.view_of())
-        let nv: f64 = std.num.parse_f64(ntxt) ?? std.f64.NAN
+        let nv: f64 = std.num.parse_f64_bytes(nb.view_of()) ?? std.f64.NAN
         if std.f64.is_nan(nv) { return .None }
         prim = val_num(nv)
     }
@@ -2023,67 +2013,23 @@ priv fn bi_json_member_prefix(mut st: BiJsonEmitState, first: bool, key: u32, de
     if st.gap.len() > 0u64 { st.out.push_byte(0x20u8) }
 }
 
-/// One lowercase hex digit.
-priv fn bi_json_push_nibble(mut out: std.bytes.Bytes, d: u8) {
-    if d < 10u8 {
-        out.push_byte(48u8 + d)
-    } else {
-        out.push_byte(87u8 + d)
-    }
-}
-
 /// The escape \uXXXX for a code unit.
 priv fn bi_json_push_hex4(mut out: std.bytes.Bytes, v: u16) {
-    out.push_byte(0x5cu8)
-    out.push_byte(0x75u8)
-    bi_json_push_nibble(mut out, ((v >> 12u16) & 0x0fu16).to_u8())
-    bi_json_push_nibble(mut out, ((v >> 8u16) & 0x0fu16).to_u8())
-    bi_json_push_nibble(mut out, ((v >> 4u16) & 0x0fu16).to_u8())
-    bi_json_push_nibble(mut out, (v & 0x0fu16).to_u8())
+    out.push_str("\\u")
+    out.push_hex(v.to_u64(), 4u64, .Lower)
 }
 
 /// The first byte of the ASCII text `s` in `from..to` that JSON cannot copy verbatim, or -1.
 priv fn bi_json_ascii_first_escape(s: str, from: u64, to: u64) -> i64 {
-    let i: u64 = from
-    while i < to {
-        let b: u8 = s.byte(i)
-        if b < 0x20u8 || b == 0x22u8 || b == 0x5cu8 { return i.to_i64() }
-        i = i + 1u64
-    }
-    -1i64
+    let bs: [u8] = s
+    if from >= to || to > bs.len() { return -1i64 }
+    let hit: u64 = std.json.find_escape(bs[0u64..to], from)
+    if hit < to { hit.to_i64() } else { -1i64 }
 }
 
 /// The two-to-six bytes one ASCII byte becomes inside a JSON string.
 priv fn bi_json_push_escape_byte(mut out: std.bytes.Bytes, b: u8) {
-    if b == 0x22u8 {
-        out.push_str("\\\"")
-        return
-    }
-    if b == 0x5cu8 {
-        out.push_str("\\\\")
-        return
-    }
-    if b == 0x08u8 {
-        out.push_str("\\b")
-        return
-    }
-    if b == 0x0cu8 {
-        out.push_str("\\f")
-        return
-    }
-    if b == 0x0au8 {
-        out.push_str("\\n")
-        return
-    }
-    if b == 0x0du8 {
-        out.push_str("\\r")
-        return
-    }
-    if b == 0x09u8 {
-        out.push_str("\\t")
-        return
-    }
-    bi_json_push_hex4(mut out, b.to_u16())
+    std.json.push_escape_byte(mut out, b)
 }
 
 /// The quoted, escaped JSON text of string id; a lone surrogate becomes \udXXX (ES2019).

@@ -447,7 +447,7 @@ priv fn bi_col_drop(mut vm: Vm, s: Slot, old: u8) {
 /// bit, so an inline hash probes the bucket the shared helper would.
 @inline
 priv fn bi_col_num_hash(x: f64) -> u64 {
-    let bits: u64 = if x != x {
+    let bits: u64 = if std.f64.is_nan(x) {
         0x7ff8_0000_0000_0000u64
     } else if x == 0.0f64 {
         0u64

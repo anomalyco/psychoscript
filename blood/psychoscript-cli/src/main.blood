@@ -407,7 +407,7 @@ priv fn cli_iterations(i: u64) -> u64 needs { std.sys.Env } {
 }
 
 priv fn cli_usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: psychoscript [--eval <js>] [--file <path>] [--bench <path> <iterations>] [--bench-compiled <path> <iterations>]")
+    std.sys.Stdio.eprintln("usage: psychoscript [--eval <js>] [--file <path>] [--bench <path> <iterations>] [--bench-compiled <path> <iterations>] [--fuzz <count> <seed>] [--bench-plan-cache <runs>] [--bench-label-plan <creates>]")
     1u8
 }
 
@@ -429,7 +429,7 @@ priv fn cli_read(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn cli_write_line(line: str) needs { std.sys.Stdio } {
     let text: str = "${line}\n"
     try {
-        std.sys.Stdio.write_out(text)?
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
     } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("psychoscript: cannot write to stdout"),
     }
@@ -451,21 +451,10 @@ priv fn cli_write_envelope(rt: ps.Runtime) needs { std.sys.Stdio } {
 /// A non-negative millisecond count at exactly three decimal places, so a reported `0` reads
 /// `0.000` and two tools reporting the same run print the same text.
 priv fn cli_fixed3(x: f64) -> str {
-    if !std.f64.is_finite(x) {
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
         return "0.000"
     }
-    let safe: f64 = if x < 0.0f64 { 0.0f64 } else { x }
-    let thousandths: u64 = (safe * 1000.0f64 + 0.5f64).to_u64()
-    let whole: u64 = thousandths / 1000u64
-    let frac: u64 = thousandths % 1000u64
-    let digits: str = if frac < 10u64 {
-        "00${frac}"
-    } else if frac < 100u64 {
-        "0${frac}"
-    } else {
-        "${frac}"
-    }
-    "${whole}.${digits}"
+    std.text.fmt_f64_fixed(x, 3u64)
 }
 
 /// Runs `source` on a fresh runtime and prints the outcome envelope.

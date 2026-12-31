@@ -1336,13 +1336,11 @@ priv fn prom_drop_head(mut vm: Vm) {
 /// Drops the consumed prefix of the queue after an early stop, keeping the jobs still to run.
 priv fn prom_compact_jobs(mut vm: Vm) {
     if vm.jobs_head == 0u64 { return }
-    let kept: Vec<Job> = []
-    let i: u64 = vm.jobs_head
-    while i < vm.jobs.len() {
-        kept.push(vm.jobs[i])
-        i += 1u64
+    if vm.jobs_head >= vm.jobs.len() {
+        vm.jobs.clear()
+    } else {
+        vm.jobs.drop_front(vm.jobs_head)
     }
-    vm.jobs = kept
     vm.jobs_head = 0u64
 }
 
@@ -1607,7 +1605,7 @@ priv fn prom_results_array(mut vm: Vm, aux: u32) -> Slot {
     // by slot, which re-resolves the destination vector and grows the block a dozen times while
     // filling a fan-out's 5000 elements. The array could not have been observed yet, so replacing
     // its (empty) element vector keeps it identical to the pushed one.
-    vm.heap.arrays[payload] = vm.heap.combinators[at].results.clone()
+    vm.heap.arrays[payload] = std.mem.take(mut vm.heap.combinators[at].results)
     val_obj(id)
 }
 

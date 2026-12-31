@@ -306,7 +306,7 @@ priv fn lex_bigint_tok(start: u64, end: u64, move digits: str) -> Token {
 }
 
 @inline
-priv fn lex_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn lex_is_digit(b: u8) -> bool { std.text.is_ascii_digit(b) }
 
 @inline
 priv fn lex_hex_digit(b: u8) -> u8 {
@@ -326,38 +326,17 @@ priv fn lex_is_ident_start(b: u8) -> bool {
 priv fn lex_is_ident_part(b: u8) -> bool { lex_is_ident_start(b) || lex_is_digit(b) }
 
 /// A total UTF-8 decode: an ill-formed byte decodes to U+FFFD with width 1, never a trap.
-@overflow(wrap)
 priv fn lex_decode_at(s: str, at: u64) -> (u32, u64) {
-    let n: u64 = s.len()
     let b0: u8 = s.byte(at)
     if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
-    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
-        if at + 1u64 < n && (s.byte(at + 1u64) & 0xC0u8) == 0x80u8 {
-            let c: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (s.byte(at + 1u64) & 0x3Fu8).to_u32()
-            return (c, 2u64)
-        }
-        return (LEX_REPLACEMENT, 1u64)
+    let d: [u8] = s
+    try {
+        let dec: std.text.Decoded = std.bytes.decode_utf8_at(d, at)?
+        let cp: u32 = dec.c
+        (cp, dec.len)
+    } catch {
+        std.Malformed { .. } => (LEX_REPLACEMENT, 1u64)
     }
-    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
-        if at + 2u64 < n && (s.byte(at + 1u64) & 0xC0u8) == 0x80u8 && (s.byte(at + 2u64) & 0xC0u8) == 0x80u8 {
-            let lo: u32 = (s.byte(at + 1u64) & 0x3Fu8).to_u32()
-            let hi: u32 = (s.byte(at + 2u64) & 0x3Fu8).to_u32()
-            let c: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32) | (lo << 6u32) | hi
-            if c >= 0x800u32 && !(c >= 0xD800u32 && c <= 0xDFFFu32) { return (c, 3u64) }
-        }
-        return (LEX_REPLACEMENT, 1u64)
-    }
-    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
-        if at + 3u64 < n && (s.byte(at + 1u64) & 0xC0u8) == 0x80u8 && (s.byte(at + 2u64) & 0xC0u8) == 0x80u8 && (s.byte(at + 3u64) & 0xC0u8) == 0x80u8 {
-            let b1: u32 = (s.byte(at + 1u64) & 0x3Fu8).to_u32()
-            let b2: u32 = (s.byte(at + 2u64) & 0x3Fu8).to_u32()
-            let b3: u32 = (s.byte(at + 3u64) & 0x3Fu8).to_u32()
-            let c: u32 = ((b0 & 0x07u8).to_u32() << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
-            if c >= 0x1_0000u32 && c <= LEX_MAX_SCALAR { return (c, 4u64) }
-        }
-        return (LEX_REPLACEMENT, 1u64)
-    }
-    (LEX_REPLACEMENT, 1u64)
 }
 
 /// Whether a line terminator starts at `at`; `b` is `s.byte(at)`.
@@ -401,7 +380,7 @@ priv fn lex_acc_char(mut a: LexAcc, cp: u32) {
             let hi: u32 = a.pending
             a.pending = 0u32
             let scalar: u32 = 0x1_0000u32 + ((hi - 0xD800u32) << 10u32) + (cp - 0xDC00u32)
-            a.text.push(std.text.from_scalar(scalar))
+            a.text.push_scalar(scalar)
             a.units.push(hi.to_u16())
             a.units.push(cp.to_u16())
             return
@@ -428,7 +407,7 @@ priv fn lex_acc_char(mut a: LexAcc, cp: u32) {
         return
     }
     a.has_wide = true
-    a.text.push(std.text.from_scalar(cp))
+    a.text.push_scalar(cp)
     if cp <= 0xFFFFu32 {
         a.units.push(cp.to_u16())
     } else {
@@ -894,7 +873,7 @@ priv fn lex_ident_text(src: str, start: u64, end: u64) -> str {
         let b: u8 = src.byte(i)
         if b == LEX_BACKSLASH {
             let (ni, v, ok) = lex_ident_escape(src, i, end)
-            if ok { out.push(std.text.from_scalar(v)) }
+            if ok { out.push_scalar(v) }
             i = ni
         } else if b < 0x80u8 {
             out.push_byte(b)

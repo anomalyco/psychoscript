@@ -65,10 +65,6 @@ priv fn std_hex_lower_byte(b: u8) -> (u8, u8) {
     (std.enc.hex_digit_lower((b >> 4u8).to_u64()), std.enc.hex_digit_lower((b & 15u8).to_u64()))
 }
 
-priv fn std_hex_upper_byte(b: u8) -> (u8, u8) {
-    (std.enc.hex_digit_upper((b >> 4u8).to_u64()), std.enc.hex_digit_upper((b & 15u8).to_u64()))
-}
-
 priv fn std_bytes_to_hex_lower(bs: [u8]) -> str {
     std.enc.hex_str(bs)
 }
@@ -127,6 +123,13 @@ priv fn secret_seal_slice_vm(mut store: SecretStore, bs: [u8]) -> str needs { ps
     secret_seal_vm(mut store, copy_b)
 }
 
+priv fn secret_wipe_lists(mut lists: Vec<Vec<u8>>) {
+    while lists.len() > 0u64 {
+        let item: Vec<u8> = lists.pop() ?? []
+        item.zeroize()
+    }
+}
+
 /// Expands secrets through the host's `ps.Secrets.split` when `store.use_host_secrets` is true,
 /// honoring per-piece `json` escape layers plus outer syntax encoding (`Raw`/`Url`/`Json`/`Form`/`Multipart`).
 priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: str) -> SecretRevealed needs { ps.Secrets } {
@@ -166,6 +169,9 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
                     match secret_encode_json_bytes(cur.view_of()) {
                         .Some(enc) => { cur = move enc }
                         .None => {
+                            cur.zeroize()
+                            out.zeroize()
+                            secret_wipe_lists(mut secrets)
                             return SecretRevealed {
                                 ok: false
                                 err_msg: "a binary secret cannot be placed inside a JSON string"
@@ -181,6 +187,9 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
                     match secret_encode_json_bytes(cur.view_of()) {
                         .Some(enc) => { cur = move enc }
                         .None => {
+                            cur.zeroize()
+                            out.zeroize()
+                            secret_wipe_lists(mut secrets)
                             return SecretRevealed {
                                 ok: false
                                 err_msg: "a binary secret cannot be placed inside a JSON string"
@@ -213,24 +222,7 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
 // ---------------------------------------------------------------------------
 
 pub fn std_ascii_lower(s: str) -> str {
-    let bs: [u8] = s
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
-    for i in 0..bs.len() {
-        let c: u8 = bs[i]
-        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn std_str_ends_with(s: str, suf: str) -> bool {
-    let sb: [u8] = s
-    let pb: [u8] = suf
-    if pb.len() > sb.len() { return false }
-    let off: u64 = sb.len() - pb.len()
-    for i in 0..pb.len() {
-        if sb[off + i] != pb[i] { return false }
-    }
-    true
+    std.text.ascii_lower_str(s)
 }
 
 priv fn secret_syntax_of_content_type(ct: str) -> (u8, str) {
@@ -241,8 +233,8 @@ priv fn secret_syntax_of_content_type(ct: str) -> (u8, str) {
     }
     let ess_b: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..semi { ess_b.push_byte(bs[i]) }
-    let ess: str = std_ascii_lower(std.text.trim(std.text.from_utf8_lossy(ess_b.view_of())))
-    if ess == "application/json" || std_str_ends_with(ess, "+json") {
+    let ess: str = std_ascii_lower(std.text.trim(ess_b.into_str_lossy()))
+    if ess == "application/json" || std.text.ends_with(ess, "+json") {
         return (SYNTAX_JSON, "")
     }
     if ess == "application/x-www-form-urlencoded" {
@@ -258,7 +250,7 @@ priv fn secret_syntax_of_content_type(ct: str) -> (u8, str) {
             }
             let pb: std.bytes.Bytes = std.bytes.Bytes.new()
             for j in pos..next { pb.push_byte(bs[j]) }
-            let part: str = std.text.trim(std.text.from_utf8_lossy(pb.view_of()))
+            let part: str = std.text.trim(pb.into_str_lossy())
             let part_b: [u8] = part
             let eq: u64 = part_b.len()
             for j in 0..part_b.len() {
@@ -267,16 +259,16 @@ priv fn secret_syntax_of_content_type(ct: str) -> (u8, str) {
             if eq < part_b.len() {
                 let kb: std.bytes.Bytes = std.bytes.Bytes.new()
                 for j in 0..eq { kb.push_byte(part_b[j]) }
-                let k: str = std_ascii_lower(std.text.trim(std.text.from_utf8_lossy(kb.view_of())))
+                let k: str = std_ascii_lower(std.text.trim(kb.into_str_lossy()))
                 if k == "boundary" {
                     let vb: std.bytes.Bytes = std.bytes.Bytes.new()
                     for j in (eq + 1u64)..part_b.len() { vb.push_byte(part_b[j]) }
-                    let v: str = std.text.trim(std.text.from_utf8_lossy(vb.view_of()))
+                    let v: str = std.text.trim(vb.into_str_lossy())
                     let vb2: [u8] = v
                     if vb2.len() >= 2u64 && vb2[0u64] == 34u8 && vb2[vb2.len() - 1u64] == 34u8 {
                         let unq: std.bytes.Bytes = std.bytes.Bytes.new()
                         for j in 1u64..(vb2.len() - 1u64) { unq.push_byte(vb2[j]) }
-                        v = std.text.from_utf8_lossy(unq.view_of())
+                        v = unq.into_str_lossy()
                     }
                     if v.len() > 0u64 { return (SYNTAX_MULTIPART, v) }
                 }
@@ -306,44 +298,8 @@ priv fn secret_inside_json_string(seen: [u8]) -> bool {
     in_str
 }
 
-priv fn std_bytes_is_valid_utf8(bs: [u8]) -> bool {
-    let i: u64 = 0u64
-    let n: u64 = bs.len()
-    while i < n {
-        let b0: u8 = bs[i]
-        if b0 < 0x80u8 {
-            i += 1u64
-        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
-            if i + 1u64 >= n { return false }
-            let b1: u8 = bs[i + 1u64]
-            if (b1 & 0xC0u8) != 0x80u8 { return false }
-            i += 2u64
-        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
-            if i + 2u64 >= n { return false }
-            let b1: u8 = bs[i + 1u64]
-            let b2: u8 = bs[i + 2u64]
-            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
-            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
-            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
-            i += 3u64
-        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
-            if i + 3u64 >= n { return false }
-            let b1: u8 = bs[i + 1u64]
-            let b2: u8 = bs[i + 2u64]
-            let b3: u8 = bs[i + 3u64]
-            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
-            if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
-            if b0 == 0xF4u8 && b1 >= 0x90u8 { return false }
-            i += 4u64
-        } else {
-            return false
-        }
-    }
-    true
-}
-
 priv fn secret_encode_json_bytes(bs: [u8]) -> Option<Vec<u8>> {
-    if !std_bytes_is_valid_utf8(bs) { return .None }
+    if !std.bytes.is_valid_utf8(bs) { return .None }
     let out: Vec<u8> = []
     for i in 0..bs.len() {
         let b: u8 = bs[i]
@@ -364,65 +320,26 @@ priv fn secret_encode_json_bytes(bs: [u8]) -> Option<Vec<u8>> {
 }
 
 priv fn secret_encode_url_bytes(bs: [u8], form: bool) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for i in 0..bs.len() {
-        let b: u8 = bs[i]
-        let is_alnum: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-        let keep: bool = if form {
-            is_alnum || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8
-        } else {
-            is_alnum || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
-        }
-        if form && b == 32u8 {
-            out.push(43u8) // '+'
-        } else if keep {
-            out.push(b)
-        } else {
-            let h: (u8, u8) = std_hex_upper_byte(b)
-            out.push(37u8); out.push(h.0); out.push(h.1)
-        }
-    }
-    out
+    let s: str = std.text.with_capacity(bs.len())
+    let set: std.enc.PercentSet = if form { .Form } else { .Component }
+    std.enc.push_percent_bytes(mut s, bs, set)
+    std.text.into_bytes(move s).into_vec()
 }
 
 priv fn std_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
+    std.bytes.eq(a, b)
 }
 
 pub fn std_find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     if needle.len() == 0u64 { return .Some(from) }
-    if from + needle.len() > hay.len() { return .None }
-    let lim: u64 = hay.len() - needle.len()
-    let first: u8 = needle[0u64]
-    let i: u64 = from
-    while i <= lim {
-        if hay[i] == first {
-            let ok: bool = for j in 1u64..needle.len() {
-                if hay[i + j] != needle[j] { break false }
-            } else { true }
-            if ok { return .Some(i) }
-        }
-        i += 1u64
-    }
-    .None
+    if from > hay.len() { return .None }
+    let at: u64 = std.bytes.find(hay, from, hay.len(), needle)
+    if at < hay.len() { .Some(at) } else { .None }
 }
 
 priv fn std_find_last_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
-    if needle.len() == 0u64 || needle.len() > hay.len() { return .None }
-    let i: u64 = hay.len() - needle.len()
-    loop {
-        let ok: bool = for j in 0..needle.len() {
-            if hay[i + j] != needle[j] { break false }
-        } else { true }
-        if ok { return .Some(i) }
-        if i == 0u64 { break }
-        i -= 1u64
-    }
-    .None
+    if needle.len() == 0u64 { return .None }
+    std.bytes.rfind(hay, needle)
 }
 
 priv fn secret_encoding_at(syntax: u8, boundary: str, seen: [u8]) -> u8 {
@@ -443,7 +360,7 @@ priv fn secret_encoding_at(syntax: u8, boundary: str, seen: [u8]) -> u8 {
             if hdr_end_opt is .Some(hend) {
                 let hdr_b: std.bytes.Bytes = std.bytes.Bytes.new()
                 for k in after_m..hend { hdr_b.push_byte(seen[k]) }
-                let hdr_s: str = std.text.from_utf8_lossy(hdr_b.view_of())
+                let hdr_s: str = hdr_b.into_str_lossy()
                 // Look for Content-Type line
                 let hlines: [u8] = hdr_s
                 let ls: u64 = 0u64
@@ -457,13 +374,13 @@ priv fn secret_encoding_at(syntax: u8, boundary: str, seen: [u8]) -> u8 {
                     for k in ls..le {
                         if hlines[k] != 13u8 { lb.push_byte(hlines[k]) }
                     }
-                    let line: str = std.text.from_utf8_lossy(lb.view_of())
+                    let line: str = lb.into_str_lossy()
                     let low: str = std_ascii_lower(line)
                     if lbl_str_starts_with(low, "content-type:") {
                         let line_b: [u8] = line
                         let vb: std.bytes.Bytes = std.bytes.Bytes.new()
                         for k in 13u64..line_b.len() { vb.push_byte(line_b[k]) }
-                        part_ct = std.text.trim(std.text.from_utf8_lossy(vb.view_of()))
+                        part_ct = std.text.trim(vb.into_str_lossy())
                         break
                     }
                     ls = if le < hlines.len() { le + 1u64 } else { hlines.len() }
@@ -483,15 +400,17 @@ priv fn secret_encoding_at(syntax: u8, boundary: str, seen: [u8]) -> u8 {
 
 pub fn std_parse_u64_strict(bs: [u8]) -> Option<u64> {
     if bs.len() == 0u64 || bs.len() > 20u64 { return .None }
-    let acc: u64 = 0u64
-    for i in 0..bs.len() {
-        let c: u8 = bs[i]
-        if c < 48u8 || c > 57u8 { return .None }
-        let d: u64 = (c - 48u8).to_u64()
-        if acc > (std.u64.MAX - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
+    let at: u64 = 0u64
+    let v_opt: Option<u64> = try {
+        .Some(std.bytes.parse_u64(bs, 10u8, mut at)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
     }
-    .Some(acc)
+    match v_opt {
+        .Some(v) => if at == bs.len() { .Some(v) } else { .None }
+        .None => .None
+    }
 }
 
 /// Expands all `__secret_<tag>_<id>__` handles in `data` using `syntax` (Raw/Url/Json/Form/Multipart).
@@ -533,6 +452,8 @@ priv fn secret_reveal(store: SecretStore, data: [u8], syntax: u8, boundary: str)
                         let idx: u64 = match idx_opt {
                             .Some(v) => v
                             .None => {
+                                out.zeroize()
+                                secret_wipe_lists(mut secrets)
                                 return SecretRevealed {
                                     ok: false
                                     err_msg: "the secret handle ${id_text} has no value in this run"
@@ -542,6 +463,8 @@ priv fn secret_reveal(store: SecretStore, data: [u8], syntax: u8, boundary: str)
                             }
                         }
                         if idx >= store.values.len() {
+                            out.zeroize()
+                            secret_wipe_lists(mut secrets)
                             return SecretRevealed {
                                 ok: false
                                 err_msg: "the secret handle ${id_text} has no value in this run"
@@ -555,6 +478,8 @@ priv fn secret_reveal(store: SecretStore, data: [u8], syntax: u8, boundary: str)
                             match secret_encode_json_bytes(raw) {
                                 .Some(eb) => eb
                                 .None => {
+                                    out.zeroize()
+                                    secret_wipe_lists(mut secrets)
                                     return SecretRevealed {
                                         ok: false
                                         err_msg: "a secret that is not UTF-8 text stands inside a JSON string, which can only hold text"
@@ -861,7 +786,7 @@ priv fn seal_parse_path(raw: str) -> Result<SealPath, str> {
             }
             let kb: std.bytes.Bytes = std.bytes.Bytes.new()
             for k in start..pos { kb.push_byte(bs[k]) }
-            let ks: str = std.text.from_utf8_lossy(kb.view_of())
+            let ks: str = kb.into_str_lossy()
             if ks == "*" {
                 steps.push(SealStep { kind: STEP_ANY, key: "", index: 0u64 })
             } else {
@@ -977,7 +902,7 @@ priv fn sjson_parse_string(bs: [u8], mut pos: u64) -> Option<str> {
         let b: u8 = bs[pos]
         if b == 34u8 {
             pos += 1u64
-            return .Some(std.text.from_utf8_lossy(out.view_of()))
+            return .Some(out.into_str_lossy())
         }
         if b < 0x20u8 { return .None } // unescaped control char invalid in JSON!
         if b == 92u8 {
@@ -1140,12 +1065,12 @@ priv fn sjson_parse_value(bs: [u8], mut pos: u64, depth: u32, mut nodes: Vec<SJs
     let nb: std.bytes.Bytes = std.bytes.Bytes.new()
     for k in start..pos { nb.push_byte(bs[k]) }
     let id: u32 = nodes.len().to_u32()
-    nodes.push(SJsonNode { kind: SJSON_NUM, bval: false, raw_num: std.text.from_utf8_lossy(nb.view_of()), sval: "", arr_items: [], obj_keys: [], obj_vals: [] })
+    nodes.push(SJsonNode { kind: SJSON_NUM, bval: false, raw_num: nb.into_str_lossy(), sval: "", arr_items: [], obj_keys: [], obj_vals: [] })
     .Some(id)
 }
 
 priv fn sjson_parse(bs: [u8]) -> Option<SJsonDoc> {
-    if !std_bytes_is_valid_utf8(bs) { return .None }
+    if !std.bytes.is_valid_utf8(bs) { return .None }
     let nodes: Vec<SJsonNode> = []
     let pos: u64 = 0u64
     let root: u32 = match sjson_parse_value(bs, mut pos, 0u32, mut nodes) { .Some(v) => v, .None => { return .None } }
@@ -1287,7 +1212,7 @@ priv fn sjson_keep_out_rec(mut doc: SJsonDoc, nid: u32, made: Map<str, u8>, need
         let raw: [u8] = doc.nodes[at].sval
         let red: Vec<u8> = std_redact_bytes(raw, needles, [])
         if !std_bytes_eq(red.view_of(), raw) {
-            doc.nodes[at].sval = std.text.from_utf8_lossy(red.view_of())
+            doc.nodes[at].sval = red.into_str_lossy()
         }
         return
     }
@@ -1299,7 +1224,7 @@ priv fn sjson_keep_out_rec(mut doc: SJsonDoc, nid: u32, made: Map<str, u8>, need
         let red: Vec<u8> = std_redact_bytes(raw, needles, [])
         if !std_bytes_eq(red.view_of(), raw) {
             doc.nodes[at].kind = SJSON_STR
-            doc.nodes[at].sval = std.text.from_utf8_lossy(red.view_of())
+            doc.nodes[at].sval = red.into_str_lossy()
             doc.nodes[at].raw_num = ""
         }
         return
@@ -1318,7 +1243,7 @@ priv fn sjson_keep_out_rec(mut doc: SJsonDoc, nid: u32, made: Map<str, u8>, need
             let kraw: [u8] = doc.nodes[at].obj_keys[i]
             let kred: Vec<u8> = std_redact_bytes(kraw, needles, [])
             if !std_bytes_eq(kred.view_of(), kraw) {
-                doc.nodes[at].obj_keys[i] = std.text.from_utf8_lossy(kred.view_of())
+                doc.nodes[at].obj_keys[i] = kred.into_str_lossy()
             }
             let child: u32 = doc.nodes[at].obj_vals[i]
             sjson_keep_out_rec(mut doc, child, made, needles)
@@ -1374,9 +1299,7 @@ priv fn std_all_ascii_ws(bs: [u8]) -> bool {
 }
 
 priv fn std_utf8_floor(bs: [u8], pos: u64) -> u64 {
-    let i: u64 = if pos < bs.len() { pos } else { bs.len() }
-    while i > 0u64 && (bs[i] & 0xC0u8) == 0x80u8 { i -= 1u64 }
-    i
+    std.bytes.utf8_safe_prefix_len(bs, pos)
 }
 
 priv fn std_utf8_ceil(bs: [u8], pos: u64) -> u64 {
@@ -1401,7 +1324,7 @@ priv fn seal_apply_near(
     if spec.kind == SEAL_KIND_PATHS {
         if std_all_ascii_ws(data) {
             let red: Vec<u8> = std_redact_bytes(data, needles, [])
-            return SealedResult { unseal_err: UNSEAL_NONE, text: std.text.from_utf8_lossy(red.view_of()), handles: [] }
+            return SealedResult { unseal_err: UNSEAL_NONE, text: red.into_str_lossy(), handles: [] }
         }
         let doc: SJsonDoc = match sjson_parse(data) {
             .Some(d) => d
@@ -1420,13 +1343,13 @@ priv fn seal_apply_near(
         sjson_write_rec(doc, doc.root, made, mut out, mut handles)
         return SealedResult {
             unseal_err: UNSEAL_NONE
-            text: std.text.from_utf8_lossy(out.view_of())
+            text: out.into_str_lossy()
             handles: move handles
         }
     }
 
     // SEAL_KIND_PATTERN
-    if !std_bytes_is_valid_utf8(data) {
+    if !std.bytes.is_valid_utf8(data) {
         return SealedResult { unseal_err: UNSEAL_NOT_TEXT, text: "", handles: [] }
     }
     let text: str = std.text.from_utf8_lossy(data)
@@ -1454,8 +1377,13 @@ priv fn seal_apply_near(
     }
     let raw_ranges: Vec<ByteRange> = []
     let scan_pos: u64 = 0u64
+    let sc: regex.PcreScratch = m.scratch()
     while scan_pos <= data.len() {
-        let caps_opt: Option<Vec<Option<regex.Span>>> = m.captures_at(text, scan_pos)
+        let caps_opt: Option<Vec<Option<regex.Span>>> = try {
+            m.try_captures_at_scratch(text, scan_pos, mut sc)?
+        } catch {
+            regex.MatchLimitExceeded { .. } => return SealedResult { unseal_err: UNSEAL_TOO_MANY, text: "", handles: [] }
+        }
         let caps: Vec<Option<regex.Span>> = match caps_opt {
             .Some(v) => v
             .None => { break }
@@ -1529,7 +1457,7 @@ priv fn seal_apply_near(
     for k in at..data.len() { out.push_byte(data[k]) }
     SealedResult {
         unseal_err: UNSEAL_NONE
-        text: std.text.from_utf8_lossy(out.view_of())
+        text: out.into_str_lossy()
         handles: move handles
     }
 }
@@ -1569,7 +1497,7 @@ priv fn seal_parse_js_option(vm: Vm, opt: Slot) -> Result<Option<SealSpec>, str>
         if (fbits & 4u8) != 0u8 { fb.push_byte(109u8) } // m
         if (fbits & 8u8) != 0u8 { fb.push_byte(115u8) } // s
         if (fbits & 16u8) != 0u8 { fb.push_byte(117u8) } // u
-        let fl: str = std.text.from_utf8_lossy(fb.view_of())
+        let fl: str = fb.into_str_lossy()
         let translated_pat: str = bi_re_translate_pattern(pat, fbits)
         let opts: regex.PcreOptions = regex.PcreOptions {
             case_insensitive: (fbits & BI_RE_FLAG_I) != 0u8

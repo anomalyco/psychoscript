@@ -2542,8 +2542,7 @@ priv fn ts_strip(src: str) -> TsStripResult {
         }
     }
     let raw: [u8] = src
-    let buf: Vec<u8> = Vec.with_capacity<u8>(raw.len())
-    for i in 0..raw.len() { buf.push(raw[i]) }
+    let buf: Vec<u8> = std.slice.to_vec(raw)
     for ei in 0..st.erasures.len() {
         let (lo32, hi32) = st.erasures[ei]
         let lo: u64 = lo32.to_u64()
@@ -2559,7 +2558,7 @@ priv fn ts_strip(src: str) -> TsStripResult {
     }
     TsStripResult {
         ok: true,
-        js: std.text.from_utf8_lossy(buf.view_of()),
+        js: buf.into_str_lossy(),
         error: diag_new(DIAG_PARSE_ERROR, ""),
         no_directive_offsets: st.no_dirs,
     }

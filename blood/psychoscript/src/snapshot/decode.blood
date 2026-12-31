@@ -373,26 +373,21 @@ priv fn snap_r_strs(mut r: SnapReader) -> Vec<str> {
     out
 }
 
-@overflow(wrap)
 priv fn snap_r_hex(mut r: SnapReader) -> Vec<u8> {
     let s: str = snap_r_str(mut r)
-    let out: Vec<u8> = []
     if s.len() / 2u64 > r.cap {
         r.ok = false
-        return out
+        return []
     }
-    let i: u64 = 0u64
-    while i + 1u64 < s.len() {
-        let hi: u8 = snap_hex_val(s.byte(i))
-        let lo: u8 = snap_hex_val(s.byte(i + 1u64))
-        if hi == 0xffu8 || lo == 0xffu8 {
+    let decoded: Vec<u8> = try {
+        std.enc.hex_decode_vec(s)?
+    } catch {
+        std.Malformed { .. } => {
             r.ok = false
-            return out
-        }
-        out.push((hi << 4u8) | lo)
-        i += 2u64
+            return []
+        },
     }
-    out
+    decoded
 }
 
 priv fn snap_r_props(mut r: SnapReader) -> Vec<Prop> {
@@ -637,7 +632,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if vm.strs.base_count.to_u64() != str_base {
         return .Some("Snapshot string base is incompatible.")
     }
-    if snap_fnv_str(source) != source_hash {
+    if std.hash.fnv1a(source) != source_hash {
         return .Some("Snapshot source hash mismatch.")
     }
     let max_src: u64 = vm.limits.max_source_bytes
@@ -2343,8 +2338,6 @@ priv fn snap_bad_slot() -> str {
     "Corrupted snapshot slot."
 }
 
-/// Whether `s` names something the restored heaps actually hold. Numbers, symbols, booleans,
-/// `undefined`, `null` and tokens name nothing, so they always pass.
 priv fn snap_place_labeled(mut heap: Heap, at: u64, cap: u64, move lv: LabeledVal) -> bool {
     if at >= cap || at >= SNAP_MAX_ARENA_IDX { return false }
     heap.labeled.reserve(if at >= heap.labeled.len() { at + 1u64 - heap.labeled.len() } else { 0u64 })
@@ -2431,22 +2424,53 @@ priv fn snap_obj_is_kind(vm: Vm, id: u32, want: u8) -> bool {
     at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == want
 }
 
+/// Whether `s` is a canonical slot naming something the restored heaps actually hold. Numbers
+/// pass except non-canonical NaNs; singletons and booleans must match their exact tags; tokens
+/// pass; arena ids must fit the 32-bit payload and exist in the restored arena.
 priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
-    if val_is_lbl(s) {
+    if s.raw < TAG_BASE {
+        if std.f64.is_nan(std.f64.from_bits(s.raw)) {
+            return s.raw == QNAN_BITS
+        }
+        return true
+    }
+    let tag: u64 = s.raw >> TAG_SHIFT
+    if tag == TAG_UNDEF {
+        return s.raw == VAL_RAW_UNDEF
+    }
+    if tag == TAG_NULL {
+        return s.raw == VAL_RAW_NULL
+    }
+    if tag == TAG_UNINIT {
+        return s.raw == VAL_RAW_UNINIT
+    }
+    if tag == TAG_BOOL {
+        return s.raw == VAL_RAW_FALSE || s.raw == VAL_RAW_TRUE
+    }
+    if tag == TAG_TOKEN {
+        return true
+    }
+    if (s.raw & PAYLOAD_MASK48) > PAYLOAD_MASK32 {
+        return false
+    }
+    if tag == TAG_LBL {
         let oid: u64 = val_as_id(s).to_u64()
         return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_LABELED
     }
-    if val_is_obj(s) {
+    if tag == TAG_OBJ {
         let oid: u64 = val_as_id(s).to_u64()
         return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind != KIND_LABELED
     }
-    if val_is_str(s) {
+    if tag == TAG_STR {
         return snap_str_alive(vm, val_as_id(s))
     }
-    if val_is_big(s) {
+    if tag == TAG_BIG {
         return val_as_id(s).to_u64() < vm.heap.bigints.len()
     }
-    true
+    if tag == TAG_SYM {
+        return true
+    }
+    false
 }
 
 /// Whether every slot of `v` is valid.

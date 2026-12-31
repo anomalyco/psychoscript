@@ -50,40 +50,32 @@ priv fn code_store_state_new() -> CodeStoreState {
     }
 }
 
-/// Fast FNV-1a 64-bit hash over `(is_module, labels, name, code)` for bucket indexing.
+/// FNV-1a 64-bit hash over `(is_module, labels, name, code)` for bucket indexing.
 /// Lookup ALWAYS verifies exact string equality on `name` and `code` so collisions never mismatch.
-@overflow(wrap)
 priv fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let tag: u64 = (if is_module { 1u64 } else { 0u64 }) | (if labels { 2u64 } else { 0u64 })
-    h = (h ^ tag) * 1099511628211u64
-    h = (h ^ name.len()) * 1099511628211u64
+    let tag: u8 = (if is_module { 1u8 } else { 0u8 }) | (if labels { 2u8 } else { 0u8 })
+    let lb: [u8; 8] = [0u8; 8]
     let nb: [u8] = name
-    for i in 0..nb.len() {
-        h = (h ^ nb[i].to_u64()) * 1099511628211u64
-    }
-    h = (h ^ 0xffu64) * 1099511628211u64
-    h = (h ^ code.len()) * 1099511628211u64
     let cb: [u8] = code
+    let h: std.hash.Fnv64 = std.hash.Fnv64.new()
+    h.update([tag])
+    std.bytes.store_u64_le_slice(mut lb, 0u64, name.len())
+    h.update(lb)
+    h.update(nb)
+    h.update([0xffu8])
+    std.bytes.store_u64_le_slice(mut lb, 0u64, code.len())
+    h.update(lb)
     // Hash prefix, middle, and suffix for huge sources (> 4 KiB) + full length, then verify exact eq.
     if cb.len() <= 4096u64 {
-        for i in 0..cb.len() {
-            h = (h ^ cb[i].to_u64()) * 1099511628211u64
-        }
+        h.update(cb)
     } else {
-        for i in 0..1024u64 {
-            h = (h ^ cb[i].to_u64()) * 1099511628211u64
-        }
+        h.update(cb[0..1024u64])
         let mid: u64 = cb.len() / 2u64 - 512u64
-        for i in mid..(mid + 1024u64) {
-            h = (h ^ cb[i].to_u64()) * 1099511628211u64
-        }
+        h.update(cb[mid..(mid + 1024u64)])
         let tail: u64 = cb.len() - 1024u64
-        for i in tail..cb.len() {
-            h = (h ^ cb[i].to_u64()) * 1099511628211u64
-        }
+        h.update(cb[tail..cb.len()])
     }
-    h
+    h.finish()
 }
 
 /// Thread-safe in-memory `ps.CodeStore` layer. Provide once at a process root or per worker pool

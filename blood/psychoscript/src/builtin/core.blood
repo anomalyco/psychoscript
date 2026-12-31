@@ -1383,14 +1383,14 @@ priv fn bi_core_trim_tail(mut vm: Vm, id: u32) -> u32 {
 priv fn bi_core_dec_u64(n: u64) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
     b.push_u64(n)
-    std.text.from_utf8_lossy(b)
+    b.into_str_lossy()
 }
 
 /// The decimal text of a signed integer.
 priv fn bi_core_dec_i64(n: i64) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(21u64)
     b.push_i64(n)
-    std.text.from_utf8_lossy(b)
+    b.into_str_lossy()
 }
 
 /// A string of `n` zero characters.
@@ -3088,9 +3088,8 @@ priv fn bi_core_group_decimal(s: str) -> str {
     let j: u64 = 0u64
     while j < int_len {
         if j > 0u64 && ((int_len - j) % 3u64) == 0u64 { out.push(",") }
-        let ch_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
-        ch_b.push_byte(s.byte(start + j))
-        out.push(std.text.from_utf8_lossy(ch_b.view_of()))
+        let c: u8 = s.byte(start + j)
+        if c < 128u8 { out.push_byte(c) }
         j += 1u64
     }
     if dot < s.len() {
@@ -4386,15 +4385,12 @@ priv fn bi_core_format_inner(mut vm: Vm, s: Slot, mut seen: Vec<u32>) -> str nee
                 out.push("<Buffer")
                 let cap: u64 = if tv.byte_len > 50u64 { 50u64 } else { tv.byte_len }
                 let st: u64 = tv.store_id.to_u64()
-                let hex: str = "0123456789abcdef"
                 let bi: u64 = 0u64
                 while bi < cap {
                     let b: u8 = vm.heap.storages[st].data[tv.byte_offset + bi]
-                    let hi: u64 = (b >> 4u8).to_u64()
-                    let lo: u64 = (b & 15u8).to_u64()
-                    out.push(" ")
-                    out.push(hex[hi..(hi + 1u64)])
-                    out.push(hex[lo..(lo + 1u64)])
+                    out.push_byte(32u8)
+                    out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()) & 127u8)
+                    out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()) & 127u8)
                     bi += 1u64
                 }
                 if tv.byte_len > 50u64 {

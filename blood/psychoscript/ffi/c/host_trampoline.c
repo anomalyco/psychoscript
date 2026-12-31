@@ -153,7 +153,7 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
 // In `--cdylib` (`RtMode.Library`), Blood 0.0.19+ wraps every `@export` in its own
 // `_setjmp` firewall that saves/restores the enclosing jump buffer, unwinds
 // owned state, returns the zero sentinel on trap, and publishes the record via
-// `blood_cdylib_last_trap()` and `blood_last_trap_msg()`. Weak fallbacks keep
+// `blood_last_trap_code()` and `blood_last_trap_msg()`. Weak fallbacks keep
 // CLI and `blood test` (`RtMode.Program`) linking cleanly without referencing
 // private runtime TLS symbols.
 
@@ -172,7 +172,7 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
     __attribute__((weak)) ret sym params body
 #endif
 
-PS_WEAK_DEF(int32_t, blood_cdylib_last_trap, (void), { return 0; })
+PS_WEAK_DEF(int32_t, blood_last_trap_code, (void), { return 0; })
 PS_WEAK_DEF(const char *, blood_last_trap_msg, (void), { return ""; })
 
 static _Thread_local char g_ps_last_trap[1024];
@@ -208,7 +208,7 @@ PS_WEAK_DEF(int64_t, ps__inner_trap_self_test, (uint32_t kind), { (void)kind; re
 
 #define PS_GUARD(ret_ty, call_expr) do { \
     ret_ty _r = (call_expr); \
-    if (_r == 0 && blood_cdylib_last_trap() != 0) { \
+    if (_r == 0 && blood_last_trap_code() != 0) { \
         ps_record_trap(blood_last_trap_msg()); \
         return (ret_ty)-6; \
     } \

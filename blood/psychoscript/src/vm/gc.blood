@@ -216,22 +216,22 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Ve
         if marks.str_marked[i] != GC_BLACK { continue }
         let b: u32 = str_measured_grow_buf(strs, i.to_u32())
         if b != STR_NO_GROW {
-            total = gc_add_saturating(total, HEAP_STRING_BYTES)
+            total = std.u64.saturating_add(total, HEAP_STRING_BYTES)
             if b.to_u64() < strs.grow_bufs.len() { buf_counted.set(b.to_u64(), 1u8) }
         } else {
             let text_bytes: u64 = str_measured_text_bytes(strs, i.to_u32())
-            total = gc_add_saturating(total, HEAP_STRING_BYTES + text_bytes)
+            total = std.u64.saturating_add(total, HEAP_STRING_BYTES + text_bytes)
         }
     }
     for g in 0..strs.grow_bufs.len() {
         if buf_counted.byte(g) != 0u8 {
-            total = gc_add_saturating(total, strs.grow_bufs[g].len())
+            total = std.u64.saturating_add(total, strs.grow_bufs[g].len())
         }
     }
     for i in 0..big_count {
         let bytes: u64 = heap_bigint_bytes(heap.bigints[i])
         if bytes <= HEAP_BIGINT_BYTES { continue }
-        total = gc_add_saturating(total, bytes)
+        total = std.u64.saturating_add(total, bytes)
     }
     total
 }
@@ -254,15 +254,15 @@ priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
 /// until `gc_meter_record` resets it, so many small allocations pace like one large one.
 @inline
 priv fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
-    m.spent = gc_add_saturating(m.spent, bytes)
+    m.spent = std.u64.saturating_add(m.spent, bytes)
     m.spent >= gc_meter_slack(m)
 }
 
 /// Report whether the heap has grown enough since the last measurement to be worth walking again.
 /// `heap_len` and `str_len` are the *current* arena lengths, not the last measured ones.
 priv fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> bool {
-    let units: u64 = gc_add_saturating(heap_len, str_len)
-    let seen: u64 = gc_add_saturating(m.heap_len, m.str_len)
+    let units: u64 = std.u64.saturating_add(heap_len, str_len)
+    let seen: u64 = std.u64.saturating_add(m.heap_len, m.str_len)
     let grew: u64 = if units > seen { units - seen } else { 0u64 }
     let half: u64 = seen / 2u64
     let step_floor: u64 = if m.has_limit { GC_METER_MIN_GROWTH } else { GC_UNBOUNDED_GROWTH }
@@ -349,9 +349,7 @@ priv fn gc_str_marks(strs: StrTable) -> Vec<u8> {
 /// Grow `marks` to `want` with `fill`, or shrink it to `want`. A shrink is safe because ids at or
 /// past the new length no longer exist.
 priv fn gc_fit(mut marks: Vec<u8>, want: u64, fill: u8) {
-    marks.reserve(if want > marks.len() { want - marks.len() } else { 0u64 })
-    while marks.len() < want { marks.push(fill) }
-    if marks.len() > want { marks.truncate(want) }
+    marks.resize_u8(want, fill)
 }
 
 /// Mark every permanent root: objects below the built-in watermark, objects flagged `OBJ_BUILTIN`,
@@ -1137,18 +1135,10 @@ priv fn gc_store_bytes(heap: Heap, store: u32, mut counted: Vec<u32>) -> u64 {
 /// A `Vec<u8>` of `n` zeroes: the per-measurement bigint mark set, and a fresh cell mark set
 /// (`GC_WHITE` is zero, so a zeroed cell vector is an unmarked one).
 priv fn gc_zeroes(n: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.reserve(n)
-    while out.len() < n { out.push(0u8) }
-    out
+    std.Vec.zeroed_u8(n)
 }
 
 // --- meter helpers -----------------------------------------------------------------------------
-
-/// `a + b`, pinned at `u64.MAX` instead of trapping. Byte accounting must never fail a run.
-priv fn gc_add_saturating(a: u64, b: u64) -> u64 {
-    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
-}
 
 /// Whether the last measurement exceeded a configured limit.
 priv fn gc_meter_over(m: HeapMeter) -> bool {

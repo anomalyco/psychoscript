@@ -311,40 +311,6 @@ priv fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
 // FsScope path normalization & scope enforcement
 // ---------------------------------------------------------------------------
 
-priv fn std_normalize_path(raw: str) -> str {
-    let bs: [u8] = raw
-    let is_abs: bool = bs.len() > 0u64 && bs[0u64] == 47u8
-    let parts: Vec<str> = []
-    let pos: u64 = 0u64
-    while pos < bs.len() {
-        while pos < bs.len() && bs[pos] == 47u8 { pos += 1u64 }
-        let start: u64 = pos
-        while pos < bs.len() && bs[pos] != 47u8 { pos += 1u64 }
-        if pos == start { break }
-        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
-        for k in start..pos { pb.push_byte(bs[k]) }
-        let seg: str = std.text.from_utf8_lossy(pb.view_of())
-        if seg == "." { continue }
-        if seg == ".." {
-            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
-                let _ = parts.pop() ?? ""
-            } else if !is_abs {
-                parts.push("..")
-            }
-        } else {
-            parts.push(move seg)
-        }
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    if is_abs { out.push_byte(47u8) }
-    for i in 0..parts.len() {
-        if i > 0u64 { out.push_byte(47u8) }
-        out.push_str(parts[i])
-    }
-    let res: str = std.text.from_utf8_lossy(out.view_of())
-    if res.len() == 0u64 { if is_abs { "/" } else { "." } } else { res }
-}
-
 priv fn std_win_is_reserved_device(seg: [u8]) -> bool {
     let dot: u64 = 0u64
     while dot < seg.len() && seg[dot] != '.' { dot += 1u64 }
@@ -451,11 +417,11 @@ priv fn std_fs_resolve_in(cfg: StdConfig, raw: str, flavor: std.path.PathFlavor)
     } else {
         "${cfg.cwd}/${raw}"
     }
-    let norm: str = std_normalize_path(joined)
+    let norm: str = std.path.normalize_in(.Posix, joined)
     if !cfg.fs_restricted { return .Ok(norm) }
     for i in 0..cfg.fs_roots.len() {
-        let root: str = std_normalize_path(cfg.fs_roots[i])
-        if norm == root || lbl_str_starts_with(norm, "${root}/") || (root == "/" && lbl_str_starts_with(norm, "/")) {
+        let root: str = std.path.normalize_in(.Posix, cfg.fs_roots[i])
+        if norm == root || std.path.is_under_in(.Posix, norm, root) {
             return .Ok(norm)
         }
     }
@@ -663,10 +629,14 @@ priv fn std_op_time_sleep(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
     }
     if wait_ms > 0u64 {
         let start_ns: u64 = std.sys.Clock.now()
-        let target_ns: u64 = start_ns + wait_ms * 1_000_000u64
+        let target_ns: u64 = std.u64.saturating_add(start_ns, std.u64.saturating_mul(wait_ms, 1_000_000u64))
         loop {
             if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
-            if std.sys.Clock.now() >= target_ns { break }
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= target_ns { break }
+            let rem_ns: u64 = target_ns - now_ns
+            let step_ns: u64 = if rem_ns < 5_000_000u64 { rem_ns } else { 5_000_000u64 }
+            std.sys.Clock.sleep(std.time.nanos(step_ns))
         }
     }
     if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
@@ -1713,9 +1683,13 @@ priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
     let eph: std.bytes.Bytes = std.bytes.Bytes.zeroed(32u64)
     let esl: [u8] = eph.slice_mut(0u64, 32u64)
     if OsAbi.sys_random(mut esl) != 0i64 {
+        eph.zeroize()
         return std_reject_coded(mut vm, "OperationError", "the system has no random bytes to give", "")
     }
-    match sc_sealed_box_seal_with_ephemeral(eph.view_of(), pub_key.view_of(), rev.bytes.view_of()) {
+    let sealed: Option<Vec<u8>> = sc_sealed_box_seal_with_ephemeral(eph.view_of(), pub_key.view_of(), rev.bytes.view_of())
+    eph.zeroize()
+    rev.bytes.zeroize()
+    match sealed {
         .Some(boxed) => {
             let u8a: Slot = std_make_uint8_array(mut vm, move boxed)
             std_resolve_promise(mut vm, u8a)

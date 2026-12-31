@@ -3555,12 +3555,7 @@ priv fn ops_json_thrown(vm: Vm) -> Diagnostic {
 
 /// Whether an object id is already on the JSON walk's ancestor path.
 priv fn ops_path_has(path: Vec<u32>, id: u32) -> bool {
-    let i: u64 = 0u64
-    while i < path.len() {
-        if path[i] == id { return true }
-        i += 1u64
-    }
-    false
+    path.contains(id)
 }
 
 /// Writes `"key":` into the buffer, escaped as JSON requires.
@@ -3755,8 +3750,7 @@ priv fn ops_json_plain(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path
                 if wrote {
                     if !first { out.push_byte(',') }
                     ops_json_push_key(mut out, k.key, k.is_sym, vm)
-                    let text: str = tmp.to_str() ?? "null"
-                    out.push_str(text)
+                    out.push_bytes(tmp.view_of())
                     first = false
                 }
             }
@@ -3809,8 +3803,7 @@ priv fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path
     let rn: Result<bool, Diagnostic> = ops_json_walk(mut vm, name_final, ATOM_NAME, depth + 1u32, max_depth, mut path, mut name_tmp)
     if rn is .Err(err) { return .Err(err.clone()) }
     out.push_str("\"name\":")
-    let name_text: str = name_tmp.to_str() ?? "null"
-    out.push_str(name_text)
+    if name_tmp.len() == 0u64 { out.push_str("null") } else { out.push_bytes(name_tmp.view_of()) }
     let msg_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(id), ATOM_MESSAGE, false)
     if msg_opt is .None { return .Err(ops_json_thrown(vm)) }
     let msg_v: Slot = if msg_opt is .Some(x) { x } else { SLOT_UNDEF }
@@ -3819,8 +3812,7 @@ priv fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path
     let rm: Result<bool, Diagnostic> = ops_json_walk(mut vm, msg_final, ATOM_MESSAGE, depth + 1u32, max_depth, mut path, mut msg_tmp)
     if rm is .Err(err) { return .Err(err.clone()) }
     out.push_str(",\"message\":")
-    let msg_text: str = msg_tmp.to_str() ?? "null"
-    out.push_str(msg_text)
+    if msg_tmp.len() == 0u64 { out.push_str("null") } else { out.push_bytes(msg_tmp.view_of()) }
     let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
     let i: u64 = 0u64
     while i < keys.len() {
@@ -3836,8 +3828,7 @@ priv fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path
                     if wrote {
                         out.push_byte(',')
                         ops_json_push_key(mut out, k.key, k.is_sym, vm)
-                        let text: str = tmp.to_str() ?? "null"
-                        out.push_str(text)
+                        out.push_bytes(tmp.view_of())
                     }
                 }
             }

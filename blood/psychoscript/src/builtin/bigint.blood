@@ -67,12 +67,8 @@ priv fn bi_big_parse_value(mut vm: Vm, text: str) -> Option<BigIntVal> {
     let t: str = val_trim_js_ws(text)
     if !bi_big_text_valid(t) {
         let shown: str = if t.len() > 64u64 {
-            let cut: u64 = 64u64
-            while cut > 0u64 && (t.byte(cut) & 0xc0u8) == 0x80u8 { cut -= 1u64 }
-            let buf: Vec<u8> = []
-            let bi: u64 = 0u64
-            while bi < cut { buf.push(t.byte(bi)); bi += 1u64 }
-            std.text.from_utf8_lossy(buf.view_of())
+            let cut: u64 = std.text.floor_char_boundary(t, 64u64)
+            t[0u64..cut].clone()
         } else {
             t.clone()
         }

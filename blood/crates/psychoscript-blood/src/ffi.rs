@@ -154,6 +154,10 @@ unsafe extern "C" {
         slice_ms: u64,
     ) -> i32;
 
+    /// Stores a >64 KiB single-call host callback reply in thread-local storage; the callback
+    /// returns the resulting `-102` (`PS_CB_TLS_REPLY`) code.
+    pub fn ps_host_write_reply(src_ptr: *const u8, src_len: usize) -> i64;
+
     /// Installs extended limits (`max_objects`, `max_strings`, `max_result_bytes`, `max_array_length`).
     pub fn ps_runtime_set_limits_ext(
         rt: u64,
@@ -318,6 +322,22 @@ unsafe extern "C" {
         fetch_cb: u64,
         fetch_user_data: u64,
     ) -> i32;
+
+    /// Enables or disables plan mode (disabled clock and random numbers) for subsequent runs.
+    pub fn ps_runtime_set_plan_mode(
+        rt: u64,
+        enabled: u32,
+        no_clock_ptr: *const u8,
+        no_clock_len: usize,
+        no_random_ptr: *const u8,
+        no_random_len: usize,
+    ) -> i32;
+
+    /// Sets `max_array_length` (1 ..= 1,073,741,824) without disturbing other limits.
+    pub fn ps_runtime_set_max_array_length(rt: u64, max_len: u64) -> i32;
+
+    /// Registers a callback for `__ps_module(name)`.
+    pub fn ps_runtime_set_module_hook(rt: u64, module_cb: u64, user_data: u64) -> i32;
 
     /// Enables or disables opt-in erasable TypeScript stripping (`0` = off, non-zero = on).
     pub fn ps_runtime_set_typescript(rt: u64, enabled: u32) -> i32;

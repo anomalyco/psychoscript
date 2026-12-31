@@ -895,13 +895,10 @@ priv fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u
 // without one the intrinsic keeps a checked load or store that traps instead of reading past the
 // view.
 
-/// The little-endian `u16` at `data[at..at + 2]`, read a byte at a time: `std.bytes` has no
-/// two-byte word load, and a `u32` load would read two bytes past the view.
+/// The little-endian `u16` at `data[at..at + 2]`, in one unaligned load.
 @inline
 priv fn heap_load_u16_le(data: [u8], at: u64) -> u16 {
-    let lo: u32 = data[at].to_u32()
-    let hi: u32 = data[at + 1u64].to_u32()
-    ((lo | (hi << 8u32)) & 0xffffu32).to_u16()
+    std.bytes.load_u16_le(data, at)
 }
 
 /// The little-endian `u32` at `data[at..at + 4]`, in one unaligned load.

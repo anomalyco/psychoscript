@@ -1800,25 +1800,8 @@ priv fn iter_req_name(req_kind: u8) -> str {
 
 /// Pops the oldest queued request from async generator `gi`.
 priv fn iter_ag_pop_front(mut vm: Vm, gi: u64) -> Option<AsyncGenReq> {
-    if gi >= vm.heap.generators.len() || vm.heap.generators[gi].queue.len() == 0u64 { return .None }
-    let front: AsyncGenReq = AsyncGenReq {
-        req_kind: vm.heap.generators[gi].queue[0u64].req_kind,
-        arg: vm.heap.generators[gi].queue[0u64].arg,
-        promise_id: vm.heap.generators[gi].queue[0u64].promise_id,
-    }
-    let rest: Vec<AsyncGenReq> = []
-    let i: u64 = 1u64
-    let n: u64 = vm.heap.generators[gi].queue.len()
-    while i < n {
-        rest.push(AsyncGenReq {
-            req_kind: vm.heap.generators[gi].queue[i].req_kind,
-            arg: vm.heap.generators[gi].queue[i].arg,
-            promise_id: vm.heap.generators[gi].queue[i].promise_id,
-        })
-        i += 1u64
-    }
-    vm.heap.generators[gi].queue = rest
-    .Some(front)
+    if gi >= vm.heap.generators.len() { return .None }
+    vm.heap.generators[gi].queue.try_remove(0u64)
 }
 
 /// Runs one step of async generator `gen_obj_id` from its saved frame (either resuming an await
@@ -1876,7 +1859,7 @@ priv fn iter_async_gen_run(mut vm: Vm, gen_obj_id: u32, from_await: bool, is_rej
         let h: Handler = vm.heap.generators[gi].saved.handlers[hi]
         let want: u64 = h.sp.to_u64()
         let rel: u64 = if want > frame_slots { frame_slots } else { want }
-        let absolute: u64 = gc_add_saturating(base, rel)
+        let absolute: u64 = std.u64.saturating_add(base, rel)
         let sp: u64 = if absolute > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { absolute }
         vm.handlers.push(Handler {
             pc: h.pc,
@@ -2383,7 +2366,7 @@ priv fn iter_gen_step_kind(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot)
         let h: Handler = vm.heap.generators[gi].saved.handlers[hi]
         let want: u64 = h.sp.to_u64()
         let rel: u64 = if want > frame_slots { frame_slots } else { want }
-        let absolute: u64 = gc_add_saturating(base, rel)
+        let absolute: u64 = std.u64.saturating_add(base, rel)
         let sp: u64 = if absolute > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { absolute }
         vm.handlers.push(Handler {
             pc: h.pc,

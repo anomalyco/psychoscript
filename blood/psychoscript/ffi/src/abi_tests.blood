@@ -15,6 +15,8 @@ priv fn trt_abi_text(b: std.bytes.Bytes, n: i64) -> str {
     std.text.from_utf8_lossy(b.view_range(0u64, upto))
 }
 
+
+
 priv fn trt_counter_source() -> str {
     """
 let n = 0;
@@ -77,6 +79,58 @@ test "abi: zero, bogus, freed and double-freed handles answer ps.PS_ERR_HANDLE" 
         assert ps_runtime_set_limits(h, 0u32, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, 0u64) == ps.PS_ERR_HANDLE.to_i32()
         assert ps_runtime_set_translate(h, 0u32, 0u32) == ps.PS_ERR_HANDLE.to_i32()
         assert ps_runtime_set_bindings_json(h, src) == ps.PS_ERR_HANDLE.to_i32()
+        let bad: i32 = ps.PS_ERR_HANDLE.to_i32()
+        let bad_handles: [u64; 3] = [0u64, 0xdead_beef_deadu64, h]
+        let bi: u64 = 0u64
+        while bi < 3u64 {
+            let bh: u64 = bad_handles[bi]
+            assert ps_runtime_set_limits_ext(bh, 0u32, 0u64, 0u64, 0u64, 0u64) == bad
+            assert ps_runtime_set_limit_names(bh, name, name, name, name) == bad
+            assert ps_runtime_register_host_fn(bh, name, 0u32, 0u32, 0u64, 0u64) == bad
+            assert ps_runtime_register_namespace(bh, name, 0u64, 0u64, 0u64, 0u64) == bad
+            assert ps_runtime_set_label_hook(bh, 0u32, 0u64, 0u64) == bad
+            assert ps_runtime_set_derive_hook(bh, args, 0u64, 0u64) == bad
+            assert ps_runtime_enable_std(bh, args, 0u64, 0u64) == bad
+            assert ps_runtime_set_plan_mode(bh, 0u32, name, name) == bad
+            assert ps_runtime_set_max_array_length(bh, 0u64) == bad
+            assert ps_runtime_set_module_hook(bh, 0u64, 0u64) == bad
+            assert ps_runtime_set_typescript(bh, 0u32) == bad
+            assert ps_runtime_eval_compiled(bh, 0u32, mut buf.slice_mut(0u64, 64u64)) == ps.PS_ERR_HANDLE
+            assert ps_runtime_eval_resumable(bh, src, mut buf.slice_mut(0u64, 64u64)) == ps.PS_ERR_HANDLE
+            assert ps_runtime_pending_call(bh, mut buf.slice_mut(0u64, 64u64)) == ps.PS_ERR_HANDLE
+            assert ps_runtime_resume_call(bh, 0u64, 0u32, args, args, mut buf.slice_mut(0u64, 64u64)) == ps.PS_ERR_HANDLE
+            bi += 1u64
+        }
+    }
+}
+
+test "abi: a busy handle answers ps.PS_ERR_BUSY and works again after release" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.PsHostAbi, ps.CAbiOs, std.sys.Host } {
+        let h: u64 = ps_runtime_new()
+        assert h != 0u64
+        let src: [u8] = "return 21 * 2"
+        let buf: std.bytes.Bytes = trt_out(256u64)
+        let claim: std.hot.BoxClaim<ps.Runtime> = std.hot.try_box_claim<ps.Runtime>(h)
+        match claim {
+            .Claimed { value } => {
+                assert ps_runtime_set_limits(h, 0u32, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, 0u64) == ps.PS_ERR_BUSY.to_i32()
+                assert ps_runtime_eval(h, src, mut buf.slice_mut(0u64, 256u64)) == ps.PS_ERR_BUSY
+                assert ps_runtime_set_typescript(h, 0u32) == ps.PS_ERR_BUSY.to_i32()
+                assert ps_runtime_heap_bytes(h) == 0u64
+                assert ps.abi_store(h, move value)
+            }
+            .Busy => assert false
+            .Invalid => assert false
+        }
+        assert ps_runtime_set_limits(h, 0u32, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, 0u64) == 0i32
+        assert ps_runtime_set_typescript(h, 0u32) == 0i32
+        let n: i64 = ps_runtime_eval(h, src, mut buf.slice_mut(0u64, 256u64))
+        assert n > 0i64
+        assert trt_abi_text(buf, n).contains("\"value\":42")
+        ps_runtime_free(h)
+        assert ps_runtime_set_limits(h, 0u32, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, 0u64) == ps.PS_ERR_HANDLE.to_i32()
+        assert ps_runtime_eval(h, src, mut buf.slice_mut(0u64, 256u64)) == ps.PS_ERR_HANDLE
+        assert ps_runtime_set_typescript(h, 0u32) == ps.PS_ERR_HANDLE.to_i32()
     }
 }
 

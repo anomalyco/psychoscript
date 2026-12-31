@@ -1,0 +1,67 @@
+/// `main_tests.blood`: tests for CLI formatting, output handling, usage, and evaluation.
+namespace ps_cli
+
+test "cli_fixed3 formats milliseconds with finite positive guards" {
+    assert cli_fixed3(0.0f64) == "0.000"
+    assert cli_fixed3(-0.0f64) == "0.000"
+    assert cli_fixed3(-5.0f64) == "0.000"
+    assert cli_fixed3(std.f64.NAN) == "0.000"
+    assert cli_fixed3(std.f64.INFINITY) == "0.000"
+    assert cli_fixed3(std.f64.NEG_INFINITY) == "0.000"
+    assert cli_fixed3(1.2344f64) == "1.234"
+    assert cli_fixed3(1.2345f64) == "1.234"
+    assert cli_fixed3(12.5f64) == "12.500"
+}
+
+test "cli_write_line writes exact text plus newline to stdout" {
+    provide { std.sys.Stdio.Capture } {
+        cli_write_line("label-plan-bench (n=10): 1-out=1.234ms")
+        assert std.sys.Stdio.Capture.stdout_text()? == "label-plan-bench (n=10): 1-out=1.234ms\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "cli_write_line exits quietly on BrokenPipe" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        cli_write_line("ignored")
+        cli_write_line("")
+        assert cli_eval("return 1;") == 0u8
+    }
+}
+
+test "cli_usage reports every mode and returns 1" {
+    provide { std.sys.Stdio.Capture } {
+        let code: u8 = cli_usage()
+        assert code == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err == "usage: psychoscript [--eval <js>] [--file <path>] [--bench <path> <iterations>] [--bench-compiled <path> <iterations>] [--fuzz <count> <seed>] [--bench-plan-cache <runs>] [--bench-label-plan <creates>]\n"
+    }
+}
+
+test "cli_eval evaluates and writes a valid JSON envelope under capture" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let code: u8 = cli_eval("return 6 * 7;")
+        assert code == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.ends_with(out, "\n")
+        let _ = std.json.Doc.parse(out)?
+        let env: std.json.Cursor = std.json.Cursor.new(out)
+        match env.opt_bool("ok")? {
+            .Some(flag) => {
+                assert flag
+            },
+            .None => {
+                assert false
+            },
+        }
+        match env.opt_u64("value")? {
+            .Some(value) => {
+                assert value == 42u64
+            },
+            .None => {
+                assert false
+            },
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

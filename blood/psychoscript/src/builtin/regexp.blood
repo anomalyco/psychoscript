@@ -1173,12 +1173,9 @@ priv fn bi_re_run_bytes(m: regex.PcreMatcher, flags: u8, hay: [u8], is_ascii: bo
         sb
     }
     if start_byte > hay.len() { return .None }
-    let caps: Vec<Option<regex.Span>> = match m.captures_at(hay, start_byte) {
+    let caps: Vec<Option<regex.Span>> = match m.try_captures_at(hay, start_byte)? {
         .Some(v) => v,
-        .None => {
-            let _ = m.try_find_at(hay, start_byte)?
-            return .None
-        },
+        .None => return .None,
     }
     if caps.len() == 0u64 { return .None }
     let first: regex.Span = match caps[0] {

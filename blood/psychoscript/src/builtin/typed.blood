@@ -530,9 +530,7 @@ priv fn bi_typed_elem_bits(vm: Vm, store_id: u64, at: u64, kind: u8) -> u64 {
         return std.bytes.load_u64_le(vm.heap.storages[store_id].data.view_of(), at)
     }
     if kind == ELEM_U16 || kind == ELEM_I16 || kind == ELEM_F16 {
-        let b0: u64 = vm.heap.storages[store_id].data[at].to_u64()
-        let b1: u64 = vm.heap.storages[store_id].data[at + 1u64].to_u64()
-        return b0 | (b1 << 8u64)
+        return std.bytes.load_u16_le(vm.heap.storages[store_id].data.view_of(), at).to_u64()
     }
     vm.heap.storages[store_id].data[at].to_u64()
 }
@@ -773,48 +771,34 @@ priv fn bi_typed_arg_bool(vm: Vm, args: Vec<Slot>, i: u64) -> bool {
     ops_truthy(vm, args[i])
 }
 
-/// The byte-reversed low `width` bytes of `x`, still in the low `width` bytes.
-///
-/// The big-endian half of [[bi_typed_read_bits]] / [[bi_typed_write_bits]]: one word is loaded or
-/// stored little-endian and its bytes are reversed here, instead of walking the window byte by byte.
-@inline
-@overflow(wrap)
-priv fn bi_typed_bswap(x: u64, width: u64) -> u64 {
-    if width == 8u64 { return x.swap_bytes() }
-    if width == 4u64 {
-        return ((x & 0x0000_00ffu64) << 24u64) | ((x & 0x0000_ff00u64) << 8u64)
-            | ((x >> 8u64) & 0x0000_ff00u64) | ((x >> 24u64) & 0x0000_00ffu64)
-    }
-    if width == 2u64 { return ((x & 0xffu64) << 8u64) | ((x >> 8u64) & 0xffu64) }
-    x & 0xffu64
-}
-
 /// Read `width` bytes at `at` in the requested byte order.
 ///
-/// One unaligned word load per read: the caller has already proved `at + width` lies inside the
-/// store, so the slice-based loads never see a short window.
+/// Built-in word loads cover widths 1, 2, 3, 4 and 8; widths 5 and 6 walk the window byte by
+/// byte. The caller has already proved `at + width` lies inside the store, so the slice-based
+/// loads never see a short window.
 @overflow(wrap)
 priv fn bi_typed_read_bits(vm: Vm, store_id: u64, at: u64, width: u64, le: bool) -> u64 {
+    let data: [u8] = vm.heap.storages[store_id].data.view_of()
     if width == 8u64 {
-        let w: u64 = std.bytes.load_u64_le(vm.heap.storages[store_id].data.view_of(), at)
-        return if le { w } else { w.swap_bytes() }
+        return if le { std.bytes.load_u64_le(data, at) } else { std.bytes.load_u64_be(data, at) }
     }
     if width == 4u64 {
-        let w: u64 = std.bytes.load_u32_le(vm.heap.storages[store_id].data.view_of(), at).to_u64()
-        return if le { w } else { bi_typed_bswap(w, 4u64) }
+        return if le { std.bytes.load_u32_le(data, at).to_u64() } else { std.bytes.load_u32_be(data, at).to_u64() }
+    }
+    if width == 3u64 {
+        return if le { std.bytes.load_u24_le(data, at).to_u64() } else { std.bytes.load_u24_be(data, at).to_u64() }
     }
     if width == 2u64 {
-        let w: u64 = vm.heap.storages[store_id].data[at].to_u64() | (vm.heap.storages[store_id].data[at + 1u64].to_u64() << 8u64)
-        return if le { w } else { bi_typed_bswap(w, 2u64) }
+        return if le { std.bytes.load_u16_le(data, at).to_u64() } else { std.bytes.load_u16_be(data, at).to_u64() }
     }
     if width == 1u64 {
-        return vm.heap.storages[store_id].data[at].to_u64()
+        return data[at].to_u64()
     }
     let acc: u64 = 0u64
     let i: u64 = 0u64
     while i < width {
         let bi: u64 = if le { i } else { width - 1u64 - i }
-        acc = acc | (vm.heap.storages[store_id].data[at + bi].to_u64() << (i * 8u64))
+        acc = acc | (data[at + bi].to_u64() << (i * 8u64))
         i += 1u64
     }
     acc
@@ -824,18 +808,35 @@ priv fn bi_typed_read_bits(vm: Vm, store_id: u64, at: u64, width: u64, le: bool)
 @overflow(wrap)
 priv fn bi_typed_write_bits(mut vm: Vm, store_id: u64, at: u64, width: u64, le: bool, bits: u64) {
     if width == 8u64 {
-        let v: u64 = if le { bits } else { bi_typed_bswap(bits, 8u64) }
-        std.bytes.store_u64_le(mut vm.heap.storages[store_id].data.items, at, v)
+        if le {
+            vm.heap.storages[store_id].data.put_u64_le(at, bits)
+        } else {
+            vm.heap.storages[store_id].data.put_u64_be(at, bits)
+        }
         return
     }
     if width == 4u64 {
-        let v: u64 = if le { bits } else { bi_typed_bswap(bits, 4u64) }
-        std.bytes.store_u32_le(mut vm.heap.storages[store_id].data.items, at, v.to_u32())
+        if le {
+            vm.heap.storages[store_id].data.put_u32_le(at, bits.to_u32())
+        } else {
+            vm.heap.storages[store_id].data.put_u32_be(at, bits.to_u32())
+        }
+        return
+    }
+    if width == 3u64 {
+        if le {
+            vm.heap.storages[store_id].data.put_u24_le(at, bits.to_u32())
+        } else {
+            vm.heap.storages[store_id].data.put_u24_be(at, bits.to_u32())
+        }
         return
     }
     if width == 2u64 {
-        let v: u64 = if le { bits } else { bi_typed_bswap(bits, 2u64) }
-        std.bytes.store_u16_le(mut vm.heap.storages[store_id].data.items, at, v.to_u16())
+        if le {
+            vm.heap.storages[store_id].data.put_u16_le(at, bits.to_u16())
+        } else {
+            vm.heap.storages[store_id].data.put_u16_be(at, bits.to_u16())
+        }
         return
     }
     if width == 1u64 {
@@ -2287,19 +2288,6 @@ priv fn bi_typed_ta_iter(mut vm: Vm, sub: u32, this_val: Slot) -> Slot {
 
 // -- base64 and hex codecs ---------------------------------------------------
 
-/// The base64 digit of sextet `v`.
-priv fn bi_typed_b64_digit(v: u8, url: bool) -> u8 {
-    if v < 26u8 { return 65u8 + v }
-    if v < 52u8 { return 97u8 + (v - 26u8) }
-    if v < 62u8 { return 48u8 + (v - 52u8) }
-    if v == 62u8 {
-        if url { return 45u8 }
-        return 43u8
-    }
-    if url { return 95u8 }
-    47u8
-}
-
 /// The sextet of base64 digit `c`, or 255 when `c` is not one.
 priv fn bi_typed_b64_value(c: u8, url: bool) -> u8 {
     if c >= 65u8 && c <= 90u8 { return c - 65u8 }
@@ -2318,14 +2306,13 @@ priv fn bi_typed_is_ascii_space(c: u8) -> bool {
 }
 
 /// Encode `data` in base64; `url` picks the URL-safe alphabet and `pad` adds `=` padding.
-///
-/// The SIMD kernel writes every whole 3-byte group four digits at a time and finishes the one- or
-/// two-byte tail on the alphabet table, so the caller only sizes the buffer and takes the text.
-@overflow(wrap)
 priv fn bi_typed_b64_encode(data: [u8], url: bool, pad: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64 + 4u64)
-    perf_simd_b64_encode(data, url, !pad, mut out)
-    std.text.from_utf8_lossy(out.into_vec())
+    let alphabet: std.enc.Base64 = if url {
+        if pad { .Url } else { .UrlNoPad }
+    } else {
+        if pad { .Standard } else { .StandardNoPad }
+    }
+    std.enc.base64_str(data, alphabet)
 }
 
 /// Throw a decode failure: `atob`'s `Error` when `label` is empty, else the `SyntaxError` a
@@ -2437,14 +2424,8 @@ priv fn bi_typed_hex_value(c: u8) -> u8 {
 }
 
 /// Encode `data` as lower-case hex.
-///
-/// The SIMD kernel writes both digits of every byte at once into one buffer sized up front, so the
-/// encoder stays a single allocation and no digit goes through a per-byte push.
-@overflow(wrap)
 priv fn bi_typed_hex_encode(data: [u8]) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
-    perf_simd_hex_encode(data, mut out)
-    std.text.from_utf8_lossy(out.into_vec())
+    std.enc.hex_str(data)
 }
 
 /// Decode hex text. `.None` after a throw on an odd length or a non-hex digit.
@@ -2957,9 +2938,7 @@ priv fn bi_typed_units_utf16le(units: Vec<u16>) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(units.len() * 2u64)
     let i: u64 = 0
     while i < units.len() {
-        let u: u16 = units[i]
-        out.push((u & 0xffu16).to_u8())
-        out.push((u >> 8u16).to_u8())
+        out.push_u16_le(units[i])
         i += 1u64
     }
     out
@@ -3047,12 +3026,11 @@ priv fn bi_typed_decode_bytes(mut vm: Vm, bytes: Vec<u8>, code: u8) -> u32 {
         return str_alloc_utf16(mut vm.strs, move units)
     }
     if code == 6u8 {
-        let units2: Vec<u16> = Vec.with_capacity<u16>(bytes.len() / 2u64)
+        let src: [u8] = bytes.view_of()
+        let units2: Vec<u16> = Vec.with_capacity<u16>(src.len() / 2u64)
         let k: u64 = 0
-        while k + 2u64 <= bytes.len() {
-            let lo: u16 = bytes[k].to_u16()
-            let hi: u16 = bytes[k + 1u64].to_u16()
-            units2.push(lo | (hi << 8u16))
+        while k + 2u64 <= src.len() {
+            units2.push(std.bytes.load_u16_le(src, k))
             k += 2u64
         }
         return str_alloc_utf16(mut vm.strs, move units2)
@@ -3210,29 +3188,13 @@ priv fn bi_typed_fill_with(mut vm: Vm, id: u32, pat: Vec<u8>, from: u64, to: u64
 }
 
 /// The lexicographic ordering of two byte windows: the first byte that differs decides, then the
-/// shorter window is less. Eight bytes a compare, so a long common prefix costs one word each.
-@overflow(wrap)
+/// shorter window is less.
 priv fn bi_typed_slice_cmp(a: [u8], b: [u8]) -> i32 {
-    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
-    let i: u64 = 0
-    while i + 8u64 <= n {
-        let x: u64 = std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(b, i)
-        if x != 0u64 {
-            // Little-endian words: the lowest set byte is the lowest differing byte.
-            let at: u64 = i + (x.trailing_zeros() >> 3u64)
-            if a[at] < b[at] { return -1i32 }
-            return 1i32
-        }
-        i += 8u64
+    match std.bytes.cmp(a, b) {
+        .Less => -1i32,
+        .Equal => 0i32,
+        .Greater => 1i32,
     }
-    while i < n {
-        if a[i] < b[i] { return -1i32 }
-        if a[i] > b[i] { return 1i32 }
-        i += 1u64
-    }
-    if a.len() < b.len() { return -1i32 }
-    if a.len() > b.len() { return 1i32 }
-    0i32
 }
 
 /// The byte-wise ordering `Buffer.compare` uses.
@@ -4510,7 +4472,8 @@ priv fn bi_typed_td_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
     let hi: u64 = raw_label.len()
     while lo < hi && bi_typed_is_ascii_space(raw_label.byte(lo)) { lo += 1u64 }
     while hi > lo && bi_typed_is_ascii_space(raw_label.byte(hi - 1u64)) { hi -= 1u64 }
-    let label: str = bi_web_lower_ascii(raw_label[lo..hi])
+    let trimmed: str = raw_label[lo..hi].clone()
+    let label: str = bi_web_lower_ascii(trimmed)
     let code: u8 = bi_typed_label_code(label)
     if code == 255u8 {
         let msg: str = "The \"${label}\" encoding is not supported"

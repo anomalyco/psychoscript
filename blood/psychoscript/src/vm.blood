@@ -3889,10 +3889,7 @@ priv fn vm_str_utf16_checked(mut vm: Vm, move units: Vec<u16>) -> Option<u32> {
 /// ASCII characters are interned once so repeated single-ASCII slices reuse one live atom.
 priv fn vm_char_str_checked(mut vm: Vm, unit: u16) -> Option<u32> {
     if unit < 128u16 {
-        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
-        b.push_byte(unit.to_u8())
-        let s: str = b.to_str() ?? ""
-        return vm_intern_key(mut vm, s)
+        return vm_intern_key(mut vm, std.text.from_scalar(unit.to_u32()))
     }
     let u: Vec<u16> = [unit]
     vm_str_utf16_checked(mut vm, move u)

@@ -47,8 +47,8 @@ jobs:
       contents: read
     env:
       BLOOD_RELEASE_REPO: anomalyco/blood
-      BLOOD_VERSION: "0.0.23"
-      BLOOD_SHA256_WINDOWS_X86_64: "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_SHA256_WINDOWS_X86_64: "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
       BLOOD_TOOLCHAIN: local
       SOURCE_DATE_EPOCH: "1700000000"
     steps:
@@ -92,12 +92,15 @@ jobs:
           $bloodBin = Join-Path $dir 'bin'
           $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-cache'
           $storeDir = Join-Path $env:RUNNER_TEMP 'blood-store'
+          $pkgCacheDir = Join-Path $env:RUNNER_TEMP 'blood-pkgs'
           New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $pkgCacheDir | Out-Null
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $bloodBin
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $llvmBin
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$(Join-Path $llvmBin 'clang.exe')"
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CACHE_DIR=$cacheDir"
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_DB=$storeDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_PKG_CACHE=$pkgCacheDir"
           & (Join-Path $bloodBin 'blood.exe') --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & (Join-Path $llvmBin 'clang.exe') --version
@@ -108,9 +111,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./psychoscript/deps.sh
-          blood load --stage-only .
-          blood check --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load --frozen --stage-only .
+          blood check --frozen --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
           "$BLOOD_CC" -std=c23 -Wall -Wextra -Werror -fms-runtime-lib=dll -fsyntax-only psychoscript/ffi/c/host_trampoline.c
 
       - name: Lint Blood sources
@@ -139,7 +143,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          blood test --engine native psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
+          blood test --frozen --engine native psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
 
       - name: Build DLL, CLI, and run C smoke and CLI checks
         working-directory: blood

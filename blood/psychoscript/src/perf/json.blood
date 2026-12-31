@@ -1,31 +1,21 @@
-// Kernel: perf_json_scan_key_hash (with escape/ws/int scans) uses 64-byte std.simd masks and SWAR word checks.
+// Kernel: perf_json_scan_key_hash (with escape/ws/int scans); escape and whitespace scans delegate to std.json.
 // Reference: blood/psychoscript/src/strings.blood#str_hash_ascii
 // Test: blood/psychoscript/src/perf/json.blood#perf_json: scan_key_hash matches str_hash_ascii and refuses anything not plain
 /// perf_data_json: byte-level scanners that keep `JSON.parse` and `JSON.stringify` out of
 /// per-byte loops, in one place so both directions share one escape alphabet.
 ///
 /// Every routine works on the UTF-8 byte view of the document (`[u8]`), takes an explicit
-/// `pos..len` / `from..to` window, allocates nothing, and never reads outside that window: each
-/// SIMD load site is guarded by a `len - at >= 16`-style test, which discharges
-/// `std.simd.u8x16.load`'s `at + 16 <= bytes.len` bound from the caller's own `to <= bytes.len`.
+/// `pos..len` / `from..to` window, allocates nothing, and never reads outside that window.
 ///
 /// Escape alphabet (RFC 8259 section 7): `0x00..=0x1f`, the double quote (0x22) and the backslash
 /// (0x5c) must be escaped; `0x7f` (DEL) and UTF-8 bytes `>= 0x80` are left alone, so a scan runs over
 /// multibyte text without a per-byte decode and lands on a character boundary.
-///
-/// Shape of a scan: 64 B of four `u8x16` masks -> 16 B `u8x16` -> 8 B SWAR -> scalar tail.
 namespace ps
 
 /// Bytes below this need escaping inside a JSON string.
 priv const PERF_JSON_CTRL: u8 = 0x20u8
 priv const PERF_JSON_QUOTE: u8 = 0x22u8
 priv const PERF_JSON_BACKSLASH: u8 = 0x5cu8
-
-/// The four JSON whitespace bytes: space, tab, LF, CR (RFC 8259 section 2).
-priv const PERF_JSON_SPACE: u8 = 0x20u8
-priv const PERF_JSON_TAB: u8 = 0x09u8
-priv const PERF_JSON_LF: u8 = 0x0au8
-priv const PERF_JSON_CR: u8 = 0x0du8
 
 /// Number-literal bytes.
 priv const PERF_JSON_MINUS: u8 = 0x2du8
@@ -42,41 +32,10 @@ priv const PERF_JSON_FNV_PRIME: u64 = 1099511628211u64
 /// with `std.num.parse_f64_bytes` instead of trusting the fast reader.
 priv const PERF_JSON_MAX_INT_DIGITS: u64 = 15u64
 
-/// Bit 7 of each byte set where that byte needs escaping, eight bytes at a time, with no vector
-/// register: `(w ^ c) - 0x0101..` borrows out of a lane equal to `c`, and `w - 0x2020..` borrows
-/// out of a lane below 0x20. `& ~w` then clears every lane whose byte is `>= 0x80`.
-///
-/// A borrow can also light the lane *after* a hit; that never changes the answer, because the
-/// hit that borrowed sits in a lower lane and `trailing_zeros` stops there first.
-@inline
-@overflow(wrap)
-priv fn perf_json_swar_esc(w: u64) -> u64 {
-    ((((w ^ 0x2222_2222_2222_2222) - 0x0101_0101_0101_0101)
-        | ((w ^ 0x5c5c_5c5c_5c5c_5c5c) - 0x0101_0101_0101_0101)
-        | (w - 0x2020_2020_2020_2020)) & ~w) & 0x8080_8080_8080_8080
-}
-
-/// Bit `i` set where lane `i` of `v` needs escaping: below 0x20, the double quote, or the
-/// backslash.
-@inline
-priv fn perf_json_esc_mask16(
-    v: simd<u8, 16>, lim: simd<u8, 16>, q: simd<u8, 16>, bs: simd<u8, 16>,
-) -> u32 {
-    ((v < lim) | (v == q) | (v == bs)).bitmask()
-}
-
-/// Bit `i` set where lane `i` of `v` is one of the four JSON whitespace bytes.
-@inline
-priv fn perf_json_ws_mask16(
-    v: simd<u8, 16>, sp: simd<u8, 16>, tab: simd<u8, 16>, lf: simd<u8, 16>, cr: simd<u8, 16>,
-) -> u32 {
-    ((v == sp) | ((v == tab) | (v == lf)) | (v == cr)).bitmask()
-}
-
 /// Whether `b` is JSON whitespace.
 @inline
 priv fn perf_json_is_ws(b: u8) -> bool {
-    b == PERF_JSON_SPACE || b == PERF_JSON_TAB || b == PERF_JSON_LF || b == PERF_JSON_CR
+    std.json.is_ws(b)
 }
 
 /// Whether `b` carries the number literal on without making it an integer: a digit (so the literal
@@ -94,73 +53,16 @@ priv fn perf_json_number_continues(d: u8) -> bool {
 /// One scanner serves both directions: `JSON.parse` uses it to prove a string body can be taken
 /// verbatim (the answer is then `to`), `JSON.stringify` uses it to find the next run it can copy
 /// verbatim (the answer is then the escape, and the caller copies `from..hit`).
-///
-/// The 64-byte stage reads four 16-byte masks and joins them into two 64-bit lane masks, so a
-/// clean block costs four loads and four bitmasks for 64 bytes; the 16-byte stage catches the
-/// remainder, and the SWAR stage covers anything under 16 bytes without a vector register.
-@overflow(wrap)
 priv fn perf_json_find_escape_ascii(bytes: [u8], from: u64, to: u64) -> u64 {
     if from >= to || to > bytes.len() { return to }
-    let at: u64 = from
-    if to - at >= 16u64 {
-        let lim: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_CTRL)
-        let q: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_QUOTE)
-        let bs: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_BACKSLASH)
-        while to - at >= 64u64 {
-            let m0: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at), lim, q, bs)
-            let m1: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at + 16u64), lim, q, bs)
-            let m2: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at + 32u64), lim, q, bs)
-            let m3: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at + 48u64), lim, q, bs)
-            let mask: u64 = m0.to_u64() | (m1.to_u64() << 16u64) | (m2.to_u64() << 32u64) | (m3.to_u64() << 48u64)
-            if mask != 0u64 { return at + mask.trailing_zeros() }
-            at = at + 64u64
-        }
-        while to - at >= 16u64 {
-            let m: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at), lim, q, bs)
-            if m != 0u32 { return at + m.to_u64().trailing_zeros() }
-            at = at + 16u64
-        }
-    }
-    while to - at >= 8u64 {
-        let hits: u64 = perf_json_swar_esc(std.bytes.load_u64_le(bytes, at))
-        if hits != 0u64 { return at + (hits.trailing_zeros() >> 3) }
-        at = at + 8u64
-    }
-    while at < to {
-        let b: u8 = bytes[at]
-        if b < PERF_JSON_CTRL || b == PERF_JSON_QUOTE || b == PERF_JSON_BACKSLASH { return at }
-        at = at + 1u64
-    }
-    return to
+    std.json.find_escape(bytes[0u64..to], from)
 }
 
 /// The first offset at or after `pos` in `bytes[..len]` that is not JSON whitespace, or `len`.
-///
-/// Compact JSON, by far the common case, puts a structural byte (`:`, `,`, `}`, `]`, a digit, a
-/// quote) right after every value, and all of those are above 0x20. The first test therefore
-/// exits on one load and one compare, which is the 99% path; only pretty-printed text ever
-/// reaches the 16-byte run skip.
 @inline
-@overflow(wrap)
 priv fn perf_json_skip_ws(bytes: [u8], pos: u64, len: u64) -> u64 {
     if pos >= len || len > bytes.len() { return pos }
-    if bytes[pos] > PERF_JSON_SPACE { return pos }
-    let at: u64 = pos
-    if len - at >= 16u64 {
-        let sp: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_SPACE)
-        let tab: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_TAB)
-        let lf: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_LF)
-        let cr: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_CR)
-        while len - at >= 16u64 {
-            let m: u32 = perf_json_ws_mask16(std.simd.u8x16.load(bytes, at), sp, tab, lf, cr)
-            if m != 0xffffu32 {
-                return at + (~m & 0xffffu32).to_u64().trailing_zeros()
-            }
-            at = at + 16u64
-        }
-    }
-    while at < len && perf_json_is_ws(bytes[at]) { at = at + 1u64 }
-    return at
+    std.json.skip_ws(bytes[0u64..len], pos)
 }
 
 /// A strict JSON integer at `pos`, read without the general decimal reader.

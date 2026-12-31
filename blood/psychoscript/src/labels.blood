@@ -287,67 +287,27 @@ priv fn lbl_read_site_empty() -> ReadSite {
 // ---------------------------------------------------------------------------
 
 priv fn lbl_str_lt(a: str, b: str) -> bool {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
-    for i in 0..n {
-        if ab[i] != bb[i] { return ab[i] < bb[i] }
-    }
-    ab.len() < bb.len()
+    std.text.cmp(a, b) is .Less
 }
 
 priv fn lbl_str_starts_with(s: str, prefix: str) -> bool {
-    let sb: [u8] = s
-    let pb: [u8] = prefix
-    if pb.len() > sb.len() { return false }
-    for i in 0..pb.len() {
-        if sb[i] != pb[i] { return false }
-    }
-    true
+    std.text.starts_with(s, prefix)
 }
 
 priv fn lbl_sort_dedup(items: Vec<str>) -> Vec<str> {
-    let n: u64 = items.len()
-    if n == 0u64 { return [] }
-    let arr: Vec<str> = []
-    for i in 0..n { arr.push(items[i].clone()) }
-    // Insertion sort (label sets are small; O(n log n) not needed for typical 1..32 labels,
-    // and shell sort handles larger sets smoothly).
-    let gap: u64 = n / 2u64
-    while gap > 0u64 {
-        for i in gap..n {
-            let tmp: str = arr[i].clone()
-            let j: u64 = i
-            while j >= gap && lbl_str_lt(tmp, arr[j - gap]) {
-                arr[j] = arr[j - gap].clone()
-                j -= gap
-            }
-            arr[j] = move tmp
-        }
-        gap = gap / 2u64
-    }
-    let out: Vec<str> = []
-    for i in 0..n {
-        if out.len() == 0u64 || out[out.len() - 1u64] != arr[i] {
-            out.push(arr[i].clone())
-        }
-    }
-    out
+    let arr: Vec<str> = items.clone()
+    arr.sort()
+    arr.dedup()
+    arr
 }
 
 priv fn lbl_contains(labels: Vec<str>, name: str) -> bool {
-    let lo: u64 = 0u64
-    let hi: u64 = labels.len()
-    while lo < hi {
-        let mid: u64 = lo + (hi - lo) / 2u64
-        if labels[mid] == name { return true }
-        if lbl_str_lt(labels[mid], name) {
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
+    try {
+        let _ = labels.binary_search(name)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
     }
-    false
 }
 
 priv fn lbl_any_prefixed(labels: Vec<str>, prefix: str) -> bool {
@@ -356,10 +316,6 @@ priv fn lbl_any_prefixed(labels: Vec<str>, prefix: str) -> bool {
     }
     false
 }
-
-priv fn lbl_is_pending(labels: Vec<str>) -> bool { lbl_any_prefixed(labels, "pending:") }
-priv fn lbl_is_known(labels: Vec<str>) -> bool { lbl_any_prefixed(labels, "known:") || lbl_any_prefixed(labels, "from:") }
-priv fn lbl_is_secret(labels: Vec<str>) -> bool { lbl_any_prefixed(labels, "secret:") }
 
 priv fn lbl_flat_key(labels: Vec<str>) -> str {
     if labels.len() == 0u64 { return "" }

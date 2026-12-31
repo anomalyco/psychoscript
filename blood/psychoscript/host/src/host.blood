@@ -19,29 +19,19 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
 }
 
 priv fn os_copy_into(src: [u8], mut dst: [u8]) -> u64 {
-    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
-    for i in 0..n { dst[i] = src[i] }
-    n
+    std.slice.copy_bytes(mut dst, src)
 }
 
 priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
-    if off + 4u64 > dst.len() { return }
-    dst[off] = (v & 0xffu32).to_u8()
-    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
-    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
-    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+    if dst.len() < 4u64 || off > dst.len() - 4u64 { return }
+    std.bytes.store_u32_le_slice(mut dst, off, v)
 }
 
-/// Atomically writes `data` to `p` via a sibling exclusive temp file, matching Rust
-/// `psychoscript-std`'s exact `mode` semantics:
-/// - When `mode >= 0`: creates the temp file with `mode & 0o777` (so restricted modes like `0o600`
-///   or `0o400` are never transiently world-readable and special bits are deferred until after the
-///   write), writes all bytes, applies exact `fchmod(fd, mode & 0o7777)` before `rename` so process
-///   umask cannot alter the requested mode, then atomically renames over `p`.
-/// - When `mode < 0` (omitted): creates the temp file with `0o666` masked by umask (matching Rust
-///   `OpenOptions::new().write(true).create_new(true)`), writes all bytes, and renames atomically.
-/// - On virtual/simulated `std.sys.Fs` layers (`temp_seed == (0, 0)`) or WASM, delegates to
-///   `std.sys.Fs.write`.
+/// Atomically writes `data` to `p` via `std.sys.AtomicFile`'s sibling exclusive temp file:
+/// - When `mode >= 0`: creates the temp file via `open_mode_os` with `mode & 0o7777` (masked by
+///   the process umask, with no `fchmod`), writes all bytes, then atomically renames over `p`.
+/// - When `mode < 0` (omitted): uses the default `0o644` (`420u32`).
+/// - On create, write, or commit failure, aborts the temp file and returns the errno.
 pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs } {
     if p.len() == 0u64 { return 2i64 }
     if std.text.find_byte_in(p, 0u64, p.len(), 0u8) < p.len() { return 22i64 }
@@ -49,75 +39,45 @@ pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sy
     if std.path.is_sep_in(flavor, p.byte(p.len() - 1u64)) {
         return 21i64
     }
-    let leaf: str = try {
+    let _ = try {
         std.path.file_name_in(flavor, p)?
     } catch {
         std.NotFound { .. } => return 22i64,
     }
     let mk_err: i64 = os_mkdir_parents(p)
     if mk_err != 0i64 { return mk_err }
-    let dir_raw: str = try {
-        std.path.parent_in(flavor, p)?
+    let target: str = try {
+        let dir_raw: str = std.path.parent_in(flavor, p)?
+        if dir_raw.len() == 0u64 { std.path.join_in(flavor, ".", p) } else { p.clone() }
     } catch {
-        std.NotFound { .. } => ".",
+        std.NotFound { .. } => std.path.join_in(flavor, ".", p),
     }
-    let dir: str = if dir_raw.len() == 0u64 { "." } else { dir_raw }
-    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
-    for attempt: u64 in 0..64u64 {
-        let tmp: str = std.os.temp_name(dir, leaf, seed.0, std.u64.wrapping_add(seed.1, attempt))
-        let opened: Result<std.os.Fd, std.sys.IoError> = try {
-            if mode >= 0i32 {
-                .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, (mode & 4095i32).to_u32())?)
-            } else {
-                .Ok(std.sys.Fs.open(tmp, .CreateNew)?)
-            }
-        } catch {
-            e => .Err(e),
-        }
-        match opened {
-            .Err(e) => {
-                if !(e.kind is .Exists) {
-                    return os_io_errno(e)
-                }
-            }
-            .Ok(fd) => {
-                // Creating the temp file via `open_mode_os` applies `mode` atomically on open
-                // (never transiently world-readable for 0o600/0o400, and needs only `std.sys.Fs`).
-                let write_err: i64 = try {
-                    std.sys.Fs.write_all(fd, data)?
-                    0i64
-                } catch {
-                    e => os_io_errno(e),
-                }
-                let close_err: i64 = try {
-                    std.sys.Fs.close(move fd)?
-                    0i64
-                } catch {
-                    e => os_io_errno(e),
-                }
-                if write_err != 0i64 {
-                    let _ = try std.sys.Fs.remove(tmp)
-                    return write_err
-                }
-                if close_err != 0i64 {
-                    let _ = try std.sys.Fs.remove(tmp)
-                    return close_err
-                }
-                let ren_err: i64 = try {
-                    std.sys.Fs.rename(tmp, p)?
-                    0i64
-                } catch {
-                    e => os_io_errno(e),
-                }
-                if ren_err != 0i64 {
-                    let _ = try std.sys.Fs.remove(tmp)
-                    return ren_err
-                }
-                return 0i64
-            }
-        }
+    let create_mode: u32 = if mode >= 0i32 { (mode & 4095i32).to_u32() } else { 420u32 }
+    let af_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
+        .Ok(std.sys.AtomicFile.create(target, create_mode)?)
+    } catch {
+        e => .Err(e),
     }
-    17i64
+    let af: std.sys.AtomicFile = match move af_res {
+        .Err(e) => return os_io_errno(e),
+        .Ok(a) => move a,
+    }
+    let write_err: i64 = try {
+        std.sys.AtomicFile.write_all(af, data)?
+        0i64
+    } catch {
+        e => os_io_errno(e),
+    }
+    if write_err != 0i64 {
+        std.sys.AtomicFile.abort(move af)
+        return write_err
+    }
+    try {
+        std.sys.AtomicFile.commit(move af)?
+        0i64
+    } catch {
+        e => os_io_errno(e),
+    }
 }
 
 priv fn os_mkdir_parents(path: str) -> i64 needs { std.sys.Fs } {
@@ -140,30 +100,11 @@ priv fn os_mkdir_parents(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
-    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+    let _ = try { std.sys.Fs.stat(path)? } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return 0i64,
         e => return -(1000i64 + os_io_errno(e)),
     }
-    let st: std.sys.Stat = match st_opt { .Some(s) => s, .None => return 0i64 }
-    if std.os.target() is .Windows {
-        try { std.sys.Fs.remove_tree(path)? } catch { e => return -(1000i64 + os_io_errno(e)) }
-        return 1i64
-    }
-    if st.kind is .Dir {
-        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(path)?) } catch { e => .Err(e) }
-        match entries_res {
-            .Err(e) => return -(1000i64 + os_io_errno(e)),
-            .Ok(entries) => {
-                let flavor: std.path.PathFlavor = std.path.host_flavor()
-                for i in 0..entries.len() {
-                    let child: str = std.path.join_in(flavor, path, entries[i].name)
-                    let r: i64 = os_rm_recursive(child)
-                    if r < 0i64 { return r }
-                }
-            }
-        }
-    }
-    try { std.sys.Fs.remove(path)? } catch { e => return -(1000i64 + os_io_errno(e)) }
+    try { std.sys.Fs.remove_tree(path)? } catch { e => return -(1000i64 + os_io_errno(e)) }
     1i64
 }
 
@@ -329,15 +270,15 @@ pub fn os_sys_http_exchange_impl(
             .Err(_) => return -1i64,
         }
     } else {
-        let octs: [u8; 4] = match ps.std_parse_ipv4(ip_s) {
-            .Some(v) => v,
-            .None => return -1i64,
+        let v4_res: Result<std.sys.Ipv4Addr, std.Malformed> = try {
+            .Ok(std.sys.Ipv4Addr.parse(ip_s)?)
+        } catch {
+            e => .Err(e),
         }
-        let addr: u32 = (octs[0u64].to_u32() << 24u32)
-            | (octs[1u64].to_u32() << 16u32)
-            | (octs[2u64].to_u32() << 8u32)
-            | octs[3u64].to_u32()
-        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port.to_u16())
+        match v4_res {
+            .Ok(v4) => std.sys.SocketAddr.v4(v4, port.to_u16()),
+            .Err(_) => return -1i64,
+        }
     }
     let to_opt: Option<std.os.Timespec> = if timeout_ms > 0u32 {
         .Some(std.os.Timespec {

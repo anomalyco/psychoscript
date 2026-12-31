@@ -255,6 +255,13 @@ priv fn bi_arr_charge(mut vm: Vm, bytes: u64) -> bool {
     vm_check_heap_limit(mut vm)
 }
 
+/// Charges 256 steps per started 64-element chunk of a bulk in-place array walk.
+priv fn bi_arr_charge_bulk(mut vm: Vm, count: u64) -> bool needs { std.sys.Clock } {
+    if count == 0u64 { return true }
+    let chunks: u64 = (count + 63u64) / 64u64
+    vm_check_limits(mut vm, std.u64.saturating_mul(chunks, 256u64))
+}
+
 /// Whether a slot holds an array of either storage shape: the answer `Array.isArray` reports.
 priv fn bi_arr_is_array(vm: Vm, s: Slot) -> bool {
     if !val_is_obj(s) { return false }
@@ -360,20 +367,9 @@ priv fn bi_arr_check_writable(mut vm: Vm, s: Slot, has_growth: bool, growth: i64
 }
 
 priv fn bi_arr_dec(n: u64) -> str {
-    if n == 0u64 { return "0" }
-    let digits: Vec<u8> = []
-    let x: u64 = n
-    while x > 0u64 {
-        digits.push((48u64 + (x % 10u64)).to_u8())
-        x = x / 10u64
-    }
-    let out: Vec<u8> = []
-    let i: u64 = digits.len()
-    while i > 0u64 {
-        i -= 1u64
-        out.push(digits[i])
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    let s: str = std.text.with_capacity(20u64)
+    s.push_u64(n)
+    s
 }
 
 /// Pins one object slot, recording its id and previous flags for `bi_arr_unpin_elems`.
@@ -1233,17 +1229,11 @@ priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
     let first: Slot = bi_arr_get(mut vm, this_val, 0u64)
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
-        let i: u64 = 0
-        while i + 1u64 < len {
-            if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
-                bi_arr_drop(mut vm, this_val, keep_recv)
-                return SLOT_UNDEF
-            }
-            let nxt: Slot = vm.heap.arrays[p][i + 1u64]
-            vm.heap.arrays[p][i] = nxt
-            i += 1u64
+        if !bi_arr_charge_bulk(mut vm, len - 1u64) {
+            bi_arr_drop(mut vm, this_val, keep_recv)
+            return SLOT_UNDEF
         }
-        vm.heap.arrays[p].truncate(len - 1u64)
+        vm.heap.arrays[p].drop_front(1u64)
         if val_is_uninit(first) {
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
@@ -1550,19 +1540,11 @@ priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     }
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
-        let i: u64 = 0
-        while i < len / 2u64 {
-            if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
-                bi_arr_drop(mut vm, this_val, keep_recv)
-                return SLOT_UNDEF
-            }
-            let j: u64 = len - 1u64 - i
-            let a: Slot = vm.heap.arrays[p][i]
-            let b: Slot = vm.heap.arrays[p][j]
-            vm.heap.arrays[p][i] = b
-            vm.heap.arrays[p][j] = a
-            i += 1u64
+        if !bi_arr_charge_bulk(mut vm, len / 2u64) {
+            bi_arr_drop(mut vm, this_val, keep_recv)
+            return SLOT_UNDEF
         }
+        vm.heap.arrays[p].reverse()
         bi_arr_drop(mut vm, this_val, keep_recv)
         return this_val
     }
@@ -1647,16 +1629,15 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
     }
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
-        let k: u64 = 0
-        while begin + k < stop {
-            if (k & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
+        let alen: u64 = vm.heap.arrays[p].len()
+        let end: u64 = if stop < alen { stop } else { alen }
+        if begin < end {
+            if !bi_arr_charge_bulk(mut vm, end - begin) {
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
-            let i: u64 = begin + k
-            if i >= vm.heap.arrays[p].len() { break }
-            vm.heap.arrays[p][i] = value
-            k += 1u64
+            let sl: [Slot] = vm.heap.arrays[p].slice_mut(begin, end)
+            std.slice.fill(mut sl, value)
         }
         bi_arr_drop(mut vm, this_val, keep_recv)
         return this_val
@@ -1723,29 +1704,12 @@ priv fn bi_arr_copy_within(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
         let p: u64 = bi_arr_payload(vm, this_val)
         let cur_len: u64 = vm.heap.arrays[p].len()
         if from + count <= cur_len && to + count <= cur_len {
-            if backward {
-                let k: u64 = count
-                while k > 0u64 {
-                    k -= 1u64
-                    if (k & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
-                        bi_arr_drop(mut vm, this_val, keep_recv)
-                        return SLOT_UNDEF
-                    }
-                    let v: Slot = vm.heap.arrays[p][from + k]
-                    vm.heap.arrays[p][to + k] = v
-                }
+            if !bi_arr_charge_bulk(mut vm, count) {
                 bi_arr_drop(mut vm, this_val, keep_recv)
-                return this_val
+                return SLOT_UNDEF
             }
-            let k: u64 = 0
-            while k < count {
-                if (k & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
-                    bi_arr_drop(mut vm, this_val, keep_recv)
-                    return SLOT_UNDEF
-                }
-                let v: Slot = vm.heap.arrays[p][from + k]
-                vm.heap.arrays[p][to + k] = v
-                k += 1u64
+            if count > 0u64 {
+                vm.heap.arrays[p].copy_within(to, from, count)
             }
             bi_arr_drop(mut vm, this_val, keep_recv)
             return this_val
@@ -3255,13 +3219,9 @@ priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot, sort_name: s
         let ordered: bool = false
         if leq is .Some(x) { ordered = x }
         if !ordered {
-            let held: Slot = vals[pair]
-            vals[pair] = vals[pair + 1u64]
-            vals[pair + 1u64] = held
+            vals.swap(pair, pair + 1u64)
             if has_keys {
-                let held_key: u32 = keys[pair]
-                keys[pair] = keys[pair + 1u64]
-                keys[pair + 1u64] = held_key
+                keys.swap(pair, pair + 1u64)
             }
         }
         pair += 2u64

@@ -684,12 +684,7 @@ priv fn diag_fit_logs(lines: Vec<str>, budget: u64, mut kept: Vec<str>) -> u64 {
 
 /// The largest byte index at or below `at` that ends a whole UTF-8 sequence in `v`.
 priv fn diag_utf8_boundary(v: str, at: u64) -> u64 {
-    if at >= v.len() { return v.len() }
-    let i: u64 = at
-    while i > 0 && (v.byte(i) & 0xc0u8) == 0x80u8 {
-        i -= 1
-    }
-    i
+    std.text.floor_char_boundary(v, at)
 }
 
 /// The longest prefix of `v` at most `max` UTF-8 bytes long that does not end in a replacement
@@ -714,56 +709,9 @@ pub fn diag_json_escape(s: str) -> str {
     quoted[1..quoted.len() - 1u64].clone()
 }
 
-/// `s` as a JSON string pushed onto `b`, quotes included. The escape set matches
-/// `JSON.stringify`: a double quote, a backslash, the short forms for \b \f \n \r \t, and
-/// `\u00XX` for the other control characters.
+/// `s` as a JSON string pushed onto `b`, quotes included.
 priv fn diag_push_json_str(mut b: std.bytes.Bytes, s: str) {
-    b.push_byte('"')
-    let i: u64 = 0
-    while i < s.len() {
-        let c: u8 = s.byte(i)
-        if c == '"' {
-            b.push_str("\\\"")
-            i += 1
-        } else if c == '\\' {
-            b.push_str("\\\\")
-            i += 1
-        } else if c == '\n' {
-            b.push_str("\\n")
-            i += 1
-        } else if c == '\r' {
-            b.push_str("\\r")
-            i += 1
-        } else if c == '\t' {
-            b.push_str("\\t")
-            i += 1
-        } else if c == 8u8 {
-            b.push_str("\\b")
-            i += 1
-        } else if c == 12u8 {
-            b.push_str("\\f")
-            i += 1
-        } else if c < 32u8 {
-            diag_bytes_hex4(mut b, c)
-            i += 1
-        } else {
-            let start: u64 = i
-            while i < s.len() {
-                let d: u8 = s.byte(i)
-                if d < 32u8 || d == '"' || d == '\\' { break }
-                i += 1
-            }
-            b.push_str(s[start..i])
-        }
-    }
-    b.push_byte('"')
-}
-
-/// `\u00XX` for a byte below 0x20.
-priv fn diag_bytes_hex4(mut b: std.bytes.Bytes, x: u8) {
-    b.push_str("\\u00")
-    b.push_byte(std.enc.hex_digit_lower((x >> 4u8).to_u64()))
-    b.push_byte(std.enc.hex_digit_lower((x & 15u8).to_u64()))
+    std.json.push_str(mut b, s)
 }
 
 /// `s` as a JSON string, quotes included.
@@ -881,14 +829,7 @@ priv fn diag_line_text(src: str, line_1based: u32) -> str {
 }
 
 priv fn diag_push_pad_u32(mut out: str, n: u32, width: u64) {
-    let s: str = "${n}"
-    let pad: u64 = if width > s.len() { width - s.len() } else { 0u64 }
-    let i: u64 = 0u64
-    while i < pad {
-        out.push(" ")
-        i += 1u64
-    }
-    out.push(s)
+    std.text.push_u64_pad_start(mut out, n.to_u64(), width, std.text.Char(32u32))
 }
 
 priv fn diag_code_frame(src: str, line: u32, col: u32) -> str {

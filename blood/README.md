@@ -6,8 +6,8 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, workspace package spl
 
 ## Prerequisites
 
-- **Blood compiler**: `blood 0.0.23` (self-hosted) in `PATH` with its bundled `std-store` (Linux, macOS, and Windows x64).
-- **Blood `regex` dependency**: a sibling `blood` checkout (or set `BLOOD_REPO`) containing the `v0.0.23` commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise the script fetches tag `v0.0.23` anonymously from `https://github.com/anomalyco/blood.git` and verifies its commit SHA. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
+- **Blood compiler**: `blood 0.0.28` (self-hosted) in `PATH` with its bundled `std-store` (Linux, macOS, and Windows x64). On Windows, set `BLOOD_TOOLCHAIN=local` so builds and tests use the installed toolchain.
+- **Blood dependencies**: `workspace.blood` declares `toolchain: "0.0.28"` and packages with `source: .Blood`, pinned to the committed `package.lock`. Run `blood pkg fetch` once to populate the package cache; no sibling checkout is needed. Set `BLOOD_PKG_OFFICIAL_REPO` to override the package repository, or `BLOOD_OFFLINE=1` to use only cached packages.
 - **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads on Linux/macOS; LLVM `clang` + `lld-link` with MSVC C++ Build Tools and the Windows SDK on Windows x64 (set `BLOOD_CC` to `clang.exe`, and run `./build.sh` from Git Bash).
 - **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`, matching `crates/psychoscript-blood/Cargo.toml`).
 
@@ -19,7 +19,7 @@ From `blood/`:
 ./build.sh
 ```
 
-This fetches `pkg/regex` (plus its `test_deps` sibling `pkg/verify`), stages the Blood workspace (`blood load --stage-only .`), and builds:
+This fetches the locked packages (`blood pkg fetch`), stages the Blood workspace (`blood load --frozen --stage-only .`), and builds:
 
 - `bin/libpsychoscript_blood.{dylib,so}` (macOS/Linux) or `bin/psychoscript_blood.{dll,lib}` (Windows x64): C11 shared library exporting the 34 public `ps_*` ABI entry points (plus 11 internal `ps__inner_*` trap-guard wrappers)
 - `bin/psychoscript_blood.h`: generated C11 header
@@ -40,10 +40,10 @@ Pass `--smoke` to also compile and run the standalone C11 smoke test (`examples/
 From `blood/`:
 
 ```sh
-BLOOD_REPO=${BLOOD_REPO:-../../blood} ./psychoscript/deps.sh
-blood load --stage-only .
-blood check --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
-blood test psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
+blood pkg fetch
+blood load --frozen --stage-only .
+blood check --frozen --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
+blood test --frozen psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
 ```
 
 To run the linter:
@@ -55,7 +55,7 @@ blood lint psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psycho
 With runtime memory scrubbing and allocator cache disabled:
 
 ```sh
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --frozen psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
 ```
 
 ### C11 smoke test

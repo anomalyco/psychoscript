@@ -1270,9 +1270,7 @@ priv fn ps_parse_import(mut p: Parser) -> u32 {
     if p.has_err { return AST_NONE }
     let start: u32 = p.arena.import_specs.len().to_u32()
     let n: u32 = specs.len().to_u32()
-    for sp in move specs {
-        p.arena.import_specs.push(sp)
-    }
+    p.arena.import_specs.append_move(move specs)
     let s: StmtNode = ps_stmt(STMT_IMPORT, pos, end_pos)
     s.sub_kind = ps_import_kind(has_default, has_ns, has_named)
     s.str_val = source
@@ -1539,9 +1537,7 @@ priv fn ps_parse_export_named(mut p: Parser, pos: u32) -> u32 {
     if p.has_err { return AST_NONE }
     let start: u32 = p.arena.import_specs.len().to_u32()
     let n: u32 = specs.len().to_u32()
-    for sp in move specs {
-        p.arena.import_specs.push(sp)
-    }
+    p.arena.import_specs.append_move(move specs)
     let s: StmtNode = ps_stmt(STMT_EXPORT, pos, end_pos)
     s.sub_kind = if has_from { 3u8 } else { 2u8 }
     s.str_val = source
@@ -1584,9 +1580,7 @@ priv fn ps_parse_export_all(mut p: Parser, pos: u32) -> u32 {
     if p.has_err { return AST_NONE }
     let start: u32 = p.arena.import_specs.len().to_u32()
     let n: u32 = specs.len().to_u32()
-    for sp in move specs {
-        p.arena.import_specs.push(sp)
-    }
+    p.arena.import_specs.append_move(move specs)
     let s: StmtNode = ps_stmt(STMT_EXPORT, pos, end_pos)
     s.sub_kind = if has_ns { 5u8 } else { 4u8 }
     s.str_val = source

@@ -315,56 +315,42 @@ priv fn ast_push_pat(mut a: AstArena, move n: PatNode) -> u32 {
 priv fn ast_push_ids(mut a: AstArena, ids: Vec<u32>) -> (u32, u32) {
     let start: u32 = a.id_pool.len().to_u32()
     let len: u32 = ids.len().to_u32()
-    let i: u64 = 0u64
-    while i < ids.len() {
-        a.id_pool.push(ids[i])
-        i = i + 1u64
-    }
+    a.id_pool.append_copy(ids)
     return (start, len)
 }
 
 priv fn ast_push_props(mut a: AstArena, move props: Vec<ObjPropNode>) -> (u32, u32) {
     let start: u32 = a.props.len().to_u32()
     let len: u32 = props.len().to_u32()
-    for x in move props {
-        a.props.push(x)
-    }
+    a.props.append_move(move props)
     return (start, len)
 }
 
 priv fn ast_push_decls(mut a: AstArena, move decls: Vec<VarDeclNode>) -> (u32, u32) {
     let start: u32 = a.var_decls.len().to_u32()
     let len: u32 = decls.len().to_u32()
-    for x in move decls {
-        a.var_decls.push(x)
-    }
+    a.var_decls.append_move(move decls)
     return (start, len)
 }
 
 priv fn ast_push_cases(mut a: AstArena, move cases: Vec<SwitchCaseNode>) -> (u32, u32) {
     let start: u32 = a.cases.len().to_u32()
     let len: u32 = cases.len().to_u32()
-    for x in move cases {
-        a.cases.push(x)
-    }
+    a.cases.append_move(move cases)
     return (start, len)
 }
 
 priv fn ast_push_quasis(mut a: AstArena, move quasis: Vec<TemplateQuasiNode>) -> (u32, u32) {
     let start: u32 = a.quasis.len().to_u32()
     let len: u32 = quasis.len().to_u32()
-    for x in move quasis {
-        a.quasis.push(x)
-    }
+    a.quasis.append_move(move quasis)
     return (start, len)
 }
 
 priv fn ast_push_imports(mut a: AstArena, move specs: Vec<ImportSpecNode>) -> (u32, u32) {
     let start: u32 = a.import_specs.len().to_u32()
     let len: u32 = specs.len().to_u32()
-    for x in move specs {
-        a.import_specs.push(x)
-    }
+    a.import_specs.append_move(move specs)
     return (start, len)
 }
 

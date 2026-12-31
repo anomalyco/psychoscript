@@ -93,19 +93,19 @@ priv struct BiDateFields {
 /// `b` is a positive calendar constant at every call site. A zero `b` (which only a hostile time
 /// value could produce) answers `0` rather than trapping, and the wrapping annotation keeps a
 /// saturated input from faulting the arithmetic below.
-@overflow(wrap)
 priv fn bi_date_div_euclid(a: i64, b: i64) -> i64 {
     if b == 0i64 || (a == std.i64.MIN && b == -1i64) {
         return 0i64
     }
-    let q: i64 = a / b
-    if a - q * b < 0i64 { q - 1i64 } else { q }
+    std.i64.div_floor(a, b)
 }
 
 /// Non-negative remainder, in [0, b).
-@overflow(wrap)
 priv fn bi_date_mod_euclid(a: i64, b: i64) -> i64 {
-    a - bi_date_div_euclid(a, b) * b
+    if b == 0i64 || (a == std.i64.MIN && b == -1i64) {
+        return 0i64
+    }
+    std.i64.rem_floor(a, b)
 }
 
 /// Days since 1970-01-01 of a civil date, `m` 1..=12.
@@ -115,6 +115,10 @@ priv fn bi_date_mod_euclid(a: i64, b: i64) -> i64 {
 /// date instead of a fault.
 @overflow(wrap)
 priv fn bi_date_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    if y >= -1000000i64 && y <= 1000000i64 && m >= 1i64 && m <= 12i64 {
+        let base: i64 = std.time.days_from_civil(std.time.Date { year: y.to_i32(), month: std.time.Month(m.to_u8()), day: std.time.Day(1u8) })
+        return std.i64.wrapping_add(base, std.i64.wrapping_add(d, -1i64))
+    }
     let year: i64 = if m <= 2i64 { y - 1i64 } else { y }
     let era: i64 = bi_date_div_euclid(year, 400i64)
     let yoe: i64 = year - era * 400i64
@@ -132,20 +136,18 @@ priv fn bi_date_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// instead of a fault.
 @overflow(wrap)
 priv fn bi_date_civil_from_days(z: i64) -> BiDateCivil {
-    let z2: i64 = z + 719468i64
-    let era: i64 = bi_date_div_euclid(z2, 146097i64)
-    let doe: i64 = z2 - era * 146097i64
-    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
-    let y: i64 = yoe + era * 400i64
-    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
-    let mp: i64 = (5i64 * doy + 2i64) / 153i64
-    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
-    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
-    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    let zc: i64 = if z < std.time.CIVIL_MIN_DAY {
+        std.time.CIVIL_MIN_DAY
+    } else if z > std.time.CIVIL_MAX_DAY {
+        std.time.CIVIL_MAX_DAY
+    } else {
+        z
+    }
+    let dt: std.time.Date = std.time.civil_from_days(zc)
     BiDateCivil {
-        year: year,
-        month: m - 1i64,
-        date: d,
+        year: dt.year.to_i64(),
+        month: dt.month.to_i64() - 1i64,
+        date: dt.day.to_i64(),
     }
 }
 
@@ -319,41 +321,6 @@ priv fn bi_date_iso_string(t: f64) -> str {
     out
 }
 
-/// `YYYY-MM-DD`.
-priv fn bi_date_iso_date(t: f64) -> str {
-    let f: BiDateFields = bi_date_fields(t)
-    let out: str = std.text.with_capacity(12u64)
-    if f.year >= 0i64 && f.year <= 9999i64 {
-        out.push_u64_pad_start(f.year.to_u64(), 4u64, std.text.Char(48))
-    } else if f.year < 0i64 {
-        out.push_byte('-')
-        out.push_u64_pad_start((0i64 - f.year).to_u64(), 6u64, std.text.Char(48))
-    } else {
-        out.push_byte('+')
-        out.push_u64_pad_start(f.year.to_u64(), 6u64, std.text.Char(48))
-    }
-    out.push_byte('-')
-    out.push_u64_pad_start((f.month + 1i64).to_u64(), 2u64, std.text.Char(48))
-    out.push_byte('-')
-    out.push_u64_pad_start(f.date.to_u64(), 2u64, std.text.Char(48))
-    out
-}
-
-/// `HH:mm:ss.sssZ`.
-priv fn bi_date_iso_time(t: f64) -> str {
-    let f: BiDateFields = bi_date_fields(t)
-    let out: str = std.text.with_capacity(16u64)
-    out.push_u64_pad_start(f.hours.to_u64(), 2u64, std.text.Char(48))
-    out.push_byte(':')
-    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
-    out.push_byte(':')
-    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
-    out.push_byte('.')
-    out.push_u64_pad_start(f.ms.to_u64(), 3u64, std.text.Char(48))
-    out.push_byte('Z')
-    out
-}
-
 /// `Mon, 01 Jan 2024 00:00:00 GMT`.
 priv fn bi_date_utc_string(t: f64) -> str {
     let f: BiDateFields = bi_date_fields(t)
@@ -405,11 +372,11 @@ priv fn bi_date_time_string(t: f64) -> str {
 // -- parsing ------------------------------------------------------------------------------
 
 priv fn bi_date_is_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
+    std.text.is_ascii_digit(b)
 }
 
 priv fn bi_date_is_alpha(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    std.text.is_ascii_alpha(b)
 }
 
 /// The first index at or after `at` that is neither a space nor a tab.
@@ -880,56 +847,12 @@ priv fn bi_date_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> S
     bi_date_text(mut vm, t, 0u8)
 }
 
-/// `M/D/YYYY`, `h:mm:ss AM/PM`, and `M/D/YYYY, h:mm:ss AM/PM` in UTC (en-US locale format).
-priv fn bi_date_locale_date_str(t: f64) -> str {
-    let f: BiDateFields = bi_date_fields(t)
-    let m: u64 = (f.month + 1i64).to_u64()
-    let d: u64 = f.date.to_u64()
-    let out: str = std.text.with_capacity(16u64)
-    out.push("${m}/${d}/")
-    if f.year < 0i64 {
-        out.push_byte('-')
-        out.push_u64((0i64 - f.year).to_u64())
-    } else {
-        out.push_u64(f.year.to_u64())
-    }
-    out
-}
-
-priv fn bi_date_locale_time_str(t: f64) -> str {
-    let f: BiDateFields = bi_date_fields(t)
-    let h24: i64 = f.hours
-    let ampm: str = if h24 < 12i64 { "AM" } else { "PM" }
-    let h12: u64 = (h24 % 12i64).to_u64()
-    if h12 == 0u64 { h12 = 12u64 }
-    let out: str = std.text.with_capacity(16u64)
-    out.push_u64(h12)
-    out.push_byte(':')
-    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
-    out.push_byte(':')
-    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
-    out.push(" ")
-    out.push(ampm)
-    out
-}
-
-priv fn bi_date_locale_string(t: f64) -> str {
-    let d: str = bi_date_locale_date_str(t)
-    let tm: str = bi_date_locale_time_str(t)
-    "${d}, ${tm}"
-}
-
-/// A Date's text form: 0 ISO, 1 ISO date, 2 ISO time, 3 UTC, 4 date, 5 time, 6..8 en-US UTC locale.
+/// A Date's text form: 0 ISO, 3 UTC, 4 date, 5 time.
 priv fn bi_date_text(mut vm: Vm, t: f64, kind: u8) -> Slot {
     if !std.f64.is_finite(t) { return val_str(str_intern(mut vm.strs, "Invalid Date")) }
-    if kind == 1u8 { return val_str(str_alloc(mut vm.strs, bi_date_iso_date(t))) }
-    if kind == 2u8 { return val_str(str_alloc(mut vm.strs, bi_date_iso_time(t))) }
     if kind == 3u8 { return val_str(str_alloc(mut vm.strs, bi_date_utc_string(t))) }
     if kind == 4u8 { return val_str(str_alloc(mut vm.strs, bi_date_date_string(t))) }
     if kind == 5u8 { return val_str(str_alloc(mut vm.strs, bi_date_time_string(t))) }
-    if kind == 6u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_string(t))) }
-    if kind == 7u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_date_str(t))) }
-    if kind == 8u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_time_str(t))) }
     val_str(str_alloc(mut vm.strs, bi_date_iso_string(t)))
 }
 

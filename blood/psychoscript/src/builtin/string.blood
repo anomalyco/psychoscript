@@ -133,13 +133,6 @@ priv fn bi_str_push_cp(mut out: Vec<u16>, cp: u32) {
     out.push(cp.to_u16())
 }
 
-/// The one ASCII character `c` as text, sliced from a static table so no block is allocated.
-priv fn bi_str_ascii_text(c: u32) -> str {
-    let table: view str = "\u{0}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\t\n\u{b}\u{c}\r\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f} !\"#\u{24}%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u{7f}"
-    let i: u64 = c.to_u64()
-    table[i..i + 1u64].clone()
-}
-
 /// The inner string of a boxed `String` object, if `s` is one.
 priv fn bi_str_boxed_id(vm: Vm, s: Slot) -> Option<u32> {
     if !val_is_obj(s) { return .None }
@@ -805,11 +798,9 @@ priv fn bi_str_case_id(mut vm: Vm, id: u32, upper: bool) -> u32 {
     while i < n {
         let u: u16 = units[i]
         if u < 0x80u16 {
-            if upper {
-                if u >= 0x61u16 && u <= 0x7au16 { out.push(u - 0x20u16) } else { out.push(u) }
-            } else {
-                if u >= 0x41u16 && u <= 0x5au16 { out.push(u + 0x20u16) } else { out.push(u) }
-            }
+            let b: u8 = u.to_u8()
+            let m: u8 = if upper { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }
+            out.push(m.to_u16())
             i = i + 1u64
             continue
         }
