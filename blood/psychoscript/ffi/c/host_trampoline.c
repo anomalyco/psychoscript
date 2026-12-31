@@ -170,10 +170,16 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
 #else
 #define PS_WEAK_DEF(ret, sym, params, body) \
     __attribute__((weak)) ret sym params body
+#define PS_WEAK_PUBLIC_DEF(ret, sym, params, body) \
+    __attribute__((weak, visibility("default"))) ret sym params body
 #endif
 
-PS_WEAK_DEF(int32_t, blood_last_trap_code, (void), { return 0; })
-PS_WEAK_DEF(const char *, blood_last_trap_msg, (void), { return ""; })
+#ifdef _MSC_VER
+#define PS_WEAK_PUBLIC_DEF PS_WEAK_DEF
+#endif
+
+PS_WEAK_PUBLIC_DEF(int32_t, blood_last_trap_code, (void), { return 0; })
+PS_WEAK_PUBLIC_DEF(const char *, blood_last_trap_msg, (void), { return ""; })
 
 static _Thread_local char g_ps_last_trap[1024];
 static _Thread_local size_t g_ps_last_trap_len = 0;
