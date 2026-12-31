@@ -61,7 +61,9 @@ doesn't call `Runtime::labels` makes no labeled value; its only cost is the code
 
 A `Failure` from the hook (`Err`) is thrown where the decision is, as a host function's `Failure` is (`Host.fail`):
 the program can catch it, and uncaught it ends the run with its kind and message. A host that must not let the
-program's own `try` swallow a refusal answers `Verdict::Abort`.
+program's own `try` swallow a refusal answers `Verdict::Abort`. A refusal thrown while a built-in runs on labeled
+values (a labeled callback given to `then`, a `Sort` decision inside `sort`) carries the built-in's labels, as any error
+it throws does: a program that catches it and returns or passes on its message asks the hook again (`Result`).
 
 A runtime without labels refuses a labeled host value (a `TypeError` at the call), so a host can't lose labels it means
 the program to keep.
@@ -187,6 +189,7 @@ the operands.
 | `Object.assign` from a labeled source | each copied value labeled |
 | `await` of a labeled promise or thenable, `then`, `catch` and `finally` on one | the value or reason, labeled |
 | `yield*`, `for await` over a labeled iterable | each value labeled |
+| An error a built-in throws while it works on labeled values (`JSON.parse`, `BigInt`, `new RegExp`, `normalize`, ...), or a write to a labeled primitive throws (`s.x = 1`, `s[k] = 1`, `s.x += 1`, `s.x++`, `s.x ??= 1`) | labeled with them: its message can quote them. A hook's refusal (`Err`) thrown while a built-in runs on labeled values is such an error too: caught, it is labeled, and returning it asks `Result` |
 | An error whose `name` or `message` is labeled | its text (`String(e)`, `e.stack`, `JSON.stringify`) and the `HostValue::Error` a host gets carry the labels |
 | `structuredClone` | the copy keeps the labels of what it copies |
 | Program code a built-in calls (a callback of `map`, `forEach`, `sort`, a `toJSON`, `toString`, `valueOf` or getter, a thenable's `then`) | its receiver and arguments carry the labels of the receiver and arguments the built-in took and of what it has read |
@@ -303,10 +306,12 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
 
 - No program-counter label: implicit flows are only as safe as the hook's refusals (above).
 - Some flows a labeled value causes ask nothing yet: a throw it causes (`null[k]`, `o.a.b` with `a` a labeled null,
-  `const {} = v`, `JSON.parse` of labeled text that fails, `new Array(n)` or `toFixed(n)` with a labeled `n` out of
-  range), a write through a labeled reference (`[a, b].at(i).x = 1`, which changes `a` or `b`), and destructuring past
-  a labeled array's end (`const [x, y = d] = arr`, where `y` is `d` and not labeled). The error and whether it is
-  thrown, the object written, and the default carry no labels.
+  `const {} = v`, and a built-in that fails on it, such as `JSON.parse` of labeled text or `new Array(n)` or
+  `toFixed(n)` with a labeled `n` out of range), a write through a labeled reference (`[a, b].at(i).x = 1`, which
+  changes `a` or `b`), and destructuring past a labeled array's end (`const [x, y = d] = arr`, where `y` is `d` and not
+  labeled). Whether it is thrown, the object written, and the default carry no labels, nor does the error of an
+  instruction (`null[k]`, `const {} = v`); a built-in's error and a labeled primitive write's (plain, computed,
+  compound, update or logical assignment) do.
 - A decision says what made its value (`Decision::origin`) only for a value an allowed derivation of a picked label
   made, one step back.
 - Text keeps where its labeled parts are only through `+`, templates, `join` and `concat`: `JSON.stringify` of an
