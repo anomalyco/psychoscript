@@ -92,8 +92,19 @@ priv fn tvm_kind(src: str, lim: VmLimits) -> u8 needs { ps.Host, ps.Secrets, ps.
 priv fn tvm_session(src: str) -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
     let rt: Runtime = rt_new()
     let out: OutcomeData = rt_session_start(mut rt, src)
-    assert out.ok
+    if !out.ok {
+        assert "tvm_session start failed: ${diag_kind_name(out.error)}:${out.error.message}" == ""
+    }
     rt
+}
+
+/// Counts alive object slots in vm (including built-ins).
+priv fn tvm_live_objects(vm: Vm) -> u64 {
+    let total: u64 = 0u64
+    for oid in 0..vm.heap.objs.len() {
+        if vm.heap.objs[oid].alive { total += 1u64 }
+    }
+    total
 }
 
 /// A budget of `steps` bytecode steps and nothing else.
@@ -549,5 +560,261 @@ const ok = a.charCodeAt(5) === 0x2325 && a.charCodeAt(6) === 0x21e7 && a.charCod
 ok ? "ok" : (a + "|" + b + "|" + c + "|" + d.charCodeAt(0))
 """, tvm_heap_limits(10000000u64, 4000000u64))
         assert got == "ok"
+    }
+}
+
+/// Counts live entries across every WeakMap and WeakSet container in `vm`.
+priv fn tvm_weak_live_entries(vm: Vm) -> u64 {
+    let total: u64 = 0u64
+    for oid in 0..vm.heap.objs.len() {
+        if !vm.heap.objs[oid].alive { continue }
+        let kind: u8 = vm.heap.objs[oid].kind
+        if kind != KIND_WEAKMAP && kind != KIND_WEAKSET { continue }
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if p < vm.heap.maps.len() {
+            total += vm.heap.maps[p].live_count
+        }
+    }
+    total
+}
+
+test "vm: cyclic garbage is reclaimed and freed object ids are reused without aliasing" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+let live = { tag: "live" };
+let hold = [];
+for (let i = 0; i < 200; i++) {
+  const key = { tag: "dead" + i };
+  const cycle = new Map();
+  cycle.set(key, cycle);
+  cycle.set("self", cycle);
+  hold.push(cycle);
+}
+const created = [];
+({
+  drop() { hold = null; return live.tag },
+  make(tag) { const o = { tag: tag }; created.push(o); return o },
+  tagAt(i) { return created[i].tag },
+  count() { return created.length },
+  liveTag() { return live.tag },
+});
+""")
+        let before_bytes: u64 = rt_heap_bytes(rt)
+        let objs_after_gc: u64 = 0u64
+        let dropped: OutcomeData = rt_session_call(mut rt, "drop", "[]")
+        assert dropped.ok && dropped.value_json == "\"live\""
+        let after_bytes: u64 = rt_gc_collect(mut rt)
+        assert after_bytes < before_bytes
+        let freed: Vec<u32> = rt.active_vm.heap.free_objs.clone()
+        assert freed.len() >= 200u64
+        objs_after_gc = rt.active_vm.heap.objs.len()
+
+        for i in 0..64u64 {
+            let made: OutcomeData = rt_session_call(mut rt, "make", "[\"new${i}\"]")
+            assert made.ok
+            assert made.value_json.contains("\"tag\":\"new${i}\"")
+            let oid: u32 = val_as_id(rt.active_vm.program_result)
+            let in_freed: bool = false
+            for j in 0..freed.len() {
+                if freed[j] == oid { in_freed = true }
+            }
+            assert in_freed
+        }
+        // Reuse did not grow the object arena past its pre-reuse size.
+        assert rt.active_vm.heap.objs.len() == objs_after_gc
+        for i in 0..64u64 {
+            let tag: OutcomeData = rt_session_call(mut rt, "tagAt", "[${i}]")
+            assert tag.ok && tag.value_json == "\"new${i}\""
+        }
+        let count: OutcomeData = rt_session_call(mut rt, "count", "[]")
+        assert count.ok && count.value_json == "64"
+        let live_tag: OutcomeData = rt_session_call(mut rt, "liveTag", "[]")
+        assert live_tag.ok && live_tag.value_json == "\"live\""
+    }
+}
+
+test "vm: WeakSet and dead-key WeakMap ephemerons are reclaimed by gc" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+let liveKey = { id: 1 };
+let liveVal = { kept: 7 };
+let wm = new WeakMap();
+let ws = new WeakSet();
+wm.set(liveKey, liveVal);
+ws.add(liveKey);
+for (let i = 0; i < 1000; i++) {
+  const key = { i: i };
+  const val = { payload: new Array(64).fill(i), back: key };
+  wm.set(key, val);
+  ws.add(key);
+}
+({
+  check() { return ws.has(liveKey) && wm.get(liveKey) === liveVal && ws.has(liveVal) === false },
+  dumpLive() { return liveVal.kept + ":" + ws.has(liveKey) },
+});
+""")
+        let before_entries: u64 = tvm_weak_live_entries(rt.active_vm)
+        assert before_entries >= 2002u64
+        let before_alive: u64 = tvm_live_objects(rt.active_vm)
+        let before_bytes: u64 = rt_heap_bytes(rt)
+        let after_bytes: u64 = rt_gc_collect(mut rt)
+        assert after_bytes <= before_bytes
+        assert tvm_live_objects(rt.active_vm) < before_alive
+        assert tvm_weak_live_entries(rt.active_vm) == 2u64
+        let check: OutcomeData = rt_session_call(mut rt, "check", "[]")
+        assert check.ok && check.value_json == "true"
+        let dump: OutcomeData = rt_session_call(mut rt, "dumpLive", "[]")
+        assert dump.ok && dump.value_json == "\"7:true\""
+    }
+}
+
+test "vm: gc right after snapshot restore reclaims unreachable objects and keeps session state" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+let live = { tag: "keep", n: 41 };
+let junk = [];
+for (let i = 0; i < 1500; i++) junk.push({ i: i, pad: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" });
+({
+  drop() { junk = null; return live.n },
+  check() { return live.tag + ":" + live.n },
+  set(v) { live.n = v; return live.n },
+});
+""")
+        let dropped: OutcomeData = rt_session_call(mut rt, "drop", "[]")
+        assert dropped.ok && dropped.value_json == "41"
+        let bytes: Vec<u8> = match rt_snapshot_to_bytes(rt) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                []
+            },
+        }
+        let fresh: Runtime = rt_new()
+        let refused: Option<str> = rt_snapshot_from_bytes(mut fresh, bytes.view_of())
+        assert refused is .None
+        let before_alive: u64 = tvm_live_objects(fresh.active_vm)
+        let before_bytes: u64 = rt_heap_bytes(fresh)
+        let after_bytes: u64 = rt_gc_collect(mut fresh)
+        assert after_bytes <= before_bytes
+        assert tvm_live_objects(fresh.active_vm) < before_alive
+        assert fresh.active_vm.heap.free_objs.len() > 0u64
+        let check: OutcomeData = rt_session_call(mut fresh, "check", "[]")
+        assert check.ok && check.value_json == "\"keep:41\""
+        let updated: OutcomeData = rt_session_call(mut fresh, "set", "[42]")
+        assert updated.ok && updated.value_json == "42"
+        let check2: OutcomeData = rt_session_call(mut fresh, "check", "[]")
+        assert check2.ok && check2.value_json == "\"keep:42\""
+    }
+}
+
+test "vm: object and string limits reclaim garbage once before stopping" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // Temporary objects: hitting max_objects triggers one collection that frees the dead
+        // temporary, so the loop completes instead of dying with ObjectLimitExceeded.
+        let scratch: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut scratch)
+        let obj_src: str = "let n = 0; for (let i = 0; i < 400; i++) { const o = { i: i }; n += o.i; } return n;"
+        let oc: CompileResult = comp_compile(obj_src, "<obj-temp>", 65536u64, mut scratch.strs)
+        assert oc.ok
+        vm_load_program(mut scratch, move oc.program)
+        let obj_base: u64 = vm_live_objs(scratch)
+        scratch.limits.has_max_objects = true
+        scratch.limits.max_objects = obj_base + 160u64
+        vm_run_program(mut scratch)
+        assert !scratch.has_fatal && scratch.program_done && !scratch.has_exception
+        assert val_is_num(scratch.program_result)
+        assert val_as_num(scratch.program_result) == 79800.0f64
+
+        // Live held objects: the same collection cannot free them, so it stops with the limit kind.
+        let held: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut held)
+        let obj_hold_src: str = "const keep = []; for (let i = 0; i < 400; i++) keep.push({ i: i }); return keep.length;"
+        let hc: CompileResult = comp_compile(obj_hold_src, "<obj-held>", 65536u64, mut held.strs)
+        assert hc.ok
+        vm_load_program(mut held, move hc.program)
+        let held_base: u64 = vm_live_objs(held)
+        held.limits.has_max_objects = true
+        held.limits.max_objects = held_base + 160u64
+        vm_run_program(mut held)
+        assert held.has_fatal && held.fatal.kind == DIAG_OBJECT_LIMIT_EXCEEDED
+
+        // Temporary strings: one collection frees the previous iteration's text and the loop runs.
+        let sscratch: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut sscratch)
+        let str_src: str = "let s = ''; let n = 0; for (let i = 0; i < 120; i++) { s = 'abcdefghij' + i + 'klmnopqrst'; n += s.length; } return n;"
+        let sc: CompileResult = comp_compile(str_src, "<str-temp>", 65536u64, mut sscratch.strs)
+        assert sc.ok
+        vm_load_program(mut sscratch, move sc.program)
+        let str_base: u64 = vm_live_strs(sscratch)
+        sscratch.limits.has_max_strings = true
+        sscratch.limits.max_strings = str_base + 32u64
+        vm_run_program(mut sscratch)
+        assert !sscratch.has_fatal && sscratch.program_done && !sscratch.has_exception
+        assert val_is_num(sscratch.program_result)
+        // 120 strings of 20 fixed chars plus the digits of 0..119: 2400 + (10 + 180 + 60) = 2650.
+        assert val_as_num(sscratch.program_result) == 2650.0f64
+
+        // Kept strings: collection frees nothing, so the limit fires as StringLimitExceeded.
+        let sheld: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut sheld)
+        let str_hold_src: str = "const keep = []; for (let i = 0; i < 120; i++) keep.push('abcdefghij' + i + 'klmnopqrst'); return keep.length;"
+        let shc: CompileResult = comp_compile(str_hold_src, "<str-held>", 65536u64, mut sheld.strs)
+        assert shc.ok
+        vm_load_program(mut sheld, move shc.program)
+        let sheld_base: u64 = vm_live_strs(sheld)
+        sheld.limits.has_max_strings = true
+        sheld.limits.max_strings = sheld_base + 32u64
+        vm_run_program(mut sheld)
+        assert sheld.has_fatal && sheld.fatal.kind == DIAG_STRING_LIMIT_EXCEEDED
+    }
+}
+
+test "vm: async generator queued requests settle in FIFO order" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+async function* g() {
+  const a = yield await Promise.resolve("first");
+  const b = yield await Promise.resolve("second");
+  return a + "|" + b;
+}
+const it = g();
+const p1 = it.next("A");
+const p2 = it.next("B");
+const p3 = it.next("C");
+const r1 = await p1;
+const r2 = await p2;
+const r3 = await p3;
+[r1.value, r1.done, r2.value, r2.done, r3.value, r3.done].join(",")
+""")
+        assert got == "first,false,second,false,B|C,true"
+    }
+}
+
+test "vm: Promise.try, withResolvers and Iterator helpers are registered and work" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+const registered = typeof Promise.try === "function"
+  && typeof Promise.withResolvers === "function"
+  && typeof Iterator.from === "function"
+  && typeof Iterator.prototype.map === "function"
+  && typeof Iterator.prototype.filter === "function"
+  && typeof Iterator.prototype.take === "function"
+  && typeof Iterator.prototype.drop === "function"
+  && typeof Iterator.prototype.toArray === "function";
+const tried = await Promise.try((a, b) => a + b, 20, 22);
+let tryErr = "";
+try { await Promise.try(() => { throw new RangeError("try-boom") }); } catch (e) { tryErr = e.name; }
+const wr = Promise.withResolvers();
+wr.resolve(7);
+const wrVal = await wr.promise;
+let wrReject = "";
+const wr2 = Promise.withResolvers();
+wr2.reject(new TypeError("wr-boom"));
+try { await wr2.promise } catch (e) { wrReject = e.name; }
+const chain = Iterator.from([1, 2, 3, 4, 5]).map(x => x * 2).filter(x => x > 4).drop(1).take(2).toArray().join(",");
+const fromStr = Iterator.from("abc").map(c => c.toUpperCase()).toArray().join("");
+[registered, tried, tryErr, wrVal, wrReject, chain, fromStr].join("|")
+""")
+        assert got == "true|42|RangeError|7|TypeError|8,10|ABC"
     }
 }

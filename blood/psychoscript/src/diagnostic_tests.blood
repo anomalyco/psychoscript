@@ -22,3 +22,177 @@ test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte 
     let ob: (u32, u32) = diag_line_col_indexed(sample, starts, 9999u32)
     assert oa.0 == ob.0 && oa.1 == ob.1
 }
+
+priv fn tdiag_expect_at(s: str, off: u32, line: u32, col: u32, starts: Vec<u32>) {
+    let a: (u32, u32) = diag_line_col(s, off)
+    assert a.0 == line && a.1 == col
+    let b: (u32, u32) = diag_line_col_indexed(s, starts, off)
+    assert b.0 == line && b.1 == col
+}
+
+test "diag: absolute line and UTF-16 column expectations for LF, CRLF, CR and emoji" {
+    let lf: str = "ab\ncd"
+    let lf_s: Vec<u32> = diag_build_line_starts(lf)
+    assert lf_s.len() == 2u64
+    tdiag_expect_at(lf, 0u32, 1u32, 1u32, lf_s)
+    tdiag_expect_at(lf, 1u32, 1u32, 2u32, lf_s)
+    tdiag_expect_at(lf, 2u32, 1u32, 3u32, lf_s)
+    tdiag_expect_at(lf, 3u32, 2u32, 1u32, lf_s)
+    tdiag_expect_at(lf, 4u32, 2u32, 2u32, lf_s)
+    tdiag_expect_at(lf, 5u32, 2u32, 3u32, lf_s)
+    tdiag_expect_at(lf, 99u32, 2u32, 3u32, lf_s)
+
+    let crlf: str = "ab\r\ncd"
+    let crlf_s: Vec<u32> = diag_build_line_starts(crlf)
+    assert crlf_s.len() == 2u64
+    tdiag_expect_at(crlf, 0u32, 1u32, 1u32, crlf_s)
+    tdiag_expect_at(crlf, 2u32, 1u32, 3u32, crlf_s)
+    tdiag_expect_at(crlf, 3u32, 1u32, 4u32, crlf_s)
+    tdiag_expect_at(crlf, 4u32, 2u32, 1u32, crlf_s)
+    tdiag_expect_at(crlf, 5u32, 2u32, 2u32, crlf_s)
+    tdiag_expect_at(crlf, 6u32, 2u32, 3u32, crlf_s)
+    tdiag_expect_at(crlf, 99u32, 2u32, 3u32, crlf_s)
+
+    // A bare CR is not a line terminator here; it advances the column on line 1.
+    let cr: str = "ab\rcd"
+    let cr_s: Vec<u32> = diag_build_line_starts(cr)
+    assert cr_s.len() == 1u64
+    tdiag_expect_at(cr, 0u32, 1u32, 1u32, cr_s)
+    tdiag_expect_at(cr, 2u32, 1u32, 3u32, cr_s)
+    tdiag_expect_at(cr, 3u32, 1u32, 4u32, cr_s)
+    tdiag_expect_at(cr, 4u32, 1u32, 5u32, cr_s)
+    tdiag_expect_at(cr, 5u32, 1u32, 6u32, cr_s)
+    tdiag_expect_at(cr, 99u32, 1u32, 6u32, cr_s)
+
+    // A 2-byte scalar is one UTF-16 column; a 4-byte scalar is two.
+    let uni: str = "é😀x"
+    let uni_s: Vec<u32> = diag_build_line_starts(uni)
+    tdiag_expect_at(uni, 0u32, 1u32, 1u32, uni_s)
+    tdiag_expect_at(uni, 2u32, 1u32, 2u32, uni_s)
+    tdiag_expect_at(uni, 6u32, 1u32, 4u32, uni_s)
+    tdiag_expect_at(uni, 7u32, 1u32, 5u32, uni_s)
+    tdiag_expect_at(uni, 99u32, 1u32, 5u32, uni_s)
+
+    let mixed: str = "a\r\né😀\nb"
+    let mixed_s: Vec<u32> = diag_build_line_starts(mixed)
+    assert mixed_s.len() == 3u64
+    tdiag_expect_at(mixed, 0u32, 1u32, 1u32, mixed_s)
+    tdiag_expect_at(mixed, 2u32, 1u32, 3u32, mixed_s)
+    tdiag_expect_at(mixed, 3u32, 2u32, 1u32, mixed_s)
+    tdiag_expect_at(mixed, 5u32, 2u32, 2u32, mixed_s)
+    tdiag_expect_at(mixed, 9u32, 2u32, 4u32, mixed_s)
+    tdiag_expect_at(mixed, 10u32, 3u32, 1u32, mixed_s)
+    tdiag_expect_at(mixed, 11u32, 3u32, 2u32, mixed_s)
+}
+
+test "diag: utf8 truncate keeps scalar boundaries and strips trailing replacement" {
+    let v3: str = "aé"
+    assert v3.len() == 3u64
+    assert diag_utf8_truncate(v3, 5u64) == "aé"
+    assert diag_utf8_truncate(v3, 3u64) == "aé"
+    assert diag_utf8_truncate(v3, 2u64) == "a"
+    assert diag_utf8_truncate(v3, 1u64) == "a"
+    assert diag_utf8_truncate(v3, 0u64) == ""
+
+    let v4: str = "a😀b"
+    assert v4.len() == 6u64
+    assert diag_utf8_truncate(v4, 6u64) == "a😀b"
+    assert diag_utf8_truncate(v4, 5u64) == "a😀"
+    assert diag_utf8_truncate(v4, 4u64) == "a"
+    assert diag_utf8_truncate(v4, 2u64) == "a"
+
+    let vrep: str = "é\u{fffd}😀"
+    assert vrep.len() == 9u64
+    assert diag_utf8_truncate(vrep, 9u64) == vrep
+    assert diag_utf8_truncate(vrep, 6u64) == "é"
+    assert diag_utf8_truncate(vrep, 5u64) == "é"
+    assert diag_utf8_truncate(vrep, 4u64) == "é"
+    assert diag_utf8_truncate(vrep, 2u64) == "é"
+
+    let vrep2: str = "a\u{fffd}b"
+    assert vrep2.len() == 5u64
+    assert diag_utf8_truncate(vrep2, 5u64) == vrep2
+    assert diag_utf8_truncate(vrep2, 4u64) == "a"
+    assert diag_utf8_truncate(vrep2, 3u64) == "a"
+    assert diag_utf8_truncate(vrep2, 1u64) == "a"
+}
+
+test "diag: json escape covers all controls, quotes, backslash, DEL and UTF-8" {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..32u64 {
+        input.push_byte(i.to_u8())
+    }
+    let got: str = diag_json_escape(std.text.from_utf8_lossy(input.view_of()))
+    let hex: str = "0123456789abcdef"
+    let want: str = std.text.with_capacity(128u64)
+    for i in 0..32u64 {
+        if i == 8u64 {
+            want.push("\\b")
+        } else if i == 9u64 {
+            want.push("\\t")
+        } else if i == 10u64 {
+            want.push("\\n")
+        } else if i == 12u64 {
+            want.push("\\f")
+        } else if i == 13u64 {
+            want.push("\\r")
+        } else {
+            want.push("\\u00")
+            let hi: u64 = i / 16u64
+            let lo: u64 = i % 16u64
+            want.push(hex[hi..hi + 1u64])
+            want.push(hex[lo..lo + 1u64])
+        }
+    }
+    assert got == want
+
+    let quote: str = "\""
+    assert diag_json_escape(quote) == "\\\""
+    let slash: str = "\\"
+    assert diag_json_escape(slash) == "\\\\"
+
+    let del: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    del.push_byte(0x7fu8)
+    let del_s: str = std.text.from_utf8_lossy(del.view_of())
+    let del_esc: str = diag_json_escape(del_s)
+    assert del_esc.len() == 1u64 && del_esc.byte(0u64) == 0x7fu8
+
+    let utf8: str = "café 日本語 🚀"
+    assert diag_json_escape(utf8) == utf8
+}
+
+test "prop: diag_line_col_indexed matches diag_line_col" (seed: u64, mut t: std.Tape) {
+    let source: str = ""
+    let pieces: u64 = t.uint_span(0u64, 64u64)
+    for _i in 0..pieces {
+        let which: u64 = t.pick(8u64)
+        if which == 0u64 {
+            source.push("abc")
+        } else if which == 1u64 {
+            source.push("\n")
+        } else if which == 2u64 {
+            source.push("\r")
+        } else if which == 3u64 {
+            source.push("\r\n")
+        } else if which == 4u64 {
+            source.push("é")
+        } else if which == 5u64 {
+            source.push("日本")
+        } else if which == 6u64 {
+            source.push("😀")
+        } else {
+            source.push("z")
+        }
+    }
+    let starts: Vec<u32> = diag_build_line_starts(source)
+    assert starts.len() >= 1u64
+    let i: u64 = 0u64
+    while i <= source.len() {
+        let off: u32 = i.to_u32()
+        let a: (u32, u32) = diag_line_col(source, off)
+        let b: (u32, u32) = diag_line_col_indexed(source, starts, off)
+        assert a.0 == b.0 && a.1 == b.1
+        assert a.0 >= 1u32 && a.1 >= 1u32
+        i += 1u64
+    }
+}

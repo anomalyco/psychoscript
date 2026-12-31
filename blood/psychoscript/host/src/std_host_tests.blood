@@ -180,3 +180,164 @@ test "std JS fetch: HttpScope blocks private IPs, metadata IP, disallowed hosts,
         assert o2.ok && o2.value_json.contains("private or reserved")
     }
 }
+
+test "host os: atomic writes create parents and check modes, recursive remove unlinks trees and symlinks" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ps-host-os")) {
+            .Ok(d) => move d,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let root: str = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let payload: [u8] = "atomic-payload"
+        let nested: str = "${root}/one/two/file.txt"
+        assert os_write_atomic_mode(nested, payload, -1i32) == 0i64
+        assert std.sys.Fs.read_text(nested)? == "atomic-payload"
+
+        let mode_path: str = "${root}/mode.txt"
+        assert os_write_atomic_mode(mode_path, payload, 384i32) == 0i64
+        assert std.sys.Fs.read_text(mode_path)? == "atomic-payload"
+        let mode_stat: std.sys.Stat = std.sys.Fs.stat(mode_path)?
+        if !(std.os.target() is .Windows) {
+            assert (mode_stat.mode & 511u16) == 384u16
+        }
+
+        assert os_write_atomic_mode("", payload, -1i32) == 2i64
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        nb.push_str(root)
+        nb.push_byte(0u8)
+        nb.push_str("/nul.txt")
+        let nul_path: str = nb.into_str_lossy()
+        assert os_write_atomic_mode(nul_path, payload, -1i32) == 22i64
+        let trail: str = "${root}/adir/"
+        assert os_write_atomic_mode(trail, payload, -1i32) == 21i64
+
+        let bare: str = "ps_std_host_bare_atomic_test.tmp"
+        assert os_write_atomic_mode(bare, payload, -1i32) == 0i64
+        assert std.sys.Fs.read_text(bare)? == "atomic-payload"
+        std.sys.Fs.remove(bare)?
+
+        // Missing path is a successful no-op; an existing nested tree reports 1.
+        assert os_rm_recursive("${root}/does-not-exist") == 0i64
+        let tree: str = "${root}/tree/a/b"
+        std.sys.Fs.make_dir_all(tree)?
+        let leaf_s: [u8] = "leaf"
+        std.sys.Fs.write("${tree}/leaf.txt", std.slice.to_vec(leaf_s))?
+        assert os_rm_recursive("${root}/tree") == 1i64
+        let tree_still: bool = try { std.sys.Fs.exists("${root}/tree")? } catch { std.sys.IoError { .. } => false }
+        assert !tree_still
+
+        if !(std.os.target() is .Windows) {
+            let target: str = "${root}/target"
+            std.sys.Fs.make_dir_all(target)?
+            let keep_s: [u8] = "keep"
+            std.sys.Fs.write("${target}/keep.txt", std.slice.to_vec(keep_s))?
+            let link: str = "${root}/link"
+            std.sys.Fs.symlink(target, link)?
+            assert os_rm_recursive(link) == 1i64
+            let link_still: bool = try { std.sys.Fs.exists(link)? } catch { std.sys.IoError { .. } => false }
+            assert !link_still
+            assert std.sys.Fs.read_text("${target}/keep.txt")? == "keep"
+        }
+    }
+}
+
+test "std JS time: sleep advances the test clock deterministically and non-positive sleeps do not" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Test } {
+        let cfg: ps.StdConfig = tstd_cfg_basic()
+        let before: u64 = std.sys.Clock.Test.reading()
+        let o1: ps.OutcomeData = tstd_eval(cfg, "await time.sleep(250); return 1;")
+        assert o1.ok && o1.value_json == "1"
+        let mid: u64 = std.sys.Clock.Test.reading()
+        assert mid - before == 250_000_000u64
+        let o2: ps.OutcomeData = tstd_eval(cfg, "await time.sleep(0); await time.sleep(-5); await time.sleep(Number.NaN); return 2;")
+        assert o2.ok && o2.value_json == "2"
+        assert std.sys.Clock.Test.reading() == mid
+    }
+}
+
+test "std JS crypto: sealedBox rejects bad keys, all weak keys, and more than 1 MiB" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
+        let cfg: ps.StdConfig = tstd_cfg_basic()
+        let code: str = "
+            const aliceHex = '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a';
+            const good = new Uint8Array(32);
+            for (let i = 0; i < 32; i++) good[i] = parseInt(aliceHex.slice(i * 2, i * 2 + 2), 16);
+            const msg = new Uint8Array([1, 2, 3]);
+            const probe = async (key, m) => { try { await crypto.sealedBox(key, m); return 'ok'; } catch (e) { return e.name + ':' + e.message; } };
+            const weakHex = [
+              '0000000000000000000000000000000000000000000000000000000000000000',
+              '0100000000000000000000000000000000000000000000000000000000000000',
+              'e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800',
+              '5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157',
+              'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+              'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+              'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f'
+            ];
+            let weakOk = true;
+            for (const h of weakHex) {
+              const k = new Uint8Array(32);
+              for (let i = 0; i < 32; i++) k[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+              const r = await probe(k, msg);
+              if (!(r.startsWith('DataError:') && r.indexOf('small order') >= 0)) weakOk = false;
+            }
+            const box = await crypto.sealedBox(good, msg);
+            const zeroKey = await probe(new Uint8Array(0), msg);
+            const len33 = await probe(new Uint8Array(33), msg);
+            const notBuf = await probe('not-a-buffer', msg);
+            const arrKey = await probe([1, 2, 3], msg);
+            const bigMsg = new Uint8Array(1048577);
+            const quota = await probe(good, bigMsg);
+            const keyFirst = await probe(new Uint8Array(33), bigMsg);
+            return {
+              weakOk,
+              boxOk: box.length === 51,
+              zeroOk: zeroKey.startsWith('DataError:') && zeroKey.indexOf('32 bytes') >= 0,
+              len33Ok: len33.startsWith('DataError:') && len33.indexOf('32 bytes') >= 0,
+              notBufOk: notBuf.startsWith('TypeError:') && notBuf.indexOf('ArrayBuffer or a view') >= 0,
+              arrKeyOk: arrKey.startsWith('TypeError:') && arrKey.indexOf('ArrayBuffer or a view') >= 0,
+              quotaOk: quota.startsWith('QuotaExceededError:') && quota.indexOf('1 MiB') >= 0,
+              keyFirstOk: keyFirst.startsWith('DataError:') && keyFirst.indexOf('32 bytes') >= 0,
+            };
+        "
+        let out: ps.OutcomeData = tstd_eval(cfg, code)
+        assert out.ok
+        assert out.value_json.contains("\"weakOk\":true")
+        assert out.value_json.contains("\"boxOk\":true")
+        assert out.value_json.contains("\"zeroOk\":true")
+        assert out.value_json.contains("\"len33Ok\":true")
+        assert out.value_json.contains("\"notBufOk\":true")
+        assert out.value_json.contains("\"arrKeyOk\":true")
+        assert out.value_json.contains("\"quotaOk\":true")
+        assert out.value_json.contains("\"keyFirstOk\":true")
+    }
+}
+
+test "std JS fetch: IPv6 loopback and embedded IPv4 URLs are refused by SSRF scope" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
+        let cfg: ps.StdConfig = tstd_cfg_basic()
+        cfg.http_restricted = true
+        cfg.http_deny_private_ips = true
+        let code: str = "
+            const urls = ['http://[0:0:0:0:0:ffff:7f00:1]/', 'http://[::1]/', 'http://[::ffff:127.0.0.1]/'];
+            const errs = [];
+            for (const u of urls) {
+              try { await fetch(u); errs.push('unexpected'); }
+              catch (e) { errs.push(e.message); }
+            }
+            let allBlocked = true;
+            for (const e of errs) { if (e.indexOf('private or reserved') < 0) allBlocked = false; }
+            return { count: errs.length, allBlocked, sample: errs[0] };
+        "
+        let out: ps.OutcomeData = tstd_eval(cfg, code)
+        assert out.ok
+        assert out.value_json.contains("\"count\":3")
+        assert out.value_json.contains("\"allBlocked\":true")
+        assert out.value_json.contains("ffff:7f00:1")
+        assert !out.value_json.contains("unexpected")
+    }
+}

@@ -10,16 +10,7 @@
 namespace ps
 
 priv fn tstd_hex_to_bytes(hex: str) -> Vec<u8> {
-    let bs: [u8] = hex
-    let out: Vec<u8> = []
-    let i: u64 = 0u64
-    while i + 1u64 < bs.len() {
-        let hi: u32 = sjson_hex_digit(bs[i]) ?? 0u32
-        let lo: u32 = sjson_hex_digit(bs[i + 1u64]) ?? 0u32
-        out.push(((hi << 4u32) | lo).to_u8())
-        i += 2u64
-    }
-    out
+    std.enc.hex_decode_vec(hex) ?? []
 }
 
 // 1. Exact libsodium / RFC test vectors from sealed_box.rs
@@ -257,3 +248,520 @@ test "std FsScope: Windows path confinement and POSIX parity" {
     assert std_fs_resolve_in(pcfg, "../etc/passwd", posix) is .Err(_)
     assert std_fs_resolve_in(pcfg, "/srv/ROOT/a", posix) is .Err(_)
 }
+
+// ---------------------------------------------------------------------------
+// 5. ZIP determinism, framing, fallback, and corrupt-archive safety
+// ---------------------------------------------------------------------------
+
+priv fn tstd_zip_eocd(data: [u8]) -> u64 {
+    let scan: u64 = data.len() - 4u64
+    loop {
+        if std.bytes.load_u32_le(data, scan) == 0x0605_4b50u32 { return scan }
+        if scan == 0u64 { break }
+        scan -= 1u64
+    }
+    0u64
+}
+
+priv fn tstd_zip_sample_entries() -> Vec<ZipEntry> {
+    let empty_d: Vec<u8> = []
+    let seq_d: Vec<u8> = []
+    for i in 0..256u64 { seq_d.push(i.to_u8()) }
+    let rep_d: Vec<u8> = Vec.filled(1000u64, 0x61u8)
+    let first_s: [u8] = "first"
+    let second_s: [u8] = "second"
+    let first_d: Vec<u8> = std.slice.to_vec(first_s)
+    let second_d: Vec<u8> = std.slice.to_vec(second_s)
+    [
+        ZipEntry { name: "empty.txt", data: move empty_d, mode: 33188u32 },
+        ZipEntry { name: "seq.bin", data: move seq_d, mode: 33188u32 },
+        ZipEntry { name: "rep.txt", data: move rep_d, mode: 33261u32 },
+        ZipEntry { name: "dup.txt", data: move first_d, mode: 33188u32 },
+        ZipEntry { name: "dup.txt", data: move second_d, mode: 33188u32 },
+    ]
+}
+
+test "std zip: deterministic framing, stored fallback, deflate, duplicate order, and corrupt archives" {
+    let a1_res: Result<Vec<u8>, str> = zip_create_bytes(tstd_zip_sample_entries())
+    let a2_res: Result<Vec<u8>, str> = zip_create_bytes(tstd_zip_sample_entries())
+    assert a1_res is .Ok(_) && a2_res is .Ok(_)
+    let a1: Vec<u8> = match a1_res { .Ok(b) => b, .Err(_) => [] }
+    let a2: Vec<u8> = match a2_res { .Ok(b) => b, .Err(_) => [] }
+    // Deterministic bytes across runs, including order and timestamps.
+    assert std_bytes_eq(a1.view_of(), a2.view_of())
+    let ab: [u8] = a1.view_of()
+    assert std.bytes.load_u32_le(ab, 0u64) == 0x0403_4b50u32
+    assert std.bytes.load_u16_le(ab, 4u64) == 20u16
+    assert std.bytes.load_u16_le(ab, 6u64) == 0x0800u16
+    assert std.bytes.load_u16_le(ab, 10u64) == 0u16
+    assert std.bytes.load_u16_le(ab, 12u64) == 0x0021u16
+    // First entry (empty) and second (incompressible) fall back to stored; third deflates.
+    assert std.bytes.load_u16_le(ab, 8u64) == 0u16
+    let eocd: u64 = tstd_zip_eocd(ab)
+    assert std.bytes.load_u32_le(ab, eocd) == 0x0605_4b50u32
+    assert std.bytes.load_u16_le(ab, eocd + 8u64) == 5u16
+    assert std.bytes.load_u16_le(ab, eocd + 10u64) == 5u16
+    let dir_off: u64 = std.bytes.load_u32_le(ab, eocd + 16u64).to_u64()
+    assert std.bytes.load_u16_le(ab, dir_off + 4u64) == 0x0314u16
+    assert std.bytes.load_u16_le(ab, dir_off + 8u64) == 0x0800u16
+    assert std.bytes.load_u16_le(ab, dir_off + 14u64) == 0x0021u16
+    let c0: u64 = dir_off
+    let c1: u64 = c0 + 46u64 + 9u64
+    let c2: u64 = c1 + 46u64 + 7u64
+    let c3: u64 = c2 + 46u64 + 7u64
+    let c4: u64 = c3 + 46u64 + 7u64
+    assert std.bytes.load_u16_le(ab, c0 + 10u64) == 0u16
+    assert std.bytes.load_u16_le(ab, c1 + 10u64) == 0u16
+    assert std.bytes.load_u16_le(ab, c2 + 10u64) == 8u16
+    assert std.bytes.load_u16_le(ab, c3 + 10u64) == 0u16
+    assert std.bytes.load_u16_le(ab, c4 + 10u64) == 0u16
+    assert std.bytes.load_u32_le(ab, c0 + 24u64) == 0u32
+    assert std.bytes.load_u32_le(ab, c1 + 24u64) == 256u32
+    assert std.bytes.load_u32_le(ab, c2 + 24u64) == 1000u32
+    assert std.bytes.load_u32_le(ab, c0 + 38u64) == (33188u32 << 16u32)
+    assert std.bytes.load_u32_le(ab, c2 + 38u64) == (33261u32 << 16u32)
+    // Every local header agrees with its central record on method and version.
+    let centrals: Vec<u64> = [c0, c1, c2, c3, c4]
+    for i in 0..centrals.len() {
+        let loff: u64 = std.bytes.load_u32_le(ab, centrals[i] + 42u64).to_u64()
+        assert std.bytes.load_u32_le(ab, loff) == 0x0403_4b50u32
+        assert std.bytes.load_u16_le(ab, loff + 4u64) == 20u16
+        assert std.bytes.load_u16_le(ab, loff + 6u64) == 0x0800u16
+        assert std.bytes.load_u16_le(ab, loff + 8u64) == std.bytes.load_u16_le(ab, centrals[i] + 10u64)
+        assert std.bytes.load_u16_le(ab, loff + 12u64) == 0x0021u16
+    }
+    let first_want: [u8] = "first"
+    let second_want: [u8] = "second"
+    let read_res: Result<Vec<ZipEntry>, str> = zip_read_bytes(ab)
+    assert read_res is .Ok(_)
+    let got: Vec<ZipEntry> = match read_res { .Ok(v) => v, .Err(_) => [] }
+    assert got.len() == 5u64
+    assert got[0u64].name == "empty.txt" && got[0u64].data.len() == 0u64 && got[0u64].mode == 33188u32
+    assert got[1u64].name == "seq.bin" && got[1u64].data.len() == 256u64 && got[1u64].data[0u64] == 0u8 && got[1u64].data[255u64] == 255u8
+    assert got[2u64].name == "rep.txt" && got[2u64].data.len() == 1000u64 && got[2u64].data[999u64] == 0x61u8 && got[2u64].mode == 33261u32
+    assert got[3u64].name == "dup.txt" && std_bytes_eq(got[3u64].data.view_of(), first_want)
+    assert got[4u64].name == "dup.txt" && std_bytes_eq(got[4u64].data.view_of(), second_want)
+
+    // CRC mismatch: flip a stored body byte.
+    let bad_crc: Vec<u8> = a1.clone()
+    let l1: u64 = std.bytes.load_u32_le(ab, c1 + 42u64).to_u64()
+    bad_crc[l1 + 30u64 + 7u64] = bad_crc[l1 + 30u64 + 7u64] ^ 1u8
+    match zip_read_bytes(bad_crc.view_of()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "the entry seq.bin doesn't match its checksum",
+    }
+
+    // Truncation: no end-of-directory vs middle of a record.
+    let short_b: [u8] = ab[0u64..10u64]
+    match zip_read_bytes(short_b) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "the data is not a zip archive: it has no end-of-directory record",
+    }
+    let cut_b: [u8] = ab[0u64..(ab.len() - 1u64)]
+    match zip_read_bytes(cut_b) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "the data is not a zip archive: it ends in the middle of a record",
+    }
+
+    // Unsupported method.
+    let bad_method: Vec<u8> = a1.clone()
+    bad_method.put_u16_le(c0 + 10u64, 99u16)
+    match zip_read_bytes(bad_method.view_of()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "the entry empty.txt uses a compression method other than deflate",
+    }
+
+    // Size mismatch in the header.
+    let bad_size: Vec<u8> = a1.clone()
+    bad_size.put_u32_le(c0 + 24u64, 1u32)
+    match zip_read_bytes(bad_size.view_of()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "the data is not a zip archive: an entry's size doesn't match its header",
+    }
+
+    // Corrupt deflate stream.
+    let bad_deflate: Vec<u8> = a1.clone()
+    let l2: u64 = std.bytes.load_u32_le(ab, c2 + 42u64).to_u64()
+    let nlen2: u64 = std.bytes.load_u16_le(ab, l2 + 26u64).to_u64()
+    let elen2: u64 = std.bytes.load_u16_le(ab, l2 + 28u64).to_u64()
+    let body2: u64 = l2 + 30u64 + nlen2 + elen2
+    bad_deflate[body2] = 0xFFu8
+    match zip_read_bytes(bad_deflate.view_of()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg == "the data is not a zip archive: an entry doesn't inflate",
+    }
+}
+
+test "prop: zip create/read round-trip and corrupt-input safety" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.uint_span(1u64, 3u64)
+    let names: Vec<str> = []
+    let datas: Vec<Vec<u8>> = []
+    let modes: Vec<u32> = []
+    for _i in 0..n {
+        let which: u64 = t.pick(4u64)
+        let nm: str = if which == 0u64 { "a.txt" } else if which == 1u64 { "b.bin" } else if which == 2u64 { "dir/" } else { "dup.txt" }
+        names.push(nm)
+        let max_len: u64 = if which == 2u64 { 0u64 } else if which == 0u64 { 96u64 } else { 48u64 }
+        let d: Vec<u8> = t.bytes(max_len)
+        datas.push(move d)
+        let mode: u32 = if t.bool() { 33261u32 } else { 33188u32 }
+        modes.push(mode)
+    }
+    let e1: Vec<ZipEntry> = []
+    let e2: Vec<ZipEntry> = []
+    for i in 0..n {
+        e1.push(ZipEntry { name: names[i].clone(), data: datas[i].clone(), mode: modes[i] })
+        e2.push(ZipEntry { name: names[i].clone(), data: datas[i].clone(), mode: modes[i] })
+    }
+    let r1: Result<Vec<u8>, str> = zip_create_bytes(e1)
+    let r2: Result<Vec<u8>, str> = zip_create_bytes(e2)
+    assert r1 is .Ok(_) && r2 is .Ok(_)
+    let b1: Vec<u8> = match r1 { .Ok(b) => b, .Err(_) => [] }
+    let b2: Vec<u8> = match r2 { .Ok(b) => b, .Err(_) => [] }
+    assert std_bytes_eq(b1.view_of(), b2.view_of())
+    let rr: Result<Vec<ZipEntry>, str> = zip_read_bytes(b1.view_of())
+    assert rr is .Ok(_)
+    let got: Vec<ZipEntry> = match rr { .Ok(v) => v, .Err(_) => [] }
+    assert got.len() == n
+    for i in 0..n {
+        assert got[i].name == names[i]
+        assert std_bytes_eq(got[i].data.view_of(), datas[i].view_of())
+        assert got[i].mode == modes[i]
+    }
+    // Corrupt inputs never trap: truncation anywhere or a broken end signature rejects cleanly.
+    let kind: u64 = t.pick(2u64)
+    if kind == 0u64 {
+        let cut: u64 = t.uint_span(0u64, b1.len() - 1u64)
+        let all: [u8] = b1.view_of()
+        let part: [u8] = all[0u64..cut]
+        assert zip_read_bytes(part) is .Err(_)
+    } else {
+        let eocd_at: u64 = b1.len() - 22u64
+        let which: u64 = t.pick(4u64)
+        let bad: Vec<u8> = b1.clone()
+        bad[eocd_at + which] = bad[eocd_at + which] ^ 0xFFu8
+        assert zip_read_bytes(bad.view_of()) is .Err(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Sealed box fail-closed edges and taped round-trip
+// ---------------------------------------------------------------------------
+
+test "std crypto: sealed box open rejects short boxes and all small-order sender keys" {
+    let alice_priv: Vec<u8> = tstd_hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let empty_box: Vec<u8> = []
+    assert sc_sealed_box_open(alice_priv.view_of(), empty_box.view_of()) is .None
+    let short_box: Vec<u8> = Vec.filled(47u64, 0xAAu8)
+    assert sc_sealed_box_open(alice_priv.view_of(), short_box.view_of()) is .None
+    let weak_hexes: Vec<str> = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ]
+    for wi in 0..weak_hexes.len() {
+        let wk: Vec<u8> = tstd_hex_to_bytes(weak_hexes[wi])
+        let boxed: Vec<u8> = Vec.filled(90u64, 0u8)
+        for k in 0..32u64 { boxed[k] = wk[k] }
+        assert sc_sealed_box_open(alice_priv.view_of(), boxed.view_of()) is .None
+    }
+}
+
+test "prop: sealed box round-trip and one-bit tamper rejection" (seed: u64, mut t: std.Tape) {
+    let recipient_priv: Vec<u8> = []
+    let ephemeral_priv: Vec<u8> = []
+    for _i in 0..32u64 {
+        recipient_priv.push(t.draw<u8>())
+        ephemeral_priv.push(t.draw<u8>())
+    }
+    let msg: Vec<u8> = t.bytes(128u64)
+    let recipient_pub: Vec<u8> = sc_x25519_public(recipient_priv.view_of())
+    let sealed_opt: Option<Vec<u8>> = sc_sealed_box_seal_with_ephemeral(ephemeral_priv.view_of(), recipient_pub.view_of(), msg.view_of())
+    assert sealed_opt is .Some(_)
+    let sealed: Vec<u8> = match sealed_opt { .Some(v) => v, .None => [] }
+    assert sealed.len() == 48u64 + msg.len()
+    let opened: Option<Vec<u8>> = sc_sealed_box_open(recipient_priv.view_of(), sealed.view_of())
+    assert opened is .Some(_)
+    let plain: Vec<u8> = match opened { .Some(v) => v, .None => [] }
+    assert std_bytes_eq(plain.view_of(), msg.view_of())
+    let bit: u64 = t.pick(8u64)
+    let pos: u64 = t.pick(sealed.len())
+    let tampered: Vec<u8> = sealed.clone()
+    tampered[pos] = tampered[pos] ^ (1u64 << bit).to_u8()
+    assert sc_sealed_box_open(recipient_priv.view_of(), tampered.view_of()) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 7. Seal handles, patterns, JSON paths, and small helpers
+// ---------------------------------------------------------------------------
+
+test "std seal: forged handles fail closed across syntaxes and multipart honors its boundary" {
+    let tag: Vec<u8> = [0x21u8, 0x43u8, 0x65u8, 0x87u8, 0xA9u8, 0xCBu8, 0xEDu8, 0x0Fu8]
+    let st: SecretStore = secret_store_new_with_tag(tag.view_of())
+    let h0: str = secret_seal_slice(mut st, "p\"a\\ss w&rd")
+    let bad: str = "__secret_21436587a9cbed0f_41__"
+    let want_err: str = "the secret handle 41 has no value in this run"
+
+    let rj: SecretRevealed = secret_reveal(st, "{\"k\":\"${bad}\"}", SYNTAX_JSON, "")
+    assert !rj.ok && rj.err_msg == want_err
+    let ru: SecretRevealed = secret_reveal(st, "https://x.test/?q=${bad}", SYNTAX_URL, "")
+    assert !ru.ok && ru.err_msg == want_err
+    let rf: SecretRevealed = secret_reveal(st, "a=${bad}", SYNTAX_FORM, "")
+    assert !rf.ok && rf.err_msg == want_err
+    let mp_bad: SecretRevealed = secret_reveal(st, "--bnd\r\nContent-Type: application/json\r\n\r\n{\"k\":\"${bad}\"}", SYNTAX_MULTIPART, "bnd")
+    assert !mp_bad.ok && mp_bad.err_msg == want_err
+
+    // A valid multipart part inherits its Content-Type: JSON escaping inside a JSON string, raw otherwise.
+    let mp_json: SecretRevealed = secret_reveal(st, "--bnd\r\nContent-Type: application/json\r\n\r\n{\"k\":\"${h0}\"}", SYNTAX_MULTIPART, "bnd")
+    assert mp_json.ok && std.text.from_utf8_lossy(mp_json.bytes.view_of()) == "--bnd\r\nContent-Type: application/json\r\n\r\n{\"k\":\"p\\\"a\\\\ss w&rd\"}"
+    let mp_raw: SecretRevealed = secret_reveal(st, "--bnd\r\nContent-Type: text/plain\r\n\r\n${h0}", SYNTAX_MULTIPART, "bnd")
+    assert mp_raw.ok && std.text.from_utf8_lossy(mp_raw.bytes.view_of()) == "--bnd\r\nContent-Type: text/plain\r\n\r\np\"a\\ss w&rd"
+    let mp_nob: SecretRevealed = secret_reveal(st, "${h0}", SYNTAX_MULTIPART, "")
+    assert mp_nob.ok && std.text.from_utf8_lossy(mp_nob.bytes.view_of()) == "p\"a\\ss w&rd"
+}
+
+test "std seal: Seal::Pattern captures, flags, CRLF, zero-length advance, near expansion and fail-closed errors" {
+    provide { ps.InternalSecrets } {
+        let tag: Vec<u8> = [0xB1u8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8, 0xB8u8]
+
+        // Captures only: the whole "token=" stays, each captured value becomes a handle with a recorded range.
+        let st1: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec1: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "token=([a-z0-9]+)", flags: "" }
+        let data1: [u8] = "token=abc123 and token=xyz"
+        let r1: SealedResult = seal_apply(spec1, data1, mut st1)
+        assert r1.unseal_err == UNSEAL_NONE
+        assert r1.handles.len() == 2u64
+        assert !r1.text.contains("abc123") && !r1.text.contains("xyz")
+        let h1a: str = r1.text[r1.handles[0u64].start..r1.handles[0u64].end]
+        let h1b: str = r1.text[r1.handles[1u64].start..r1.handles[1u64].end]
+        assert h1a == "__secret_b1b2b3b4b5b6b7b8_0__"
+        assert h1b == "__secret_b1b2b3b4b5b6b7b8_1__"
+        assert r1.text[0u64..6u64] == "token="
+        assert std.text.from_utf8_lossy(st1.values[0u64].view_of()) == "abc123"
+        assert std.text.from_utf8_lossy(st1.values[1u64].view_of()) == "xyz"
+
+        // Without groups the whole match is sealed.
+        let st2: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec2: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "sk_live_[a-z]+", flags: "" }
+        let data2: [u8] = "key: sk_live_abc, again sk_live_def."
+        let r2: SealedResult = seal_apply(spec2, data2, mut st2)
+        assert r2.unseal_err == UNSEAL_NONE && r2.handles.len() == 2u64
+        assert !r2.text.contains("sk_live")
+        assert std.text.from_utf8_lossy(st2.values[0u64].view_of()) == "sk_live_abc"
+        assert std.text.from_utf8_lossy(st2.values[1u64].view_of()) == "sk_live_def"
+
+        // CRLF multiline: $ stops before \r\n, so captures exclude the CR while line endings stay intact.
+        let st3: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec3: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "^([a-z]+)$", flags: "m" }
+        let data3: [u8] = "abc\r\ndef\r\n"
+        let r3: SealedResult = seal_apply(spec3, data3, mut st3)
+        assert r3.unseal_err == UNSEAL_NONE && r3.handles.len() == 2u64
+        assert r3.text == "__secret_b1b2b3b4b5b6b7b8_0__\r\n__secret_b1b2b3b4b5b6b7b8_1__\r\n"
+        assert std.text.from_utf8_lossy(st3.values[0u64].view_of()) == "abc"
+        assert std.text.from_utf8_lossy(st3.values[1u64].view_of()) == "def"
+
+        // Zero-length matches advance by a UTF-8 scalar instead of hanging; a lookahead capture still seals.
+        let st4: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec4: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "(?=([a-z]))", flags: "" }
+        let data4: [u8] = "a1b"
+        let r4: SealedResult = seal_apply(spec4, data4, mut st4)
+        assert r4.unseal_err == UNSEAL_NONE && r4.handles.len() == 2u64
+        assert r4.text == "__secret_b1b2b3b4b5b6b7b8_0__1__secret_b1b2b3b4b5b6b7b8_1__"
+        let spec4b: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "(?:)", flags: "" }
+        let st4b: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let data4b: [u8] = "a😀b"
+        let r4b: SealedResult = seal_apply(spec4b, data4b, mut st4b)
+        assert r4b.unseal_err == UNSEAL_NONE && r4b.handles.len() == 0u64 && r4b.text == "a😀b"
+
+        // Flags: i, s, and u with Unicode properties.
+        let st5: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec5: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "secret=([a-z]+)", flags: "i" }
+        let data5: [u8] = "SECRET=AbCd"
+        let r5: SealedResult = seal_apply(spec5, data5, mut st5)
+        assert r5.unseal_err == UNSEAL_NONE && r5.handles.len() == 1u64
+        assert std.text.from_utf8_lossy(st5.values[0u64].view_of()) == "AbCd"
+
+        let st6: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec6: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "BEGIN(.*)END", flags: "s" }
+        let data6: [u8] = "BEGINa\nbEND"
+        let r6: SealedResult = seal_apply(spec6, data6, mut st6)
+        assert r6.unseal_err == UNSEAL_NONE && r6.handles.len() == 1u64
+        assert std.text.from_utf8_lossy(st6.values[0u64].view_of()) == "a\nb"
+
+        let st7: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec7: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "(\\p{L}+)", flags: "u" }
+        let data7: [u8] = "héllo 123"
+        let r7: SealedResult = seal_apply(spec7, data7, mut st7)
+        assert r7.unseal_err == UNSEAL_NONE && r7.handles.len() == 1u64
+        assert std.text.from_utf8_lossy(st7.values[0u64].view_of()) == "héllo"
+
+        // Near expansion: a partial capture overlapping an input secret expands to cover the whole secret.
+        let st8: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec8: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "pw=hunter(\\d)", flags: "" }
+        let data8: [u8] = "pw=hunter2!"
+        let near: Vec<ByteRange> = [ByteRange { start: 3u64, end: 10u64 }]
+        let r8: SealedResult = seal_apply_near(spec8, data8, mut st8, near, [])
+        assert r8.unseal_err == UNSEAL_NONE && r8.handles.len() == 1u64
+        assert r8.text == "pw=__secret_b1b2b3b4b5b6b7b8_0__!"
+        assert std.text.from_utf8_lossy(st8.values[0u64].view_of()) == "hunter2"
+
+        // Non-UTF-8 and invalid patterns fail closed with empty output.
+        let st9: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec9: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "(x)", flags: "" }
+        let bad_utf8: [u8] = [0x78u8, 0xFFu8]
+        let r9: SealedResult = seal_apply(spec9, bad_utf8, mut st9)
+        assert r9.unseal_err == UNSEAL_NOT_TEXT && r9.text == "" && r9.handles.len() == 0u64
+
+        let st10: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec10: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "(", flags: "" }
+        let data10: [u8] = "abc"
+        let r10: SealedResult = seal_apply(spec10, data10, mut st10)
+        assert r10.unseal_err == UNSEAL_NOT_TEXT && r10.text == "" && r10.handles.len() == 0u64
+
+        // Catastrophic backtracking hits the regex match limit and reports TOO_MANY without leaking.
+        let st11: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec11: SealSpec = SealSpec { kind: SEAL_KIND_PATTERN, paths: [], pattern: "^(a+)+$", flags: "" }
+        let data11: [u8] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa!"
+        let r11: SealedResult = seal_apply(spec11, data11, mut st11)
+        assert r11.unseal_err == UNSEAL_TOO_MANY && r11.text == "" && r11.handles.len() == 0u64
+    }
+}
+
+test "std seal: JSON paths seal arrays and scalar redaction reports handle ranges" {
+    provide { ps.InternalSecrets } {
+        let tag: Vec<u8> = [0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8]
+
+        // $.a[0] seals only the first element and the handles range points at its exact handle text.
+        let st1: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let p1: SealPath = match seal_parse_path("$.a[0]") { .Ok(v) => v, .Err(_) => { assert false; SealPath { steps: [] } } }
+        let spec1: SealSpec = SealSpec { kind: SEAL_KIND_PATHS, paths: [p1], pattern: "", flags: "" }
+        let data1: [u8] = "{\"a\":[\"x\",\"y\"]}"
+        let r1: SealedResult = seal_apply(spec1, data1, mut st1)
+        assert r1.unseal_err == UNSEAL_NONE
+        assert r1.handles.len() == 1u64
+        let hs: u64 = r1.handles[0u64].start
+        let he: u64 = r1.handles[0u64].end
+        assert r1.text[hs..he] == "\"__secret_a1a2a3a4a5a6a7a8_0__\""
+        assert r1.text[(hs + 1u64)..(he - 1u64)] == "__secret_a1a2a3a4a5a6a7a8_0__"
+        assert r1.text == "{\"a\":[\"__secret_a1a2a3a4a5a6a7a8_0__\",\"y\"]}"
+        assert std.text.from_utf8_lossy(st1.values[0u64].view_of()) == "x"
+
+        // $[*] seals every array item and returns increasing handle ranges.
+        let st2: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let p2: SealPath = match seal_parse_path("$[*]") { .Ok(v) => v, .Err(_) => { assert false; SealPath { steps: [] } } }
+        let spec2: SealSpec = SealSpec { kind: SEAL_KIND_PATHS, paths: [p2], pattern: "", flags: "" }
+        let data2: [u8] = "[\"a\",\"b\"]"
+        let r2: SealedResult = seal_apply(spec2, data2, mut st2)
+        assert r2.unseal_err == UNSEAL_NONE && r2.handles.len() == 2u64
+        assert r2.text == "[\"__secret_a1a2a3a4a5a6a7a8_0__\",\"__secret_a1a2a3a4a5a6a7a8_1__\"]"
+        assert r2.handles[0u64].start < r2.handles[1u64].start
+        assert r2.text[r2.handles[1u64].start..r2.handles[1u64].end] == "\"__secret_a1a2a3a4a5a6a7a8_1__\""
+        assert std.text.from_utf8_lossy(st2.values[0u64].view_of()) == "a"
+        assert std.text.from_utf8_lossy(st2.values[1u64].view_of()) == "b"
+
+        // JSON-tree redaction turns matching scalar numbers/bools/null and strings into "[secret]".
+        let st3: SecretStore = secret_store_new_with_tag(tag.view_of())
+        let spec3: SealSpec = SealSpec { kind: SEAL_KIND_PATHS, paths: [], pattern: "", flags: "" }
+        let in_secrets: Vec<Vec<u8>> = []
+        let s42: [u8] = "42"
+        let stru: [u8] = "true"
+        let snul: [u8] = "null"
+        in_secrets.push(std.slice.to_vec(s42))
+        in_secrets.push(std.slice.to_vec(stru))
+        in_secrets.push(std.slice.to_vec(snul))
+        let needles: Vec<Vec<u8>> = std_redact_needles(in_secrets)
+        let doc: [u8] = "{\"n\":42,\"b\":true,\"z\":null,\"s\":\"has 42\"}"
+        let r3: SealedResult = seal_apply_near(spec3, doc, mut st3, [], needles)
+        assert r3.unseal_err == UNSEAL_NONE
+        assert r3.text == "{\"n\":\"[secret]\",\"b\":\"[secret]\",\"z\":\"[secret]\",\"s\":\"has [secret]\"}"
+    }
+}
+
+test "std seal helpers: utf8 floor bounds, last subslice, and strict u64 parsing" {
+    // "a" (1) + "é" (2) + "😀" (4) = 7 bytes.
+    let s: [u8] = [97u8, 195u8, 169u8, 240u8, 159u8, 152u8, 128u8]
+    assert std_utf8_floor(s, 0u64) == 0u64
+    assert std_utf8_floor(s, 1u64) == 1u64
+    assert std_utf8_floor(s, 2u64) == 1u64
+    assert std_utf8_floor(s, 3u64) == 3u64
+    assert std_utf8_floor(s, 4u64) == 3u64
+    assert std_utf8_floor(s, 5u64) == 3u64
+    assert std_utf8_floor(s, 6u64) == 3u64
+    assert std_utf8_floor(s, 7u64) == 7u64
+    assert std_utf8_floor(s, 8u64) == 7u64
+    assert std_utf8_floor(s, 100u64) == 7u64
+
+    let hay: [u8] = "ababa"
+    let needle: [u8] = "ba"
+    match std_find_last_subslice(hay, needle) {
+        .Some(at) => assert at == 3u64,
+        .None => assert false,
+    }
+    let empty_n: [u8] = []
+    assert std_find_last_subslice(hay, empty_n) is .None
+
+    let e0: [u8] = []
+    assert std_parse_u64_strict(e0) is .None
+    let badx: [u8] = "80x"
+    assert std_parse_u64_strict(badx) is .None
+    let long21: [u8] = "123456789012345678901"
+    assert std_parse_u64_strict(long21) is .None
+    let max_s: [u8] = "18446744073709551615"
+    match std_parse_u64_strict(max_s) {
+        .Some(v) => assert v == 18446744073709551615u64,
+        .None => assert false,
+    }
+    let over_s: [u8] = "18446744073709551616"
+    assert std_parse_u64_strict(over_s) is .None
+    let ok80: [u8] = "80"
+    match std_parse_u64_strict(ok80) {
+        .Some(v) => assert v == 80u64,
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Fetch SSRF IPv6 classification and http URL parsing
+// ---------------------------------------------------------------------------
+
+test "std fetch: IPv6 private/reserved classification includes embedded IPv4 forms" {
+    assert std_is_private_ip_str("::")
+    assert std_is_private_ip_str("::1")
+    assert std_is_private_ip_str("0:0:0:0:0:ffff:7f00:1")
+    assert std_is_private_ip_str("::ffff:127.0.0.1")
+    assert !std_is_private_ip_str("::ffff:8.8.8.8")
+    assert std_is_private_ip_str("::127.0.0.1")
+    assert std_is_private_ip_str("::ffff:0:10.0.0.1")
+    assert std_is_private_ip_str("fc00::1")
+    assert std_is_private_ip_str("fe80::1")
+    assert std_is_private_ip_str("fec0::1")
+    assert std_is_private_ip_str("ff02::1")
+    assert std_is_private_ip_str("2001:db8::1")
+    assert std_is_private_ip_str("2001::1")
+    assert std_is_private_ip_str("100::1")
+    assert std_is_private_ip_str("64:ff9b::127.0.0.1")
+    assert std_is_private_ip_str("64:ff9b:1::8.8.8.8")
+    assert std_is_private_ip_str("2002:7f00:1::1")
+    assert !std_is_private_ip_str("2002:0808:0808::1")
+    assert !std_is_private_ip_str("2606:4700:4700::1111")
+}
+
+test "std fetch: http URL parser normalizes IPv4, brackets IPv6, rejects port 0 and file URLs" {
+    let u1: StdParsedUrl = std_parse_http_url("http://0x7f000001/")
+    assert u1.ok && u1.scheme == "http" && u1.host == "127.0.0.1" && u1.port == 80u32
+    assert u1.path_query == "/" && u1.origin == "http://127.0.0.1:80"
+    let u2: StdParsedUrl = std_parse_http_url("http://[::1]:8080/a?b=1")
+    assert u2.ok && u2.scheme == "http" && u2.host == "::1" && u2.port == 8080u32
+    assert u2.path_query == "/a?b=1" && u2.origin == "http://::1:8080"
+    let u3: StdParsedUrl = std_parse_http_url("http://[::1]:0/")
+    assert !u3.ok && u3.err_msg == "fetch needs a URL"
+    let u4: StdParsedUrl = std_parse_http_url("http://example.com:0/")
+    assert !u4.ok && u4.err_msg == "fetch needs a URL"
+    let u5: StdParsedUrl = std_parse_http_url("file:///etc/passwd")
+    assert !u5.ok && u5.err_msg == "fetch reaches http: and https: URLs, not file:"
+}
+

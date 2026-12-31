@@ -23,6 +23,7 @@ priv fn tlbl_run_with(cfg: LabelConfig, bindings: str, code: str) -> (OutcomeDat
         let vm: Vm = vm_new(lim, diag_translate_default())
         vm.labels.cfg = lbl_config_clone(cfg)
         vm_init_builtins(mut vm)
+        bi_core_install_label_globals(mut vm)
         let berr: Option<str> = host_install_all(mut vm, [], [], bindings)
         if berr is .Some(msg) {
             vm.has_fatal = true
@@ -270,6 +271,7 @@ test "labels: ReadSite captures line, col, and enclosing JS function name" {
     assert decs.len() == 1u64
     assert decs[0u64].site.has_loc
     assert decs[0u64].site.line == 2u32
+    assert decs[0u64].site.col == 3u32
     assert decs[0u64].site.func_name == "checkGate"
     }
 }
@@ -408,5 +410,121 @@ return { v: 2 };
         assert rec_decs.len() == 1u64
         assert rec_decs[0u64].has_origin && rec_decs[0u64].origin_op == "==="
         assert rec_decs[0u64].origin_inputs_json.contains("nope")
+    }
+}
+
+test "labels: labeled callee fires Callee decision and refuses when policy demands" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let cfg: LabelConfig = tlbl_cfg_allow()
+        let code: str = "const f = __ps_label(() => 7, 'from:f'); return f.call(null);"
+        let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
+        assert out.ok && out.value_json == "7"
+        assert decs.len() == 1u64
+        assert decs[0u64].kind == DEC_CALLEE
+        assert decs[0u64].kind_name == "Callee"
+        assert decs[0u64].detail == "Function.prototype.call"
+        assert lbl_contains(decs[0u64].labels, "from:f")
+
+        let cfg_r: LabelConfig = tlbl_cfg_refuse(["from:"])
+        let (o2, d2, _) = tlbl_run_with(cfg_r, tlbl_std_bindings(), "const f = __ps_label(() => 7, 'from:f'); try { return f.call(null); } catch (e) { return e.message; }")
+        assert o2.ok && o2.value_json.contains("Callee on from:f")
+        assert d2.len() >= 1u64 && d2[0u64].kind == DEC_CALLEE
+    }
+}
+
+test "labels: derivation Err is catchable and derived Allow keeps the value labeled" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let cfg_err: LabelConfig = tlbl_cfg_allow()
+        cfg_err.pick_prefixes = ["pending:"]
+        cfg_err.derive_rules = [
+            DeriveRule { op: "+", label_prefix: "pending:", tag: DERIVED_ERR, give_json: "", fail_kind: "DeriveCut", fail_msg: "no add", suggestions: ["use plain"] },
+        ]
+        let (out, _, ders) = tlbl_run_with(
+            cfg_err,
+            tlbl_std_bindings(),
+            "try { const x = pnum + 1; return 'no'; } catch (e) { return e.name + '|' + e.message; }"
+        )
+        assert out.ok && out.value_json == "\"DeriveCut|no add\""
+        assert ders.len() == 1u64
+        assert ders[0u64].op == "+"
+        assert lbl_contains(ders[0u64].labels, "pending:n")
+
+        let cfg_allow: LabelConfig = tlbl_cfg_allow()
+        cfg_allow.pick_prefixes = ["pending:"]
+        cfg_allow.derive_rules = [
+            DeriveRule { op: "*", label_prefix: "pending:", tag: DERIVED_ALLOW, give_json: "", fail_kind: "", fail_msg: "", suggestions: [] },
+        ]
+        let (oa, da, dersa) = tlbl_run_with(
+            cfg_allow,
+            tlbl_std_bindings(),
+            "const x = pnum * 2; if (x) return x; return 0;"
+        )
+        assert oa.ok && oa.value_json == "100"
+        assert dersa.len() >= 1u64
+        let saw_branch: bool = false
+        for i in 0..da.len() {
+            if da[i].kind == DEC_BRANCH {
+                saw_branch = true
+                assert lbl_contains(da[i].labels, "pending:n")
+            }
+        }
+        assert saw_branch
+    }
+}
+
+test "labels: UTF-16 string parts are tracked across concat and Array.join" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let cfg: LabelConfig = tlbl_cfg_allow()
+        let (o1, d1, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "const s = sec.concat('-', pend); if (s) return 1; return 0;")
+        assert o1.ok && o1.value_json == "1"
+        assert d1.len() >= 1u64
+        assert d1[0u64].kind == DEC_BRANCH && d1[0u64].has_value
+        assert d1[0u64].value_json.contains("[0,7,[\"secret:a\"]]")
+        assert d1[0u64].value_json.contains("[8,8,[\"pending:arn\"]]")
+
+        let (o2, d2, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "const j = [sec, '-', pend].join(''); if (j) return 1; return 0;")
+        assert o2.ok && o2.value_json == "1"
+        assert d2.len() >= 1u64
+        assert d2[0u64].kind == DEC_BRANCH && d2[0u64].has_value
+        assert d2[0u64].value_json.contains("[0,7,[\"secret:a\"]]")
+        assert d2[0u64].value_json.contains("[8,8,[\"pending:arn\"]]")
+    }
+}
+
+test "labels: forged label-table snapshot is rejected after checksum recomputation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt1: Runtime = rt_new()
+        let cfg: LabelConfig = tlbl_cfg_allow()
+        rt_set_label_config(mut rt1, cfg)
+        rt_set_bindings_json(mut rt1, tlbl_std_bindings())
+        let s: OutcomeData = rt_session_start(mut rt1, "const x = sec + '-'; return { get() { if (x) return x; return 'no'; } };")
+        assert s.ok
+        let snap_res: Result<Vec<u8>, str> = rt_snapshot_to_bytes(rt1)
+        assert snap_res is .Ok(_)
+        let snap: Vec<u8> = match snap_res { .Ok(b) => b, .Err(_) => [] }
+        assert snap.len() > 16u64
+
+        let rt_ok: Runtime = rt_new()
+        rt_set_label_config(mut rt_ok, tlbl_cfg_allow())
+        assert rt_snapshot_from_bytes(mut rt_ok, snap.view_of()) is .None
+
+        let raw_payload: [u8] = snap[16u64..snap.len()]
+        let payload: str = std.text.from_utf8_lossy(raw_payload)
+        assert payload.contains("\"labels\":")
+        let forged_payload: str = std.text.replace(payload, "\"sets\":[", "\"sets\":[{\"f\":[\"forged\"]},")
+        assert forged_payload != payload
+        let fb: [u8] = forged_payload
+        let csum: u64 = std.hash.fnv1a(fb)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_bytes(snap[0u64..8u64])
+        out.push_u64_le(csum)
+        out.push_bytes(fb)
+        let forged: Vec<u8> = out.into_vec()
+        let rt2: Runtime = rt_new()
+        rt_set_label_config(mut rt2, tlbl_cfg_allow())
+        let res: Option<str> = rt_snapshot_from_bytes(mut rt2, forged.view_of())
+        assert res is .Some(_)
+        let msg: str = match res { .Some(m) => m, .None => "" }
+        assert msg.contains("label sets don't start with the empty one")
     }
 }

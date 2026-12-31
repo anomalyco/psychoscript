@@ -434,3 +434,110 @@ test "esm: rejects escaped-ident and non-ident shorthand destructuring injection
     assert ok_spec.code.contains("\\u2029")
     tesm_parse_ok(ok_spec.code, TESM_MAX_SOURCE)
 }
+/// Host that serves one module whose body counts its own evaluations on globalThis.
+priv layer TesmModHost: ps.Host {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        .Fail { failure: ps.failure("HostFailure", "unknown: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        .Missing { failure: ps.failure("NotFound", "none") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        if name == "mod" {
+            return .Code {
+                name: "mod.js",
+                code: "globalThis.__modCount = (globalThis.__modCount || 0) + 1; return { n: globalThis.__modCount };",
+            }
+        }
+        .Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+test "esm: positive newline ASI after default exports and adjacent semicolon-less declarations" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        let r1 = tesm_lower_ok("export default 1\nconst x = 2", false)
+        assert r1.is_esm
+        tesm_parse_ok(r1.code, TESM_MAX_SOURCE)
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.bindings = [
+            .Value { name: "exports", value: ps.Value.Object { keys: [], values: [] } },
+        ]
+        let executable: str = "${r1.code}\nreturn [exports.default, x].join(\",\");"
+        let ran: ps.Outcome = ps.run_pure(spec, ps.Script { name: "asi-default.js", code: executable })
+        match ran.result {
+            .Done { value } => assert (ps.Value.text(value) ?? "") == "1,2",
+            _ => assert false,
+        }
+
+        let r2 = tesm_lower_ok("import a from './a'\nimport b from './b'\nconst sum = a + b\nexport const c = sum\nexport function d() { return c }\nexport default d", false)
+        assert r2.is_esm
+        assert r2.deps.len() == 2u64
+        assert r2.deps[0u64].specifier == "./a"
+        assert r2.deps[1u64].specifier == "./b"
+        tesm_parse_ok(r2.code, TESM_MAX_SOURCE)
+        assert r2.code.contains("exports[\"c\"] = c;")
+        assert r2.code.contains("exports[\"d\"] = d;")
+        assert r2.code.contains("exports.default = __ps_def_")
+    }
+}
+
+test "esm: top-level await survives lowering and executes after CJS conversion" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        let r = tesm_lower_ok("export const value = await Promise.resolve(41);\nexport default await Promise.resolve(42);", false)
+        assert r.is_esm
+        assert r.code.contains("await Promise.resolve(41)")
+        assert r.code.contains("await Promise.resolve(42)")
+        tesm_parse_ok(r.code, TESM_MAX_SOURCE)
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.bindings = [
+            .Value { name: "exports", value: ps.Value.Object { keys: [], values: [] } },
+        ]
+        let executable: str = "${r.code}\nreturn [exports[\"value\"], exports.default].join(\",\");"
+        let ran: ps.Outcome = ps.run_pure(spec, ps.Script { name: "tla.js", code: executable })
+        match ran.result {
+            .Done { value } => assert (ps.Value.text(value) ?? "") == "41,42",
+            _ => assert false,
+        }
+    }
+}
+
+test "esm: __ps_module evaluates each module once per run and returns the same value" {
+    provide { TesmModHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        let script: ps.Script = ps.Script {
+            name: "main.js",
+            code: """
+const a = __ps_module("mod");
+const b = __ps_module("mod");
+return [globalThis.__modCount, a === b, a.n, b.n].join(",");
+""",
+        }
+        for _run in 0..2u64 {
+            let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), script)
+            match out.result {
+                .Done { value } => assert (ps.Value.text(value) ?? "") == "1,true,1,1",
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "esm: TypeScript lowering still rejects UnsupportedSyntax constructs" {
+    let cases: Vec<str> = [
+        "enum E { A }",
+        "namespace X { export const x = 1; }",
+        "class C { constructor(public x: number) {} }",
+        "@dec class C {}",
+        "export = 1",
+        "import x = require(\"./m\")",
+    ]
+    for i in 0..cases.len() {
+        let stripped: TsStripResult = ts_strip(cases[i])
+        assert !stripped.ok
+        assert stripped.error.kind == DIAG_UNSUPPORTED_SYNTAX
+        let lowered: EsmLowered = ps_lower_esm_to_cjs(cases[i], true, TESM_MAX_SOURCE)
+        assert !lowered.ok
+    }
+}

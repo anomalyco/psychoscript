@@ -94,3 +94,79 @@ test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON
         assert !out.value_json.contains("hunter2")
     }
 }
+
+// ---------------------------------------------------------------------------
+test "std JS process.exec: clean env, cwd, empty/binary stdin, spawn error, and timeoutMs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
+        let td: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ps-proc")) {
+            .Ok(d) => move d,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let root: str = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.Fs.make_dir_all("${root}/sub")?
+        let mark_s: [u8] = "cwd-ok"
+        std.sys.Fs.write("${root}/sub/marker.txt", std.slice.to_vec(mark_s))?
+        let cfg: ps.StdConfig = tstdp_cfg_basic()
+        cfg.cwd = root
+
+        let code: str = if std.os.target() is .Windows {
+            "
+            const clean = await process.exec(['cmd.exe', '/d', '/c', 'set'], { env: { PS_CLEAN: 'yes' } });
+            const cwdR = await process.exec(['cmd.exe', '/d', '/c', 'type marker.txt'], { cwd: 'sub' });
+            const empty = await process.exec(['cmd.exe', '/d', '/c', 'more'], { stdin: '' });
+            let spawnName = ''; let spawnCode = ''; let spawnMsg = '';
+            try { await process.exec(['definitely-missing-ps-binary.exe']); } catch (e) { spawnName = e.name; spawnCode = e.code; spawnMsg = e.message; }
+            let timeoutName = ''; let timeoutMsg = '';
+            try { await process.exec(['ping.exe', '-n', '10', '127.0.0.1'], { timeoutMs: 80 }); } catch (e) { timeoutName = e.name; timeoutMsg = e.message; }
+            let invalidTimeout = '';
+            try { await process.exec(['cmd.exe', '/d', '/c', 'echo ok'], { timeoutMs: Infinity }); } catch (e) { invalidTimeout = e.name + ':' + e.message; }
+            const cleanUp = clean.stdout.toUpperCase();
+            return {
+              cleanOk: clean.code === 0 && clean.stdout.indexOf('PS_CLEAN=yes') >= 0 && cleanUp.indexOf('PATH=') < 0,
+              cwdOk: cwdR.stdout.trim() === 'cwd-ok',
+              emptyOk: empty.code === 0 && empty.stdout === '',
+              spawnOk: spawnName === 'Error' && spawnCode === 'ENOENT' && spawnMsg.indexOf('spawn failed') >= 0,
+              timeoutOk: timeoutName === 'TimeoutError' && timeoutMsg.indexOf('ran past its timeout') >= 0,
+              invalidOk: invalidTimeout.startsWith('TypeError:') && invalidTimeout.indexOf('finite number') >= 0,
+            };
+            "
+        } else {
+            "
+            const clean = await process.exec(['/usr/bin/env'], { env: { PS_CLEAN: 'yes' } });
+            const cwdR = await process.exec(['/bin/sh', '-c', 'cat marker.txt'], { cwd: 'sub' });
+            const empty = await process.exec(['/bin/sh', '-c', 'wc -c'], { stdin: '' });
+            const bin = await process.exec(['/bin/sh', '-c', 'wc -c'], { stdin: new Uint8Array([0, 1, 2, 3, 255]) });
+            let spawnName = ''; let spawnCode = ''; let spawnMsg = '';
+            try { await process.exec(['/nonexistent/ps-missing-binary']); } catch (e) { spawnName = e.name; spawnCode = e.code; spawnMsg = e.message; }
+            let timeoutName = ''; let timeoutMsg = '';
+            try { await process.exec(['/bin/sleep', '5'], { timeoutMs: 60 }); } catch (e) { timeoutName = e.name; timeoutMsg = e.message; }
+            let invalidTimeout = '';
+            try { await process.exec(['/bin/sh', '-c', 'true'], { timeoutMs: Infinity }); } catch (e) { invalidTimeout = e.name + ':' + e.message; }
+            return {
+              cleanOk: clean.code === 0 && clean.stdout === 'PS_CLEAN=yes\\n',
+              cwdOk: cwdR.stdout.trim() === 'cwd-ok',
+              emptyOk: empty.code === 0 && empty.stdout.trim() === '0',
+              binOk: bin.code === 0 && bin.stdout.trim() === '5',
+              spawnOk: spawnName === 'Error' && spawnCode === 'ENOENT' && spawnMsg.indexOf('spawn failed') >= 0,
+              timeoutOk: timeoutName === 'TimeoutError' && timeoutMsg.indexOf('ran past its timeout') >= 0,
+              invalidOk: invalidTimeout.startsWith('TypeError:') && invalidTimeout.indexOf('finite number') >= 0,
+            };
+            "
+        }
+        let out: ps.OutcomeData = tstdp_eval(cfg, code)
+        assert out.ok
+        assert out.value_json.contains("\"cleanOk\":true")
+        assert out.value_json.contains("\"cwdOk\":true")
+        assert out.value_json.contains("\"emptyOk\":true")
+        if !(std.os.target() is .Windows) {
+            assert out.value_json.contains("\"binOk\":true")
+        }
+        assert out.value_json.contains("\"spawnOk\":true")
+        assert out.value_json.contains("\"timeoutOk\":true")
+        assert out.value_json.contains("\"invalidOk\":true")
+    }
+}

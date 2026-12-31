@@ -937,3 +937,148 @@ return {
         assert trt_result(mut rt3, "status", "[]") == "\"alive\""
     }
 }
+
+/// A session started under explicit `lim`, asserted to succeed.
+priv fn trt_session_lim(lim: VmLimits, src: str) -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    assert rt_set_limits(mut rt, lim) is .None
+    let out: OutcomeData = rt_session_start(mut rt, src)
+    assert out.ok
+    rt
+}
+
+/// Session source whose bomb exports hit a fatal budget inside try/catch/finally.
+priv fn trt_fatal_source() -> str {
+    """
+return {
+  heapBomb() {
+    const a = [];
+    try { while (true) a.push({ i: a.length, pad: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }); }
+    catch (e) { console.log("CAUGHT_HEAP"); }
+    finally { console.log("FINALLY_HEAP"); }
+  },
+  objBomb() {
+    const a = [];
+    try { while (true) a.push({ i: a.length }); }
+    catch (e) { console.log("CAUGHT_OBJ"); }
+    finally { console.log("FINALLY_OBJ"); }
+  },
+  strBomb() {
+    const a = [];
+    try { while (true) a.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" + a.length); }
+    catch (e) { console.log("CAUGHT_STR"); }
+    finally { console.log("FINALLY_STR"); }
+  },
+  status() { return "alive"; },
+};
+"""
+}
+
+/// Calls fatal bomb `method`, then proves the fatal diagnostic sticks to later session calls,
+/// resumes and snapshots, and that neither catch nor finally ran.
+priv fn trt_assert_session_fatal(lim: VmLimits, method: str, want_kind: u8, tag: str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = trt_session_lim(lim, trt_fatal_source())
+    let fired: OutcomeData = rt_session_call(mut rt, method, "[]")
+    assert !fired.ok && fired.error.kind == want_kind
+    assert rt.session_failed
+    for i in 0..fired.logs.len() {
+        assert fired.logs[i] != "CAUGHT_${tag}" && fired.logs[i] != "FINALLY_${tag}"
+    }
+    let after: OutcomeData = rt_session_call(mut rt, "status", "[]")
+    assert !after.ok && after.error.kind == want_kind
+    let resumed: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+    assert !resumed.ok && resumed.error.kind == want_kind
+    assert rt_snapshot_to_bytes(rt) is .Err(_)
+}
+
+test "runtime: deterministic slice_ms fires SliceExceeded with Clock.Test" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        std.sys.Clock.Test.set_step(std.time.millis(2))
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_slice_ms = true
+        lim.slice_ms = 1u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let out: OutcomeData = rt_eval(mut rt, "let n = 0; while (true) { n += 1 }")
+        assert !out.ok
+        assert out.error.kind == DIAG_SLICE_EXCEEDED
+        assert out.error.message == "This session call exceeded the configured sliceMs budget."
+    }
+}
+
+test "runtime: carried active and slice microseconds survive snapshot round-trip" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = trt_session(trt_counter_source())
+        rt.active_vm.carried_active_us = 123_456_789u64
+        rt.active_vm.carried_slice_us = 9_876_543u64
+        let bytes: Vec<u8> = trt_snapshot(rt)
+        let fresh: Runtime = rt_new()
+        trt_restore(mut fresh, bytes)
+        assert fresh.active_vm.carried_active_us == 123_456_789u64
+        assert fresh.active_vm.carried_slice_us == 9_876_543u64
+        assert trt_result(mut fresh, "step", "[]") == "1"
+    }
+}
+
+test "runtime: max_array_length is enforced on construction and growth" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.max_array_length = 4u64
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, lim) is .None
+        let ok_out: OutcomeData = rt_eval(mut rt, "const a = [1, 2, 3, 4]; return a.length;")
+        assert ok_out.ok && ok_out.value_json == "4"
+        let push_out: OutcomeData = rt_eval(mut rt, "const a = [1, 2, 3, 4]; try { a.push(5); return 'no'; } catch (e) { return e.name + ':' + e.message; }")
+        assert push_out.ok && push_out.value_json == "\"RangeError:Invalid array length\""
+        let ctor_out: OutcomeData = rt_eval(mut rt, "try { new Array(5); return 'no'; } catch (e) { return e.name; }")
+        assert ctor_out.ok && ctor_out.value_json == "\"RangeError\""
+    }
+}
+
+test "runtime: heap, object and string fatal limits stick across calls, resumes and snapshots" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let probe: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut probe)
+        let comp: CompileResult = comp_compile(trt_fatal_source(), "<program>", 262144u64, mut probe.strs)
+        assert comp.ok
+        let base_objs: u64 = vm_live_objs(probe)
+        let base_strs: u64 = vm_live_strs(probe)
+
+        let heap_lim: VmLimits = diag_limits_default()
+        heap_lim.has_max_heap_bytes = true
+        heap_lim.max_heap_bytes = 262_144u64
+        trt_assert_session_fatal(heap_lim, "heapBomb", DIAG_MEMORY_LIMIT_EXCEEDED, "HEAP")
+
+        let obj_lim: VmLimits = diag_limits_default()
+        obj_lim.has_max_objects = true
+        obj_lim.max_objects = base_objs + 96u64
+        trt_assert_session_fatal(obj_lim, "objBomb", DIAG_OBJECT_LIMIT_EXCEEDED, "OBJ")
+
+        let str_lim: VmLimits = diag_limits_default()
+        str_lim.has_max_strings = true
+        str_lim.max_strings = base_strs + 256u64
+        trt_assert_session_fatal(str_lim, "strBomb", DIAG_STRING_LIMIT_EXCEEDED, "STR")
+    }
+}
+
+test "runtime: max_result_bytes fails a session call with ResultLimitExceeded" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_result_bytes = true
+        lim.max_result_bytes = 8u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, "return { big() { return '0123456789abcdef'; }, tiny() { return 1; }, status() { return 'alive'; } };")
+        assert started.ok
+        let big: OutcomeData = rt_session_call(mut rt, "big", "[]")
+        assert !big.ok
+        assert big.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        assert big.error.message.contains("over its limit of 8 bytes")
+        let tiny: OutcomeData = rt_session_call(mut rt, "tiny", "[]")
+        assert tiny.ok && tiny.value_json == "1"
+        let status: OutcomeData = rt_session_call(mut rt, "status", "[]")
+        assert status.ok && status.value_json == "\"alive\""
+    }
+}

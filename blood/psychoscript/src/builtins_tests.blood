@@ -722,3 +722,111 @@ test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
     }
 }
 
+test "builtins: URL WHATWG host, blob origin, default port, empty query and forgiving search params" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "new URL('http://bücher.de').hostname") == "xn--bcher-kva.de"
+        assert tbi_text(mut rt, "new URL('http://bücher.de').href") == "http://xn--bcher-kva.de/"
+        assert tbi_text(mut rt, "new URL('blob:https://a.com/x').origin") == "https://a.com"
+        assert tbi_text(mut rt, "new URL('blob:https://a.com/x').protocol") == "blob:"
+        assert tbi_text(mut rt, "(()=>{const u=new URL('http://[::1]:80/'); return u.href+'|'+u.hostname+'|'+u.port+'|'+u.origin})()") == "http://[::1]/|[::1]||http://[::1]"
+        assert tbi_text(mut rt, "(()=>{const u=new URL('https://a.com/?'); return u.href+'|'+u.pathname+'|'+u.search})()") == "https://a.com/?|/|"
+        assert tbi_text(mut rt, "new URLSearchParams('a=%ZZ+b').get('a')") == "%ZZ b"
+        assert tbi_text(mut rt, "new URLSearchParams('k=a+b').get('k')") == "a b"
+        assert tbi_text(mut rt, "new URL('https://a.com/?q=%ZZ+x').searchParams.get('q')") == "%ZZ x"
+    }
+}
+
+test "builtins: Buffer and DataView widths 1 through 8 little and big endian" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntLE(0x12,1,1); return b.toString('hex')})()") == "0012000000000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntBE(0x12,1,1); return b.toString('hex')})()") == "0012000000000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntLE(0x1234,1,2); return b.toString('hex')})()") == "0034120000000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntBE(0x1234,1,2); return b.toString('hex')})()") == "0012340000000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntLE(0x123456,1,3); return b.toString('hex')})()") == "0056341200000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntBE(0x123456,1,3); return b.toString('hex')})()") == "0012345600000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntLE(0x12345678,1,4); return b.toString('hex')})()") == "0078563412000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntBE(0x12345678,1,4); return b.toString('hex')})()") == "0012345678000000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntLE(0x123456789a,1,5); return b.toString('hex')})()") == "009a785634120000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntBE(0x123456789a,1,5); return b.toString('hex')})()") == "00123456789a0000"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntLE(0x123456789abc,1,6); return b.toString('hex')})()") == "00bc9a7856341200"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.alloc(8); b.writeUIntBE(0x123456789abc,1,6); return b.toString('hex')})()") == "00123456789abc00"
+        assert tbi_text(mut rt, "(()=>{const a=Buffer.alloc(8); const c=Buffer.alloc(8); a.writeUIntLE(0x123456789abc,1,6); c.writeUIntBE(0x123456789abc,1,6); return (a.readUIntLE(1,6)===0x123456789abc && c.readUIntBE(1,6)===0x123456789abc)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const a=Buffer.alloc(3); const c=Buffer.alloc(3); a.writeIntLE(-2,0,3); c.writeIntBE(-2,0,3); return a.toString('hex')+'|'+c.toString('hex')+'|'+a.readIntLE(0,3)+'|'+c.readIntBE(0,3)})()") == "feffff|fffffe|-2|-2"
+        assert tbi_text(mut rt, "(()=>{try{Buffer.alloc(8).readUIntLE(0,7);return false}catch(e){return e instanceof RangeError && e.message.indexOf('byteLength')>=0}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const le=Buffer.alloc(8); const be=Buffer.alloc(8); le.writeBigUInt64LE(0x0102030405060708n,0); be.writeBigUInt64BE(0x0102030405060708n,0); return le.toString('hex')+'|'+be.toString('hex')+'|'+(le.readBigUInt64LE(0)===0x0102030405060708n && be.readBigUInt64BE(0)===0x0102030405060708n)})()") == "0807060504030201|0102030405060708|true"
+        assert tbi_text(mut rt, "(()=>{const a=Buffer.alloc(8); const c=Buffer.alloc(8); a.writeBigInt64LE(-2n,0); c.writeBigInt64BE(-2n,0); return a.toString('hex')+'|'+c.toString('hex')+'|'+String(a.readBigInt64LE(0))+'|'+String(c.readBigInt64BE(0))})()") == "feffffffffffffff|fffffffffffffffe|-2|-2"
+
+        assert tbi_text(mut rt, "(()=>{const d=new DataView(new ArrayBuffer(8)); d.setUint8(0,171); d.setInt8(1,-1); return d.getUint8(0)+'|'+d.getInt8(1)+'|'+d.getUint8(1)})()") == "171|-1|255"
+        assert tbi_text(mut rt, "(()=>{const b=new ArrayBuffer(8); const d=new DataView(b); const hex=()=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); d.setUint16(1,0x1234,true); const le=hex(); d.setUint16(1,0x1234,false); return le+'|'+hex()+'|'+d.getUint16(1,false)})()") == "0034120000000000|0012340000000000|4660"
+        assert tbi_text(mut rt, "(()=>{const b=new ArrayBuffer(8); const d=new DataView(b); const hex=()=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); d.setUint32(2,0x01020304,true); const le=hex(); const rle=d.getUint32(2,true); d.setUint32(2,0x01020304,false); return le+'|'+hex()+'|'+rle+'|'+d.getUint32(2,false)})()") == "0000040302010000|0000010203040000|16909060|16909060"
+        assert tbi_text(mut rt, "(()=>{const b=new ArrayBuffer(8); const d=new DataView(b); const hex=()=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); d.setBigUint64(0,0x0102030405060708n,true); const le=hex(); const rle=d.getBigUint64(0,true); d.setBigUint64(0,0x0102030405060708n,false); return le+'|'+hex()+'|'+(rle===0x0102030405060708n && d.getBigUint64(0,false)===0x0102030405060708n)})()") == "0807060504030201|0102030405060708|true"
+    }
+}
+
+test "builtins: Buffer swap16 swap32 swap64 handle non-16-byte-aligned tails and bad lengths" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.from(Array.from({length:18},(_,i)=>i)); return (b.swap16()===b)+'|'+b.toString('hex')})()") == "true|010003020504070609080b0a0d0c0f0e1110"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.from(Array.from({length:20},(_,i)=>i)); return (b.swap32()===b)+'|'+b.toString('hex')})()") == "true|03020100070605040b0a09080f0e0d0c13121110"
+        assert tbi_text(mut rt, "(()=>{const b=Buffer.from(Array.from({length:24},(_,i)=>i)); return (b.swap64()===b)+'|'+b.toString('hex')})()") == "true|07060504030201000f0e0d0c0b0a09081716151413121110"
+        assert tbi_text(mut rt, "(()=>{const big=Buffer.from([0,1,2,3,4,5,6,7,8,0]); const v=big.subarray(1,9); v.swap32(); return big.toString('hex')})()") == "00040302010807060500"
+        assert tbi_text(mut rt, "(()=>{try{Buffer.alloc(3).swap16();return false}catch(e){return (e instanceof RangeError)+'|'+e.message}})()") == "true|Buffer size must be a multiple of 2 bytes"
+        assert tbi_text(mut rt, "(()=>{try{Buffer.alloc(5).swap32();return false}catch(e){return (e instanceof RangeError)+'|'+e.message}})()") == "true|Buffer size must be a multiple of 4 bytes"
+        assert tbi_text(mut rt, "(()=>{try{Buffer.alloc(10).swap64();return false}catch(e){return (e instanceof RangeError)+'|'+e.message}})()") == "true|Buffer size must be a multiple of 8 bytes"
+    }
+}
+
+test "builtins: base64 base64url and hex round-trips and atob whitespace skipping" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "new Uint8Array([251,255]).toBase64()") == "+/8="
+        assert tbi_text(mut rt, "new Uint8Array([251,255]).toBase64({omitPadding:true})") == "+/8"
+        assert tbi_text(mut rt, "new Uint8Array([251,255]).toBase64({alphabet:'base64url'})") == "-_8="
+        assert tbi_text(mut rt, "new Uint8Array([251,255]).toBase64({alphabet:'base64url',omitPadding:true})") == "-_8"
+        assert tbi_text(mut rt, "Uint8Array.fromBase64('-_8=',{alphabet:'base64url'}).join(',')") == "251,255"
+        assert tbi_text(mut rt, "Uint8Array.fromBase64('-_8',{alphabet:'base64url'}).join(',')") == "251,255"
+        assert tbi_text(mut rt, "Uint8Array.fromBase64('+/8',{alphabet:'base64'}).join(',')") == "251,255"
+        assert tbi_text(mut rt, "Buffer.from([251,255]).toString('base64')") == "+/8="
+        assert tbi_text(mut rt, "Buffer.from([251,255]).toString('base64url')") == "-_8"
+        assert tbi_text(mut rt, "Buffer.from('-_8=','base64url').toString('hex')") == "fbff"
+        assert tbi_text(mut rt, "Buffer.from('-_8','base64url').toString('hex')") == "fbff"
+        assert tbi_text(mut rt, "Buffer.from('+/8=','base64').toString('hex')") == "fbff"
+        assert tbi_text(mut rt, "atob(' \\t\\n\\r\\faGk=')") == "hi"
+        assert tbi_text(mut rt, "new Uint8Array([0,1,15,16,254,255]).toHex()") == "00010f10feff"
+        assert tbi_text(mut rt, "Uint8Array.fromHex('00010f10feff').join(',')") == "0,1,15,16,254,255"
+        assert tbi_text(mut rt, "Buffer.from([0,1,15,16,254,255]).toString('hex')") == "00010f10feff"
+        assert tbi_text(mut rt, "Buffer.from('00010f10feff','hex').toString('hex')") == "00010f10feff"
+        assert tbi_text(mut rt, "(()=>{const b=new Uint8Array([0,1,2,250,251,252,253,254,255]); const joined=Uint8Array.fromBase64(b.toBase64()).join(','); const url=Uint8Array.fromBase64(b.toBase64({alphabet:'base64url',omitPadding:true}),{alphabet:'base64url'}).join(','); const bb=Buffer.from(b); const bu=bb.toString('base64url'); const back=Buffer.from(bu,'base64url').toString('hex'); return (joined===b.join(',') && url===b.join(',') && bu.indexOf('=')<0 && back===bb.toString('hex'))})()") == "true"
+    }
+}
+
+test "builtins: dense array shift reverse fill and copyWithin honor maxSteps" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let cases: Vec<str> = [
+            "const a=[1,2,3]; for (let i=0;i<200;i++) a.push(a.shift()); return a.length;",
+            "const a=[1,2,3]; for (let i=0;i<200;i++) a.reverse(); return a.length;",
+            "const a=[1,2,3]; for (let i=0;i<200;i++) a.fill(7); return a.length;",
+            "const a=[1,2,3]; for (let i=0;i<200;i++) a.copyWithin(0,1); return a.length;",
+        ]
+        for ci in 0..cases.len() {
+            let rt: Runtime = rt_new()
+            let lim: VmLimits = diag_limits_default()
+            lim.has_max_steps = true
+            lim.max_steps = 20000u64
+            assert rt_set_limits(mut rt, lim) is .None
+            let src: str = cases[ci].clone()
+            let out: OutcomeData = rt_eval(mut rt, src)
+            assert !out.ok
+            assert out.error.kind == DIAG_STEP_EXCEEDED
+            assert out.error.message.contains("maxSteps")
+        }
+        let rt2: Runtime = rt_new()
+        assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.shift(); return a.join(',')})()") == "2,3"
+        assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.reverse(); return a.join(',')})()") == "3,2,1"
+        assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.fill(7,1); return a.join(',')})()") == "1,7,7"
+        assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.copyWithin(0,1); return a.join(',')})()") == "2,3,3"
+    }
+}
+

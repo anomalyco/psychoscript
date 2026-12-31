@@ -448,3 +448,236 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Forged PSB1 snapshot property tests
+// ---------------------------------------------------------------------------
+
+/// Builds a PSB1 frame around raw payload bytes with the requested version and a
+/// matching FNV-1a checksum, so restore validation beyond the header runs.
+priv fn thost_psb1_raw(payload: [u8], version: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 16u64)
+    out.push_byte(0x50u8)
+    out.push_byte(0x53u8)
+    out.push_byte(0x42u8)
+    out.push_byte(0x31u8)
+    out.push_u32_le(version)
+    out.push_u64_le(std.hash.fnv1a(payload))
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn thost_psb1(payload: str, version: u32) -> Vec<u8> {
+    let raw: [u8] = payload
+    thost_psb1_raw(raw, version)
+}
+
+priv fn thost_snap_vm(src: str) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+    vm_init_builtins(mut vm)
+    let comp: CompileResult = comp_compile(src, "<snap>", 65536u64, mut vm.strs)
+    assert comp.ok
+    vm_load_program(mut vm, move comp.program)
+    vm_run_program(mut vm)
+    assert !vm.has_fatal && !vm.has_exception
+    vm
+}
+
+priv fn thost_snap_payload(vm: Vm) -> str {
+    let bytes: Vec<u8> = match snap_to_bytes(vm) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            let empty: Vec<u8> = []
+            empty
+        },
+    }
+    let all: [u8] = bytes
+    std.text.from_utf8_lossy(all[16u64..bytes.len()])
+}
+
+/// Replaces the decimal integer immediately following the first occurrence of marker.
+priv fn thost_replace_number_after(s: str, marker: str, value: u64) -> str {
+    let at: u64 = try {
+        std.text.find(s, marker)?
+    } catch {
+        std.NotFound { .. } => {
+            assert "missing marker: ${marker}" == ""
+            return s.clone()
+        },
+    }
+    let start: u64 = at + marker.len()
+    let end: u64 = start
+    while end < s.len() {
+        let c: u8 = s.byte(end)
+        if c < 0x30u8 || c > 0x39u8 { break }
+        end += 1u64
+    }
+    assert end > start
+    let out: str = s[0u64..start].clone()
+    out.push("${value}")
+    out.push(s[end..s.len()])
+    out
+}
+
+priv fn thost_restore_result(bytes: [u8]) -> Result<Vm, str> needs { std.sys.Clock } {
+    snap_from_bytes(bytes, diag_limits_default(), diag_translate_default())
+}
+
+test "hostile: forged PSB1 snapshots with valid checksums fail closed" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let vm_plain: Vm = thost_snap_vm("return 0;")
+        let payload: str = thost_snap_payload(vm_plain)
+
+        // A valid checksum only gets the payload past the header; version must still be 1.
+        let v2: Vec<u8> = thost_psb1(payload, 2u32)
+        match thost_restore_result(v2.view_of()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Unsupported snapshot version.",
+        }
+        let v0: Vec<u8> = thost_psb1(payload, 0u32)
+        assert thost_restore_result(v0.view_of()) is .Err(_)
+
+        // Invalid UTF-8 in the payload is refused before any JSON parsing.
+        let bad_utf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        bad_utf.push_byte(0x7bu8)
+        bad_utf.push_byte(0x22u8)
+        bad_utf.push_byte(0xffu8)
+        bad_utf.push_byte(0x22u8)
+        bad_utf.push_byte(0x7du8)
+        let bad_utf_frame: Vec<u8> = thost_psb1_raw(bad_utf.view_of(), 1u32)
+        match thost_restore_result(bad_utf_frame.view_of()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Corrupted snapshot payload: invalid UTF-8.",
+        }
+
+        // An odd-length hex storage payload is refused.
+        let vm_arr: Vm = thost_snap_vm("return new Uint8Array([1, 2, 3]);")
+        let arr_payload: str = thost_snap_payload(vm_arr)
+        let base_arr_frame: Vec<u8> = thost_psb1(arr_payload, 1u32)
+        assert thost_restore_result(base_arr_frame.view_of()) is .Ok(_)
+        assert arr_payload.contains("\"data\":\"010203\"")
+        let odd_hex: str = std.text.replace(arr_payload, "\"data\":\"010203\"", "\"data\":\"01020\"")
+        assert odd_hex != arr_payload
+        let odd_frame: Vec<u8> = thost_psb1(odd_hex, 1u32)
+        match thost_restore_result(odd_frame.view_of()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Corrupted snapshot payload.",
+        }
+
+        // Non-canonical NaNs and stray singleton payloads are rejected even with a valid checksum.
+        let forged_slots: Vec<u64> = [
+            0x7ff8_0000_0000_0001u64,
+            0x7ff0_0000_0000_0001u64,
+            VAL_RAW_UNDEF | 1u64,
+            VAL_RAW_TRUE | 2u64,
+        ]
+        for i in 0..forged_slots.len() {
+            let forged_payload: str = thost_replace_number_after(payload, "\"program_result\":", forged_slots[i])
+            let forged_frame: Vec<u8> = thost_psb1(forged_payload, 1u32)
+            match thost_restore_result(forged_frame.view_of()) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg == "Corrupted snapshot slot.",
+            }
+        }
+
+        // Negative zero and the canonical NaN survive a snapshot round-trip exactly.
+        let vm_neg: Vm = thost_snap_vm("return 0;")
+        vm_neg.program_result = SLOT_NEG_ZERO
+        let neg_frame: Vec<u8> = thost_psb1(thost_snap_payload(vm_neg), 1u32)
+        match thost_restore_result(neg_frame.view_of()) {
+            .Ok(restored) => {
+                assert restored.program_result.raw == SLOT_NEG_ZERO.raw
+                assert !std.f64.is_nan(std.f64.from_bits(restored.program_result.raw))
+            },
+            .Err(_) => assert false,
+        }
+        let vm_nan: Vm = thost_snap_vm("return 0;")
+        vm_nan.program_result = SLOT_NAN
+        let nan_frame: Vec<u8> = thost_psb1(thost_snap_payload(vm_nan), 1u32)
+        match thost_restore_result(nan_frame.view_of()) {
+            .Ok(restored) => {
+                assert restored.program_result.raw == QNAN_BITS
+                assert std.f64.is_nan(std.f64.from_bits(restored.program_result.raw))
+            },
+            .Err(_) => assert false,
+        }
+
+        // Arena ids larger than the payload-derived cap or SNAP_MAX_ARENA_IDX are rejected.
+        let vm_obj: Vm = thost_snap_vm("return { x: 1 };")
+        let obj_payload: str = thost_snap_payload(vm_obj)
+        let base_obj_frame: Vec<u8> = thost_psb1(obj_payload, 1u32)
+        assert thost_restore_result(base_obj_frame.view_of()) is .Ok(_)
+        let payload_cap: u64 = snap_arena_cap(obj_payload)
+        let over_cap: u64 = if payload_cap + 8u64 < SNAP_MAX_ARENA_IDX { payload_cap + 8u64 } else { SNAP_MAX_ARENA_IDX + 1u64 }
+        let cap_forged: str = thost_replace_number_after(obj_payload, "\"user_objs\":[{\"id\":", over_cap)
+        let cap_frame: Vec<u8> = thost_psb1(cap_forged, 1u32)
+        assert thost_restore_result(cap_frame.view_of()) is .Err(_)
+        let max_forged: str = thost_replace_number_after(obj_payload, "\"user_objs\":[{\"id\":", SNAP_MAX_ARENA_IDX + 1u64)
+        let max_frame: Vec<u8> = thost_psb1(max_forged, 1u32)
+        assert thost_restore_result(max_frame.view_of()) is .Err(_)
+
+        // elapsed_us and console indent are clamped to their restoration ceilings.
+        let clamped: str = thost_replace_number_after(payload, "\"active_us\":", SNAP_MAX_ELAPSED_US + 999u64)
+        clamped = thost_replace_number_after(clamped, "\"slice_us\":", SNAP_MAX_ELAPSED_US + 4321u64)
+        clamped = thost_replace_number_after(clamped, "\"console\":{\"counts\":[],\"timers\":[],\"indent\":", 9876u64)
+        let clamp_frame: Vec<u8> = thost_psb1(clamped, 1u32)
+        match thost_restore_result(clamp_frame.view_of()) {
+            .Ok(restored) => {
+                assert restored.carried_active_us == SNAP_MAX_ELAPSED_US
+                assert restored.carried_slice_us == SNAP_MAX_ELAPSED_US
+                assert restored.console.indent == SNAP_MAX_CONSOLE_INDENT
+                assert restored.console.indent == 64u32
+            },
+            .Err(_) => assert false,
+        }
+
+        // A payload whose source hash does not match its source is refused.
+        let wrong_hash: u64 = std.hash.fnv1a("return 0;") + 1u64
+        let hash_forged: str = thost_replace_number_after(payload, "\"source_hash\":", wrong_hash)
+        let hash_frame: Vec<u8> = thost_psb1(hash_forged, 1u32)
+        match thost_restore_result(hash_frame.view_of()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Snapshot source hash mismatch.",
+        }
+    }
+}
+
+test "prop: forged PSB1 payload with valid checksum never traps" (seed: u64, mut t: std.Tape) {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Fixed } {
+        let base_vm: Vm = thost_snap_vm("return 0;")
+        let base_payload: str = thost_snap_payload(base_vm)
+        let base_raw: [u8] = base_payload
+        let base_bytes: Vec<u8> = std.slice.to_vec(base_raw)
+
+        let mutations: u64 = t.uint_span(1u64, 4u64)
+        for _round in 0..mutations {
+            let mutated: Vec<u8> = base_bytes.clone()
+            let edits: u64 = t.uint_span(1u64, 4u64)
+            for _edit in 0..edits {
+                let pos: u64 = t.pick(mutated.len())
+                let byte: u8 = t.draw<u8>()
+                mutated[pos] = byte
+            }
+            let frame: Vec<u8> = thost_psb1_raw(mutated.view_of(), 1u32)
+            let res: Result<Vm, str> = snap_from_bytes(frame.view_of(), diag_limits_default(), diag_translate_default())
+            match res {
+                .Ok(vm) => assert vm.heap.objs.len() > 0u64,
+                .Err(msg) => assert msg.len() > 0u64,
+            }
+        }
+
+        // Random garbage payloads with a valid header checksum always fail cleanly.
+        let garbage_rounds: u64 = t.uint_span(1u64, 3u64)
+        for _round in 0..garbage_rounds {
+            let garbage: Vec<u8> = t.bytes(96u64)
+            let frame: Vec<u8> = thost_psb1_raw(garbage.view_of(), 1u32)
+            let res: Result<Vm, str> = snap_from_bytes(frame.view_of(), diag_limits_default(), diag_translate_default())
+            match res {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg.len() > 0u64,
+            }
+        }
+    }
+}

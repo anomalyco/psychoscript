@@ -345,6 +345,140 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
 //         AND mismatched compiled.labels transparently recompiles!
 // ---------------------------------------------------------------------------
 
+@derive(Copy)
+priv struct TccDecisionStats {
+    decides: u64
+    line: u32
+    col: u32
+}
+
+priv service TccDecisionCtrl {
+    fn reset()
+    fn record(line: u32, col: u32)
+    fn stats() -> (u64, u32, u32)
+}
+
+priv layer TccDecisionCtrlMem(): TccDecisionCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<TccDecisionStats>> =
+        std.sync.Shared.new_mutex<TccDecisionStats>(TccDecisionStats { decides: 0u64, line: 0u32, col: 0u32 })
+
+    fn reset() {
+        std.sync.Shared.with_mutex<TccDecisionStats, ()>(st, |mut s: TccDecisionStats| {
+            s = TccDecisionStats { decides: 0u64, line: 0u32, col: 0u32 }
+        })
+    }
+    fn record(line: u32, col: u32) {
+        std.sync.Shared.with_mutex<TccDecisionStats, ()>(st, |mut s: TccDecisionStats| {
+            s.decides += 1u64
+            s.line = line
+            s.col = col
+        })
+    }
+    fn stats() -> (u64, u32, u32) {
+        std.sync.Shared.with_mutex<TccDecisionStats, (u64, u32, u32)>(st, |mut s: TccDecisionStats| -> (u64, u32, u32) {
+            (s.decides, s.line, s.col)
+        })
+    }
+}
+
+priv layer TccDecisionHost: ps.Host needs { TccDecisionCtrl } {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        if name == "pend" {
+            return .Value { value: ps.labeled(ps.num(3.0f64), ps.labels(["pending:x"])) }
+        }
+        .Fail { failure: ps.failure("HostFailure", "unknown: ${name}") }
+    }
+    fn decide(d: ps.Decision) -> ps.Verdict {
+        TccDecisionCtrl.record(d.at.line, d.at.column)
+        .Allow
+    }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        .Missing { failure: ps.failure("NotFound", "none") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        .Missing { failure: ps.failure("ModuleNotFound", "missing: ${name}") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+test "compiled: labels isolation in CodeStoreMem and transparent recompile on mismatch" {
+    provide { ps.CodeStoreMem, TccDecisionCtrlMem, TccDecisionHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        let script: ps.Script = ps.Script {
+            name: "labels-site.js",
+            code: "const x = pend(); if (x > 1) return \"yes\"; return \"no\";",
+        }
+        let c_false: ps.Compiled = match ps.compile_script(script, false, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let c_true: ps.Compiled = match ps.compile_script(script, true, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert !c_false.labels && c_true.labels
+        assert c_false.source_hash != c_true.source_hash
+        // Disabling label-aware code generation uses fused ops, so the images differ.
+        assert c_false.program.protos[0u64].code.len() != c_true.program.protos[0u64].code.len()
+
+        // The store's key includes labels: a false entry is invisible to a true lookup.
+        ps.CodeStore.put(c_false)
+        assert ps.CodeStore.get(false, false, "labels-site.js", script.code) is .Some(_)
+        assert ps.CodeStore.get(false, true, "labels-site.js", script.code) is .None
+
+        let spec_false: ps.RunSpec = ps.run_spec_default()
+        spec_false.globals = [.HostFn { name: "pend" }]
+        let false_out: ps.Outcome = ps.run_pure_cached(spec_false, script)
+        match false_out.result {
+            .Failed { error } => assert error.message.contains("produced a labeled value"),
+            _ => assert false,
+        }
+        assert ps.CodeStore.get(false, true, "labels-site.js", script.code) is .None
+
+        let spec_true: ps.RunSpec = ps.run_spec_default()
+        spec_true.labels = true
+        spec_true.globals = [.HostFn { name: "pend" }]
+        TccDecisionCtrl.reset()
+        let true_out: ps.Outcome = ps.run_pure_cached(spec_true, script)
+        match true_out.result {
+            .Done { value } => assert (ps.Value.text(value) ?? "") == "yes",
+            _ => assert false,
+        }
+        let (true_decides, true_line, true_col): (u64, u32, u32) = TccDecisionCtrl.stats()
+        assert true_decides == 1u64
+        assert true_line == 1u32 && true_col > 0u32
+        assert ps.CodeStore.get(false, false, "labels-site.js", script.code) is .Some(_)
+        assert ps.CodeStore.get(false, true, "labels-site.js", script.code) is .Some(_)
+
+        // Running labels:false again still hits the false image and still refuses labeled ingress.
+        let false_again: ps.Outcome = ps.run_pure_cached(spec_false, script)
+        match false_again.result {
+            .Failed { error } => assert error.message.contains("produced a labeled value"),
+            _ => assert false,
+        }
+
+        // Precompiled with labels:false, run under spec.labels=true: api_run recompiles with
+        // labels enabled, so the decision site matches the labels:true compiled image exactly.
+        TccDecisionCtrl.reset()
+        let true_baseline: ps.Outcome = ps.run_pure_compiled(spec_true, c_true)
+        match true_baseline.result {
+            .Done { value } => assert (ps.Value.text(value) ?? "") == "yes",
+            _ => assert false,
+        }
+        let (base_decides, base_line, base_col): (u64, u32, u32) = TccDecisionCtrl.stats()
+        assert base_decides == 1u64
+
+        TccDecisionCtrl.reset()
+        let recompiled: ps.Outcome = ps.run_pure_compiled(spec_true, c_false)
+        match recompiled.result {
+            .Done { value } => assert (ps.Value.text(value) ?? "") == "yes",
+            _ => assert false,
+        }
+        let (rec_decides, rec_line, rec_col): (u64, u32, u32) = TccDecisionCtrl.stats()
+        assert rec_decides == 1u64
+        assert rec_line == base_line && rec_col == base_col
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Test 4: Exhaustive StrId remapping across all string-bearing bytecode
@@ -431,6 +565,107 @@ return {
                 }
                 _ => assert false,
             }
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Direct ps.CodeStoreMem behavior: hit/miss, duplicate put, reset at the cap,
+// and long-source hash sampling without false collisions.
+// ---------------------------------------------------------------------------
+
+test "compiled: CodeStoreMem hits, misses, deduplicates puts and resets at 512 entries" {
+    provide { ps.CodeStoreMem, ps.InternalSecrets, std.sys.Clock.Live } {
+        let first: ps.Script = ps.Script { name: "store-0.js", code: "return 0;" }
+        let first_c: ps.Compiled = match ps.compile_script(first, false, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert ps.CodeStore.get(false, false, "store-0.js", "return 0;") is .None
+        ps.CodeStore.put(first_c)
+        assert ps.CodeStore.get(false, false, "store-0.js", "return 0;") is .Some(_)
+        assert ps.CodeStore.get(false, false, "store-0.js", "return 1;") is .None
+        assert ps.CodeStore.get(false, false, "other.js", "return 0;") is .None
+        assert ps.CodeStore.get(false, true, "store-0.js", "return 0;") is .None
+        assert ps.CodeStore.get(true, false, "store-0.js", "return 0;") is .None
+
+        let last_c: Option<ps.Compiled> = .None
+        for i in 1..512u64 {
+            let sc: ps.Script = ps.Script { name: "store-${i}.js", code: "return ${i};" }
+            let c: ps.Compiled = match ps.compile_script(sc, false, .None) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            if i == 511u64 { last_c = .Some(c.clone()) }
+            ps.CodeStore.put(c)
+        }
+        assert ps.CodeStore.get(false, false, "store-0.js", "return 0;") is .Some(_)
+        assert ps.CodeStore.get(false, false, "store-511.js", "return 511;") is .Some(_)
+
+        // A duplicate put at the cap is a no-op: it must not trigger the reset branch.
+        match last_c {
+            .Some(c) => ps.CodeStore.put(c),
+            .None => assert false,
+        }
+        assert ps.CodeStore.get(false, false, "store-0.js", "return 0;") is .Some(_)
+        assert ps.CodeStore.get(false, false, "store-511.js", "return 511;") is .Some(_)
+
+        // The 513th distinct entry resets the store and keeps only itself.
+        let sc512: ps.Script = ps.Script { name: "store-512.js", code: "return 512;" }
+        let c512: ps.Compiled = match ps.compile_script(sc512, false, .None) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        ps.CodeStore.put(c512)
+        assert ps.CodeStore.get(false, false, "store-0.js", "return 0;") is .None
+        assert ps.CodeStore.get(false, false, "store-511.js", "return 511;") is .None
+        assert ps.CodeStore.get(false, false, "store-512.js", "return 512;") is .Some(_)
+    }
+}
+
+/// A >4 KiB source with a single differing byte in an interior fold the key hash skips.
+priv fn tcc_long_source(mark: u8) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+    b.push_str("const pad = \"")
+    while b.len() < 5980u64 {
+        if b.len() == 1500u64 {
+            b.push_byte(mark)
+        } else {
+            b.push_byte(97u8)
+        }
+    }
+    b.push_str("\"; return pad.length;")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "compiled: long sources with identical sampled regions never collide in CodeStoreMem" {
+    provide { ps.CodeStoreMem, ps.InternalSecrets, std.sys.Clock.Live } {
+        let code_a: str = tcc_long_source(97u8)
+        let code_b: str = tcc_long_source(98u8)
+        assert code_a.len() == code_b.len()
+        assert code_a.len() > 4096u64
+        assert code_a.byte(1500u64) == 97u8 && code_b.byte(1500u64) == 98u8
+        let ca: ps.Compiled = match ps.compile_script(ps.Script { name: "big.js", code: code_a.clone() }, false, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let cb: ps.Compiled = match ps.compile_script(ps.Script { name: "big.js", code: code_b.clone() }, false, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        // The key hash samples prefix/mid/tail plus length, so these two collide in the hash.
+        assert ca.source_hash == cb.source_hash
+        assert ca.program.source != cb.program.source
+
+        ps.CodeStore.put(ca)
+        assert ps.CodeStore.get(false, false, "big.js", code_b) is .None
+        ps.CodeStore.put(cb)
+        match ps.CodeStore.get(false, false, "big.js", code_a) {
+            .Some(hit) => assert hit.program.source == code_a,
+            .None => assert false,
+        }
+        match ps.CodeStore.get(false, false, "big.js", code_b) {
+            .Some(hit) => assert hit.program.source == code_b,
+            .None => assert false,
         }
     }
 }
