@@ -89,7 +89,7 @@ Compiled bytecode never crosses the wire. The payload stores source text, module
 ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around the opaque `ps.Runtime`, claimed exclusively for the duration of a call. `psychoscript/ffi/c/host_trampoline.c` (282 lines, standard C11 headers only) contains only the 6 indirect callback trampolines, the 3 thread-local `>64 KiB` reply helpers, and the 11 `PS_GUARD` wrappers translating Blood's public `--cdylib` trap API (`blood_last_trap_code()` / `blood_last_trap_msg()`) to `PS_ERR_TRAP` (`-6`). Negative status codes:
 
 - `-1` (`PS_ERR_HANDLE`): invalid, zero, or closed handle.
-- `-2` (`PS_ERR_BUSY`): handle is currently borrowed on another thread (claimed via `std.hot.try_box_claim`).
+- `-2` (`PS_ERR_BUSY`): handle is already claimed by an active call, including same-thread callback re-entry and cross-thread contention (claimed via `std.hot.try_box_claim`).
 - `-3` (`PS_ERR_ARG`): invalid argument (unknown flag, invalid UTF-8, bad limit, invalid program ID).
 - `-4` (`PS_ERR_STATE`): invalid state (not suspended, not a session, no pending call).
 - `-5` (`PS_ERR_OVERFLOW`): output length exceeds `INT64_MAX`.

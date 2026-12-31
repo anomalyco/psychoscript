@@ -21,8 +21,29 @@ test "cli_write_line writes exact text plus newline to stdout" {
     }
 }
 
-test "cli_write_line exits quietly on BrokenPipe" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+priv layer BrokenPipeStrictStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        assert false
+    }
+    fn eprintln(_s: str) {
+        assert false
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+    }
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        assert false
+    }
+}
+
+test "cli_write_line and cli_eval exit quietly on BrokenPipe without writing stderr" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Test, BrokenPipeStrictStdio } {
         cli_write_line("ignored")
         cli_write_line("")
         assert cli_eval("return 1;") == 0u8

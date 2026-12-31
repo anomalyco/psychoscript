@@ -52,7 +52,7 @@ pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sy
     } catch {
         std.NotFound { .. } => std.path.join_in(flavor, ".", p),
     }
-    let create_mode: u32 = if mode >= 0i32 { (mode & 4095i32).to_u32() } else { 420u32 }
+    let create_mode: u32 = if mode >= 0i32 { (mode & 4095i32).to_u32() } else { 438u32 }
     let af_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
         .Ok(std.sys.AtomicFile.create(target, create_mode)?)
     } catch {

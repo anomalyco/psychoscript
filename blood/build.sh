@@ -66,8 +66,8 @@ HEADER_OUT="bin/psychoscript_blood.h"
 echo "==> blood pkg fetch"
 blood pkg fetch
 
-echo "==> blood load --stage-only ."
-blood load --stage-only .
+echo "==> blood load --frozen --stage-only ."
+blood load --frozen --stage-only .
 
 echo "==> blood build ps.ffi.entry --cdylib -> ${LIB_OUT} (+ ${HEADER_OUT})"
 blood build ps.ffi.entry --cdylib --emit-header "$HEADER_OUT" -o "$LIB_OUT"

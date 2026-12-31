@@ -255,12 +255,6 @@ priv fn bi_arr_charge(mut vm: Vm, bytes: u64) -> bool {
     vm_check_heap_limit(mut vm)
 }
 
-/// Charges 256 steps per started 64-element chunk of a bulk in-place array walk.
-priv fn bi_arr_charge_bulk(mut vm: Vm, count: u64) -> bool needs { std.sys.Clock } {
-    if count == 0u64 { return true }
-    let chunks: u64 = (count + 63u64) / 64u64
-    vm_check_limits(mut vm, std.u64.saturating_mul(chunks, 256u64))
-}
 
 /// Whether a slot holds an array of either storage shape: the answer `Array.isArray` reports.
 priv fn bi_arr_is_array(vm: Vm, s: Slot) -> bool {
@@ -1229,11 +1223,18 @@ priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
     let first: Slot = bi_arr_get(mut vm, this_val, 0u64)
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
-        if !bi_arr_charge_bulk(mut vm, len - 1u64) {
-            bi_arr_drop(mut vm, this_val, keep_recv)
-            return SLOT_UNDEF
+        let rem: u64 = len - 1u64
+        let done: u64 = 0u64
+        while done < rem {
+            if !vm_check_limits(mut vm, 256u64) {
+                bi_arr_drop(mut vm, this_val, keep_recv)
+                return SLOT_UNDEF
+            }
+            let chunk: u64 = if rem - done > 64u64 { 64u64 } else { rem - done }
+            vm.heap.arrays[p].copy_within(done, done + 1u64, chunk)
+            done += chunk
         }
-        vm.heap.arrays[p].drop_front(1u64)
+        vm.heap.arrays[p].truncate(rem)
         if val_is_uninit(first) {
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
@@ -1540,11 +1541,16 @@ priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     }
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
-        if !bi_arr_charge_bulk(mut vm, len / 2u64) {
-            bi_arr_drop(mut vm, this_val, keep_recv)
-            return SLOT_UNDEF
+        let half: u64 = len / 2u64
+        let i: u64 = 0u64
+        while i < half {
+            if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
+                bi_arr_drop(mut vm, this_val, keep_recv)
+                return SLOT_UNDEF
+            }
+            vm.heap.arrays[p].swap(i, len - 1u64 - i)
+            i += 1u64
         }
-        vm.heap.arrays[p].reverse()
         bi_arr_drop(mut vm, this_val, keep_recv)
         return this_val
     }
@@ -1631,13 +1637,16 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
         let p: u64 = bi_arr_payload(vm, this_val)
         let alen: u64 = vm.heap.arrays[p].len()
         let end: u64 = if stop < alen { stop } else { alen }
-        if begin < end {
-            if !bi_arr_charge_bulk(mut vm, end - begin) {
+        let pos: u64 = begin
+        while pos < end {
+            if !vm_check_limits(mut vm, 256u64) {
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
-            let sl: [Slot] = vm.heap.arrays[p].slice_mut(begin, end)
+            let chunk_end: u64 = if end - pos > 64u64 { pos + 64u64 } else { end }
+            let sl: [Slot] = vm.heap.arrays[p].slice_mut(pos, chunk_end)
             std.slice.fill(mut sl, value)
+            pos = chunk_end
         }
         bi_arr_drop(mut vm, this_val, keep_recv)
         return this_val
@@ -1704,12 +1713,29 @@ priv fn bi_arr_copy_within(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
         let p: u64 = bi_arr_payload(vm, this_val)
         let cur_len: u64 = vm.heap.arrays[p].len()
         if from + count <= cur_len && to + count <= cur_len {
-            if !bi_arr_charge_bulk(mut vm, count) {
-                bi_arr_drop(mut vm, this_val, keep_recv)
-                return SLOT_UNDEF
-            }
-            if count > 0u64 {
-                vm.heap.arrays[p].copy_within(to, from, count)
+            if backward {
+                let rem: u64 = count
+                while rem > 0u64 {
+                    if !vm_check_limits(mut vm, 256u64) {
+                        bi_arr_drop(mut vm, this_val, keep_recv)
+                        return SLOT_UNDEF
+                    }
+                    let chunk: u64 = if rem > 64u64 { 64u64 } else { rem }
+                    let off: u64 = rem - chunk
+                    vm.heap.arrays[p].copy_within(to + off, from + off, chunk)
+                    rem = off
+                }
+            } else {
+                let done: u64 = 0u64
+                while done < count {
+                    if !vm_check_limits(mut vm, 256u64) {
+                        bi_arr_drop(mut vm, this_val, keep_recv)
+                        return SLOT_UNDEF
+                    }
+                    let chunk: u64 = if count - done > 64u64 { 64u64 } else { count - done }
+                    vm.heap.arrays[p].copy_within(to + done, from + done, chunk)
+                    done += chunk
+                }
             }
             bi_arr_drop(mut vm, this_val, keep_recv)
             return this_val

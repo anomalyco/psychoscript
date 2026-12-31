@@ -216,10 +216,12 @@ test "host os: atomic writes create parents and check modes, recursive remove un
         let trail: str = "${root}/adir/"
         assert os_write_atomic_mode(trail, payload, -1i32) == 21i64
 
-        let bare: str = "ps_std_host_bare_atomic_test.tmp"
-        assert os_write_atomic_mode(bare, payload, -1i32) == 0i64
-        assert std.sys.Fs.read_text(bare)? == "atomic-payload"
-        std.sys.Fs.remove(bare)?
+        provide { std.sys.MemFs } {
+            let bare: str = "bare_atomic_test.tmp"
+            assert os_write_atomic_mode(bare, payload, -1i32) == 0i64
+            assert std.sys.Fs.read_text(bare)? == "atomic-payload"
+            std.sys.Fs.remove(bare)?
+        }
 
         // Missing path is a successful no-op; an existing nested tree reports 1.
         assert os_rm_recursive("${root}/does-not-exist") == 0i64

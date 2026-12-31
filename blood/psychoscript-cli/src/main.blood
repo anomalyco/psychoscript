@@ -444,7 +444,11 @@ priv fn cli_write_envelope(rt: ps.Runtime) needs { std.sys.Stdio } {
     try {
         ps.rt_write_outcome_line(rt)?
     } catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("psychoscript: cannot write to stdout"),
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) {
+                std.sys.Stdio.eprintln("psychoscript: cannot write to stdout")
+            }
+        },
     }
 }
 

@@ -23,7 +23,9 @@ priv fn tlbl_run_with(cfg: LabelConfig, bindings: str, code: str) -> (OutcomeDat
         let vm: Vm = vm_new(lim, diag_translate_default())
         vm.labels.cfg = lbl_config_clone(cfg)
         vm_init_builtins(mut vm)
-        bi_core_install_label_globals(mut vm)
+        if vm.labels.cfg.enabled {
+            bi_core_install_label_globals(mut vm)
+        }
         let berr: Option<str> = host_install_all(mut vm, [], [], bindings)
         if berr is .Some(msg) {
             vm.has_fatal = true

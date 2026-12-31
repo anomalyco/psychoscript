@@ -15,8 +15,6 @@ priv fn trt_abi_text(b: std.bytes.Bytes, n: i64) -> str {
     std.text.from_utf8_lossy(b.view_range(0u64, upto))
 }
 
-
-
 priv fn trt_counter_source() -> str {
     """
 let n = 0;

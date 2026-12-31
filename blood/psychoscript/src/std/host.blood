@@ -1677,18 +1677,20 @@ priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
     if !rev.ok {
         return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
     }
+    defer {
+        rev.bytes.zeroize()
+        secret_wipe_lists(mut rev.secrets)
+    }
     if rev.bytes.len() > STD_MAX_SEALED_BOX_BYTES {
         return std_reject_coded(mut vm, "QuotaExceededError", "a sealed box holds at most 1 MiB", "")
     }
     let eph: std.bytes.Bytes = std.bytes.Bytes.zeroed(32u64)
+    defer eph.zeroize()
     let esl: [u8] = eph.slice_mut(0u64, 32u64)
     if OsAbi.sys_random(mut esl) != 0i64 {
-        eph.zeroize()
         return std_reject_coded(mut vm, "OperationError", "the system has no random bytes to give", "")
     }
     let sealed: Option<Vec<u8>> = sc_sealed_box_seal_with_ephemeral(eph.view_of(), pub_key.view_of(), rev.bytes.view_of())
-    eph.zeroize()
-    rev.bytes.zeroize()
     match sealed {
         .Some(boxed) => {
             let u8a: Slot = std_make_uint8_array(mut vm, move boxed)

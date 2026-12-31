@@ -825,6 +825,7 @@ static int64_t cb_ns_call(uint64_t user_data, uint64_t call_id,
 typedef struct {
     uint64_t rt;
     ps_gate_t *gate;
+    int cancelled;
     int called;
     int set_limits_rc;
     int64_t eval_rc;
@@ -850,7 +851,7 @@ static int64_t cb_busy_probe(uint64_t user_data, uint64_t call_id,
     obs->eval_rc = ps_runtime_eval(obs->rt, (const uint8_t *)probe_src, strlen(probe_src),
                                    scratch, sizeof scratch);
     obs->set_typescript_rc = ps_runtime_set_typescript(obs->rt, 0u);
-    if (obs->gate != NULL) {
+    if (obs->gate != NULL && obs->called == 1) {
         ps_gate_signal_ready(obs->gate);
         ps_gate_wait_done(obs->gate);
     }
@@ -868,9 +869,11 @@ static void *busy_peer_main(void *opaque) {
     uint8_t scratch[16];
 
     ps_gate_wait_ready(obs->gate);
-    obs->cross_set_limits_rc = ps_runtime_set_limits(obs->rt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    obs->cross_eval_rc = ps_runtime_eval(obs->rt, (const uint8_t *)probe_src, strlen(probe_src),
-                                         scratch, sizeof scratch);
+    if (!obs->cancelled) {
+        obs->cross_set_limits_rc = ps_runtime_set_limits(obs->rt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        obs->cross_eval_rc = ps_runtime_eval(obs->rt, (const uint8_t *)probe_src, strlen(probe_src),
+                                             scratch, sizeof scratch);
+    }
     ps_gate_signal_done(obs->gate);
     return NULL;
 }
@@ -2153,7 +2156,7 @@ static void test_14_busy_handle(void) {
     check(rc == 0, "register busyProbe host function");
 
     targ.obs = &obs;
-    if (gate_ok) {
+    if (gate_ok && rc == 0) {
         if (ps_thread_create(&th, busy_peer_main, &targ) == 0) {
             started = 1;
         } else {
@@ -2168,6 +2171,10 @@ static void test_14_busy_handle(void) {
     free(o);
 
     if (started) {
+        if (obs.called == 0) {
+            obs.cancelled = 1;
+            ps_gate_signal_ready(&gate);
+        }
         check(ps_thread_join(th) == 0, "cross-thread busy probe thread joined");
     }
     if (gate_ok) {

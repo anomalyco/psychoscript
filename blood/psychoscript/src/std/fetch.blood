@@ -1657,18 +1657,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
         }
         for i in 0..cur_hkeys.len() {
             if std_ascii_lower(cur_hkeys[i]) == "host" {
-                let hv: str = cur_hvals[i].clone()
+                let hv: str = std.text.trim(cur_hvals[i]).clone()
                 let hvb: [u8] = hv
                 let h_only: str = hv.clone()
-                if hvb.len() > 0u64 && hvb[0u64] != 91u8 {
-                    for k in 0..hvb.len() {
-                        if hvb[k] == 58u8 {
-                            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
-                            for j in 0..k { tmp.push_byte(hvb[j]) }
-                            h_only = std.text.from_utf8_lossy(tmp.view_of())
-                            break
-                        }
+                if hvb.len() > 0u64 && hvb[0u64] == 91u8 {
+                    if std.bytes.find_byte_opt(hvb, 93u8) is .Some(rb) {
+                        h_only = hv[0u64..(rb + 1u64)].clone()
                     }
+                } else if std.bytes.find_byte_opt(hvb, 58u8) is .Some(col) {
+                    h_only = hv[0u64..col].clone()
                 }
                 if std_http_check_host(vm.std_state.cfg, h_only) is .Some(smsg) {
                     let red_e: Vec<u8> = std_redact_bytes("fetch failed: ${smsg}", needles, [])

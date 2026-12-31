@@ -117,7 +117,7 @@ test "std JS process.exec: clean env, cwd, empty/binary stdin, spawn error, and 
             "
             const clean = await process.exec(['cmd.exe', '/d', '/c', 'set'], { env: { PS_CLEAN: 'yes' } });
             const cwdR = await process.exec(['cmd.exe', '/d', '/c', 'type marker.txt'], { cwd: 'sub' });
-            const empty = await process.exec(['cmd.exe', '/d', '/c', 'more'], { stdin: '' });
+            const empty = await process.exec(['cmd.exe', '/d', '/v:on', '/c', 'set /p L=&(<nul set /p =!L!)&exit /b 0'], { stdin: '' });
             let spawnName = ''; let spawnCode = ''; let spawnMsg = '';
             try { await process.exec(['definitely-missing-ps-binary.exe']); } catch (e) { spawnName = e.name; spawnCode = e.code; spawnMsg = e.message; }
             let timeoutName = ''; let timeoutMsg = '';

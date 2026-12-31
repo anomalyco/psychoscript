@@ -247,12 +247,6 @@ priv fn bi_web_escape_hash(s: str) -> str {
     bi_web_concat2("#", body)
 }
 
-// application/x-www-form-urlencoded encoding.
-priv fn bi_web_form_encode(s: str) -> str {
-    let out: str = std.text.with_capacity(s.len())
-    std.url.encode_form(mut out, s)
-    out
-}
 
 // Forgiving form decoding: plus is a space, bad escapes stay literal, bad UTF-8 becomes U+FFFD.
 priv fn bi_web_form_decode(s: str) -> str {
@@ -446,12 +440,12 @@ priv fn bi_web_parts_from_url(u: std.url.Url) -> BiWebUrlParts {
     let pathname: str = u.path.clone()
     let query: Option<str> = u.query.clone()
     let search: str = match query {
-        .Some(q) => if q.len() > 0u64 { "?${q}" } else { "" },
+        .Some(q) => "?${q}",
         .None => "",
     }
     let fragment: Option<str> = u.fragment.clone()
     let hash: str = match fragment {
-        .Some(f) => if f.len() > 0u64 { "#${f}" } else { "" },
+        .Some(f) => "#${f}",
         .None => "",
     }
     BiWebUrlParts {
@@ -634,7 +628,8 @@ priv fn bi_web_url_serialize(u: UrlObj) -> str {
     let out: str = std.text.with_capacity(u.protocol.len() + u.username.len() + u.password.len() + u.hostname.len() + u.port.len() + u.pathname.len() + u.search.len() + u.hash.len() + 8u64)
     out.push(u.protocol)
     let scheme: str = if u.protocol.len() > 0u64 { u.protocol[0u64..(u.protocol.len() - 1u64)].clone() } else { "" }
-    let authority: bool = bi_web_is_special(scheme) || u.hostname.len() > 0u64 || u.username.len() > 0u64 || u.password.len() > 0u64 || u.port.len() > 0u64
+    let had_authority: bool = std.text.starts_with(u.href, "${u.protocol}//")
+    let authority: bool = had_authority || bi_web_is_special(scheme) || u.hostname.len() > 0u64 || u.username.len() > 0u64 || u.password.len() > 0u64 || u.port.len() > 0u64
     if authority {
         out.push("//")
         if u.username.len() > 0u64 || u.password.len() > 0u64 {
@@ -657,10 +652,14 @@ priv fn bi_web_url_serialize(u: UrlObj) -> str {
     out
 }
 
-// Recompute href for the URL at arena index p.
+// Recompute href (and re-normalize components via std.url) for the URL at arena index p.
 priv fn bi_web_url_rebuild_at(mut vm: Vm, p: u64) {
     let href: str = bi_web_url_serialize(vm.heap.urls[p])
-    vm.heap.urls[p].href = href
+    if bi_web_parse_url(href, .None) is .Some(parts) {
+        bi_web_url_store(mut vm, p, parts)
+    } else {
+        vm.heap.urls[p].href = href
+    }
 }
 
 // Store parsed parts on the URL at arena index p.
@@ -853,10 +852,12 @@ priv fn bi_web_url_get(mut vm: Vm, comp: u64, this_val: Slot) -> Slot {
     }
     if comp == BI_WEB_U_SEARCH {
         let text: str = vm.heap.urls[p].search.clone()
-        return bi_web_str_slot(mut vm, text)
+        let shown: str = if text == "?" { "" } else { text }
+        return bi_web_str_slot(mut vm, shown)
     }
     let text: str = vm.heap.urls[p].hash.clone()
-    bi_web_str_slot(mut vm, text)
+    let shown: str = if text == "#" { "" } else { text }
+    bi_web_str_slot(mut vm, shown)
 }
 
 // Reload the linked URLSearchParams entries from the URL's search.

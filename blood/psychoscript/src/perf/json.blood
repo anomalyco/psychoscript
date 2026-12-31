@@ -32,12 +32,6 @@ priv const PERF_JSON_FNV_PRIME: u64 = 1099511628211u64
 /// with `std.num.parse_f64_bytes` instead of trusting the fast reader.
 priv const PERF_JSON_MAX_INT_DIGITS: u64 = 15u64
 
-/// Whether `b` is JSON whitespace.
-@inline
-priv fn perf_json_is_ws(b: u8) -> bool {
-    std.json.is_ws(b)
-}
-
 /// Whether `b` carries the number literal on without making it an integer: a digit (so the literal
 /// runs past the fast reader's digit budget), `.`, `e` or `E`. `(d | 0x20) == 'e'` folds the two
 /// exponent spellings into one test.

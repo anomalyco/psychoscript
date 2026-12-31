@@ -463,10 +463,12 @@ test "std crypto: sealed box open rejects short boxes and all small-order sender
         "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
         "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
     ]
+    let alice_pub: Vec<u8> = sc_x25519_public(alice_priv.view_of())
+    let zero_shared: [u8; 32] = [0u8; 32]
+    let forged_msg: [u8] = "small-order-payload"
     for wi in 0..weak_hexes.len() {
         let wk: Vec<u8> = tstd_hex_to_bytes(weak_hexes[wi])
-        let boxed: Vec<u8> = Vec.filled(90u64, 0u8)
-        for k in 0..32u64 { boxed[k] = wk[k] }
+        let boxed: Vec<u8> = sc_sealed_box_from_shared(wk.view_of(), alice_pub.view_of(), zero_shared, forged_msg)
         assert sc_sealed_box_open(alice_priv.view_of(), boxed.view_of()) is .None
     }
 }

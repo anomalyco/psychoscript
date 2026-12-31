@@ -827,6 +827,11 @@ test "builtins: dense array shift reverse fill and copyWithin honor maxSteps" {
         assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.reverse(); return a.join(',')})()") == "3,2,1"
         assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.fill(7,1); return a.join(',')})()") == "1,7,7"
         assert tbi_text(mut rt2, "(()=>{const a=[1,2,3]; a.copyWithin(0,1); return a.join(',')})()") == "2,3,3"
+        assert tbi_text(mut rt2, "(()=>{const u=new URL('https://a.com/?'); u.hash='#x'; return JSON.stringify([u.href,u.search,u.hash]);})()") == "[\"https://a.com/?#x\",\"\",\"#x\"]"
+        assert tbi_text(mut rt2, "(()=>{const u=new URL('https://a.com/#'); u.pathname='/b'; return JSON.stringify([u.href,u.hash]);})()") == "[\"https://a.com/b#\",\"\"]"
+        assert tbi_text(mut rt2, "(()=>{const u=new URL('foo:///bar'); u.hash='#x'; return JSON.stringify([u.href,u.hostname,u.pathname]);})()") == "[\"foo:///bar#x\",\"\",\"/bar\"]"
+        assert tbi_text(mut rt2, "(()=>{const u=new URL('https://a.com/'); u.hostname='bücher.de'; return JSON.stringify([u.href,u.hostname,u.origin]);})()") == "[\"https://xn--bcher-kva.de/\",\"xn--bcher-kva.de\",\"https://xn--bcher-kva.de\"]"
+        assert tbi_text(mut rt2, "(()=>{const u=new URL('http://a.com:443/'); u.protocol='https:'; return JSON.stringify([u.href,u.port,u.origin]);})()") == "[\"https://a.com/\",\"\",\"https://a.com\"]"
     }
 }
 

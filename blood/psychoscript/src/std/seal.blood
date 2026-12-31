@@ -130,6 +130,19 @@ priv fn secret_wipe_lists(mut lists: Vec<Vec<u8>>) {
     }
 }
 
+priv fn secret_wipe_pieces(mut pieces: Vec<ps.Piece>) {
+    while pieces.len() > 0u64 {
+        let item: ps.Piece = pieces.pop() ?? .Text { bytes: [] }
+        match item {
+            .Secret { bytes, .. } => {
+                let wipe: Vec<u8> = bytes
+                wipe.zeroize()
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Expands secrets through the host's `ps.Secrets.split` when `store.use_host_secrets` is true,
 /// honoring per-piece `json` escape layers plus outer syntax encoding (`Raw`/`Url`/`Json`/`Form`/`Multipart`).
 priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: str) -> SecretRevealed needs { ps.Secrets } {
@@ -150,6 +163,7 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
             }
         }
     }
+    defer secret_wipe_pieces(mut pieces)
     let out: Vec<u8> = []
     let seen: Vec<u8> = []
     let secrets: Vec<Vec<u8>> = []
@@ -167,7 +181,10 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
                 let layers: u64 = 0u64
                 while layers < json {
                     match secret_encode_json_bytes(cur.view_of()) {
-                        .Some(enc) => { cur = move enc }
+                        .Some(enc) => {
+                            cur.zeroize()
+                            cur = move enc
+                        }
                         .None => {
                             cur.zeroize()
                             out.zeroize()
@@ -185,7 +202,10 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
                 let enc_kind: u8 = secret_encoding_at(syntax, boundary, seen.view_of())
                 if enc_kind == SYNTAX_JSON {
                     match secret_encode_json_bytes(cur.view_of()) {
-                        .Some(enc) => { cur = move enc }
+                        .Some(enc) => {
+                            cur.zeroize()
+                            cur = move enc
+                        }
                         .None => {
                             cur.zeroize()
                             out.zeroize()
@@ -199,11 +219,16 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
                         }
                     }
                 } else if enc_kind == SYNTAX_URL {
-                    cur = secret_encode_url_bytes(cur.view_of(), false)
+                    let enc: Vec<u8> = secret_encode_url_bytes(cur.view_of(), false)
+                    cur.zeroize()
+                    cur = move enc
                 } else if enc_kind == SYNTAX_FORM {
-                    cur = secret_encode_url_bytes(cur.view_of(), true)
+                    let enc: Vec<u8> = secret_encode_url_bytes(cur.view_of(), true)
+                    cur.zeroize()
+                    cur = move enc
                 }
                 for k in 0..cur.len() { out.push(cur[k]) }
+                cur.zeroize()
                 // Push a neutral placeholder byte to `seen` so JSON string quote parity stays accurate.
                 seen.push(120u8)
             }
