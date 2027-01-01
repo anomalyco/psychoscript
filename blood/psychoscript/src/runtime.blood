@@ -304,8 +304,10 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     if settled is .Some(msg) {
         return rt_fail(mut rt, msg)
     }
-    vm_resume_loop(mut rt.active_vm)
-    prom_drain_jobs(mut rt.active_vm)
+    if !rt.active_vm.has_fatal {
+        vm_resume_loop(mut rt.active_vm)
+        prom_drain_jobs(mut rt.active_vm)
+    }
     if rt.is_repl {
         if !rt.active_vm.has_fatal && !rt.active_vm.has_exception {
             let _: bool = vm_check_heap_limit(mut rt.active_vm)
@@ -449,6 +451,9 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
         return rt_fail_not_callable(mut rt, name)
     }
     let parsed: Option<Vec<Slot>> = rt_args_from_json(mut rt.active_vm, args_json)
+    if rt.active_vm.has_fatal {
+        return rt_session_killed(mut rt)
+    }
     let args: Vec<Slot> = match parsed {
         .Some(v) => v,
         .None => return rt_fail(mut rt, "Session arguments must be a JSON array."),
@@ -830,19 +835,15 @@ priv fn rt_args_from_json(mut vm: Vm, json: str) -> Option<Vec<Slot>> {
 /// The reachable heap size of `vm`, the number `rt_heap_bytes` reports.
 priv fn rt_measure(vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
+    let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes + lbytes)
+    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, cell_roots, vm.log_bytes + lbytes)
 }
 
 /// Collects `vm`'s garbage and returns the measured heap size afterwards.
 priv fn rt_gc_vm(mut vm: Vm) -> u64 {
-    let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
-    vm.ns_last_oid = 0xffff_ffffu32
-    bi_re_cache_clear(mut vm)
-    let again: Vec<Slot> = vm_collect_roots(vm)
-    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + lbytes)
+    vm_gc_force(mut vm)
+    rt_measure(vm)
 }
 
 /// Turns a finished (or fatal) VM into an `OutcomeData`, applying the output budget when set.

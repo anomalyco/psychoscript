@@ -868,17 +868,13 @@ priv fn rt_repl_eval_mode(mut rt: Runtime, source: str, cell_bindings_json: str,
                         ocid
                     },
                     .None => {
-                        let ncid: u32 = rt.active_vm.cells.len().to_u32()
                         let init_val: Slot = if decl.kind == REPL_KIND_VAR { SLOT_UNDEF } else { SLOT_UNINIT }
-                        rt.active_vm.cells.push(init_val)
-                        ncid
+                        vm_alloc_cell(mut rt.active_vm, init_val)
                     },
                 }
             } else {
-                let ncid: u32 = rt.active_vm.cells.len().to_u32()
                 let init_val: Slot = if decl.kind == REPL_KIND_VAR { SLOT_UNDEF } else { SLOT_UNINIT }
-                rt.active_vm.cells.push(init_val)
-                ncid
+                vm_alloc_cell(mut rt.active_vm, init_val)
             }
             let nid: u32 = str_intern(mut rt.active_vm.strs, decl.name)
             if at >= 0i64 {

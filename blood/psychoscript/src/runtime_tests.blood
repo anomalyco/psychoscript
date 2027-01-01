@@ -975,3 +975,95 @@ let n = 0;
         assert rt_heap_bytes(rt) == after_gc
     }
 }
+
+test "runtime: GC reclaims dead closure cells, superseded REPL cells, async-wrapper coroutines, and settled pending calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Long-lived session allocating captured 100 KB strings in async closures & returning
+        //    pending promises (thenable adoption) stays well under a 2 MiB max_heap_bytes cap.
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+let kept = { tag: 42 };
+const readKept = () => kept.tag;
+async function inner(x) { return x.length; }
+async function handle(ev) {
+    const big = 'z'.repeat(100000);
+    const fn = () => big.length + ev.n;
+    const v = fn();
+    if (v < 0) return 0;
+    return inner(big);
+}
+({ handle: handle, readKept: readKept })
+""")
+        assert started.ok
+        let i: u64 = 0u64
+        while i < 80u64 {
+            let out: OutcomeData = rt_session_call(mut rt, "handle", "[{\"n\":1}]")
+            assert out.ok && out.value_json == "100000"
+            i += 1u64
+        }
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after < 300_000u64
+        assert rt.active_vm.cells.len() < 30u64
+        assert rt.active_vm.coroutines.len() < 30u64
+        assert rt_session_call(mut rt, "readKept", "[]").value_json == "42"
+        // Snapshot after cell recycling still validates cleanly (no dangling Slots in vm.cells).
+        let snap: Vec<u8> = match rt_snapshot_to_bytes(rt) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; [] },
+        }
+        let rt_back: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt_back, snap.view_of()) is .None
+        assert rt_session_call(mut rt_back, "readKept", "[]").value_json == "42"
+
+        // 2. Superseded REPL `const` bindings are reclaimed while captured old bindings stay alive.
+        let repl: Runtime = rt_new()
+        let rlim: VmLimits = diag_limits_default()
+        rlim.has_max_heap_bytes = true
+        rlim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut repl, rlim) is .None
+        assert rt_repl_start(mut repl).ok
+        assert rt_repl_eval_resumable_batch(mut repl, "const pin = 'p'.repeat(1000); const readPin = () => pin.length", "").ok
+        let j: u64 = 0u64
+        while j < 40u64 {
+            let o: OutcomeData = rt_repl_eval_resumable_batch(mut repl, "const text = 'm'.repeat(150000); text.length", "")
+            assert o.ok && o.value_json == "150000"
+            j += 1u64
+        }
+        assert rt_repl_eval_resumable_batch(mut repl, "const pin = 'new'; [pin, readPin()]", "").value_json == "[\"new\",1000]"
+
+        // 3. Settled pending_calls are dropped immediately and fatal limits in rt_session_call /
+        //    rt_resume_call JSON parsing are reported with their real kind (not "invalid JSON").
+        let rts: Runtime = rt_new()
+        rt_register_host_fn(mut rts, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_session_start(mut rts, "({ ask: async function (x) { return await job(x); } })").ok
+        rts.active_vm.resumable = true
+        let s1: OutcomeData = rt_session_call(mut rts, "ask", "[1]")
+        assert s1.ok && rts.active_vm.pending_calls.len() == 1u64
+        let r1: OutcomeData = rt_resume_call(mut rts, 1u64, false, "", "99")
+        assert r1.ok && r1.value_json == "99" && rts.active_vm.pending_calls.len() == 0u64
+
+        // Fatal limit during rt_session_call arg parse -> DIAG_OBJECT_LIMIT_EXCEEDED (not bad JSON).
+        let rtf: Runtime = rt_new()
+        assert rt_session_start(mut rtf, "({ f: function (x) { return x; } })").ok
+        rtf.active_vm.limits.has_max_objects = true
+        rtf.active_vm.limits.max_objects = 2u64
+        let bad_arg: OutcomeData = rt_session_call(mut rtf, "f", "[{\"a\":{\"b\":{\"c\":1}}}]")
+        assert !bad_arg.ok && bad_arg.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+
+        // Fatal limit during rt_resume_call value parse -> DIAG_OBJECT_LIMIT_EXCEEDED (not bad JSON).
+        let rtr: Runtime = rt_new()
+        rt_register_host_fn(mut rtr, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_repl_start(mut rtr).ok
+        let sr: OutcomeData = rt_repl_eval_resumable_batch(mut rtr, "await job(1)", "")
+        assert sr.ok && rt_repl_is_busy(rtr)
+        rtr.active_vm.limits.has_max_objects = true
+        rtr.active_vm.limits.max_objects = 2u64
+        let bad_res: OutcomeData = rt_resume_call(mut rtr, 1u64, false, "", "{\"a\":{\"b\":{\"c\":1}}}")
+        assert !bad_res.ok && bad_res.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+        assert !rt_repl_is_busy(rtr)
+    }
+}

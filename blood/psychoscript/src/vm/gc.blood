@@ -140,7 +140,22 @@ priv fn gc_new() -> GcState {
 /// through `ClosureObj.upvals`, which is exactly JavaScript's captured-variable lifetime.
 ///
 /// Returns how many objects this collection freed.
-priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>) -> u64 {
+/// Exact non-negative integer cell index when `s` may be a `val_u32(cid)` stored in a frame or
+/// saved-frame local slot. Conservative for active/suspended locals only (never frees a live cell,
+/// and releases transiently pinned slots as soon as the frame exits).
+@inline
+priv fn gc_maybe_cell_id(s: Slot, cell_len: u64) -> Option<u32> {
+    if cell_len == 0u64 || !val_is_num(s) { return .None }
+    let x: f64 = val_as_num(s)
+    if !(x >= 0.0f64 && x < 4294967296.0f64) { return .None }
+    let u: u64 = x.to_u64()
+    if u < cell_len && u.to_f64() == x {
+        return .Some(u.to_u32())
+    }
+    .None
+}
+
+priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, mut cells: Vec<Slot>, mut cell_free: Vec<u32>, roots: Vec<Slot>, cell_roots: Vec<u32>) -> u64 {
     strs.sole_grow_id = STR_NO_GROW
     gc_reset_marks(mut gc, heap, strs, cells)
     let big_marks: Vec<u8> = []
@@ -149,11 +164,26 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
     for r in roots {
         gc_mark_slot(mut gc, mut grey, mut big_marks, 0u64, r)
     }
+    for cid in cell_roots {
+        gc_mark_cell(mut gc, mut grey, mut big_marks, 0u64, cells, cid)
+    }
     gc_ephemerons(mut gc, heap, mut grey, cells, 0u64, mut big_marks)
     let stores: Vec<u32> = gc_live_stores(gc, heap)
     gc_weak_sweep(mut heap, gc)
     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
     gc_sweep_strs(mut gc, mut strs)
+    // Clear and recycle unmarked closure cells so dead captured values are never retained and
+    // snapshots never observe a dangling Slot inside `vm.cells`.
+    cell_free.clear()
+    let cn: u64 = cells.len()
+    let ci: u64 = 0u64
+    while ci < cn {
+        if gc.cell_marked[ci] == GC_WHITE {
+            cells[ci] = SLOT_UNDEF
+            cell_free.push(ci.to_u32())
+        }
+        ci += 1u64
+    }
     let live: u64 = gc.live_objs
     if live > gc.peak_objs { gc.peak_objs = live }
     gc.collections += 1u64
@@ -178,7 +208,7 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
 /// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
 /// `log_bytes` is added unchanged, because the console log is heap the program caused.
-priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
+priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, cell_roots: Vec<u32>, log_bytes: u64) -> u64 {
     let marks: GcState = gc_marks_for(heap, strs, cells)
     let big_count: u64 = heap.bigints.len()
     let big_marks: Vec<u8> = gc_zeroes(big_count)
@@ -186,6 +216,9 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Ve
     gc_mark_builtins(mut marks, heap, mut grey, strs)
     for r in roots {
         gc_mark_slot(mut marks, mut grey, mut big_marks, big_count, r)
+    }
+    for cid in cell_roots {
+        gc_mark_cell(mut marks, mut grey, mut big_marks, big_count, cells, cid)
     }
     gc_ephemerons(mut marks, heap, mut grey, cells, big_count, mut big_marks)
     let total: u64 = log_bytes
@@ -563,6 +596,10 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
                 let cell: u32 = heap.closures[p].upvals[j]
                 gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cell)
             }
+            let btc: i32 = heap.closures[p].bound_this_cell
+            if btc >= 0i32 {
+                gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, btc.to_u32())
+            }
             let bound_this: Slot = heap.closures[p].bound_this
             if !val_is_uninit(bound_this) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, bound_this) }
             let home: Slot = heap.closures[p].home
@@ -644,9 +681,16 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
     if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
         if p < heap.generators.len() {
             let nl: u64 = heap.generators[p].saved.locals.len()
+            let gen_live: bool = heap.generators[p].state != GEN_COMPLETED
+            let cell_len: u64 = cells.len()
             for j in 0..nl {
                 let s: Slot = heap.generators[p].saved.locals[j]
                 gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+                if gen_live {
+                    if gc_maybe_cell_id(s, cell_len) is .Some(cid) {
+                        gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cid)
+                    }
+                }
             }
             let nu: u64 = heap.generators[p].saved.upvals.len()
             for j in 0..nu {
