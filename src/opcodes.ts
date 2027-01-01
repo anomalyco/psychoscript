@@ -21,6 +21,11 @@ export class UnloadedCell {
   constructor(
     readonly key: string,
     readonly names: ReadonlyArray<string>,
+    /**
+     * The session bindings the group's closures reach by name, which resolve to whatever binding has the name when the
+     * group loads. `undefined` when not known, which makes a redeclaration load the group whatever name it replaces.
+     */
+    readonly refs?: ReadonlySet<string>,
   ) {}
 }
 

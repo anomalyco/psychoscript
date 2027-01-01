@@ -2,27 +2,29 @@
 
 ## Unreleased
 
+- Fix (sessions): a closure that `unload()` or `trim()` paged out keeps the binding it closed over when a later cell
+  redeclares that name with `let`, `const` or `class`, as it does when nothing is unloaded. Before, it loaded against
+  the new binding, so `let a = 1; const f = () => ++a`, an unload, then `let a = 10` gave `[f(), a]` as `[11, 11]`
+  instead of `[2, 10]`. A cell that replaces a binding now also loads the unloaded groups that refer to it, and a
+  session snapshot records which names each unloaded group refers to. Snapshot format 7: saved runs, sessions and
+  unloaded groups from earlier builds don't restore.
 - Blood: added `rt_snapshot_to_bytes_bounded(rt, max_bytes)` (checks an O(1) lower bound including cumulative REPL
   source bytes before allocating, writes into a single buffer with the 16-byte `PSB1` header reserved up front, and
   aborts early inside encoder loops when exceeding `max_bytes`), and exposed the `DIAG_*` diagnostic kind constants and
   `diag_kind_name` as `pub`. Also preserved fatal `Diagnostic.kind` when parsing REPL per-cell bindings and enforced
   `vm_check_heap_limit` after resuming a REPL cell.
-
 - Blood: added persistent REPL sessions (`rt_repl_start`, `rt_repl_add_host_global`, `rt_repl_eval_resumable`,
   `rt_repl_eval_resumable_batch`, `rt_repl_cancel`, `rt_repl_bindings_json`, `rt_is_repl`, `rt_repl_is_busy`) alongside
   existing `rt_session_start`/`rt_session_call`, with persistent top-level `var`/`let`/`const`/`function`/`class` cells,
   redeclaration rules, host-global and per-cell binding shadowing guards, isolated per-cell logs/limits, rollback of
   uninitialized declarations and orphan TDZ adoption, and `PSB1` v2 snapshot round-trips (idle and mid-cell suspended).
-
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the
   aborted session VM. Ordinary exceptions thrown after a resume still keep the session alive.
-
 - Blood: `rt_resume_call` no longer charges the time a run spent waiting for a suspended host call to `timeout_ms` or
   `slice_ms`, so a late answer no longer stops the run with `TimeoutExceeded` / a slice failure. The program work done
   while settling the call (its promise jobs) is now charged instead of being dropped.
-
 - Blood: a promise rejected and never awaited after a suspended host call was answered with `rt_resume_call` now
   becomes a `warnings` diagnostic, as it already did before the first suspension and does in the TypeScript engine.
   Before, the run ended `ok` with no warning.
