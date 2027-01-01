@@ -3033,13 +3033,15 @@ priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     let holder: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
     obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, snap_val, PROP_DEFAULT)
     vm.temp_roots.push(val_obj(holder))
-    let si: u64 = 0u64
-    while si < snaps.len() {
-        let rv: Slot = snaps[si].raw_val
-        if val_is_str(rv) || val_is_obj(rv) || val_is_big(rv) { vm.temp_roots.push(rv) }
-        let ssid: u32 = snaps[si].source_sid
-        if ssid != 0u32 { vm.temp_roots.push(val_str(ssid)) }
-        si += 1u64
+    if root_snap >= 0i32 {
+        let si: u64 = 0u64
+        while si < snaps.len() {
+            let rv: Slot = snaps[si].raw_val
+            if val_is_str(rv) || val_is_obj(rv) || val_is_big(rv) { vm.temp_roots.push(rv) }
+            let ssid: u32 = snaps[si].source_sid
+            if ssid != 0u32 { vm.temp_roots.push(val_str(ssid)) }
+            si += 1u64
+        }
     }
     let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps)
     vm.temp_roots.truncate(rmark)

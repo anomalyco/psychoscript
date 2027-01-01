@@ -1361,5 +1361,23 @@ test "runtime: Map.groupBy, arguments, JSON.parse reviver, and Object.groupBy st
         assert rt_set_limits(mut rt4, lim4) is .None
         let o4: OutcomeData = rt_eval(mut rt4, "function* g() { for (let i = 0; i < 33000; i++) yield i; yield { x: 1 }; } const m = Object.groupBy(g(), (_, i) => i === 32900 ? 'k' + i : 'k'); return m.k[m.k.length - 1].x;")
         assert o4.ok && o4.value_json == "1"
+
+        // 5. Object.groupBy: uninterned lone-surrogate key stays rooted across GC (not recycled/merged).
+        let rt5: Runtime = rt_new()
+        assert rt_set_limits(mut rt5, lim128) is .None
+        let o5: OutcomeData = rt_eval(mut rt5, "return Object.keys(Object.groupBy(Array.from({ length: 1100 }), (_, i) => i === 0 ? String.fromCharCode(0xD800) : i === 1050 ? 'k' + i : 'k')).length;")
+        assert o5.ok && o5.value_json == "3"
+
+        // 6. Object.groupBy: large string group keys are counted during mid-walk heap measurements.
+        let rt6: Runtime = rt_new()
+        assert rt_set_limits(mut rt6, lim4) is .None
+        let o6: OutcomeData = rt_eval(mut rt6, "const p = 'x'.repeat(50000); Object.groupBy(Array.from({ length: 100 }), (_, i) => { const s = '' + i; return p + s; }); return 1;")
+        assert !o6.ok && o6.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 7. Object.groupBy: keyv stays rooted across ToPropertyKey (toString -> valueOf).
+        let rt7: Runtime = rt_new()
+        assert rt_set_limits(mut rt7, lim128) is .None
+        let o7: OutcomeData = rt_eval(mut rt7, "const ts = () => { let s = ''; for (let j = 0; j < 20; j++) s = 'k' + j; return {}; }; return Object.groupBy(Array.from({ length: 1100 }), (_, i) => { if (i !== 1000) return 'k'; const o = { valueOf: () => 'ok' }; o.toString = ts; return o; }).ok.length;")
+        assert o7.ok && o7.value_json == "1"
     }
 }
