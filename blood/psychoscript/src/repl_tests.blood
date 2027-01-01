@@ -407,7 +407,7 @@ test "repl: cleanup finishes fatal generators, releases return values, refreshes
         obj_lim.max_objects = 2u64
         assert rt_set_limits(mut rt2, obj_lim) is .None
         let bad_cb: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, "1", "{\"a\":{\"b\":{\"c\":{\"d\":1}}}}")
-        assert !bad_cb.ok
+        assert !bad_cb.ok && bad_cb.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
         assert rt_set_limits(mut rt2, diag_limits_default()) is .None
         assert rt_snapshot_to_bytes(rt2) is .Ok(_)
         assert trp_ok_with(mut rt2, "a", "{\"a\":7}") == "7"
@@ -459,5 +459,41 @@ test "repl: rt_snapshot_to_bytes_bounded enforces exact cap and DIAG_* / diag_ki
         assert ps.DIAG_MEMORY_LIMIT_EXCEEDED == 5u8
         assert ps.DIAG_OBJECT_LIMIT_EXCEEDED == 10u8
         assert ps.DIAG_STRING_LIMIT_EXCEEDED == 11u8
+    }
+}
+
+test "repl: binding-parse preserves heap-limit kind, resume checks heap limit, and failed return counts sources_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        // A committed cell whose return fails serialization still increments sources_bytes.
+        let before_sb: u64 = rt.active_vm.repl.sources_bytes
+        let bad_ret: OutcomeData = trp_err(mut rt, "return 1n")
+        assert bad_ret.error.kind == ps.DIAG_INVALID_DATA_VALUE
+        assert rt.active_vm.repl.sources_bytes > before_sb
+
+        // Retain ~300 KB, then lower max_heap_bytes below it and pass cell_bindings_json:
+        // the error must preserve DIAG_MEMORY_LIMIT_EXCEEDED (not downgrade to DIAG_EXECUTION_FAILURE).
+        assert trp_ok(mut rt, "const hold = 'a'.repeat(300000)") == "null"
+        let tiny: VmLimits = diag_limits_default()
+        tiny.has_max_heap_bytes = true
+        tiny.max_heap_bytes = 65536u64
+        assert rt_set_limits(mut rt, tiny) is .None
+        let cb_oom: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "1", "{\"k\":{\"v\":1}}")
+        assert !cb_oom.ok && cb_oom.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt_snapshot_to_bytes(rt) is .Ok(_)
+
+        // Resumed REPL cell allocating past max_heap_bytes (even below the 1/8 meter slack)
+        // must fail with DIAG_MEMORY_LIMIT_EXCEEDED on resume.
+        let rt2: Runtime = trp_new()
+        assert trp_ok(mut rt2, "const keep = 'b'.repeat(1000000)") == "null"
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = rt2.last_heap_bytes + 50_000u64
+        assert rt_set_limits(mut rt2, lim) is .None
+        let s: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, "await job(1); const bump = 'c'.repeat(100000); bump.length", "")
+        assert s.ok && rt_repl_is_busy(rt2)
+        let r: OutcomeData = rt_resume_call(mut rt2, 1u64, false, "", "1")
+        assert !r.ok && r.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+        assert !rt_repl_is_busy(rt2)
     }
 }

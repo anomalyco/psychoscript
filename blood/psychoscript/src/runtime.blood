@@ -305,6 +305,9 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     vm_resume_loop(mut rt.active_vm)
     prom_drain_jobs(mut rt.active_vm)
     if rt.is_repl {
+        if !rt.active_vm.has_fatal && !rt.active_vm.has_exception {
+            let _: bool = vm_check_heap_limit(mut rt.active_vm)
+        }
         return rt_repl_settle_or_suspend(mut rt)
     }
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
