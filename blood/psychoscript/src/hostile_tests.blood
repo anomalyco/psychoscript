@@ -448,3 +448,170 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         }
     }
 }
+
+test "hostile: max_output_bytes charges one newline byte per log line" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // Zero bytes drops even empty lines.
+        let zero_lim: VmLimits = diag_limits_default()
+        zero_lim.has_max_output_bytes = true
+        zero_lim.max_output_bytes = 0u64
+        let rt0: Runtime = thost_session(zero_lim, """
+return {
+    emit() { console.log(""); console.log("abc"); return 1; },
+};
+""")
+        let o0: OutcomeData = rt_session_call(mut rt0, "emit", "[]")
+        assert o0.ok
+        assert rt0.active_vm.logs.len() == 0u64
+        assert rt0.active_vm.log_bytes == 0u64
+        assert rt0.active_vm.dropped_logs == 2u64
+        assert o0.truncated
+
+        // Empty lines cost 1 byte each, bounding retained entries to max_output_bytes.
+        let cap_lim: VmLimits = diag_limits_default()
+        cap_lim.has_max_output_bytes = true
+        cap_lim.max_output_bytes = 100u64
+        cap_lim.has_max_steps = true
+        cap_lim.max_steps = 500_000u64
+        let rt1: Runtime = thost_session(cap_lim, """
+return {
+    flood() { for (let i = 0; i < 250; i++) { console.log(""); } return 1; },
+};
+""")
+        let o1: OutcomeData = rt_session_call(mut rt1, "flood", "[]")
+        assert o1.ok
+        assert rt1.active_vm.logs.len() == 100u64
+        assert rt1.active_vm.dropped_logs == 150u64
+        assert o1.truncated
+
+        // More than 4,096 short lines that fit in max_output_bytes stay intact (no line cap).
+        let big_lim: VmLimits = diag_limits_default()
+        big_lim.has_max_output_bytes = true
+        big_lim.max_output_bytes = 65_536u64
+        big_lim.has_max_steps = true
+        big_lim.max_steps = 5_000_000u64
+        let rt2: Runtime = thost_session(big_lim, """
+return {
+    many() { for (let i = 0; i < 5000; i++) { console.log("ok"); } return 1; },
+};
+""")
+        let o2: OutcomeData = rt_session_call(mut rt2, "many", "[]")
+        assert o2.ok
+        assert !o2.truncated
+        assert o2.logs.len() == 5000u64
+        assert rt2.active_vm.dropped_logs == 0u64
+    }
+}
+
+test "hostile: console.count and console.time cap keys and UTF-8 label length" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_output_bytes = true
+        lim.max_output_bytes = 1_000_000u64
+        lim.has_max_steps = true
+        lim.max_steps = 5_000_000u64
+        let rt: Runtime = thost_session(lim, """
+return {
+    fill() {
+        for (let i = 0; i < 1100; i++) {
+            console.count("k" + i);
+            console.time("t" + i);
+        }
+        console.count("k0");
+        console.countReset("k1");
+        console.timeEnd("t0");
+        console.time("t_after_free");
+        return 1;
+    },
+};
+""")
+        let o: OutcomeData = rt_session_call(mut rt, "fill", "[]")
+        assert o.ok
+        assert rt.active_vm.console.counts.len() == 1024u64
+        assert (rt.active_vm.console.counts.lookup_str("k0") ?? 0u64) == 2u64
+        assert (rt.active_vm.console.counts.lookup_str("k1") ?? 99u64) == 0u64
+        assert rt.active_vm.console.counts.lookup_str("k1050") is .None
+        assert rt.active_vm.console.timers.len() == 1024u64
+        assert rt.active_vm.console.timers.lookup_str("t0") is .None
+        assert rt.active_vm.console.timers.lookup_str("t_after_free") is .Some(_)
+        assert rt.active_vm.console.timers.lookup_str("t1050") is .None
+
+        // Multi-byte UTF-8 label straddling byte 256 (255 ASCII + 2-byte U+00E9) truncates cleanly.
+        let rt_lbl: Runtime = thost_session(lim, """
+return {
+    run() {
+        const longLbl = "a".repeat(255) + "\\u00e9" + "tail";
+        console.count(longLbl);
+        console.count(longLbl);
+        console.countReset(longLbl);
+        console.time(longLbl);
+        console.timeEnd(longLbl);
+        console.count(["b".repeat(300)]);
+        return 1;
+    },
+};
+""")
+        let ol: OutcomeData = rt_session_call(mut rt_lbl, "run", "[]")
+        assert ol.ok
+        let keys: Vec<str> = rt_lbl.active_vm.console.counts.keys()
+        assert keys.len() == 2u64
+        for k in keys {
+            assert k.len() <= 256u64
+            assert std.bytes.is_valid_utf8(k)
+        }
+        assert rt_lbl.active_vm.console.timers.len() == 0u64
+
+        // max_output_bytes == 0 drops all emitted lines while keeping exact count/time semantics.
+        let zero: VmLimits = diag_limits_default()
+        zero.has_max_output_bytes = true
+        zero.max_output_bytes = 0u64
+        let rt0: Runtime = thost_session(zero, """
+return {
+    run() {
+        console.count("x");
+        console.countReset("x");
+        console.time("y");
+        console.time("y");
+        return 1;
+    },
+};
+""")
+        let o0: OutcomeData = rt_session_call(mut rt0, "run", "[]")
+        assert o0.ok
+        assert rt0.active_vm.logs.len() == 0u64
+        // 1 line from console.count("x") + 1 duplicate-label warning from second console.time("y").
+        assert rt0.active_vm.dropped_logs == 2u64
+    }
+}
+
+test "hostile: worst-case periodic str_index_of and str_last_index_of complete linearly" {
+    let tbl: StrTable = str_table_new()
+    let n: u64 = 40_000u64
+    let m: u64 = 20_000u64
+
+    // ASCII forward (rare-byte pair 'z' repeats everywhere, mismatch on common 'e').
+    let az_h: Vec<u8> = Vec.filled<u8>(n, 'z')
+    let az_n: Vec<u8> = Vec.filled<u8>(m, 'z')
+    az_n[m - 1u64] = 'e'
+    let az_hid: u32 = str_alloc_from_ascii_bytes(mut tbl, az_h.view_of())
+    let az_nid: u32 = str_alloc_from_ascii_bytes(mut tbl, az_n.view_of())
+    assert str_index_of(tbl, az_hid, az_nid, 0u64) == -1i64
+
+    // ASCII reverse (mismatch at index 0 and near middle with matching endpoints).
+    let ar_n: Vec<u8> = Vec.filled<u8>(m, 'z')
+    ar_n[0u64] = 'e'
+    let ar_nid: u32 = str_alloc_from_ascii_bytes(mut tbl, ar_n.view_of())
+    assert str_last_index_of(tbl, az_hid, ar_nid, n) == -1i64
+
+    // Non-ASCII BMP forward and reverse.
+    let u_h: Vec<u16> = Vec.filled<u16>(n, 0x00e9u16)
+    let u_nf: Vec<u16> = Vec.filled<u16>(m, 0x00e9u16)
+    u_nf[m - 1u64] = 0x00e8u16
+    let u_nr: Vec<u16> = Vec.filled<u16>(m, 0x00e9u16)
+    u_nr[0u64] = 0x00e8u16
+    let u_hid: u32 = str_alloc_utf16(mut tbl, move u_h)
+    let u_nfid: u32 = str_alloc_utf16(mut tbl, move u_nf)
+    let u_nrid: u32 = str_alloc_utf16(mut tbl, move u_nr)
+    assert str_index_of(tbl, u_hid, u_nfid, 0u64) == -1i64
+    assert str_last_index_of(tbl, u_hid, u_nrid, n) == -1i64
+}

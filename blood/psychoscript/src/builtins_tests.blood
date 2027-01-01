@@ -722,3 +722,79 @@ test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
     }
 }
 
+test "builtins: str_index_of and str_last_index_of cover ASCII, BMP, surrogates, and periodic inputs" {
+    let tbl: StrTable = str_table_new()
+    let empty: u32 = str_intern(mut tbl, "")
+
+    // ASCII: empty needle, from clamping, 1-unit, overlapping, and >16-byte periodic needles.
+    let ab: u32 = str_intern(mut tbl, "abababa")
+    let aba: u32 = str_intern(mut tbl, "aba")
+    let a1: u32 = str_intern(mut tbl, "a")
+    assert str_index_of(tbl, ab, empty, 0u64) == 0i64
+    assert str_index_of(tbl, ab, empty, 4u64) == 4i64
+    assert str_index_of(tbl, ab, empty, 99u64) == 7i64
+    assert str_last_index_of(tbl, ab, empty, 4u64) == 4i64
+    assert str_last_index_of(tbl, ab, empty, 99u64) == 7i64
+    assert str_index_of(tbl, ab, aba, 0u64) == 0i64
+    assert str_index_of(tbl, ab, aba, 1u64) == 2i64
+    assert str_index_of(tbl, ab, aba, 5u64) == -1i64
+    assert str_last_index_of(tbl, ab, aba, 99u64) == 4i64
+    assert str_last_index_of(tbl, ab, aba, 3u64) == 2i64
+    assert str_last_index_of(tbl, ab, aba, 1u64) == 0i64
+    assert str_last_index_of(tbl, ab, a1, 5u64) == 4i64
+    assert str_index_of(tbl, aba, ab, 0u64) == -1i64
+    assert str_last_index_of(tbl, aba, ab, 99u64) == -1i64
+
+    let long_hay: u32 = str_intern(mut tbl, "zzzzzzzzzzzzzzzzzzzzzzzzzezzzzzzzzzzzzzzzzzzzzze")
+    let long_ndl: u32 = str_intern(mut tbl, "zzzzzzzzzzzzzzzzze")
+    let long_miss: u32 = str_intern(mut tbl, "zzzzzzzzzzzzzzzzzq")
+    assert str_index_of(tbl, long_hay, long_ndl, 0u64) == 8i64
+    assert str_index_of(tbl, long_hay, long_ndl, 9u64) == 30i64
+    assert str_index_of(tbl, long_hay, long_miss, 0u64) == -1i64
+    assert str_last_index_of(tbl, long_hay, long_ndl, 99u64) == 30i64
+    assert str_last_index_of(tbl, long_hay, long_ndl, 29u64) == 8i64
+    assert str_last_index_of(tbl, long_hay, long_ndl, 7u64) == -1i64
+    assert str_last_index_of(tbl, long_hay, long_miss, 99u64) == -1i64
+
+    // Non-ASCII BMP overlapping and 1-unit search.
+    let bmp_hay: u32 = str_alloc(mut tbl, "\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}")
+    let bmp_ndl: u32 = str_alloc(mut tbl, "\u{00e9}a\u{00e9}")
+    let bmp_one: u32 = str_alloc(mut tbl, "\u{00e9}")
+    let bmp_miss: u32 = str_alloc(mut tbl, "\u{00e9}\u{00e9}")
+    assert str_index_of(tbl, bmp_hay, empty, 99u64) == 7i64
+    assert str_index_of(tbl, bmp_hay, bmp_one, 1u64) == 2i64
+    assert str_last_index_of(tbl, bmp_hay, bmp_one, 5u64) == 4i64
+    assert str_index_of(tbl, bmp_hay, bmp_ndl, 0u64) == 0i64
+    assert str_index_of(tbl, bmp_hay, bmp_ndl, 1u64) == 2i64
+    assert str_index_of(tbl, bmp_hay, bmp_ndl, 5u64) == -1i64
+    assert str_last_index_of(tbl, bmp_hay, bmp_ndl, 99u64) == 4i64
+    assert str_last_index_of(tbl, bmp_hay, bmp_ndl, 3u64) == 2i64
+    assert str_last_index_of(tbl, bmp_hay, bmp_ndl, 1u64) == 0i64
+    assert str_index_of(tbl, bmp_hay, bmp_miss, 0u64) == -1i64
+    assert str_last_index_of(tbl, bmp_hay, bmp_miss, 99u64) == -1i64
+
+    // Surrogate pairs (UTF-16 code-unit indexing, including lone-surrogate half matches).
+    let sur_units: Vec<u16> = [0x0061u16, 0xD83Du16, 0xDE00u16, 0xD83Du16, 0xDE00u16, 0x0062u16]
+    let sur_hay: u32 = str_alloc_utf16(mut tbl, move sur_units)
+    let pair: u32 = str_alloc_utf16(mut tbl, [0xD83Du16, 0xDE00u16])
+    let cross: u32 = str_alloc_utf16(mut tbl, [0xDE00u16, 0xD83Du16])
+    let lo_only: u32 = str_alloc_utf16(mut tbl, [0xDE00u16])
+    assert str_index_of(tbl, sur_hay, pair, 0u64) == 1i64
+    assert str_index_of(tbl, sur_hay, pair, 2u64) == 3i64
+    assert str_last_index_of(tbl, sur_hay, pair, 99u64) == 3i64
+    assert str_last_index_of(tbl, sur_hay, pair, 2u64) == 1i64
+    assert str_last_index_of(tbl, sur_hay, pair, 0u64) == -1i64
+    assert str_index_of(tbl, sur_hay, cross, 0u64) == 2i64
+    assert str_last_index_of(tbl, sur_hay, cross, 99u64) == 2i64
+    assert str_index_of(tbl, sur_hay, lo_only, 0u64) == 2i64
+    assert str_last_index_of(tbl, sur_hay, lo_only, 99u64) == 4i64
+
+    // Mixed ASCII / non-ASCII haystack and needle.
+    assert str_index_of(tbl, ab, bmp_ndl, 0u64) == -1i64
+    assert str_last_index_of(tbl, ab, bmp_ndl, 99u64) == -1i64
+    let mixed_hay: u32 = str_alloc(mut tbl, "\u{00e9}abcabc")
+    let abc: u32 = str_intern(mut tbl, "abc")
+    assert str_index_of(tbl, mixed_hay, abc, 0u64) == 1i64
+    assert str_last_index_of(tbl, mixed_hay, abc, 99u64) == 4i64
+    assert str_last_index_of(tbl, mixed_hay, abc, 3u64) == 1i64
+}

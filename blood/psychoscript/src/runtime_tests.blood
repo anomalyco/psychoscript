@@ -937,3 +937,433 @@ return {
         assert trt_result(mut rt3, "status", "[]") == "\"alive\""
     }
 }
+
+test "runtime: rt_set_limits propagates to an active session and suspended run" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trt_session("""
+return {
+    spin(n) { let s = 0; for (let i = 0; i < n; i++) { s += i; } return s; },
+    ping() { return 1; },
+};
+""")
+        // Refused limits leave the active VM unchanged.
+        let bad: VmLimits = trt_steps(0u64)
+        assert rt_set_limits(mut rt, bad) is .Some(_)
+        assert !rt.active_vm.limits.has_max_steps
+
+        // Heap limit propagates immediately into both active_vm.limits and active_vm.meter.
+        let hlim: VmLimits = trt_heap(2_000_000u64)
+        assert rt_set_limits(mut rt, hlim) is .None
+        assert rt.active_vm.limits.has_max_heap_bytes
+        assert rt.active_vm.limits.max_heap_bytes == 2_000_000u64
+        assert rt.active_vm.meter.has_limit
+        assert rt.active_vm.meter.limit == 2_000_000u64
+
+        // Clearing the heap limit clears the meter too, and tightening max_steps stops a call.
+        let slim: VmLimits = trt_steps(200u64)
+        assert rt_set_limits(mut rt, slim) is .None
+        assert !rt.active_vm.meter.has_limit
+        assert rt.active_vm.meter.limit == 0u64
+        assert rt.active_vm.limits.has_max_steps && rt.active_vm.limits.max_steps == 200u64
+        let stopped: OutcomeData = rt_session_call(mut rt, "spin", "[50000]")
+        assert !stopped.ok
+        assert stopped.error.kind == DIAG_STEP_EXCEEDED
+
+        // Tightening max_steps while suspended applies on rt_resume_call.
+        let sus: Runtime = trt_job_runtime()
+        assert rt_eval_resumable(mut sus, "await job(1); let s = 0; for (let i = 0; i < 50000; i++) { s += i; } return s;").ok
+        assert rt_set_limits(mut sus, trt_steps(200u64)) is .None
+        let resumed: OutcomeData = rt_resume_call(mut sus, 1u64, false, "", "1")
+        assert !resumed.ok
+        assert resumed.error.kind == DIAG_STEP_EXCEEDED
+
+        // Snapshot-persisted maxObjects is retained in either call order and clamped to the
+        // stricter of the snapshot and runtime limit.
+        let src_rt: Runtime = rt_new()
+        let olim: VmLimits = diag_limits_default()
+        olim.has_max_objects = true
+        olim.max_objects = 50_000u64
+        assert rt_set_limits(mut src_rt, olim) is .None
+        assert rt_session_start(mut src_rt, "return { ok() { return 7; } };").ok
+        let snap: Vec<u8> = trt_snapshot(src_rt)
+
+        let dst_default: Runtime = rt_new()
+        trt_restore(mut dst_default, snap)
+        assert trt_result(mut dst_default, "ok", "[]") == "7"
+        assert dst_default.active_vm.limits.has_max_objects
+        assert dst_default.active_vm.limits.max_objects == 50_000u64
+        // Restore-then-set without max_objects (as in the C ABI) keeps the persisted cap.
+        assert rt_set_limits(mut dst_default, trt_steps(5_000u64)) is .None
+        assert dst_default.active_vm.limits.has_max_objects
+        assert dst_default.active_vm.limits.max_objects == 50_000u64
+        // A looser explicit cap cannot widen the persisted cap.
+        let loose_lim: VmLimits = diag_limits_default()
+        loose_lim.has_max_objects = true
+        loose_lim.max_objects = 100_000u64
+        assert rt_set_limits(mut dst_default, loose_lim) is .None
+        assert dst_default.active_vm.limits.max_objects == 50_000u64
+
+        // A stricter explicit cap wins in set-then-restore and restore-then-set orders.
+        let dst_strict: Runtime = rt_new()
+        let strict_lim: VmLimits = diag_limits_default()
+        strict_lim.has_max_objects = true
+        strict_lim.max_objects = 40_000u64
+        assert rt_set_limits(mut dst_strict, strict_lim) is .None
+        trt_restore(mut dst_strict, snap)
+        assert dst_strict.active_vm.limits.has_max_objects
+        assert dst_strict.active_vm.limits.max_objects == 40_000u64
+        assert trt_result(mut dst_strict, "ok", "[]") == "7"
+        assert dst_strict.active_vm.limits.max_objects == 40_000u64
+
+        // On a non-snapshot session, rt_set_limits can still clear or raise max_objects.
+        assert rt_set_limits(mut src_rt, diag_limits_default()) is .None
+        assert !src_rt.active_vm.limits.has_max_objects
+
+        // Snapshot-persisted maxResultBytes is enforced in both call orders (session and resume).
+        let rsrc: Runtime = rt_new()
+        let rlim: VmLimits = diag_limits_default()
+        rlim.has_max_result_bytes = true
+        rlim.max_result_bytes = 8u64
+        assert rt_set_limits(mut rsrc, rlim) is .None
+        assert rt_session_start(mut rsrc, "return { big() { return '0123456789abcdef'; }, small() { return 'ok'; } };").ok
+        let rsnap: Vec<u8> = trt_snapshot(rsrc)
+
+        let rdst1: Runtime = rt_new()
+        trt_restore(mut rdst1, rsnap)
+        let rbig1: OutcomeData = rt_session_call(mut rdst1, "big", "[]")
+        assert !rbig1.ok && rbig1.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        let rloose: VmLimits = diag_limits_default()
+        rloose.has_max_result_bytes = true
+        rloose.max_result_bytes = 5_000u64
+        assert rt_set_limits(mut rdst1, rloose) is .None
+        let rbig2: OutcomeData = rt_session_call(mut rdst1, "big", "[]")
+        assert !rbig2.ok && rbig2.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        assert trt_result(mut rdst1, "small", "[]") == "\"ok\""
+
+        let rdst2: Runtime = rt_new()
+        assert rt_set_limits(mut rdst2, rloose) is .None
+        trt_restore(mut rdst2, rsnap)
+        let rbig3: OutcomeData = rt_session_call(mut rdst2, "big", "[]")
+        assert !rbig3.ok && rbig3.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        let rstrict: VmLimits = diag_limits_default()
+        rstrict.has_max_result_bytes = true
+        rstrict.max_result_bytes = 2u64
+        assert rt_set_limits(mut rdst2, rstrict) is .None
+        let rsmall_cut: OutcomeData = rt_session_call(mut rdst2, "small", "[]")
+        assert !rsmall_cut.ok && rsmall_cut.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+
+        // Suspended (non-session) run restored into a looser runtime also enforces maxResultBytes.
+        let rsus: Runtime = trt_job_runtime()
+        assert rt_set_limits(mut rsus, rlim) is .None
+        assert rt_eval_resumable(mut rsus, "await job(1); return '0123456789abcdef';").ok
+        let rsus_snap: Vec<u8> = trt_snapshot(rsus)
+        let rsus_dst: Runtime = trt_job_runtime()
+        assert rt_set_limits(mut rsus_dst, rloose) is .None
+        trt_restore(mut rsus_dst, rsus_snap)
+        let rsus_out: OutcomeData = rt_resume_call(mut rsus_dst, 1u64, false, "", "1")
+        assert !rsus_out.ok && rsus_out.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+    }
+}
+
+test "runtime: rt_reset_call_budget clears session logs and dropped_logs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, trt_output(10u64)) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+return {
+    noisy() { console.log("12345"); console.log("overflow-line"); return 1; },
+    quiet() { console.log("ok"); return 2; },
+};
+""")
+        assert started.ok
+        let first: OutcomeData = rt_session_call(mut rt, "noisy", "[]")
+        assert first.ok
+        assert rt.active_vm.dropped_logs == 1u64
+        assert rt.active_vm.log_bytes == 5u64
+
+        let second: OutcomeData = rt_session_call(mut rt, "quiet", "[]")
+        assert second.ok
+        assert !second.truncated
+        assert second.logs.len() == 1u64
+        assert second.logs[0u64] == "ok"
+        assert rt.active_vm.dropped_logs == 0u64
+        assert rt.active_vm.log_bytes == 2u64
+
+        let mod_out: OutcomeData = rt_session_eval_module(mut rt, "m.js", "console.log('m');")
+        assert mod_out.ok
+        assert mod_out.logs.len() == 1u64
+        assert mod_out.logs[0u64] == "m"
+        assert rt.active_vm.log_bytes == 1u64
+    }
+}
+
+test "runtime: rt_set_modules_enabled gates host_module across eval, session, and snapshot" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // Default is true.
+        let rt: Runtime = rt_new()
+        let ok_req: OutcomeData = rt_eval(mut rt, "const u = require('util'); return typeof u.TextEncoder;")
+        assert ok_req.ok && ok_req.value_json == "\"function\""
+
+        // Disabling blocks require() and dynamic import() (rejected promise), including globals.
+        rt_set_bindings_json(mut rt, "{\"secretMod\":{\"v\":42}}")
+        rt_set_modules_enabled(mut rt, false)
+        let bad_req: OutcomeData = rt_eval(mut rt, "return require('secretMod');")
+        assert !bad_req.ok
+        assert bad_req.error.message.contains("module imports are disabled")
+        let bad_ps: OutcomeData = rt_eval(mut rt, "return __ps_module('secretMod');")
+        assert !bad_ps.ok
+        assert bad_ps.error.message.contains("module imports are disabled")
+        let bad_dyn: OutcomeData = rt_eval(mut rt, """
+try {
+    await import('util');
+    return 'allowed';
+} catch (e) {
+    return e.message;
+}
+""")
+        assert bad_dyn.ok
+        assert bad_dyn.value_json.contains("module imports are disabled")
+
+        // Toggling on an active session gates even a previously cached module.
+        let sess: Runtime = trt_session("""
+return {
+    load() { return typeof require('util').TextEncoder; },
+};
+""")
+        assert trt_result(mut sess, "load", "[]") == "\"function\""
+        rt_set_modules_enabled(mut sess, false)
+        let blocked: OutcomeData = rt_session_call(mut sess, "load", "[]")
+        assert !blocked.ok
+        assert blocked.error.message.contains("module imports are disabled")
+
+        // Snapshot restored into a runtime with modules disabled stays gated.
+        let snap: Vec<u8> = trt_snapshot(sess)
+        let dst: Runtime = rt_new()
+        rt_set_modules_enabled(mut dst, false)
+        trt_restore(mut dst, snap)
+        let dst_blocked: OutcomeData = rt_session_call(mut dst, "load", "[]")
+        assert !dst_blocked.ok
+        assert dst_blocked.error.message.contains("module imports are disabled")
+
+        // Re-enabling restores access.
+        rt_set_modules_enabled(mut dst, true)
+        assert trt_result(mut dst, "load", "[]") == "\"function\""
+    }
+}
+
+test "runtime: rt_clear_global removes globals, globalThis properties, and clears cache" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // No-op when no VM is active.
+        let idle: Runtime = rt_new()
+        rt_clear_global(mut idle, "missing")
+
+        let rt: Runtime = rt_new()
+        rt_set_bindings_json(mut rt, "{\"tempToken\":\"abc\",\"keep\":9}")
+        let started: OutcomeData = rt_session_start(mut rt, """
+return {
+    readToken() { return typeof tempToken === 'undefined' ? 'gone' : tempToken; },
+    reqToken() { return require('tempToken'); },
+    async impToken() { return (await import('tempToken')).default; },
+    readKeep() { return keep; },
+};
+""")
+        assert started.ok
+        assert trt_result(mut rt, "readToken", "[]") == "\"abc\""
+        assert trt_result(mut rt, "reqToken", "[]") == "\"abc\""
+        assert trt_result(mut rt, "impToken", "[]") == "\"abc\""
+        assert !rt.active_vm.modules_loaded.is_empty()
+        assert !rt.active_vm.module_ns_cache.is_empty()
+        assert !rt.active_vm.module_roots.is_empty()
+        let via_key: u32 = str_intern(mut rt.active_vm.strs, "viaGlobalThis")
+        let gobj: u32 = rt.active_vm.global_obj
+        assert gobj != TV_NO_OID
+        obj_define_prop(mut rt.active_vm.heap, gobj, via_key, false, val_num(123.0), PROP_DEFAULT)
+        assert obj_get_own(rt.active_vm.heap, gobj, via_key, false) is .Some(_)
+
+        // Clearing a nonexistent key does not intern a new atom.
+        let intern_before: u64 = rt.active_vm.strs.intern.len()
+        rt_clear_global(mut rt, "__never_interned_global_name__")
+        assert rt.active_vm.strs.intern.len() == intern_before
+
+        // Clearing removes both vm.globals and globalThis own properties and invalidates glob_cache.
+        rt.active_vm.glob_cache_idx = 0u32
+        rt.active_vm.glob_cache_val = SLOT_TRUE
+        rt_clear_global(mut rt, "tempToken")
+        assert rt.active_vm.glob_cache_idx == TV_NO_OID
+        assert val_is_undef(rt.active_vm.glob_cache_val)
+        rt_clear_global(mut rt, "viaGlobalThis")
+
+        assert rt.active_vm.modules_loaded.is_empty()
+        assert rt.active_vm.module_ns_cache.is_empty()
+        assert rt.active_vm.module_roots.is_empty()
+        assert trt_result(mut rt, "readToken", "[]") == "\"gone\""
+        assert !rt_session_call(mut rt, "reqToken", "[]").ok
+        assert !rt_session_call(mut rt, "impToken", "[]").ok
+        assert obj_get_own(rt.active_vm.heap, gobj, via_key, false) is .None
+        assert trt_result(mut rt, "readKeep", "[]") == "9"
+
+        // Host bindings stay cleared across snapshot/restore; core built-ins are reinstalled.
+        rt_clear_global(mut rt, "require")
+        let req_key: u32 = str_intern(mut rt.active_vm.strs, "require")
+        assert rt.active_vm.globals.lookup(req_key) is .None
+        let snap: Vec<u8> = trt_snapshot(rt)
+        let restored: Runtime = rt_new()
+        trt_restore(mut restored, snap)
+        assert trt_result(mut restored, "readToken", "[]") == "\"gone\""
+        let r_req_key: u32 = str_intern(mut restored.active_vm.strs, "require")
+        assert restored.active_vm.globals.lookup(r_req_key) is .Some(_)
+        rt_clear_global(mut restored, "require")
+        assert restored.active_vm.globals.lookup(r_req_key) is .None
+    }
+}
+
+test "runtime: tightened live heap limits and post-parse fatals kill cleanly" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // (a) Tightened max_heap_bytes before rt_resume_call with val_json == "" stops before
+        // settling the promise or running the continuation, and marks the session failed.
+        let src: str = """
+return {
+    async waitAndLog() { await job(1); console.log("ran"); return 1; },
+    ping() { console.log("ping"); return 2; },
+    get trap() { console.log("trap"); return () => 3; },
+    take(x) { return x; },
+    async badReject() { return Promise.reject({ toJSON() { while (true) {} } }); },
+};
+"""
+        let rt: Runtime = trt_job_runtime()
+        assert rt_session_start(mut rt, src).ok
+        assert rt_session_call(mut rt, "waitAndLog", "[]").ok
+        assert rt_set_limits(mut rt, trt_heap(1u64)) is .None
+        let res: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "")
+        assert !res.ok
+        assert res.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt.session_failed
+        assert rt.active_vm.logs.is_empty()
+        assert !rt.active_vm.pending_calls[0].settled
+
+        // Tightened max_heap_bytes also stops rt_session_call (with empty args_json and before any
+        // export getter runs) and rt_session_eval_module at entry.
+        let rt_call: Runtime = trt_session(src)
+        assert rt_set_limits(mut rt_call, trt_heap(1u64)) is .None
+        let call_out: OutcomeData = rt_session_call(mut rt_call, "ping", "")
+        assert !call_out.ok
+        assert call_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt_call.session_failed
+        assert rt_call.active_vm.logs.is_empty()
+
+        let rt_get: Runtime = trt_session(src)
+        assert rt_set_limits(mut rt_get, trt_heap(1u64)) is .None
+        let get_out: OutcomeData = rt_session_call(mut rt_get, "trap", "[]")
+        assert !get_out.ok
+        assert get_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt_get.session_failed
+        assert rt_get.active_vm.logs.is_empty()
+
+        let rt_mod: Runtime = trt_session(src)
+        assert rt_set_limits(mut rt_mod, trt_heap(1u64)) is .None
+        let mod_out: OutcomeData = rt_session_eval_module(mut rt_mod, "m.js", "console.log('m');")
+        assert !mod_out.ok
+        assert mod_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt_mod.session_failed
+        assert rt_mod.active_vm.logs.is_empty()
+
+        // (b) A valid JSON array crossing a heap cap above retained heap reports the fatal limit
+        // (not a malformed-JSON error) in both rt_session_call and rt_resume_call.
+        let big: str = "["
+        for i in 0..1024u64 {
+            if i > 0u64 { big.push(",") }
+            big.push("{}")
+        }
+        big.push("]")
+
+        let rt_args: Runtime = trt_session(src)
+        let base_args: u64 = rt_measure(mut rt_args.active_vm)
+        assert rt_set_limits(mut rt_args, trt_heap(base_args + 4096u64)) is .None
+        let args_out: OutcomeData = rt_session_call(mut rt_args, "take", big)
+        assert !args_out.ok
+        assert args_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt_args.session_failed
+
+        let rt_rjson: Runtime = trt_job_runtime()
+        assert rt_session_start(mut rt_rjson, src).ok
+        assert rt_session_call(mut rt_rjson, "waitAndLog", "[]").ok
+        let base_rjson: u64 = rt_measure(mut rt_rjson.active_vm)
+        assert rt_set_limits(mut rt_rjson, trt_heap(base_rjson + 4096u64)) is .None
+        let rjson_out: OutcomeData = rt_resume_call(mut rt_rjson, 1u64, false, "", big)
+        assert !rjson_out.ok
+        assert rjson_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt_rjson.session_failed
+
+        let rt_one: Runtime = trt_job_runtime()
+        assert rt_eval_resumable(mut rt_one, "return await job(1);").ok
+        let base_one: u64 = rt_measure(mut rt_one.active_vm)
+        assert rt_set_limits(mut rt_one, trt_heap(base_one + 4096u64)) is .None
+        let one_out: OutcomeData = rt_resume_call(mut rt_one, 1u64, false, "", big)
+        assert !one_out.ok
+        assert one_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert !rt_one.has_active_vm
+
+        // (c) A fatal limit hit while formatting a rejected session promise kills the session.
+        let rt_rej: Runtime = trt_session(src)
+        assert rt_set_limits(mut rt_rej, trt_steps(2000u64)) is .None
+        let rej_out: OutcomeData = rt_session_call(mut rt_rej, "badReject", "[]")
+        assert !rej_out.ok
+        assert rej_out.error.kind == DIAG_STEP_EXCEEDED
+        assert rt_rej.session_failed
+    }
+}
+
+test "runtime: prefix log truncation and retained log trimming on tightened cap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // (d) Once a line is dropped, later short lines stay dropped even after clearing and
+        // restoring max_output_bytes across suspensions.
+        let rt: Runtime = trt_job_runtime()
+        assert rt_set_limits(mut rt, trt_output(6u64)) is .None
+        let code: str = """
+console.log("ab");
+console.log("0123456789");
+await job(1);
+console.log("x");
+await job(2);
+console.log("y");
+return 1;
+"""
+        assert rt_eval_resumable(mut rt, code).ok
+        assert rt.active_vm.logs.len() == 1u64
+        assert rt.active_vm.logs[0] == "ab"
+        assert rt.active_vm.dropped_logs == 1u64
+
+        assert rt_set_limits(mut rt, diag_limits_default()) is .None
+        assert rt_resume_call(mut rt, 1u64, false, "", "1").ok
+        assert rt.active_vm.logs.len() == 1u64
+        assert rt.active_vm.dropped_logs == 2u64
+
+        assert rt_set_limits(mut rt, trt_output(6u64)) is .None
+        let done: OutcomeData = rt_resume_call(mut rt, 2u64, false, "", "2")
+        assert done.ok
+        assert done.truncated
+        assert done.logs.len() == 2u64
+        assert done.logs[0] == "ab"
+        assert done.logs[1].contains("showing 1 of 4 lines")
+
+        // (e) Tightening max_output_bytes trims already-retained vm.logs to the fitting prefix.
+        let trim: Runtime = trt_job_runtime()
+        let trim_code: str = "console.log('aa');console.log('bb');console.log('cc');await job(1);"
+        assert rt_eval_resumable(mut trim, trim_code).ok
+        assert trim.active_vm.logs.len() == 3u64
+        assert trim.active_vm.log_bytes == 6u64
+        assert trim.active_vm.dropped_logs == 0u64
+
+        assert rt_set_limits(mut trim, trt_output(6u64)) is .None
+        assert trim.active_vm.logs.len() == 2u64
+        assert trim.active_vm.logs[0] == "aa"
+        assert trim.active_vm.logs[1] == "bb"
+        assert trim.active_vm.log_bytes == 4u64
+        assert trim.active_vm.dropped_logs == 1u64
+
+        assert rt_set_limits(mut trim, trt_output(0u64)) is .None
+        assert trim.active_vm.logs.is_empty()
+        assert trim.active_vm.log_bytes == 0u64
+        assert trim.active_vm.dropped_logs == 3u64
+    }
+}
