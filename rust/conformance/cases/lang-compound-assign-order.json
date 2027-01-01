@@ -1,0 +1,30 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": {
+    "postfix": 2,
+    "prefix": 3,
+    "assign": 6,
+    "nested": 4,
+    "conditional": 11,
+    "product": 11,
+    "arrayPattern": 8,
+    "objectPattern": 8,
+    "awaited": 6,
+    "string": "ab",
+    "template": "abc",
+    "builder": "ababcababc",
+    "bigint": "2",
+    "loop": 8,
+    "writesOutside": 5,
+    "minus": 4,
+    "used": [
+      6,
+      6
+    ],
+    "captured": 2,
+    "parameter": 2
+  },
+  "logs": [],
+  "metadata": null
+}

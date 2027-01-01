@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rust engine: `x += …` as a statement now reads `x` before the right side runs, as JavaScript and the TypeScript
+  engine do. When the right side wrote a local `x`, the old value was lost: `let x = 1; x += x++` gave `3` instead of
+  `2`.
+
 - Blood: added `rt_snapshot_to_bytes_bounded(rt, max_bytes)` (checks an O(1) lower bound including cumulative REPL
   source bytes before allocating, writes into a single buffer with the 16-byte `PSB1` header reserved up front, and
   aborts early inside encoder loops when exceeding `max_bytes`), and exposed the `DIAG_*` diagnostic kind constants and

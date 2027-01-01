@@ -1444,6 +1444,8 @@ struct Compiler<'a, 's> {
     switch_scopes: FxHashSet<ScopeId>,
     /// Bindings that assignment cannot change: a named function expression's own name.
     readonly: FxHashSet<SymbolId>,
+    /// Where each symbol is written, in source order, filled on first use (see `expr_writes_symbol`).
+    write_starts: FxHashMap<SymbolId, Vec<u32>>,
     /// The name `await` names were renamed to for parsing (see `rename_await_names`), which compiles as `await`.
     await_alias: Option<String>,
     /// The program names `constructor` as a key or a binding (`Program::names_constructor`). Its strings start as
@@ -1509,6 +1511,7 @@ impl<'a, 's> Compiler<'a, 's> {
             chains: Vec::new(),
             switch_scopes: FxHashSet::default(),
             readonly: FxHashSet::default(),
+            write_starts: FxHashMap::default(),
             await_alias: None,
             names_constructor: false,
             param_tdz: FxHashSet::default(),
@@ -2821,21 +2824,25 @@ impl<'a, 's> Compiler<'a, 's> {
 
     /// Whether `expr` contains any write reference to `target` (assignment, update, or
     /// destructuring target). Because `target` is a non-captured `Store::Local` of the current
-    /// function, nested functions and calls/getters/`valueOf` cannot mutate it; scanning
-    /// `scoping`'s precomputed references is O(1)-stack and avoids walking `expr`.
-    fn expr_writes_symbol(&self, expr: &Expression<'a>, target: SymbolId) -> bool {
+    /// function, nested functions and calls/getters/`valueOf` cannot mutate it; searching
+    /// `scoping`'s precomputed references is O(1)-stack and avoids walking `expr`. They are collected
+    /// once per symbol, so a program of many such statements still compiles in near-linear time.
+    fn expr_writes_symbol(&mut self, expr: &Expression<'a>, target: SymbolId) -> bool {
+        let (scoping, nodes) = (self.scoping, self.nodes);
+        let writes = self.write_starts.entry(target).or_insert_with(|| {
+            let mut starts: Vec<u32> = scoping
+                .get_resolved_reference_ids(target)
+                .iter()
+                .map(|rid| scoping.get_reference(*rid))
+                .filter(|r| r.is_write())
+                .map(|r| nodes.kind(r.node_id()).span().start)
+                .collect();
+            starts.sort_unstable();
+            starts
+        });
         let rhs = expr.span();
-        self.scoping
-            .get_resolved_reference_ids(target)
-            .iter()
-            .any(|rid| {
-                let reference = self.scoping.get_reference(*rid);
-                if !reference.is_write() {
-                    return false;
-                }
-                let span = self.nodes.kind(reference.node_id()).span();
-                span.start >= rhs.start && span.end <= rhs.end
-            })
+        let first = writes.partition_point(|start| *start < rhs.start);
+        writes.get(first).is_some_and(|start| *start < rhs.end)
     }
 
     /// Emits a `LocalStore` local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
@@ -3740,15 +3747,21 @@ impl<'a, 's> Compiler<'a, 's> {
             && a.operator == AssignmentOperator::Addition
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && let Some(l) = self.plain_local(id)
+            && let Some(sym) = self.ident_symbol(id)
         {
-            self.pos = a.span.start;
             if let Some(k) = self.i32_const(&a.right) {
+                self.pos = a.span.start;
                 self.emit(Op::AddLocalI(l, k));
-            } else {
+                return Ok(());
+            }
+            // `AddLocal` reads the local after the right side has run, so a right side that writes it needs the
+            // general path, which loads the old value first.
+            if !self.expr_writes_symbol(&a.right, sym) {
+                self.pos = a.span.start;
                 self.expr(&a.right)?;
                 self.emit(Op::AddLocal(l));
+                return Ok(());
             }
-            return Ok(());
         }
         if let Expression::AssignmentExpression(a) = e
             && a.operator == AssignmentOperator::Subtraction
