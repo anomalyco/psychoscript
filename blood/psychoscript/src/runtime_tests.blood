@@ -1328,3 +1328,38 @@ test "runtime: dense index writes, non-spread concat, and remaining array builde
         assert ci == 7u64
     }
 }
+
+test "runtime: Map.groupBy, arguments, JSON.parse reviver, and Object.groupBy stay rooted across GC" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim4: VmLimits = diag_limits_default()
+        lim4.has_max_heap_bytes = true
+        lim4.max_heap_bytes = 4_194_304u64
+
+        // 1. Map.groupBy: map, iterator, callback, and current item survive GC inside callback.
+        let rt1: Runtime = rt_new()
+        assert rt_set_limits(mut rt1, lim4) is .None
+        let o1: OutcomeData = rt_eval(mut rt1, "const a = Array.from({ length: 33000 }); return Map.groupBy(a, (_, i) => i === 32900 ? 'k' + i : 'k').get('k').length;")
+        assert o1.ok && o1.value_json == "32999"
+
+        // 2. arguments object survives GC during default-parameter evaluation (before OP_ARGUMENTS).
+        let rt2: Runtime = rt_new()
+        assert rt_set_limits(mut rt2, lim4) is .None
+        let o2: OutcomeData = rt_eval(mut rt2, "let k = 1, a = Array.from({ length: 33000 }); function f(x = 'a' + k) { return arguments.length; } return f.apply(null, a);")
+        assert o2.ok && o2.value_json == "33000"
+
+        // 3. JSON.parse reviver: holder, parsed array, context object, and source strings survive GC.
+        let lim128: VmLimits = diag_limits_default()
+        lim128.has_max_heap_bytes = true
+        lim128.max_heap_bytes = 131_072u64
+        let rt3: Runtime = rt_new()
+        assert rt_set_limits(mut rt3, lim128) is .None
+        let o3: OutcomeData = rt_eval(mut rt3, "return JSON.parse('[' + '1,'.repeat(1100) + '1]', (k, v) => k === '0' ? 'x' + v : v).length;")
+        assert o3.ok && o3.value_json == "1101"
+
+        // 4. Object.groupBy: remaining unvisited generator items survive GC inside callback.
+        let rt4: Runtime = rt_new()
+        assert rt_set_limits(mut rt4, lim4) is .None
+        let o4: OutcomeData = rt_eval(mut rt4, "function* g() { for (let i = 0; i < 33000; i++) yield i; yield { x: 1 }; } const m = Object.groupBy(g(), (_, i) => i === 32900 ? 'k' + i : 'k'); return m.k[m.k.length - 1].x;")
+        assert o4.ok && o4.value_json == "1"
+    }
+}
