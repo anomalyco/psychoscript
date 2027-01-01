@@ -389,14 +389,20 @@ impl Vm {
     /// (the reference's `shownEntries`), `Err` here.
     pub(crate) fn shown_entries(&mut self, id: Id) -> Result<Vec<ShownEntry>, Value> {
         let has_accessors = self.heap[id as usize].flags & ACCESSORS != 0;
-        if !has_accessors {
+        let has_host_keys = self.has_host_items_keys(id);
+        if !has_accessors && !has_host_keys {
             return Ok(self
                 .own_entries(id)?
                 .into_iter()
                 .map(|(k, v)| (k, Ok(v)))
                 .collect());
         }
-        let keys = self.own_keys(id)?;
+        // Display never invokes host-items hooks (`keys` or `get`), matching `HostCtx::format_val`.
+        let keys = if has_host_keys {
+            self.own_prop_enumerable_keys(id)
+        } else {
+            self.own_keys(id)?
+        };
         Ok(keys
             .into_iter()
             .map(|k| {
@@ -580,10 +586,18 @@ pub(crate) fn copy_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
         if (k <= SYM_LAST && (strings_only || k > SYM_ASYNC_ITERATOR)) || excluded(vm, fr, k)? {
             continue;
         }
-        if !vm.own_slot(s, k).is_some_and(|x| x.enumerable) {
+        let is_own_enum = vm.own_slot(s, k).is_some_and(|x| x.enumerable);
+        let is_host_key =
+            !is_own_enum && k > SYM_LAST && vm.has_host_items_keys(s) && !vm.has_key(s, k);
+        if !is_own_enum && !is_host_key {
             continue;
         }
-        match vm.get_stepping(s, k)? {
+        let got = if is_host_key {
+            Got::Value(vm.get_computed(&Value::Obj(s), k, true)?)
+        } else {
+            vm.get_stepping(s, k)?
+        };
+        match got {
             Got::Value(v) => {
                 if let Some(step) = copy_value(vm, fr, v)? {
                     return Ok(step);
@@ -1239,6 +1253,10 @@ impl Vm {
         if self.is_namespace(id) {
             return self.namespace_names(id);
         }
+        let host_keys = match self.host_items_keys_hook(id) {
+            Some(keys_fn) => self.host_item_keys(id, keys_fn)?,
+            None => Vec::new(),
+        };
         let flags = self.heap[id as usize].flags;
         let (name, length) = (self.names.name, self.names.length);
         let mut out = Vec::new();
@@ -1318,6 +1336,7 @@ impl Vm {
                 None => strs.push(p.key),
             }
         }
+        self.merge_host_item_keys(id, host_keys, &mut ints, &mut strs);
         ints.sort_unstable_by_key(|(i, _)| *i);
         // A function's integer keys come before its `length` and `name`.
         if is_fn {

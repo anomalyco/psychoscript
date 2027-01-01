@@ -495,7 +495,7 @@ fn obj_payload_bytes(
             gen_state_bytes(g, seen_shared)
         }
         Kind::ListIter { items, .. } => arc_slice_bytes(items, seen_shared, false),
-        Kind::HostItems(_) => size_of::<[Value; 3]>(),
+        Kind::HostItems(_) => size_of::<[Value; 4]>(),
         Kind::Combinator(c) => size_of::<Combinator>().saturating_add(vec_bytes(&c.values)),
         Kind::RegExp(r) => size_of::<crate::builtins::regexp::RegExpData>()
             .saturating_add(compiled_regexp_bytes(&r.compiled, seen_shared)),

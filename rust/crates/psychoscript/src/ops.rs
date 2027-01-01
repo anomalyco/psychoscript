@@ -386,6 +386,234 @@ impl Vm {
         Ok(self.truthy(&ret))
     }
 
+    /// A host-items object's `keys` hook, if set.
+    #[inline]
+    pub(crate) fn host_items_keys_hook(&self, id: Id) -> Option<Value> {
+        match &self.heap[id as usize].kind {
+            Kind::HostItems(hooks) if !matches!(hooks[3], Value::Undef) => Some(hooks[3]),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` is a `HostItems` object with a `keys` hook.
+    #[inline]
+    pub(crate) fn has_host_items_keys(&self, id: Id) -> bool {
+        self.host_items_keys_hook(id).is_some()
+    }
+
+    /// Calls a host-items object's `keys` hook with the object as `this` and validates that it returns an array of
+    /// strings, returning each key's interned `Atom`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn host_item_keys(&mut self, id: Id, keys_fn: Value) -> Result<Vec<Atom>, Value> {
+        if !self.is_callable(&keys_fn) {
+            return Ok(Vec::new());
+        }
+        let root_base = self.stack.len();
+        self.stack.push(Slot::pack(Value::Obj(id)));
+        let outer = self.op_access;
+        self.op_access = false;
+        let r = self.call(&keys_fn, Value::Obj(id), &[]);
+        self.op_access = outer;
+        let ret = match r {
+            Ok(v) => v,
+            Err(e) => {
+                self.stack.truncate(root_base);
+                return Err(e);
+            }
+        };
+        // What `keys` gives can't carry the labels of the hook's answer: a labeled array or key fails.
+        #[cfg(feature = "labels")]
+        if ret.is_lbl() {
+            self.stack.truncate(root_base);
+            return Err(self.label_unsupported("A host-items object's keys"));
+        }
+        let arr_id = match ret {
+            Value::Obj(arr_id) if matches!(self.heap[arr_id as usize].kind, Kind::Array(_)) => {
+                arr_id
+            }
+            _ => {
+                self.stack.truncate(root_base);
+                return Err(self.type_error("host_items: keys must return an array of strings"));
+            }
+        };
+        self.stack.push(Slot::pack(Value::Obj(arr_id)));
+        let (len, sparse) = {
+            let o = &self.heap[arr_id as usize];
+            let sparse = o.flags & SPARSE != 0;
+            let len = if sparse {
+                self.array_len(arr_id)
+            } else if let Kind::Array(items) = &o.kind {
+                items.len()
+            } else {
+                0
+            };
+            (len, sparse)
+        };
+        let mut out = Vec::with_capacity(len.min(256));
+        for i in 0..len {
+            if let Err(e) = crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(Slot::pack(Value::Str(s)));
+                }
+            }) {
+                self.stack.truncate(root_base);
+                return Err(e);
+            }
+            let elem = {
+                let o = &self.heap[arr_id as usize];
+                let slot = match &o.kind {
+                    Kind::Array(items) => items.get(i).copied().unwrap_or(Slot::UNINIT),
+                    _ => Slot::UNINIT,
+                };
+                if !slot.is_uninit() {
+                    Some(slot.get())
+                } else if sparse {
+                    self.atoms
+                        .lookup_found(&i.to_string())
+                        .and_then(|k| o.props.prop(k, &self.shapes))
+                        .map(|p| p.value())
+                } else {
+                    None
+                }
+            };
+            let Some(elem) = elem else {
+                self.stack.truncate(root_base);
+                return Err(self.type_error("host_items: keys must return an array of strings"));
+            };
+            #[cfg(feature = "labels")]
+            if elem.is_lbl() {
+                self.stack.truncate(root_base);
+                return Err(self.label_unsupported("A host-items object's keys"));
+            }
+            let Value::Str(s) = elem else {
+                self.stack.truncate(root_base);
+                return Err(self.type_error("host_items: keys must return an array of strings"));
+            };
+            out.push(self.atoms.intern_id(s));
+        }
+        self.stack.truncate(root_base);
+        Ok(out)
+    }
+
+    /// Merges string keys returned by a `HostItems` `keys` hook into `ints` and `strs`, skipping keys already on
+    /// the object or its prototype chain and deduplicating while preserving first occurrence.
+    pub(crate) fn merge_host_item_keys(
+        &self,
+        id: Id,
+        host_keys: Vec<Atom>,
+        ints: &mut Vec<(u32, Atom)>,
+        strs: &mut Vec<Atom>,
+    ) {
+        if host_keys.is_empty() {
+            return;
+        }
+        if host_keys.len() > 16 {
+            let mut seen: rustc_hash::FxHashSet<Atom> =
+                rustc_hash::FxHashSet::with_capacity_and_hasher(
+                    host_keys.len(),
+                    Default::default(),
+                );
+            for k in host_keys {
+                if k <= SYM_LAST || self.has_key(id, k) || !seen.insert(k) {
+                    continue;
+                }
+                match self.atoms.index(k) {
+                    Some(i) => ints.push((i, k)),
+                    None => strs.push(k),
+                }
+            }
+        } else {
+            let int_start = ints.len();
+            let str_start = strs.len();
+            for k in host_keys {
+                if k <= SYM_LAST || self.has_key(id, k) {
+                    continue;
+                }
+                match self.atoms.index(k) {
+                    Some(i) => {
+                        if !ints[int_start..].iter().any(|&(_, a)| a == k) {
+                            ints.push((i, k));
+                        }
+                    }
+                    None => {
+                        if !strs[str_start..].contains(&k) {
+                            strs.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Own enumerable string keys stored directly on `id` (without invoking `HostItems` hooks),
+    /// in JavaScript order: integer keys ascending, then insertion order.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn own_prop_enumerable_keys(&self, id: Id) -> Vec<Atom> {
+        let props = &self.heap[id as usize].props;
+        let mut ints = Vec::new();
+        let mut strs = Vec::new();
+        for p in props.iter(&self.shapes) {
+            if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
+                continue;
+            }
+            match self.atoms.index(p.key) {
+                Some(i) => ints.push((i, p.key)),
+                None => strs.push(p.key),
+            }
+        }
+        if ints.is_empty() {
+            return strs;
+        }
+        ints.sort_unstable_by_key(|(i, _)| *i);
+        let mut out = Vec::with_capacity(ints.len() + strs.len());
+        out.extend(ints.into_iter().map(|(_, k)| k));
+        out.extend(strs);
+        out
+    }
+
+    /// Reads own enumerable entries of a `HostItems` object with a `keys` hook, skipping `excluded` keys before
+    /// invoking `get` and rooting intermediate values on the VM stack across hook calls.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn read_host_item_entries(
+        &mut self,
+        id: Id,
+        excluded: &[Atom],
+    ) -> Result<Vec<(Atom, Value)>, Value> {
+        let keys = self.own_keys(id)?;
+        let root_base = self.stack.len();
+        self.stack.push(Slot::pack(Value::Obj(id)));
+        for &k in &keys {
+            self.stack
+                .push(Slot::pack(Value::Str(self.atoms.atom_str(k))));
+        }
+        let mut out = Vec::with_capacity(keys.len().saturating_sub(excluded.len()));
+        for k in keys {
+            if excluded.contains(&k) {
+                continue;
+            }
+            if let Some(slot) = self.own_slot(id, k)
+                && !slot.enumerable
+            {
+                continue;
+            }
+            let v = match self.get_computed(&Value::Obj(id), k, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.stack.truncate(root_base);
+                    return Err(e);
+                }
+            };
+            self.stack.push(Slot::pack(v));
+            out.push((k, v));
+        }
+        self.stack.truncate(root_base);
+        Ok(out)
+    }
+
     /// The accessor property `key` a primitive's wrapper prototype chain has first, if any.
     pub(crate) fn primitive_accessor(&self, v: &Value, key: Atom) -> Option<Value> {
         let proto = match v {
@@ -1794,10 +2022,12 @@ impl Vm {
         if self.is_namespace(id) {
             return self.namespace_names(id);
         }
-        if matches!(
-            self.heap[id as usize].kind,
-            Kind::Ordinary | Kind::Error(_) | Kind::HostItems(_)
-        ) {
+        let fast_ordinary = match &self.heap[id as usize].kind {
+            Kind::Ordinary | Kind::Error(_) => true,
+            Kind::HostItems(hooks) => matches!(hooks[3], Value::Undef),
+            _ => false,
+        };
+        if fast_ordinary {
             match &self.heap[id as usize].props {
                 Props::Empty => return Ok(Vec::new()),
                 Props::Inline1 { key, flags, .. } => {
@@ -1836,6 +2066,10 @@ impl Vm {
                 _ => {}
             }
         }
+        let host_keys = match self.host_items_keys_hook(id) {
+            Some(keys_fn) => self.host_item_keys(id, keys_fn)?,
+            None => Vec::new(),
+        };
         let mut out = Vec::new();
         let mut array_len = None;
         let mut exotic_len = 0;
@@ -1888,6 +2122,7 @@ impl Vm {
                 None => strs.push(p.key),
             }
         }
+        self.merge_host_item_keys(id, host_keys, &mut ints, &mut strs);
         if !ints.is_empty() {
             ints.sort_unstable_by_key(|(i, _)| *i);
             out.extend(ints.into_iter().map(|(_, k)| k));
@@ -1995,6 +2230,9 @@ impl Vm {
                 }
             }
         }
+        if self.has_host_items_keys(id) {
+            return self.read_host_item_entries(id, &[]);
+        }
         let keys = self.own_keys(id)?;
         Ok(keys.into_iter().map(|k| (k, self.get_obj(id, k))).collect())
     }
@@ -2020,7 +2258,19 @@ impl Vm {
         excluded: &[Atom],
         strings_only: bool,
     ) -> Result<Vec<(Atom, Value)>, Value> {
+        let has_host_keys = self.has_host_items_keys(src);
         let keys = self.own_property_keys(src)?;
+        let root_base = self.stack.len();
+        if has_host_keys {
+            self.stack.push(Slot::pack(Value::Obj(src)));
+            if target != 0 {
+                self.stack.push(Slot::pack(Value::Obj(target)));
+            }
+            for &k in &keys {
+                self.stack
+                    .push(Slot::pack(Value::Str(self.atoms.atom_str(k))));
+            }
+        }
         let mut out = Vec::new();
         for k in keys {
             // The reference's `$OwnKeys`: strings, or strings and the iterator symbols.
@@ -2028,14 +2278,36 @@ impl Vm {
             {
                 continue;
             }
-            if !self.own_slot(src, k).is_some_and(|s| s.enumerable) {
+            let is_own_enum = self.own_slot(src, k).is_some_and(|s| s.enumerable);
+            let is_host_key =
+                !is_own_enum && has_host_keys && k > SYM_LAST && !self.has_key(src, k);
+            if !is_own_enum && !is_host_key {
                 continue;
             }
-            let v = self.get_calling(src, k)?;
+            let v = if is_host_key {
+                self.get_computed(&Value::Obj(src), k, true)
+            } else {
+                self.get_calling(src, k)
+            };
+            let v = match v {
+                Ok(v) => v,
+                Err(e) => {
+                    if has_host_keys {
+                        self.stack.truncate(root_base);
+                    }
+                    return Err(e);
+                }
+            };
+            if has_host_keys {
+                self.stack.push(Slot::pack(v));
+            }
             if target != 0 || !strings_only {
                 self.define(target, k, v);
             }
             out.push((k, v));
+        }
+        if has_host_keys {
+            self.stack.truncate(root_base);
         }
         Ok(out)
     }
@@ -2341,7 +2613,11 @@ impl Vm {
                 if is_shaped && self.copy_shaped_ordinary(target, src_id, excluded) {
                     return Ok(());
                 }
-                let mut entries = self.own_entries(src_id)?;
+                let mut entries = if self.has_host_items_keys(src_id) {
+                    self.read_host_item_entries(src_id, excluded)?
+                } else {
+                    self.own_entries(src_id)?
+                };
                 entries.extend(self.own_symbol_entries(src_id));
                 self.heap[target as usize]
                     .props
@@ -2384,12 +2660,38 @@ impl Vm {
                     cur = self.heap[p as usize].proto();
                 }
                 let mut out: Vec<Atom> = Vec::new();
+                let root_chain =
+                    chain.len() > 1 && chain.iter().any(|&c| self.has_host_items_keys(c));
+                let root_base = self.stack.len();
+                if root_chain {
+                    for &c in &chain {
+                        self.stack.push(Slot::pack(Value::Obj(c)));
+                    }
+                }
                 for (depth, level) in chain.iter().enumerate() {
-                    for k in self.own_keys(*level)? {
-                        if !chain[..depth].iter().any(|n| self.has_own(*n, k)) {
+                    let level_keys = match self.own_keys(*level) {
+                        Ok(keys) => keys,
+                        Err(e) => {
+                            if root_chain {
+                                self.stack.truncate(root_base);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    for k in level_keys {
+                        if !chain[..depth].iter().any(|n| self.has_own(*n, k))
+                            && (depth == 0 || !out.contains(&k))
+                        {
+                            if root_chain {
+                                self.stack
+                                    .push(Slot::pack(Value::Str(self.atoms.atom_str(k))));
+                            }
                             out.push(k);
                         }
                     }
+                }
+                if root_chain {
+                    self.stack.truncate(root_base);
                 }
                 Ok(out
                     .into_iter()

@@ -365,6 +365,9 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 /// `Object.assign`'s copy from each source into `t`, when no program getter or setter runs.
 fn assign_sources(vm: &mut Vm, t: Id, args: &[Value]) -> Result<(), Value> {
+    let promise = vm.is_promise(t);
+    let target_has_host_set = !promise
+        && matches!(&vm.heap[t as usize].kind, Kind::HostItems(hooks) if vm.is_callable(&hooks[1]));
     for src in args.iter().skip(1) {
         if src.is_nullish() {
             continue;
@@ -372,16 +375,37 @@ fn assign_sources(vm: &mut Vm, t: Id, args: &[Value]) -> Result<(), Value> {
         if let Value::Obj(s) = src {
             let mut entries = vm.own_entries(*s)?;
             entries.extend(vm.own_symbol_entries(*s));
-            // The reference sets the fields as they are, on a promise too.
-            let promise = vm.is_promise(t);
-            for (k, v) in entries {
-                vm.reject_circular(t, &v, "Object.assign result")?;
-                if promise {
-                    vm.define(t, k, v);
-                } else {
-                    vm.set_obj(t, k, v)?;
+            // Root entries across `set_obj` when the target is a `HostItems` with a `set` hook,
+            // since invoking `set` may trigger GC while remaining entries hold fresh values.
+            let root_base = vm.stack.len();
+            if target_has_host_set {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(t)));
+                for &(k, v) in &entries {
+                    if k > SYM_LAST {
+                        vm.stack
+                            .push(crate::value::Slot::pack(Value::Str(vm.atoms.atom_str(k))));
+                    }
+                    vm.stack.push(crate::value::Slot::pack(v));
                 }
             }
+            let mut res = Ok(());
+            // The reference sets the fields as they are, on a promise too.
+            for (k, v) in entries {
+                if let Err(e) = vm.reject_circular(t, &v, "Object.assign result") {
+                    res = Err(e);
+                    break;
+                }
+                if promise {
+                    vm.define(t, k, v);
+                } else if let Err(e) = vm.set_obj(t, k, v) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            if target_has_host_set {
+                vm.stack.truncate(root_base);
+            }
+            res?;
         } else {
             vm.copy_props(t, src, &[])?;
         }
@@ -821,6 +845,9 @@ fn object_get_own_property_descriptors(vm: &mut Vm, _this: Value, args: &[Value]
             Value::Obj(id) => vm.own_slot(id, key),
             _ => primitive_slot(vm, &v, key),
         };
+        if slot.is_none() {
+            continue;
+        }
         let d = vm.descriptor_object(slot);
         vm.define(result, key, d);
         if let Some(m) = vm.heap_meter.as_deref_mut() {
