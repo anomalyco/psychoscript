@@ -3960,7 +3960,7 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
 
 /// Collects when the meter says the heap grew enough to be worth a walk.
 priv fn vm_gc_if_needed(mut vm: Vm) {
-    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) {
+    if !gc_meter_needs_measure(vm.meter, vm_live_objs(vm), vm_live_strs(vm)) {
         return
     }
     let roots: Vec<Slot> = vm_collect_roots(vm)
@@ -3976,14 +3976,14 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     // the collection is recorded with no measured size and the walk the collector just did is the
     // last one. With a budget the full measurement stays exactly as it was.
     if !vm.limits.has_max_heap_bytes {
-        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), vm.strs.entries.len())
+        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm_live_objs(vm), vm_live_strs(vm))
         return
     }
     let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued + lbytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    let over: bool = gc_meter_record(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs(vm))
     if over {
         vm_set_heap_fatal(mut vm)
     }
@@ -4021,6 +4021,9 @@ priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
 priv fn vm_heap_point_slot(mut vm: Vm, val: Slot) -> bool {
     if !vm.limits.has_max_heap_bytes { return true }
     if vm.has_fatal { return false }
+    if !gc_meter_needs_point_check(vm.meter, vm_live_objs(vm), vm_live_strs(vm)) {
+        return true
+    }
     let mark: u64 = vm.stack.len()
     vm.stack.push(val)
     let ok: bool = vm_check_heap_limit(mut vm)
@@ -4038,7 +4041,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     let log_bytes: u64 = vm.log_bytes + queued + lbytes
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, log_bytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    let over: bool = gc_meter_record_measure(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs(vm))
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false

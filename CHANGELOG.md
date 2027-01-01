@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: stopped running a full-heap mark pass on every session/REPL finish, throw, suspend, and snapshot restore by
+  computing `rt_heap_bytes` lazily while the active VM is alive; paced `vm_heap_point_slot` through the heap meter
+  without letting non-collecting `vm_check_heap_limit` calls advance the GC baseline; paced `vm_gc_if_needed` on live
+  object/string counts (reusing freed slots instead of growing arenas exponentially); and ran `vm_gc_if_needed` at the
+  end of short session and REPL turns.
+
 - Blood: added `rt_snapshot_to_bytes_bounded(rt, max_bytes)` (checks an O(1) lower bound including cumulative REPL
   source bytes before allocating, writes into a single buffer with the 16-byte `PSB1` header reserved up front, and
   aborts early inside encoder loops when exceeding `max_bytes`), and exposed the `DIAG_*` diagnostic kind constants and

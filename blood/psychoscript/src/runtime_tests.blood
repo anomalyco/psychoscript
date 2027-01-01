@@ -937,3 +937,41 @@ return {
         assert trt_result(mut rt3, "status", "[]") == "\"alive\""
     }
 }
+
+test "runtime: short session calls skip eager heap marks and collect garbage without unbounded arena growth" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+let n = 0;
+({ tick: function (ev) { n += Object.keys(ev).length; return { ok: true, n: n } } })
+""")
+        assert started.ok
+        assert rt.heap_bytes_dirty
+        let measures_before: u64 = rt.active_vm.meter.measures
+
+        // 2,000 short calls allocating ~6 objects/strings each (~12k total) under a 64 MiB cap:
+        // previously ran >= 4,000 full-heap marks and 0 collections (arena grew monotonically).
+        let i: u64 = 0u64
+        while i < 2000u64 {
+            let out: OutcomeData = rt_session_call(mut rt, "tick", "[{\"type\":\"ev\",\"a\":1,\"b\":\"hi\",\"c\":true}]")
+            assert out.ok
+            i += 1u64
+        }
+        let measures_delta: u64 = rt.active_vm.meter.measures - measures_before
+        assert measures_delta < 20u64
+        assert rt.active_vm.gc.collections >= 1u64
+        assert rt.active_vm.heap.objs.len() < 10_000u64
+
+        // rt_heap_bytes still returns the exact reachable heap lazily, and rt_gc_collect clears dirty.
+        let lazy_bytes: u64 = rt_heap_bytes(rt)
+        assert lazy_bytes > 0u64
+        let after_gc: u64 = rt_gc_collect(mut rt)
+        assert !rt.heap_bytes_dirty
+        assert after_gc <= lazy_bytes
+        assert rt_heap_bytes(rt) == after_gc
+    }
+}

@@ -28,6 +28,7 @@ pub struct Runtime {
     priv is_session: bool
     priv is_repl: bool
     priv last_heap_bytes: u64
+    priv heap_bytes_dirty: bool
     priv closed: bool
     priv session_failed: bool
     priv session_fatal: Diagnostic
@@ -57,6 +58,7 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         is_session: false
         is_repl: false
         last_heap_bytes: 0u64
+        heap_bytes_dirty: false
         closed: false
         session_failed: false
         session_fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
@@ -380,8 +382,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     rt_stamp_clocks(mut vm)
     rt.active_vm = vm
     rt.has_active_vm = true
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     .None
 }
 
@@ -520,8 +521,11 @@ priv fn rt_session_eval_module(mut rt: Runtime, name: str, source: str) -> Outco
     rt_active_restore_program(mut rt.active_vm, move kept_program, kept_jobs, kept_coroutines, kept_pending)
     out
 }
-/// The bytes the active run's reachable heap occupies, as measured by its last outcome or snapshot.
+/// The bytes the active run's reachable heap occupies, measured lazily while the VM stays alive.
 priv fn rt_heap_bytes(rt: Runtime) -> u64 {
+    if rt.has_active_vm && rt.heap_bytes_dirty {
+        return rt_measure(rt.active_vm)
+    }
     rt.last_heap_bytes
 }
 
@@ -532,6 +536,7 @@ priv fn rt_gc_collect(mut rt: Runtime) -> u64 {
     }
     let measured: u64 = rt_gc_vm(mut rt.active_vm)
     rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = false
     measured
 }
 
@@ -742,6 +747,7 @@ priv fn rt_drop_run(mut rt: Runtime) needs { std.sys.Clock } {
     rt.has_active_vm = false
     rt.is_session = false
     rt.is_repl = false
+    rt.heap_bytes_dirty = false
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
 }
@@ -822,7 +828,7 @@ priv fn rt_args_from_json(mut vm: Vm, json: str) -> Option<Vec<Slot>> {
 }
 
 /// The reachable heap size of `vm`, the number `rt_heap_bytes` reports.
-priv fn rt_measure(mut vm: Vm) -> u64 {
+priv fn rt_measure(vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes + lbytes)
@@ -1045,7 +1051,8 @@ priv fn rt_estimate_heap_bytes(vm: Vm) -> u64 {
 priv fn rt_finish_vm(mut rt: Runtime, mut vm: Vm) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut vm, lim)
-    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(mut vm) } else { rt_estimate_heap_bytes(vm) }
+    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(vm) } else { rt_estimate_heap_bytes(vm) }
+    rt.heap_bytes_dirty = false
     rt_store(mut rt, out)
 }
 
@@ -1053,8 +1060,8 @@ priv fn rt_finish_vm(mut rt: Runtime, mut vm: Vm) -> OutcomeData needs { ps.Host
 priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(rt.active_vm) } else { rt_estimate_heap_bytes(rt.active_vm) }
+    rt.heap_bytes_dirty = false
     rt_drop_run(mut rt)
     rt_store(mut rt, out)
 }
@@ -1062,14 +1069,18 @@ priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Sec
 /// Finishes the active session's result while keeping the session alive, unless a fatal limit
 /// fired (including while converting the result to JSON), in which case the session is marked dead.
 priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    // Short session calls often return before FUEL_CHECK_INTERVAL; let the O(1) meter check collect
+    // when live slots actually grew past the threshold so long-lived sessions reuse freed slots.
+    if !rt.active_vm.has_fatal && !rt.active_vm.has_exception && !rt.active_vm.program_rejected {
+        vm_gc_if_needed(mut rt.active_vm)
+    }
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
     if rt.active_vm.has_fatal && !rt.session_failed {
         let fatal: Diagnostic = rt.active_vm.fatal.clone()
         rt_session_mark_failed(mut rt, fatal)
     }
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -1117,8 +1128,7 @@ priv fn rt_finish_session_null(mut rt: Runtime) -> OutcomeData needs { ps.Host, 
     if rt.limits.has_max_output_bytes {
         diag_bound_output(mut out, rt.limits.max_output_bytes, rt.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
     }
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -1126,8 +1136,14 @@ priv fn rt_finish_session_null(mut rt: Runtime) -> OutcomeData needs { ps.Host, 
 priv fn rt_finish_session_thrown(mut rt: Runtime, thrown: Slot) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let err: Diagnostic = rt_thrown_diag(mut rt.active_vm, thrown)
     let out: OutcomeData = diag_outcome_err(err, rt.active_vm.logs, rt.active_vm.warnings, false, rt.active_vm.metadata_json)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    if !rt.active_vm.has_fatal {
+        vm_gc_if_needed(mut rt.active_vm)
+        if rt.active_vm.has_fatal && !rt.session_failed {
+            let fatal: Diagnostic = rt.active_vm.fatal.clone()
+            rt_session_mark_failed(mut rt, fatal)
+        }
+    }
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -1137,8 +1153,7 @@ priv fn rt_suspend(mut rt: Runtime) -> OutcomeData needs { std.sys.Clock } {
     // The program stops here: bank the time it burned into the carried totals before the VM is
     // parked, so a resume (or a snapshot of it) continues on the same timeout/slice budget.
     rt_carry_elapsed(mut rt.active_vm)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     rt.last_outcome_json = rt_suspended_json(rt.active_vm)
     let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs, rt.active_vm.warnings, false, "")
     rt.last_outcome = out.clone()

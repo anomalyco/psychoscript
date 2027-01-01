@@ -111,6 +111,7 @@ priv struct HeapMeter {
     measures: u64
     heap_len: u64
     str_len: u64
+    meas_units: u64
 }
 
 /// A fresh collector: empty mark sets, no collections yet, and the first trigger.
@@ -247,6 +248,7 @@ priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
         measures: 0u64
         heap_len: 0u64
         str_len: 0u64
+        meas_units: 0u64
     }
 }
 
@@ -273,10 +275,37 @@ priv fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> boo
 /// Store one measurement and reset the charge. Returns true when the measured heap exceeds the
 /// configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`; it is never a reason to
 /// collect first, because the measurement already describes what a collection would keep.
+/// Report whether a non-collecting builtin heap-point check (`vm_heap_point_slot`) should pay for
+/// a full reachability walk right now. Uses `meas_units` (updated by measurements) rather than
+/// `heap_len`/`str_len` (updated only after a real collection) so frequent measurements neither
+/// repeat on every tiny builtin call nor starve `gc_collect`.
+@inline
+priv fn gc_meter_needs_point_check(m: HeapMeter, live_objs: u64, live_strs: u64) -> bool {
+    if m.measures == 0u64 { return true }
+    if m.spent >= gc_meter_slack(m) { return true }
+    if gc_add_saturating(m.measured, m.spent) > m.limit { return true }
+    let units: u64 = gc_add_saturating(live_objs, live_strs)
+    let grew: u64 = if units > m.meas_units { units - m.meas_units } else { 0u64 }
+    let half: u64 = m.meas_units / 2u64
+    let step: u64 = if half > GC_METER_MIN_GROWTH { half } else { GC_METER_MIN_GROWTH }
+    grew >= step
+}
+
 priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len: u64) -> bool {
     m.measured = measured
     m.heap_len = heap_len
     m.str_len = str_len
+    m.meas_units = gc_add_saturating(heap_len, str_len)
+    m.spent = 0u64
+    m.measures += 1u64
+    gc_meter_over(m)
+}
+
+/// Record a non-collecting measurement (`vm_check_heap_limit`) without advancing the collection
+/// baseline (`heap_len`/`str_len`), so `vm_gc_if_needed` still collects when live slots grow.
+priv fn gc_meter_record_measure(mut m: HeapMeter, measured: u64, live_objs: u64, live_strs: u64) -> bool {
+    m.measured = measured
+    m.meas_units = gc_add_saturating(live_objs, live_strs)
     m.spent = 0u64
     m.measures += 1u64
     gc_meter_over(m)
