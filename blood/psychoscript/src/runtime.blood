@@ -468,13 +468,19 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
     }
     rt_set_program_result(mut rt.active_vm, returned)
     if rt_promise_status(rt.active_vm, returned) != RT_PROM_NONE {
+        // A generator `.next()` inside the drain can overwrite `program_result`; keep `returned`
+        // rooted separately so GC cannot collect it before its status and value are read.
+        let rmark: u64 = rt.active_vm.module_roots.len()
+        rt.active_vm.module_roots.push(returned)
         prom_drain_jobs(mut rt.active_vm)
+        rt.active_vm.module_roots.truncate(rmark)
         if rt.active_vm.has_fatal {
             return rt_session_killed(mut rt)
         }
         let status: u8 = rt_promise_status(rt.active_vm, returned)
         if status == RT_PROM_PENDING {
             if rt_has_pending(rt.active_vm) {
+                rt_set_program_result(mut rt.active_vm, returned)
                 return rt_suspend(mut rt)
             }
             return rt_fail(mut rt, "The session call's promise never settled.")
@@ -1202,13 +1208,17 @@ priv fn rt_unwrap_session_promise(mut rt: Runtime) -> OutcomeData needs { ps.Hos
     if rt_promise_status(rt.active_vm, awaited) == RT_PROM_NONE {
         return rt_finish_session(mut rt)
     }
+    let rmark: u64 = rt.active_vm.module_roots.len()
+    rt.active_vm.module_roots.push(awaited)
     prom_drain_jobs(mut rt.active_vm)
+    rt.active_vm.module_roots.truncate(rmark)
     if rt.active_vm.has_fatal {
         return rt_session_killed(mut rt)
     }
     let status: u8 = rt_promise_status(rt.active_vm, awaited)
     if status == RT_PROM_PENDING {
         if rt_has_pending(rt.active_vm) {
+            rt_set_program_result(mut rt.active_vm, awaited)
             return rt_suspend(mut rt)
         }
         return rt_fail(mut rt, "The session call's promise never settled.")

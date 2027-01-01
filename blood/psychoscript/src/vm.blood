@@ -1725,8 +1725,6 @@ priv fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Ve
         } else {
             this_final = vm.heap.closures[payload].bound_this
         }
-    } else if vm.program.protos[at].class_kind == CLASS_DERIVED {
-        tcell = vm_alloc_cell(mut vm, this_final).to_i32()
     }
     let args_obj: i32 = -1i32
     if has_arguments {
@@ -1736,6 +1734,11 @@ priv fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Ve
             return false
         }
         args_obj = vm_make_arguments(mut vm, args)
+    }
+    // Allocate the derived constructor's `this` cell only after `vm_check_obj_limit_at` so a GC
+    // triggered by `arguments` cannot reclaim `tcell` before the frame is pushed.
+    if !is_arrow && vm.program.protos[at].class_kind == CLASS_DERIVED {
+        tcell = vm_alloc_cell(mut vm, this_final).to_i32()
     }
     let hbase: u32 = vm.handlers.len().to_u32()
     vm.frames.push(Frame {
@@ -3901,14 +3904,14 @@ priv fn vm_collect_cell_roots(vm: Vm) -> Vec<u32> {
 /// promise is still pending because its adoption job/caller owns the promise, not the dead frame).
 priv fn vm_gc_recycle_done_coros(mut vm: Vm) {
     let idle: bool = vm.frames.len() == 0u64 && vm.native_depth == 0u32
-    let i: u64 = 1u64
+    let i: u64 = 0u64
     let n: u64 = vm.coroutines.len()
     while i < n {
-        if vm.coroutines[i].done && !vm.coroutines[i].is_program {
+        if vm.coroutines[i].done {
             if !prom_saved_blank(vm, i) {
                 prom_release_saved(mut vm, i)
             }
-            if vm.coroutines[i].promise_id >= 0i32 {
+            if i > 0u64 && !vm.coroutines[i].is_program && vm.coroutines[i].promise_id >= 0i32 {
                 prom_recycle_coro(mut vm, i)
                 if idle && vm.coroutines[i].promise_id >= 0i32 {
                     vm.coroutines[i].promise_id = -1i32

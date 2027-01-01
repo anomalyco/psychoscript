@@ -780,7 +780,16 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         return
     }
     if kind == KIND_NATIVE {
-        if p < heap.natives.len() { gc_mark_str(mut gc, heap.natives[p].name) }
+        if p < heap.natives.len() {
+            gc_mark_str(mut gc, heap.natives[p].name)
+            if heap.natives[p].native_id == PROM_NATIVE_RESOLVER {
+                let data: i64 = heap.natives[p].data
+                if (data & 1i64) == 0i64 {
+                    let pid: u32 = ((data >> 1i64) & 0xffff_ffffi64).to_u32()
+                    gc_mark_obj(mut gc, mut grey, pid)
+                }
+            }
+        }
         return
     }
     if kind == KIND_URL {
