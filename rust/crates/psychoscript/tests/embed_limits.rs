@@ -554,3 +554,207 @@ fn enter_with_restores_slice_ms_cleanly_on_drop() {
         .expect("session must not retain previous enter_with slice_ms");
     assert_eq!(v2, 12_497_500.0);
 }
+
+#[test]
+fn live_session_last_entry_steps_tracks_enter_and_enter_with() {
+    let spin = |n: usize| format!("let x = 0; for (let i = 0; i < {n}; i++) x += i; return x;");
+
+    // 1. Unmetered session: starts as None, stays None on unmetered enter, reports on metered enter_with.
+    let mut unmetered = Runtime::make()
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    assert_eq!(unmetered.last_entry_steps(), None);
+
+    unmetered
+        .enter(|ctx| {
+            assert_eq!(ctx.steps_used(), None);
+            ctx.eval_module(&spin(500), "unmetered.js").unwrap();
+            assert_eq!(ctx.steps_used(), None);
+        })
+        .unwrap();
+    assert_eq!(unmetered.last_entry_steps(), None);
+
+    let (before_js, after_js) = unmetered
+        .enter_with(&steps(50_000), |ctx| {
+            let before = ctx.steps_used();
+            ctx.eval_module(&spin(1_000), "metered1.js").unwrap();
+            let after = ctx.steps_used();
+            (before, after)
+        })
+        .unwrap();
+    assert_eq!(before_js, Some(0));
+    let first = after_js.expect("steps_used should be Some under max_steps");
+    assert!(first >= 1_000, "expected at least 1000 steps, got {first}");
+    assert_eq!(unmetered.last_entry_steps(), Some(first));
+
+    // A second identical entry resets the counter and produces the exact same deterministic count.
+    let second = unmetered
+        .enter_with(&steps(50_000), |ctx| {
+            ctx.eval_module(&spin(1_000), "metered2.js").unwrap();
+            ctx.steps_used().unwrap()
+        })
+        .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(unmetered.last_entry_steps(), Some(first));
+
+    // Returning to an unmetered enter resets last_entry_steps to None (no stale reading).
+    unmetered
+        .enter(|ctx| {
+            assert_eq!(ctx.steps_used(), None);
+        })
+        .unwrap();
+    assert_eq!(unmetered.last_entry_steps(), None);
+
+    // 2. Metered session: tracks enter, preserves previous reading on rejected enter_with, clears when lifted.
+    let mut metered = Runtime::make()
+        .limits(steps(50_000))
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    assert_eq!(metered.last_entry_steps(), None);
+
+    metered.enter(|_| ()).unwrap();
+    assert_eq!(metered.last_entry_steps(), Some(0));
+
+    metered
+        .enter(|ctx| {
+            ctx.eval_module(&spin(1_500), "session_metered.js").unwrap();
+        })
+        .unwrap();
+    let metered_steps = metered.last_entry_steps().unwrap();
+    assert!(metered_steps >= 1_500);
+
+    // Invalid enter_with leaves the session and its previous last_entry_steps untouched.
+    let err = metered.enter_with(&steps(0), |_| ()).unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert_eq!(metered.last_entry_steps(), Some(metered_steps));
+
+    // Temporarily lifting max_steps to None reports None for that entry, then resumes reporting on enter.
+    metered
+        .enter_with(&Limits::default(), |ctx| {
+            assert_eq!(ctx.steps_used(), None);
+        })
+        .unwrap();
+    assert_eq!(metered.last_entry_steps(), None);
+
+    metered
+        .enter(|ctx| {
+            ctx.eval_module(&spin(200), "resumed.js").unwrap();
+        })
+        .unwrap();
+    assert!(metered.last_entry_steps().unwrap() >= 200);
+}
+
+#[test]
+fn live_session_last_entry_steps_includes_drained_microtasks() {
+    let mut s = Runtime::make()
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let in_closure = s
+        .enter_with(&steps(50_000), |ctx| {
+            ctx.eval_module(
+                "Promise.resolve().then(() => { let n = 0; for (let i = 0; i < 1000; i++) n += i; });",
+                "micro_steps.js",
+            )
+            .unwrap();
+            ctx.steps_used().unwrap()
+        })
+        .unwrap();
+    let total = s.last_entry_steps().unwrap();
+    assert!(
+        total >= in_closure + 1_000,
+        "expected drained microtask steps to be included: in_closure={in_closure}, total={total}"
+    );
+}
+
+#[test]
+fn live_session_last_entry_steps_preserved_on_step_exceeded_and_panic() {
+    // StepExceeded preserves the count that tripped the cap, even across later calls on the fatal session.
+    let mut s = Runtime::make()
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let err = s
+        .enter_with(&steps(5_000), |ctx| {
+            let _ = ctx.eval_module("while (true) {}", "inf.js");
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::StepExceeded);
+    let exceeded = s
+        .last_entry_steps()
+        .expect("steps recorded on StepExceeded");
+    assert!(exceeded > 5_000, "expected > 5000 steps, got {exceeded}");
+    assert!(s.enter(|_| ()).is_err());
+    assert_eq!(s.last_entry_steps(), Some(exceeded));
+
+    // A host panic after JS execution records the steps spent before the panic.
+    let mut p = Runtime::make()
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let err = p
+        .enter_with(&steps(50_000), |ctx| {
+            ctx.eval_module(
+                "let x = 0; for (let i = 0; i < 600; i++) x += i;",
+                "before_panic.js",
+            )
+            .unwrap();
+            panic!("host failure");
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    let panicked_steps = p.last_entry_steps().expect("steps recorded on host panic");
+    assert!(
+        panicked_steps >= 600,
+        "expected >= 600 steps, got {panicked_steps}"
+    );
+    assert!(p.enter(|_| ()).is_err());
+    assert_eq!(p.last_entry_steps(), Some(panicked_steps));
+}
+
+#[test]
+fn host_ctx_steps_used_works_in_direct_host_functions() {
+    let read_steps = || {
+        HostFunction::direct(|ctx, _| match ctx.steps_used() {
+            Some(n) => Ok(psychoscript::Val::num(n as f64)),
+            None => Ok(psychoscript::Val::null()),
+        })
+    };
+
+    // Unmetered execute returns null (None).
+    let unmetered = Runtime::make()
+        .globals(move |_| [("stepsUsed", read_steps())])
+        .execute("return stepsUsed();");
+    assert_eq!(unmetered.json().unwrap(), json!(null));
+
+    // Metered execute reports monotonically increasing steps.
+    let metered = Runtime::make()
+        .limits(steps(50_000))
+        .globals(move |_| [("stepsUsed", read_steps())])
+        .execute(
+            "const a = stepsUsed();
+             let x = 0;
+             for (let i = 0; i < 400; i++) x += i;
+             const b = stepsUsed();
+             for (let i = 0; i < 800; i++) x += i;
+             const c = stepsUsed();
+             return [a, b, c];",
+        );
+    let vals = metered.json().unwrap();
+    let a = vals[0].as_f64().unwrap() as u64;
+    let b = vals[1].as_f64().unwrap() as u64;
+    let c = vals[2].as_f64().unwrap() as u64;
+    assert!(b >= a + 400, "a={a}, b={b}");
+    assert!(c >= b + 800, "b={b}, c={c}");
+
+    // Metered Session resets per call.
+    let rt = Runtime::make()
+        .limits(steps(50_000))
+        .globals(move |_| [("stepsUsed", read_steps())]);
+    let (mut s, started) = rt.session(
+        "return { work() { let x = 0; for (let i = 0; i < 500; i++) x += i; return stepsUsed(); } };",
+        &ProgramOptions::new(),
+    );
+    started.json().unwrap();
+    let call1 = s.call("work", &[]).json().unwrap().as_f64().unwrap() as u64;
+    let call2 = s.call("work", &[]).json().unwrap().as_f64().unwrap() as u64;
+    assert!(call1 >= 500, "call1={call1}");
+    assert_eq!(call1, call2);
+}

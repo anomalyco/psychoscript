@@ -784,6 +784,7 @@ impl ObjIds {
 /// thread-local host state ([`LiveSession::set_data`]).
 pub struct LiveSession {
     program: Program,
+    last_entry_steps: Option<u64>,
     /// Marks `LiveSession` as `!Send + !Sync`.
     _not_send: PhantomData<Rc<()>>,
 }
@@ -815,6 +816,7 @@ impl LiveSession {
                 }
                 Ok(Self {
                     program,
+                    last_entry_steps: None,
                     _not_send: PhantomData,
                 })
             }
@@ -847,7 +849,7 @@ impl LiveSession {
         vm: &mut Vm,
         stack_base: usize,
         f: impl FnOnce(&mut HostCtx<'_>) -> R,
-    ) -> Result<R, Diagnostic> {
+    ) -> (Result<R, Diagnostic>, Option<u64>) {
         let span = if vm.limits.timeout_ms.is_some() || vm.limits.slice_ms.is_some() {
             let now = Instant::now();
             vm.start = now;
@@ -894,6 +896,7 @@ impl LiveSession {
             }
             r
         }));
+        let entry_steps = vm.limits.max_steps.is_some().then(|| vm.steps_used());
         let result = match caught {
             Ok(r) => r,
             Err(_) => {
@@ -901,10 +904,13 @@ impl LiveSession {
                 vm.fatal.get_or_insert_with(|| {
                     (crate::DiagnosticKind::ExecutionFailure, MESSAGE.into())
                 });
-                return Err(crate::run::diagnostic(
-                    crate::DiagnosticKind::ExecutionFailure,
-                    MESSAGE.into(),
-                ));
+                return (
+                    Err(crate::run::diagnostic(
+                        crate::DiagnosticKind::ExecutionFailure,
+                        MESSAGE.into(),
+                    )),
+                    entry_steps,
+                );
             }
         };
         if vm.fatal.is_none() {
@@ -918,14 +924,17 @@ impl LiveSession {
         vm.publish_stats();
 
         if let Some((kind, message)) = &vm.fatal {
-            return Err(crate::run::fatal_diagnostic(
-                vm,
-                &vm.source.text,
-                kind.clone(),
-                message.clone(),
-            ));
+            return (
+                Err(crate::run::fatal_diagnostic(
+                    vm,
+                    &vm.source.text,
+                    kind.clone(),
+                    message.clone(),
+                )),
+                entry_steps,
+            );
         }
-        Ok(result)
+        (Ok(result), entry_steps)
     }
 
     /// Runs `f` directly inside the live VM with no `'static` bound and no JS wrapper overhead.
@@ -980,8 +989,10 @@ impl LiveSession {
             }
         }
         let guard = LeanEnterGuard { vm };
-        let result = Self::run_live_entry(&mut *guard.vm, &probe as *const u8 as usize, f);
+        let (result, entry_steps) =
+            Self::run_live_entry(&mut *guard.vm, &probe as *const u8 as usize, f);
         drop(guard);
+        self.last_entry_steps = entry_steps;
         result
     }
 
@@ -1102,8 +1113,10 @@ impl LiveSession {
             previous_had_slice,
             previous_steps,
         };
-        let result = Self::run_live_entry(&mut *guard.vm, &probe as *const u8 as usize, f);
+        let (result, entry_steps) =
+            Self::run_live_entry(&mut *guard.vm, &probe as *const u8 as usize, f);
         drop(guard);
+        self.last_entry_steps = entry_steps;
         result
     }
 
@@ -1165,6 +1178,19 @@ impl LiveSession {
         let bytes = crate::heap::measure(vm);
         vm.host.run.set_heap_bytes(bytes);
         bytes as usize
+    }
+
+    /// Steps spent by the most recent [`LiveSession::enter`] or [`LiveSession::enter_with`] call
+    /// in the step model of [`Limits::max_steps`](crate::Limits::max_steps) (including drained
+    /// microtasks), or `None` if no entry has run yet or `max_steps` was unset for that entry.
+    ///
+    /// Still records the steps spent when an entry terminates with a fatal error (such as
+    /// [`DiagnosticKind::StepExceeded`](crate::DiagnosticKind::StepExceeded)) or a host panic.
+    /// Unchanged when [`LiveSession::enter_with`] rejects invalid limits or when called after the
+    /// session has already terminated with a fatal error.
+    #[inline]
+    pub fn last_entry_steps(&self) -> Option<u64> {
+        self.last_entry_steps
     }
 
     /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
