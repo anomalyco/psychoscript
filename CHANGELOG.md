@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Blood: added `rt_snapshot_to_bytes_bounded(rt, max_bytes)` (checks an O(1) lower bound including cumulative REPL
+  source bytes before allocating, writes into a single buffer with the 16-byte `PSB1` header reserved up front, and
+  aborts early inside encoder loops when exceeding `max_bytes`), and exposed the `DIAG_*` diagnostic kind constants and
+  `diag_kind_name` as `pub`.
+
 - Blood: added persistent REPL sessions (`rt_repl_start`, `rt_repl_add_host_global`, `rt_repl_eval_resumable`,
   `rt_repl_eval_resumable_batch`, `rt_repl_cancel`, `rt_repl_bindings_json`, `rt_is_repl`, `rt_repl_is_busy`) alongside
   existing `rt_session_start`/`rt_session_call`, with persistent top-level `var`/`let`/`const`/`function`/`class` cells,
