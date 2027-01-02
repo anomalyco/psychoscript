@@ -1637,6 +1637,11 @@ impl LazyStrGc {
     }
 
     #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&StrGc> {
+        self.0.as_deref()
+    }
+
+    #[inline(always)]
     pub(crate) fn get_mut(&mut self) -> Option<&mut StrGc> {
         self.0.as_deref_mut()
     }
@@ -1697,10 +1702,10 @@ pub struct StrGc {
     /// Per shared buffer as of the cycle's start: whether a live string points into it.
     grow_live: Vec<bool>,
     /// Retired short-string buffers: their surviving strings are copied out at the sweep.
-    retired: Vec<bool>,
+    pub(crate) retired: Vec<bool>,
     /// Whether any entry in `retired` is `true` for the active cycle (gates 32-slot `ALL_BLACK_WORD`
     /// string sweep fast path).
-    has_retired: bool,
+    pub(crate) has_retired: bool,
     pub(crate) grow_free: Vec<usize>,
     /// Freed indices in `Strings::wtf`, whose entries hold an empty `Box<[u16]>`.
     pub(crate) wtf_free: Vec<u32>,
@@ -1740,6 +1745,14 @@ impl Strings {
         self.gc
             .get_mut()
             .map_or(0, |gc| std::mem::take(&mut gc.reused))
+    }
+
+    /// Whether `g` is a retired short-string arena awaiting evacuation.
+    #[inline]
+    pub(crate) fn is_retired_grow(&self, g: usize) -> bool {
+        self.gc
+            .get()
+            .is_some_and(|gc| gc.has_retired && gc.retired.get(g) == Some(&true))
     }
 
     /// Free string slots across `StrGc::free` and any active `AuxTrim::Bufs`.

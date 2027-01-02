@@ -1596,7 +1596,7 @@ impl Vm {
     fn charge_concat(&mut self, parts: &[StrId]) {
         let total: usize = parts.iter().map(|p| self.atoms.byte_len(*p)).sum();
         let kept = match parts.first() {
-            Some(&f) if self.atoms.appends_in_place(f) => self.atoms.byte_len(f),
+            Some(&f) if self.atoms.appends_in_place(f, total) => self.atoms.byte_len(f),
             _ => 0,
         };
         self.charge_heap(2 * (total - kept) as u64);
