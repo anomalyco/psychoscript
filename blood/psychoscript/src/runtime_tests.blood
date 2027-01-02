@@ -1849,5 +1849,156 @@ return keepArr[1] === 20 && keepFn() === 30 && keepBound() === 41 && keepMap.get
         assert rt_snapshot_from_bytes(mut rt3, snap.view_of()) is .None
         let o3: OutcomeData = rt_repl_eval_resumable_batch(mut rt3, "return keepArr[0] + '|' + keepMap.get('k') + '|' + keepIter.next().value + '|' + keepU8[0];", "")
         assert o3.ok && o3.value_json == "\"10|50|3|7\""
-    }
+
+        // 3. Additional side arenas (URL, URLSearchParams, Headers, TextDecoder).
+        let o4: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, """
+for (let i = 0; i < 6000; i++) {
+    const u = new URL("https://example.com/x?k=1");
+    const sp = new URLSearchParams("a=1&b=2");
+    const h = new Headers([["x-a", "1"]]);
+    const td = new TextDecoder("utf-8");
+    if (!u || !sp || !h || !td) throw new Error("bad");
+}
+return true;
+""", "")
+        assert o4.ok && o4.value_json == "true"
+        assert rt2.active_vm.heap.urls.len() < 5_000u64
+        assert rt2.active_vm.heap.search_params.len() < 5_000u64
+        assert rt2.active_vm.heap.headers.len() < 5_000u64
+        assert rt2.active_vm.heap.text_decoders.len() < 5_000u64
+
+        // 4. P0: gen_fast_yield_pc cleared across GC, generator switch, and nested vm_exec_loop exit.
+        let o5: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, """
+function makeGen() { return function* self() { yield 1; yield self; }; }
+function* other(a, b, c, d) { yield 1; }
+function* withThis() { yield 1; yield this.tag; }
+let g1 = makeGen()();
+for (const x of g1) {}
+g1 = null;
+for (let i = 0; i < 5000; i++) { const t = {}; }
+const fn2 = makeGen();
+const g2 = fn2();
+const go = other(1, 2, 3, 4);
+[0].forEach(() => { for (const x of go) {} });
+const seen = [];
+for (const x of g2) { seen.push(x); }
+let ga = withThis.call({ tag: "A" });
+const outA = [];
+for (const x of ga) { outA.push(x); }
+ga = null;
+for (let i = 0; i < 5000; i++) { const t = {}; }
+const gb = withThis.call({ tag: "B" });
+const outB = [];
+for (const x of gb) { outB.push(x); }
+return seen.length === 2 && seen[0] === 1 && seen[1] === fn2 && outA[1] === "A" && outB[1] === "B";
+""", "")
+        assert o5.ok && o5.value_json == "true"
+
+        // 5. P1: OP_NEW_OBJECT / OP_NEW_ARRAY flush call_oid before vm_check_obj_limit GC.
+        let rt_obj: Runtime = rt_new()
+        assert rt_repl_start(mut rt_obj).ok
+        let lim_obj: VmLimits = diag_limits_default()
+        lim_obj.has_max_objects = true
+        lim_obj.max_objects = vm_live_objs(rt_obj.active_vm) + 24u64
+        assert rt_set_limits(mut rt_obj, lim_obj) is .None
+        let o6: OutcomeData = rt_repl_eval_resumable_batch(mut rt_obj, """
+let threw = 0;
+for (let round = 0; round < 40; round++) {
+    let f = (x) => x + 1;
+    if (f(1) !== 2) return false;
+    f = null;
+    const o = {};
+    try { o(1); return false; } catch (e) { if (e instanceof TypeError) threw++; }
+    const a = [];
+    try { a(1); return false; } catch (e) { if (e instanceof TypeError) threw++; }
+}
+return threw === 80;
+""", "")
+        assert o6.ok && o6.value_json == "true"
+        assert rt_obj.active_vm.gc.collections > 0u64
+
+        // 6. P1: snap_payloads_unique rejects duplicate/aliased payloads (same kind, shared arena,
+        //    and user-vs-builtin) and snap_obj_payload_ok rejects OOB KIND_HOST_ITEMS & unknown kind.
+        let vmv: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vmv)
+        let a1: u32 = heap_alloc_array(mut vmv.heap, vmv.protos.array_proto.to_i32())
+        let a1p: u32 = vmv.heap.objs[a1.to_u64()].payload
+        assert snap_payloads_unique(vmv)
+        let a2: u32 = heap_alloc_obj(mut vmv.heap, KIND_ARGUMENTS, vmv.protos.object_proto.to_i32(), a1p)
+        assert !snap_payloads_unique(vmv)
+        vmv.heap.objs[a2.to_u64()].alive = false
+        let m1: u32 = heap_alloc_map(mut vmv.heap, vmv.protos.map_proto.to_i32())
+        let m1p: u32 = vmv.heap.objs[m1.to_u64()].payload
+        let ws: u32 = heap_alloc_obj(mut vmv.heap, KIND_WEAKSET, vmv.protos.weakset_proto.to_i32(), m1p)
+        assert !snap_payloads_unique(vmv)
+        vmv.heap.objs[ws.to_u64()].alive = false
+        let gn1: u32 = heap_alloc_generator(mut vmv.heap, vmv.protos.gen_proto.to_i32(), false)
+        let gn1p: u32 = vmv.heap.objs[gn1.to_u64()].payload
+        let ag1: u32 = heap_alloc_obj(mut vmv.heap, KIND_ASYNC_GENERATOR, vmv.protos.async_gen_proto.to_i32(), gn1p)
+        assert !snap_payloads_unique(vmv)
+        vmv.heap.objs[ag1.to_u64()].alive = false
+        // User-vs-builtin KIND_NATIVE collision (payload 0 belongs to a built-in native).
+        let unat: u32 = heap_alloc_obj(mut vmv.heap, KIND_NATIVE, vmv.protos.function_proto.to_i32(), 0u32)
+        assert !snap_payloads_unique(vmv)
+        vmv.heap.objs[unat.to_u64()].alive = false
+        assert snap_payloads_unique(vmv)
+        assert !snap_obj_payload_ok(vmv, KIND_HOST_ITEMS, 0u64)
+        assert !snap_obj_payload_ok(vmv, 99u8, 0u64)
+        assert snap_obj_payload_ok(vmv, KIND_ORDINARY, 0u64)
+
+        // 7. KIND_STORAGE retained by a live KIND_TYPED_VIEW (buffer_obj = -1) is not cleared or recycled.
+        let bytes: Vec<u8> = [4u8, 5u8, 6u8]
+        let st_oid: u32 = heap_alloc_storage(mut vmv.heap, vmv.protos.array_buffer_proto.to_i32(), move bytes)
+        let st_p: u32 = vmv.heap.objs[st_oid.to_u64()].payload
+        let tv_oid: u32 = heap_alloc_typed(mut vmv.heap, vmv.protos.object_proto.to_i32(), st_p, ELEM_U8, 3u64, 0u64, 3u64, -1i32)
+        vmv.temp_roots.push(val_obj(tv_oid))
+        vm_gc_force(mut vmv)
+        assert !vmv.heap.objs[st_oid.to_u64()].alive
+        assert vmv.heap.storages[st_p.to_u64()].data.len() == 3u64
+        assert vmv.heap.storages[st_p.to_u64()].data[1u64] == 5u8
+        assert !vmv.heap.free_storages.contains(st_p)
+        vmv.temp_roots.clear()
+
+        // 8. KIND_HOST_ITEMS snapshot round-trip preserves handler and does not alias on new alloc.
+        let vm_hi: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm_hi)
+        let hi_comp: CompileResult = comp_compile("return 1;", "<snap>", 65536u64, mut vm_hi.strs)
+        assert hi_comp.ok
+        vm_load_program(mut vm_hi, move hi_comp.program)
+        let hi_oid: u32 = heap_alloc_host_items(mut vm_hi.heap, -1i32, val_int(77i32))
+        vm_hi.program_result = val_obj(hi_oid)
+        let hi_bytes: Vec<u8> = match snap_to_bytes(vm_hi) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; [] },
+        }
+        let vmr: Vm = match snap_from_bytes(hi_bytes.view_of(), diag_limits_default(), diag_translate_default()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; vm_new(diag_limits_default(), diag_translate_default()) },
+        }
+        assert vmr.heap.host_items.len() == 1u64
+        assert val_as_num(vmr.heap.host_items[0u64]) == 77.0f64
+        let hi2: u32 = heap_alloc_host_items(mut vmr.heap, -1i32, val_int(88i32))
+        assert vmr.heap.objs[hi2.to_u64()].payload == 1u32
+        assert snap_payloads_unique(vmr)
+
+        // 9. Direct recycling for boxed_prims, namespaces (with ns_cache pruning), and host_items.
+        let ns_a: u32 = heap_alloc_namespace(mut vmr.heap, vmr.protos.object_proto.to_i32(), 0u32)
+        let ns_keep: u32 = heap_alloc_namespace(mut vmr.heap, vmr.protos.object_proto.to_i32(), 0u32)
+        vmr.ns_cache.insert("dead", ns_a)
+        vmr.ns_cache.insert("live", ns_keep)
+        vmr.temp_roots.push(val_obj(ns_keep))
+        let _ = heap_alloc_boxed_prim(mut vmr.heap, vmr.protos.object_proto.to_i32(), val_int(1i32))
+        let ns_len_before: u64 = vmr.heap.namespaces.len()
+        let bp_len_before: u64 = vmr.heap.boxed_prims.len()
+        let hi_len_before: u64 = vmr.heap.host_items.len()
+        vm_gc_force(mut vmr)
+        assert vmr.ns_cache.lookup_str("dead") is .None
+        assert vmr.ns_cache.lookup_str("live") is .Some(_)
+        let _ = heap_alloc_namespace(mut vmr.heap, vmr.protos.object_proto.to_i32(), 0u32)
+        let _ = heap_alloc_boxed_prim(mut vmr.heap, vmr.protos.object_proto.to_i32(), val_int(2i32))
+        let _ = heap_alloc_host_items(mut vmr.heap, -1i32, val_int(99i32))
+        assert vmr.heap.namespaces.len() == ns_len_before
+        assert vmr.heap.boxed_prims.len() == bp_len_before
+        assert vmr.heap.host_items.len() == hi_len_before
+        vmr.temp_roots.clear()    }
 }

@@ -9,7 +9,12 @@
   on swept `Error`/`URL`/`URLSearchParams`/`Headers`/`Namespace`/`TextDecoder` entries, removed the unused write-only
   `heap.weak_objs` vector, reset `vm.gen_resumer_*` on generator slot reuse, switched `gc_live_stores` from `O(S^2)`
   `Vec.contains` to an `O(1)` byte-mark table (also treating built-in/pinned views as live), and rejected duplicate
-  live `(arena, payload)` indices in `snap_validate_restored`.
+  live `(arena, payload)` indices in `snap_validate_restored`. Also cleared unrooted `vm.gen_fast_*` on GC,
+  generator rebind, and `vm_exec_loop` exit; flushed loop caches before `vm_check_obj_limit` in `OP_NEW_OBJECT` and
+  `OP_NEW_ARRAY`; rooted `args`/`ready` in `host_invoke_fn` and `s`/`toJSON` results in `ops_json_walk` (guarding
+  `ops_json_set` against shrink); pruned swept `vm.ns_cache` entries on GC; and serialized/validated
+  `KIND_HOST_ITEMS` in `PSB1` snapshots with explicit bounds checks and fail-closed `kind == KIND_ORDINARY` in
+  `snap_obj_payload_ok`.
 
 - Blood: added an optional, cross-thread cooperative `ps.InterruptFlag` (`new`, `trigger`, `reset`, `is_set`, `close`,
   backed by a generation-tagged `std.hot` shared box so `Runtime` and `Vm` stay `Portable` and discardable with

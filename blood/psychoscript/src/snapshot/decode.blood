@@ -2146,6 +2146,18 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         }
         return
     }
+    if kind == KIND_HOST_ITEMS {
+        if !snap_r_key(mut r, "host_items") {
+            r.ok = false
+            return
+        }
+        let val: Slot = snap_r_slot(mut r)
+        if !snap_place_host_items(mut vm.heap, at, cap, val) {
+            r.ok = false
+            return
+        }
+        return
+    }
     if kind == KIND_LABELED {
         if !snap_r_key(mut r, "lbl") || !snap_r_obj_open(mut r) {
             r.ok = false
@@ -2873,7 +2885,19 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         }
         return snap_obj_ref_ok(vm, vm.heap.search_params[p].url_obj)
     }
-    true
+    if kind == KIND_HOST_ITEMS {
+        if p >= vm.heap.host_items.len() {
+            return false
+        }
+        return snap_slot_ok(vm, vm.heap.host_items[p])
+    }
+    if kind == KIND_NATIVE { return p < vm.heap.natives.len() }
+    if kind == KIND_STORAGE { return p < vm.heap.storages.len() }
+    if kind == KIND_DATE { return p < vm.heap.dates.len() }
+    if kind == KIND_ERROR { return p < vm.heap.errors.len() }
+    if kind == KIND_HEADERS { return p < vm.heap.headers.len() }
+    if kind == KIND_TEXT_DECODER { return p < vm.heap.text_decoders.len() }
+    kind == KIND_ORDINARY
 }
 
 /// Whether every live object's prototype chain ends at `-1` instead of looping.
@@ -3677,6 +3701,22 @@ priv fn snap_place_boxed(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
         return true
     }
     heap.boxed_prims.push(v)
+    true
+}
+
+priv fn snap_place_host_items(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.host_items.reserve(if idx > heap.host_items.len() { idx - heap.host_items.len() } else { 0u64 })
+    while heap.host_items.len() < idx {
+        heap.host_items.push(SLOT_UNDEF)
+    }
+    if idx < heap.host_items.len() {
+        heap.host_items[idx] = v
+        return true
+    }
+    heap.host_items.push(v)
     true
 }
 

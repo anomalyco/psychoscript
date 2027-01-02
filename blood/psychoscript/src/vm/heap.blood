@@ -630,7 +630,6 @@ priv fn heap_free_obj(mut heap: Heap, id: u32) {
     heap.free_objs.push(id)
 }
 
-/// An array whose element list (in `heap.arrays`) is empty.
 /// Pops one in-bounds reclaimed side-arena index, or `.None` when the free list is empty.
 @inline
 priv fn heap_pop_free(mut free: Vec<u32>, len: u64) -> Option<u32> {
@@ -653,6 +652,7 @@ priv fn heap_take_array_slot(mut heap: Heap) -> u32 {
     idx
 }
 
+/// An array whose element list (in `heap.arrays`) is empty.
 priv fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
     let idx: u32 = heap_take_array_slot(mut heap)
     heap_alloc_obj(mut heap, KIND_ARRAY, proto, idx)

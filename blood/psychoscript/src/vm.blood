@@ -4012,6 +4012,49 @@ priv fn vm_gc_recycle_done_coros(mut vm: Vm) {
     }
 }
 
+/// Clears the unrooted `vm.gen_fast_*` cache fields shared across `vm_exec_loop` frames.
+@inline
+priv fn vm_clear_gen_fast(mut vm: Vm) {
+    vm.gen_fast_yield_pc = 0u64
+    vm.gen_fast_this = SLOT_UNDEF
+    vm.gen_fast_callee = SLOT_UNDEF
+    vm.gen_fast_ctor_obj = SLOT_UNDEF
+    vm.gen_fast_args = -1i32
+}
+
+/// Drops entries from `vm.ns_cache` whose namespace object was just swept (called immediately after
+/// `gc_collect`, before any freed `oid` can be recycled), preserving identity for live namespaces.
+priv fn vm_gc_prune_ns_cache(mut vm: Vm) {
+    if vm.ns_cache.len() == 0u64 { return }
+    let keys: Vec<str> = vm.ns_cache.keys()
+    let has_dead: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if vm.ns_cache.lookup_str(keys[i]) is .Some(cid) {
+            let at: u64 = cid.to_u64()
+            if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive || vm.heap.objs[at].kind != KIND_NAMESPACE {
+                has_dead = true
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !has_dead { return }
+    let kept: Map<str, u32> = Map.new<str, u32>()
+    i = 0u64
+    while i < keys.len() {
+        let k: str = keys[i].clone()
+        if vm.ns_cache.lookup_str(k) is .Some(cid) {
+            let at: u64 = cid.to_u64()
+            if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_NAMESPACE {
+                kept.insert(move k, cid)
+            }
+        }
+        i += 1u64
+    }
+    vm.ns_cache = move kept
+}
+
 /// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
 priv fn vm_gc_force(mut vm: Vm) {
     vm_gc_recycle_done_coros(mut vm)
@@ -4020,6 +4063,8 @@ priv fn vm_gc_force(mut vm: Vm) {
     let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, mut vm.cells, mut vm.cell_free, roots, cell_roots)
     vm.ns_last_oid = 0xffff_ffffu32
     vm.glob_cache_idx = 0xffff_ffffu32
+    vm_clear_gen_fast(mut vm)
+    vm_gc_prune_ns_cache(mut vm)
     bi_re_cache_clear(mut vm)
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
@@ -4208,6 +4253,8 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, mut vm.cells, mut vm.cell_free, roots, cell_roots)
     vm.ns_last_oid = 0xffff_ffffu32
     vm.glob_cache_idx = 0xffff_ffffu32
+    vm_clear_gen_fast(mut vm)
+    vm_gc_prune_ns_cache(mut vm)
     bi_re_cache_clear(mut vm)
     // A pending promise the collector just freed would otherwise leave the incremental counter
     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
@@ -5346,11 +5393,10 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
     let gen_fast_clen: u64 = 0u64
     let gen_fast_cidx: u32 = 0u32
     let gen_ret_valid: bool = false
-    // The yield instruction the four registers above were derived from, so a body that comes back
-    // to the same `yield` of the same generator proves nothing twice. Nothing a collector or a
-    // helper can recycle reaches them - a prototype's code never changes and the closure index is
-    // compared again - so only a different generator, instruction or closure makes them stale, and
-    // the suspend arm tests all three.
+    // The yield instruction the cached `vm.gen_fast_*` fields were derived from, so a body returning
+    // to the same `yield` of the same generator avoids re-deriving them. Because `heap.closures`
+    // indices are recycled and `vm.gen_fast_*` slots are unrooted, `vm_clear_gen_fast` resets it on
+    // GC, on every `gen_fast_gid` rebind, and on `vm_exec_loop` exit.
     vm.gen_fast_yield_pc = 0u64
     // One plain closure (`fib(n - 1)`) called again and again: its prototype, code length, local
     // count, closure index and `this` are fixed for as long as the closure is alive, so the run of
@@ -5480,6 +5526,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
             44u8 => { // OP_NEW_OBJECT
                 if vm.limits.has_max_objects && vm_live_objs(vm) >= vm.limits.max_objects {
                     vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                     if !vm_check_obj_limit(mut vm) { break }
                 }
                 let proto: i32 = vm.protos.object_proto.to_i32()
@@ -5493,6 +5540,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
             45u8 => { // OP_NEW_ARRAY
                 if vm.limits.has_max_objects && vm_live_objs(vm) >= vm.limits.max_objects {
                     vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                     if !vm_check_obj_limit(mut vm) { break }
                 }
                 let proto: i32 = vm.protos.array_proto.to_i32()
@@ -7364,6 +7412,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         gen_fast_gid = new_gid
                         gen_fast_valid = false
                         gen_fast_gi = new_gi
+                        vm_clear_gen_fast(mut vm)
                         vm.gen_fast_exit = b
                         gen_ret_valid = false
                         fi = vm.frames.len() - 1u64
@@ -8247,6 +8296,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         // suspends and proves its own.
                         gen_fast_valid = false
                         gen_fast_gi = vm.heap.objs[gen_fast_gid.to_u64()].payload.to_u64()
+                        vm_clear_gen_fast(mut vm)
                         vm.gen_fast_exit = b
                         gen_ret_valid = false
                         fi = vm.frames.len() - 1u64
@@ -8590,6 +8640,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
             frame_dirty = true
         }
     }
+    vm_clear_gen_fast(mut vm)
     // The instructions run since the last settle are charged here, so every exit from the loop
     // leaves `vm.steps` exact: the count a step limit, a snapshot or a host callback sees.
     vm.steps += (fuel_batch - fuel).to_u64()

@@ -97,6 +97,18 @@ priv const HOST_FAST_WRITE_PROPS: u64 = 16u64
 /// becomes a thrown error (or a rejected Promise); `PS_CB_SUSPEND` becomes a pending Promise and a
 /// [[PendingHostCall]] the runtime can resume.
 priv fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rmark: u64 = vm.temp_roots.len()
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        vm.temp_roots.push(args[ai])
+        ai += 1u64
+    }
+    let out: Slot = host_invoke_fn_inner(mut vm, host_fn_idx, args)
+    vm.temp_roots.truncate(rmark)
+    out
+}
+
+priv fn host_invoke_fn_inner(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.has_fatal { return SLOT_UNDEF }
     if host_fn_idx.to_u64() >= vm.host_fns.len() {
         vm_throw_type(mut vm, "Host function is not registered.")
@@ -114,7 +126,13 @@ priv fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot ne
         if prepared is .None {
             return host_arg_failed(mut vm, is_async)
         }
-        if prepared is .Some(v) { v } else { Vec.new<Slot>() }
+        let pv: Vec<Slot> = if prepared is .Some(v) { v } else { Vec.new<Slot>() }
+        let pi: u64 = 0u64
+        while pi < pv.len() {
+            vm.temp_roots.push(pv[pi])
+            pi += 1u64
+        }
+        pv
     } else {
         args
     }
