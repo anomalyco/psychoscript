@@ -1,0 +1,122 @@
+/// Host copy-out budget and sparse-array bounds tests (#548).
+namespace ps
+
+test "#548: dense array exceeding the copy-out byte budget fails instead of truncating" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-budget-dense.js",
+            code: "return Array.from({ length: 350000 });",
+        })
+        match out.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "InvalidDataValue"
+                assert error.message.contains("byte budget")
+            }
+            ps.RunResult.Done { .. } => assert false,
+        }
+    }
+}
+
+test "#548: object with a large array and trailing key fails instead of dropping keys" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-budget-object.js",
+            code: "return { a: Array.from({ length: 349523 }), z: 1 };",
+        })
+        match out.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "InvalidDataValue"
+                assert error.message.contains("byte budget")
+            }
+            ps.RunResult.Done { .. } => assert false,
+        }
+    }
+}
+
+test "#548: sparse array past the copy-out length cap fails naming 65536" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-budget-sparse.js",
+            code: "const a = new Array(70001); a[70000] = 1; return a;",
+        })
+        match out.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "InvalidDataValue"
+                assert error.message.contains("Sparse array exceeds maximum copy-out length of 65536.")
+            }
+            ps.RunResult.Done { .. } => assert false,
+        }
+    }
+}
+
+test "#548: small array, object, map, and set values still copy out" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let arr_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-small-array.js",
+            code: "return [1, 'two', true];",
+        })
+        match arr_out.result {
+            ps.RunResult.Done { value } => match value {
+                ps.Value.Array { items, .. } => assert items.len() == 3u64,
+                _ => assert false,
+            },
+            ps.RunResult.Failed { .. } => assert false,
+        }
+
+        let obj_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-small-object.js",
+            code: "return { a: 1, b: 'two' };",
+        })
+        match obj_out.result {
+            ps.RunResult.Done { value } => match value {
+                ps.Value.Object { keys, values, .. } => assert keys.len() == 2u64 && values.len() == 2u64,
+                _ => assert false,
+            },
+            ps.RunResult.Failed { .. } => assert false,
+        }
+
+        let map_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-small-map.js",
+            code: "return new Map([['k', 1], ['x', 2]]);",
+        })
+        match map_out.result {
+            ps.RunResult.Done { value } => match value {
+                ps.Value.Map { keys, values, .. } => assert keys.len() == 2u64 && values.len() == 2u64,
+                _ => assert false,
+            },
+            ps.RunResult.Failed { .. } => assert false,
+        }
+
+        let set_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "copy-small-set.js",
+            code: "return new Set([1, 2, 3]);",
+        })
+        match set_out.result {
+            ps.RunResult.Done { value } => match value {
+                ps.Value.Set { items, .. } => assert items.len() == 3u64,
+                _ => assert false,
+            },
+            ps.RunResult.Failed { .. } => assert false,
+        }
+    }
+}
+
+test "#548: non-strict copy-out still returns Ok with best-effort truncation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        let comp: CompileResult = comp_compile("return Array.from({ length: 350000 });", "<copy-out-non-strict>", 262144u64, mut vm.strs)
+        assert comp.ok
+        vm_load_program(mut vm, move comp.program)
+        vm_run_program(mut vm)
+        assert !vm.has_exception && !vm.has_fatal && vm.program_done
+        let slot: Slot = vm.program_result
+        match api_slot_to_value(vm, slot, 256u32, false) {
+            .Ok(v) => match v {
+                ps.Value.Array { items, .. } => assert items.len() > 0u64 && items.len() < 350000u64,
+                _ => assert false,
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
