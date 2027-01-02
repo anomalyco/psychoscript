@@ -1868,14 +1868,18 @@ return true;
         assert rt2.active_vm.heap.text_decoders.len() < 5_000u64
 
         // 4. P0: gen_fast_yield_pc cleared across GC, generator switch, and nested vm_exec_loop exit.
+        //    `other` is a named function expression so its self-bind prologue matches `self` (same
+        //    `yield 1` pc), and `gb` is constructed before iterating `ga` so `vm_gen_new` does not
+        //    zero `gen_fast_yield_pc` in between.
+        let gc_before_o5: u64 = rt2.active_vm.gc.collections
         let o5: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, """
 function makeGen() { return function* self() { yield 1; yield self; }; }
-function* other(a, b, c, d) { yield 1; }
+const other = function* other(a, b, c, d) { yield 1; };
 function* withThis() { yield 1; yield this.tag; }
 let g1 = makeGen()();
 for (const x of g1) {}
 g1 = null;
-for (let i = 0; i < 5000; i++) { const t = {}; }
+for (let i = 0; i < 8000; i++) { const t = {}; }
 const fn2 = makeGen();
 const g2 = fn2();
 const go = other(1, 2, 3, 4);
@@ -1883,18 +1887,20 @@ const go = other(1, 2, 3, 4);
 const seen = [];
 for (const x of g2) { seen.push(x); }
 let ga = withThis.call({ tag: "A" });
+const gb = withThis.call({ tag: "B" });
 const outA = [];
 for (const x of ga) { outA.push(x); }
 ga = null;
-for (let i = 0; i < 5000; i++) { const t = {}; }
-const gb = withThis.call({ tag: "B" });
 const outB = [];
 for (const x of gb) { outB.push(x); }
 return seen.length === 2 && seen[0] === 1 && seen[1] === fn2 && outA[1] === "A" && outB[1] === "B";
 """, "")
         assert o5.ok && o5.value_json == "true"
+        assert rt2.active_vm.gc.collections > gc_before_o5
 
         // 5. P1: OP_NEW_OBJECT / OP_NEW_ARRAY flush call_oid before vm_check_obj_limit GC.
+        //    Keep `f(1)`, allocation, and `o(1)`/`a(1)` inside the same `try` block so `OP_PUSH_CATCH`
+        //    (cold opcode) does not flush `call_oid` in between, and re-prime `call_oid` before `[]`.
         let rt_obj: Runtime = rt_new()
         assert rt_repl_start(mut rt_obj).ok
         let lim_obj: VmLimits = diag_limits_default()
@@ -1904,13 +1910,22 @@ return seen.length === 2 && seen[0] === 1 && seen[1] === fn2 && outA[1] === "A" 
         let o6: OutcomeData = rt_repl_eval_resumable_batch(mut rt_obj, """
 let threw = 0;
 for (let round = 0; round < 40; round++) {
-    let f = (x) => x + 1;
-    if (f(1) !== 2) return false;
-    f = null;
-    const o = {};
-    try { o(1); return false; } catch (e) { if (e instanceof TypeError) threw++; }
-    const a = [];
-    try { a(1); return false; } catch (e) { if (e instanceof TypeError) threw++; }
+    try {
+        let f = (x) => x + 1;
+        if (f(1) !== 2) return false;
+        f = null;
+        const o = {};
+        o(1);
+        return false;
+    } catch (e) { if (e instanceof TypeError) threw++; }
+    try {
+        let f = (x) => x + 1;
+        if (f(1) !== 2) return false;
+        f = null;
+        const a = [];
+        a(1);
+        return false;
+    } catch (e) { if (e instanceof TypeError) threw++; }
 }
 return threw === 80;
 """, "")
@@ -1981,24 +1996,133 @@ return threw === 80;
         assert vmr.heap.objs[hi2.to_u64()].payload == 1u32
         assert snap_payloads_unique(vmr)
 
-        // 9. Direct recycling for boxed_prims, namespaces (with ns_cache pruning), and host_items.
+        // 9. Direct recycling for boxed_prims, namespaces (with ns_cache pruning), host_items, and labeled.
+        vmr.labels.cfg.enabled = true
         let ns_a: u32 = heap_alloc_namespace(mut vmr.heap, vmr.protos.object_proto.to_i32(), 0u32)
         let ns_keep: u32 = heap_alloc_namespace(mut vmr.heap, vmr.protos.object_proto.to_i32(), 0u32)
         vmr.ns_cache.insert("dead", ns_a)
         vmr.ns_cache.insert("live", ns_keep)
         vmr.temp_roots.push(val_obj(ns_keep))
         let _ = heap_alloc_boxed_prim(mut vmr.heap, vmr.protos.object_proto.to_i32(), val_int(1i32))
+        let _ = lbl_make_with_labels(mut vmr, val_int(1i32), ["secret"])
         let ns_len_before: u64 = vmr.heap.namespaces.len()
         let bp_len_before: u64 = vmr.heap.boxed_prims.len()
         let hi_len_before: u64 = vmr.heap.host_items.len()
+        let lbl_len_before: u64 = vmr.heap.labeled.len()
+        assert lbl_len_before > 0u64
         vm_gc_force(mut vmr)
         assert vmr.ns_cache.lookup_str("dead") is .None
         assert vmr.ns_cache.lookup_str("live") is .Some(_)
         let _ = heap_alloc_namespace(mut vmr.heap, vmr.protos.object_proto.to_i32(), 0u32)
         let _ = heap_alloc_boxed_prim(mut vmr.heap, vmr.protos.object_proto.to_i32(), val_int(2i32))
         let _ = heap_alloc_host_items(mut vmr.heap, -1i32, val_int(99i32))
+        let _ = lbl_make_with_labels(mut vmr, val_int(2i32), ["secret"])
         assert vmr.heap.namespaces.len() == ns_len_before
         assert vmr.heap.boxed_prims.len() == bp_len_before
         assert vmr.heap.host_items.len() == hi_len_before
-        vmr.temp_roots.clear()    }
+        assert vmr.heap.labeled.len() == lbl_len_before
+        vmr.temp_roots.clear()
+
+        // 10. api_value_to_slot keeps outer Array/Map/Set (and Map keys) rooted across max_objects GC.
+        let vm_api: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm_api)
+        vm_gc_force(mut vm_api)
+        vm_api.limits.has_max_objects = true
+        vm_api.limits.max_objects = vm_live_objs(vm_api) + 1u64
+        let nested_arr: ps.Value = ps.Value.Array {
+            items: [ps.Value.Array { items: [ps.Value.Number { value: 1.0f64 }] }],
+        }
+        let _ = api_value_to_slot(mut vm_api, nested_arr, "t")
+        assert vm_api.has_fatal
+        assert vm_api.temp_roots.len() == 0u64
+
+        let vm_api2: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm_api2)
+        vm_gc_force(mut vm_api2)
+        let base_live: u64 = vm_live_objs(vm_api2)
+        let _ = heap_alloc_array(mut vm_api2.heap, vm_api2.protos.array_proto.to_i32())
+        vm_api2.limits.has_max_objects = true
+        vm_api2.limits.max_objects = base_live + 2u64
+        let api_gc0: u64 = vm_api2.gc.collections
+        let nested_arr2: ps.Value = ps.Value.Array {
+            items: [ps.Value.Array { items: [ps.Value.Number { value: 1.0f64 }] }],
+        }
+        let out_arr: Slot = api_value_to_slot(mut vm_api2, nested_arr2, "t")
+        assert !vm_api2.has_fatal && !vm_api2.has_exception
+        assert vm_api2.gc.collections > api_gc0
+        assert vm_api2.temp_roots.len() == 0u64
+        assert val_is_obj(out_arr)
+        let oa_id: u32 = val_as_id(out_arr)
+        let oa_p: u64 = vm_api2.heap.objs[oa_id.to_u64()].payload.to_u64()
+        assert vm_api2.heap.arrays[oa_p].len() == 1u64
+        let ia_slot: Slot = vm_api2.heap.arrays[oa_p][0u64]
+        assert val_is_obj(ia_slot) && val_as_id(ia_slot) != oa_id
+        let ia_p: u64 = vm_api2.heap.objs[val_as_id(ia_slot).to_u64()].payload.to_u64()
+        assert ia_p != oa_p && vm_api2.heap.arrays[ia_p].len() == 1u64
+
+        // Map key + outer Map stay rooted while converting value triggers max_objects GC.
+        vm_gc_force(mut vm_api2)
+        let base_map: u64 = vm_live_objs(vm_api2)
+        let _ = heap_alloc_obj(mut vm_api2.heap, KIND_ORDINARY, vm_api2.protos.object_proto.to_i32(), 0u32)
+        vm_api2.limits.max_objects = base_map + 3u64
+        let map_gc0: u64 = vm_api2.gc.collections
+        let nested_map: ps.Value = ps.Value.Map {
+            keys: [ps.Value.Object { keys: [], values: [] }],
+            values: [ps.Value.Array { items: [] }],
+        }
+        let out_map: Slot = api_value_to_slot(mut vm_api2, nested_map, "t")
+        assert !vm_api2.has_fatal && !vm_api2.has_exception
+        assert vm_api2.gc.collections > map_gc0
+        assert vm_api2.temp_roots.len() == 0u64
+        let om_id: u32 = val_as_id(out_map)
+        assert vm_api2.heap.objs[om_id.to_u64()].alive
+        let om_p: u64 = vm_api2.heap.objs[om_id.to_u64()].payload.to_u64()
+        assert vm_api2.heap.maps[om_p].entries.len() == 1u64
+        let mk_slot: Slot = vm_api2.heap.maps[om_p].entries[0u64].key
+        assert val_is_obj(mk_slot) && vm_api2.heap.objs[val_as_id(mk_slot).to_u64()].alive
+
+        // 11. host_prepare_args / host_arg_resolve keep ready[0..i] and copy containers rooted across
+        //     re-entrant getter GC under promises_mode == 1.
+        let rt_hr: Runtime = rt_new()
+        assert rt_repl_start(mut rt_hr).ok
+        let box_oid: u32 = heap_alloc_obj(mut rt_hr.active_vm.heap, KIND_ORDINARY, rt_hr.active_vm.protos.object_proto.to_i32(), 0u32)
+        let k_box: u32 = str_intern(mut rt_hr.active_vm.strs, "__hr_box")
+        rt_hr.active_vm.globals.insert(k_box, val_obj(box_oid))
+        let o_hr: OutcomeData = rt_repl_eval_resumable_batch(mut rt_hr, """
+__hr_box.victim = null;
+__hr_box.arg0 = [Promise.resolve(1)];
+__hr_box.arg1 = [Promise.resolve(2), { get x() { for (let i = 0; i < 60; i++) { const t = {}; } __hr_box.victim = [9, 9]; return 42; } }];
+return true;
+""", "")
+        assert o_hr.ok && o_hr.value_json == "true"
+        vm_gc_force(mut rt_hr.active_vm)
+        rt_hr.active_vm.limits.has_max_objects = true
+        rt_hr.active_vm.limits.max_objects = vm_live_objs(rt_hr.active_vm) + 16u64
+        rt_hr.active_vm.translate.promises_mode = 1u32
+        let k_arg0: u32 = str_intern(mut rt_hr.active_vm.strs, "arg0")
+        let k_arg1: u32 = str_intern(mut rt_hr.active_vm.strs, "arg1")
+        let s_arg0: Slot = match ops_get_prop(mut rt_hr.active_vm, val_obj(box_oid), k_arg0, false) { .Some(v) => v, .None => SLOT_UNDEF }
+        let s_arg1: Slot = match ops_get_prop(mut rt_hr.active_vm, val_obj(box_oid), k_arg1, false) { .Some(v) => v, .None => SLOT_UNDEF }
+        assert val_is_obj(s_arg0) && val_is_obj(s_arg1)
+        let hr_gc0: u64 = rt_hr.active_vm.gc.collections
+        let prep_opt: Option<Vec<Slot>> = host_prepare_args(mut rt_hr.active_vm, 0u64, [s_arg0, s_arg1])
+        assert !rt_hr.active_vm.has_fatal && !rt_hr.active_vm.has_exception
+        assert rt_hr.active_vm.gc.collections > hr_gc0
+        assert rt_hr.active_vm.temp_roots.len() == 0u64
+        let prep: Vec<Slot> = match prep_opt { .Some(v) => v, .None => { assert false; [] } }
+        assert prep.len() == 2u64
+        let r0_id: u32 = val_as_id(prep[0u64])
+        let r1_id: u32 = val_as_id(prep[1u64])
+        assert rt_hr.active_vm.heap.objs[r0_id.to_u64()].alive && rt_hr.active_vm.heap.objs[r0_id.to_u64()].kind == KIND_ARRAY
+        assert rt_hr.active_vm.heap.objs[r1_id.to_u64()].alive && rt_hr.active_vm.heap.objs[r1_id.to_u64()].kind == KIND_ARRAY
+        let r0_p: u64 = rt_hr.active_vm.heap.objs[r0_id.to_u64()].payload.to_u64()
+        let r1_p: u64 = rt_hr.active_vm.heap.objs[r1_id.to_u64()].payload.to_u64()
+        assert val_as_num(rt_hr.active_vm.heap.arrays[r0_p][0u64]) == 1.0f64
+        assert val_as_num(rt_hr.active_vm.heap.arrays[r1_p][0u64]) == 2.0f64
+        let r1_obj: Slot = rt_hr.active_vm.heap.arrays[r1_p][1u64]
+        assert val_is_obj(r1_obj) && rt_hr.active_vm.heap.objs[val_as_id(r1_obj).to_u64()].alive
+        rt_hr.active_vm.limits.has_max_objects = false
+        let o_vic: OutcomeData = rt_repl_eval_resumable_batch(mut rt_hr, "return __hr_box.victim[0] === 9 && __hr_box.victim[1] === 9;", "")
+        assert o_vic.ok && o_vic.value_json == "true"
+    }
 }

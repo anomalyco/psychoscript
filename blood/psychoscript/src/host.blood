@@ -1122,14 +1122,22 @@ priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Sl
     prom_drain_jobs(mut vm)
     if vm.has_fatal { return .None }
     if vm.has_exception { return .None }
+    let rmark: u64 = vm.temp_roots.len()
     i = 0u64
     while i < n {
         let seen: Vec<u32> = Vec.new<u32>()
         let settled: Option<Slot> = host_arg_resolve(mut vm, args[i], 0u32, mut seen)
-        if settled is .None { return .None }
-        if settled is .Some(v) { ready.push(v) }
+        if settled is .None {
+            vm.temp_roots.truncate(rmark)
+            return .None
+        }
+        if settled is .Some(v) {
+            vm.temp_roots.push(v)
+            ready.push(v)
+        }
         i = i + 1u64
     }
+    vm.temp_roots.truncate(rmark)
     .Some(ready)
 }
 
@@ -1339,6 +1347,14 @@ priv fn host_json_has_to_json(heap: Heap, id: u32) -> bool {
 /// pending (a durable host call inside it) is the un-awaited-Promise TypeError, because a call's
 /// arguments cannot suspend it. A cycle keeps the original slot so the serializer reports it.
 priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(s)
+    let out: Option<Slot> = host_arg_resolve_inner(mut vm, s, depth, mut seen)
+    vm.temp_roots.truncate(rmark)
+    out
+}
+
+priv fn host_arg_resolve_inner(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if depth > vm.limits.max_value_depth { return .Some(s) }
     if !val_is_obj(s) { return .Some(s) }
     let id: u32 = val_as_id(s)
@@ -1353,6 +1369,7 @@ priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) ->
     if kind == KIND_ARRAY {
         let proto: i32 = vm.heap.objs[id.to_u64()].proto
         let copy: u32 = heap_alloc_array(mut vm.heap, proto)
+        vm.temp_roots.push(val_obj(copy))
         let n: u64 = ops_arr_len(vm, id)
         let i: u64 = 0u64
         while i < n {
@@ -1370,9 +1387,11 @@ priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) ->
     if kind == KIND_ORDINARY {
         let proto: i32 = vm.heap.objs[id.to_u64()].proto
         let copy: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+        vm.temp_roots.push(val_obj(copy))
         let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
         let k: u64 = 0u64
         while k < nprops {
+            if k >= vm.heap.objs[id.to_u64()].props.len() { break }
             let prop: Prop = vm.heap.objs[id.to_u64()].props[k]
             let read: Option<Slot> = ops_prop_read(mut vm, prop, s)
             if read is .None { return .None }
@@ -1646,6 +1665,16 @@ priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { 
 /// the path once per run through `ps.Host.resolve` and either binding `globalThis[global][member]`
 /// with `leading` prepended to the untouched JS arguments or throwing `Resolved.Missing`.
 priv fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rmark: u64 = vm.temp_roots.len()
+    for i in 0..args.len() {
+        vm.temp_roots.push(args[i])
+    }
+    let out: Option<Slot> = host_blood_ns_call_inner(mut vm, ns_oid, args)
+    vm.temp_roots.truncate(rmark)
+    out
+}
+
+priv fn host_blood_ns_call_inner(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload: u64 = vm.heap.objs[ns_oid.to_u64()].payload.to_u64()
     if payload >= vm.heap.namespaces.len() {
         vm_throw_type(mut vm, "Invalid namespace reference.")
@@ -1692,6 +1721,7 @@ priv fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<S
                     return .None
                 }
             }
+            vm.temp_roots.push(g_slot)
             let m_key: u32 = str_intern(mut vm.strs, member)
             let fn_opt: Option<Slot> = ops_get_prop(mut vm, g_slot, m_key, false)
             if vm.has_exception || vm.has_fatal { return .None }
@@ -1702,10 +1732,12 @@ priv fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<S
                     return .None
                 }
             }
+            vm.temp_roots.push(fn_slot)
             let call_args: Vec<Slot> = []
             for i in 0..leading.len() {
                 let ls: Slot = api_value_to_slot(mut vm, leading[i].clone(), "Namespace binding '${global}.${member}'")
                 if vm.has_exception || vm.has_fatal { return .None }
+                vm.temp_roots.push(ls)
                 call_args.push(ls)
             }
             for i in 0..args.len() {
