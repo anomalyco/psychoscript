@@ -698,6 +698,7 @@ priv fn bi_col_map_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot
 }
 
 /// Adds every `[key, value]` pair of `src` to the Map `target`.
+/// Pushes reusable GC roots onto `vm.temp_roots`; the caller truncates back to its saved mark.
 priv fn bi_col_fill_map(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
     let got: Option<Slot> = iter_get(mut vm, src)
@@ -1236,6 +1237,7 @@ priv fn bi_col_set_copy(mut vm: Vm, sp: u32) -> u32 {
     nid
 }
 /// The seven ES2025 Set composition methods, over a `Set` or any Set-like object.
+/// Pushes reusable GC roots onto `vm.temp_roots`; the caller truncates back to its saved mark.
 priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let short: str = bi_col_set_short_name(op)
     let other: Slot = bi_col_arg(args, 0u64)

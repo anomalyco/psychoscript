@@ -1703,7 +1703,11 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
                 let k: PropKey = keys[i]
                 let v: Option<Slot> = bi_core_read_key(mut vm, src, k)
                 if v is .Some(x) {
-                    if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+                    let xmark: u64 = vm.temp_roots.len()
+                    vm.temp_roots.push(x)
+                    let ok_obj: bool = vm_check_obj_limit(mut vm)
+                    vm.temp_roots.truncate(xmark)
+                    if !ok_obj { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                     let pair: u32 = bi_core_new_array(mut vm)
                     bi_core_array_push(mut vm, pair, bi_core_key_slot(k))
                     bi_core_array_push(mut vm, pair, x)
@@ -2139,8 +2143,14 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     let has_ex: bool = existing is .Some(_)
     let ex_prop: Prop = if existing is .Some(ep) { ep } else { Prop { key: key, is_sym: is_sym, val: SLOT_UNDEF, flags: 0u8 } }
     let ex_is_acc: bool = has_ex && (ex_prop.flags & PROP_ACCESSOR) != 0u8
+    let ex_get: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].get } else { SLOT_UNDEF }
+    let ex_set: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].set } else { SLOT_UNDEF }
     let rmark: u64 = vm.temp_roots.len()
     if has_ex && !ex_is_acc { vm.temp_roots.push(ex_prop.val) }
+    if ex_is_acc {
+        vm.temp_roots.push(ex_get)
+        vm.temp_roots.push(ex_set)
+    }
     let enumerable: bool = if has_enum {
         bi_core_desc_bool(mut vm, desc, ATOM_ENUMERABLE, own_only)
     } else if has_ex {
@@ -2159,9 +2169,6 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     let cbit: u8 = if configurable { 0u8 } else { PROP_FIXED }
     let flags: u8 = ebit | cbit
     if has_get || has_set || (ex_is_acc && !has_value && !has_writable) {
-        let ex_get: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].get } else { SLOT_UNDEF }
-        let ex_set: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].set } else { SLOT_UNDEF }
-        if ex_is_acc && !has_set { vm.temp_roots.push(ex_set) }
         let getter: Slot = if has_get { bi_core_desc_attr(mut vm, desc, ATOM_GET, own_only) } else { ex_get }
         vm.temp_roots.push(getter)
         let setter: Slot = if has_set { bi_core_desc_attr(mut vm, desc, ATOM_SET, own_only) } else { ex_set }

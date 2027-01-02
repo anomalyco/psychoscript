@@ -11,10 +11,12 @@
   references to dead slots and rebuilding `free_bigints` on restore); and rooted transient `BigInt`s across
   `ToPrimitive` pairs, `==`, `ops_add` string-concat GC, fused element-store slow paths, `ops_get_elem`/`ops_set_elem`,
   `ops_set_prop` (`global_obj` sync), `OP_SET_SUPER`, `vm_push_closure_frame` (under `max_objects`),
+  `OP_ITER_STEP_PAIR`/`OP_ITER_REST`, `iter_get_ctx`/`iter_get_async_ctx`/`ops_array_spread`,
   `Iterator.prototype.{filter,find,reduce}`, saved exceptions across iterator close, `TypedArray` collection/ctor/`from`/`of`/`set`/`toSorted`
   and `BigInt64Array`/`BigUint64Array` `sort`/`filter`/`find`/`findLast` (plus `map`'s destination),
   `Array.prototype.{sort,toSorted,filter,find,reduce}` and sparse `shift`/`unshift`/`splice`/`reverse`,
-  `Object.fromEntries`, `Object.defineProperty`, `Function.prototype.apply`/`Reflect.{apply,construct}`,
+  `Object.entries` (under `max_objects`), `Object.fromEntries`, `Object.defineProperty` (including existing accessor `get`/`set`),
+  `URLSearchParams`/`Headers` iterable constructors, `Function.prototype.apply`/`Reflect.{apply,construct}`,
   `AggregateError`, `new Map(iterable)`, `Set.prototype` composition methods, `JSON.stringify` `toJSON` lookup,
   and re-entrant `prom_drain_jobs` (preserving the outer `running_job`).
 

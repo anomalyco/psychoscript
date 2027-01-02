@@ -10245,10 +10245,12 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             }
         }
         let rest: Vec<Slot> = []
+        let rmark: u64 = vm.temp_roots.len()
         let going: bool = true
         let rsteps: u64 = 0u64
         while going {
             if (rsteps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
+                vm.temp_roots.truncate(rmark)
                 return 0u8
             }
             rsteps += 1u64
@@ -10261,9 +10263,11 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
                     going = false
                 } else {
                     if rest.len() >= vm.limits.max_array_length {
+                        vm.temp_roots.truncate(rmark)
                         vm_throw_range(mut vm, "Invalid array length")
                         return 0u8
                     }
+                    vm.temp_roots.push(pair.0)
                     rest.push(pair.0)
                 }
             } else {
@@ -10274,9 +10278,11 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             }
         }
         if vm.has_exception || vm.has_fatal {
+            vm.temp_roots.truncate(rmark)
             return 0u8
         }
         let arr: Slot = vm_args_array(mut vm, rest, 0u64)
+        vm.temp_roots.truncate(rmark)
         vm.stack.push(arr)
     } else if op == OP_ITER_CLOSE {
         let slot: u64 = base + a.to_u64()
