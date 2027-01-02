@@ -1124,17 +1124,32 @@ impl Strings {
         self.push_entry(StrBuf::from_grow(g as u32, start as u32, len, flags))
     }
 
-    /// Whether a concatenation starting with `first` appends to its buffer in place (`concat`), copying only the rest.
-    pub(crate) fn appends_in_place(&self, first: StrId) -> bool {
+    /// The `(grow_index, off)` target when a concatenation of `total` bytes starting with `first`
+    /// extends `first`'s buffer in place. Never extends a retired arena, and never extends the
+    /// active short-string arena to `GROW_MIN` bytes or more.
+    fn extend_target(&self, first: StrId, total: usize) -> Option<(usize, usize)> {
         if first < self.base_bufs {
-            return false;
+            return None;
         }
         match &self.bufs[(first - self.base_bufs) as usize].repr {
             StrRepr::Grow { grow, off, len, .. } => {
-                self.grow[*grow as usize].len() == (*off + *len) as usize
+                let g = *grow as usize;
+                if self.grow[g].len() != (*off + *len) as usize {
+                    return None;
+                }
+                if (total >= GROW_MIN && g == self.arena as usize) || self.is_retired_grow(g) {
+                    return None;
+                }
+                Some((g, *off as usize))
             }
-            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => false,
+            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => None,
         }
+    }
+
+    /// Whether a concatenation of `total` bytes starting with `first` appends to its buffer in
+    /// place (`concat`), copying only the rest.
+    pub(crate) fn appends_in_place(&self, first: StrId, total: usize) -> bool {
+        self.extend_target(first, total).is_some()
     }
 
     /// The length of `id`'s text in bytes, `get(id).len()` without slicing it.
@@ -1178,14 +1193,7 @@ impl Strings {
         }
         // The first part ends its buffer: the result extends it. Otherwise a long result starts a buffer of its own,
         // and a short one goes at the end of the short strings' buffer.
-        let extend = match &self.buf(first).repr {
-            StrRepr::Grow { grow, off, len, .. }
-                if self.grow[*grow as usize].len() == (*off + *len) as usize =>
-            {
-                Some((*grow as usize, *off as usize))
-            }
-            _ => None,
-        };
+        let extend = self.extend_target(first, total);
         let (g, start, rest) = if let Some((g, start)) = extend {
             (g, start, rest)
         } else if total >= GROW_MIN {
@@ -1234,6 +1242,7 @@ impl Strings {
                 len,
                 flags,
             } if *grow != self.arena
+                && !self.is_retired_grow(*grow as usize)
                 && self.grow[*grow as usize].len() == (*off + *len) as usize =>
             {
                 Some((*grow, *off, *flags))
@@ -2495,5 +2504,57 @@ mod tests {
         assert_eq!(frozen.bufs[id_num as usize].owned_heap_bytes(), 0);
         assert!(frozen.bufs[lone as usize].is_wtf());
         assert!(frozen.bufs[lone as usize].wtf_index().is_some());
+    }
+
+    #[test]
+    fn long_concat_leaves_short_arena_and_skips_retired_arena() {
+        let mut s = Strings::new();
+        let left = s.alloc_static("abcdefghijklm");
+        let right = s.alloc_static("nopqrstuvwxyz");
+        let short = s.concat(&[left, right]);
+        let arena_g = s.arena;
+        assert_eq!(s.buf(short).grow_raw(), arena_g);
+        assert!(!s.appends_in_place(short, GROW_MIN));
+        assert!(s.appends_in_place(short, GROW_MIN - 1));
+
+        let tail = s.alloc("t".repeat(64));
+        let long1 = s.concat(&[short, tail]);
+        let long1_g = s.buf(long1).grow_raw();
+        assert_ne!(long1_g, arena_g);
+        assert_eq!(s.get(short), "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(s.buf(short).grow_raw(), arena_g);
+
+        let long2 = s.concat(&[long1, tail]);
+        assert_eq!(s.buf(long2).grow_raw(), long1_g);
+
+        let short2_text = "abcdefghijklmnopqrstuvwxyz";
+        s.arena = NO_GROW;
+        let short2 = s.alloc_str(short2_text);
+        let retired_g = s.arena as usize;
+        assert_eq!(s.buf(short2).grow_raw(), retired_g as u32);
+        s.gc.retired.resize(s.grow.len(), false);
+        s.gc.retired[retired_g] = true;
+        s.gc.has_retired = true;
+        s.arena = NO_GROW;
+
+        assert!(!s.appends_in_place(short2, s.byte_len(short2) + 2));
+
+        let ab = s.alloc_static("ab");
+        let after_short = s.concat(&[short2, ab]);
+        assert_ne!(s.buf(after_short).grow_raw(), retired_g as u32);
+
+        let after_long = s.concat(&[short2, tail]);
+        assert_ne!(s.buf(after_long).grow_raw(), retired_g as u32);
+
+        s.arena = NO_GROW;
+        let p = s.alloc_str(short2_text);
+        let retired_g2 = s.arena as usize;
+        assert_eq!(s.buf(p).grow_raw(), retired_g2 as u32);
+        s.gc.retired.resize(s.grow.len(), false);
+        s.gc.retired[retired_g2] = true;
+        s.gc.has_retired = true;
+        s.arena = NO_GROW;
+        s.push_in_place(p, tail);
+        assert_ne!(s.buf(p).grow_raw(), retired_g2 as u32);
     }
 }
