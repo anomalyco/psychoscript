@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Blood: added an optional, cross-thread cooperative `ps.InterruptFlag` (`new`, `trigger`, `reset`, `is_set`, `close`,
+  backed by a generation-tagged `std.hot` shared box so `Runtime` and `Vm` stay `Portable` and discardable with
+  `caps: []`), `ps.rt_set_interrupt_flag`, and defaulted `ps.RunSpec.interrupt: Option<InterruptFlag> = .None`. Polled
+  wait-free at `vm_exec_loop` entry and inside `vm_check_limits` (every `FUEL_CHECK_INTERVAL` instructions, plus
+  microtask drains and builtins that call `vm_check_limits`), calling `vm_interrupt` uncatchably when tripped. Never
+  serialized into `PSB1` snapshots; `rt_snapshot_from_bytes` applies the destination runtime's flag.
+
 - Blood: invoked own accessor getters via `ops_prop_read` in `structuredClone` (`bi_web_clone_value`) for `KIND_ORDINARY`
   and `KIND_ERROR` instead of cloning the raw `PROP_ACCESSOR` table index stored in `p.val` as a NaN-boxed `f64`,
   re-checked `PROP_ENUM` on `KIND_ORDINARY` keys, rooted `seen` source/clone pairs, snapshotted string keys, and

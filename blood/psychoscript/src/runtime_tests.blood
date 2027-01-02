@@ -1612,3 +1612,155 @@ function churn() {
         assert rt.active_vm.temp_roots.len() == 0u64
     }
 }
+
+priv fn trt_trigger_after_delay(move flag: InterruptFlag) -> bool {
+    let w: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = w.wait_timeout(15_000_000u64)
+    std.sync.WaitFlag.close(move w)
+    flag.trigger()
+}
+
+test "runtime: InterruptFlag lifecycle, REPL recovery, snapshot exclusion, and RunSpec" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let flag: InterruptFlag = InterruptFlag.new()
+        assert !flag.is_set()
+        assert flag.trigger()
+        assert flag.is_set()
+        assert flag.reset()
+        assert !flag.is_set()
+
+        // Pre-tripped rt_eval stops before running bytecode and bypasses try/catch/finally.
+        let rt: Runtime = rt_new()
+        rt_set_interrupt_flag(mut rt, .Some(flag))
+        assert flag.trigger()
+        let o1: OutcomeData = rt_eval(mut rt, "try { console.log('b'); return 1; } catch (e) { console.log('c'); } finally { console.log('f'); }")
+        assert !o1.ok
+        assert o1.error.kind == DIAG_EXECUTION_FAILURE
+        assert o1.error.message == "The run was interrupted."
+        assert o1.logs.len() == 0u64
+
+        // Pre-tripped ps.run_pure via RunSpec.interrupt.
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.interrupt = .Some(flag)
+        let po: ps.Outcome = ps.run_pure(spec, ps.Script { name: "int.js", code: "try { return 1; } finally { console.log('f'); }" })
+        match po.result {
+            ps.RunResult.Failed { error } => assert error.message == "The run was interrupted.",
+            ps.RunResult.Done { value } => { let _ = value; assert false },
+        }
+        assert po.logs.len() == 0u64
+
+        // REPL cell interrupt leaves prior bindings intact and recovers after reset().
+        assert flag.reset()
+        assert rt_repl_start(mut rt).ok
+        assert rt_repl_eval_resumable_batch(mut rt, "const keep = 41;", "").ok
+        assert flag.trigger()
+        let ro: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "try { while (true) {} } catch (e) { console.log('c'); } finally { console.log('f'); }", "")
+        assert !ro.ok
+        assert ro.error.message == "The run was interrupted."
+        assert ro.logs.len() == 0u64
+        assert flag.reset()
+        let ro2: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "return keep + 1;", "")
+        assert ro2.ok && ro2.value_json == "42"
+
+        // Snapshots never embed the flag: restoring into a fresh runtime runs normally even while
+        // the source runtime's flag is tripped; restoring into a runtime with a tripped flag
+        // inherits the destination runtime's flag.
+        assert flag.trigger()
+        let snap: Vec<u8> = trt_snapshot(rt)
+        let rt_fresh: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt_fresh, snap.view_of()) is .None
+        let rf: OutcomeData = rt_repl_eval_resumable_batch(mut rt_fresh, "return keep + 2;", "")
+        assert rf.ok && rf.value_json == "43"
+
+        let rt_armed: Runtime = rt_new()
+        rt_set_interrupt_flag(mut rt_armed, .Some(flag))
+        assert rt_snapshot_from_bytes(mut rt_armed, snap.view_of()) is .None
+        let ra: OutcomeData = rt_repl_eval_resumable_batch(mut rt_armed, "return keep + 3;", "")
+        assert !ra.ok && ra.error.message == "The run was interrupted."
+
+        // Detaching with .None allows execution while flag remains tripped.
+        rt_set_interrupt_flag(mut rt, .None)
+        let ro3: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "return keep + 4;", "")
+        assert ro3.ok && ro3.value_json == "45"
+
+        // Session call honors a flag attached after rt_session_start.
+        let rt_s: Runtime = trt_session(trt_counter_source())
+        rt_set_interrupt_flag(mut rt_s, .Some(flag))
+        let so: OutcomeData = rt_session_call(mut rt_s, "step", "[]")
+        assert !so.ok && so.error.message == "The run was interrupted."
+
+        // Closing is idempotent and stale copies attached to a runtime never trap or interrupt.
+        rt_set_interrupt_flag(mut rt, .Some(flag))
+        assert flag.close()
+        assert !flag.close()
+        assert !flag.trigger()
+        assert !flag.reset()
+        assert !flag.is_set()
+        let ro4: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "return keep + 5;", "")
+        assert ro4.ok && ro4.value_json == "46"
+    }
+}
+
+test "runtime: InterruptFlag stops runaway loops across threads" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let flag: InterruptFlag = InterruptFlag.new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_steps = false
+        lim.has_timeout_ms = false
+        lim.has_slice_ms = false
+
+        // 1. Synchronous while (true) {} with try/catch/finally via rt_eval.
+        let rt: Runtime = rt_new()
+        assert rt_set_limits(mut rt, lim) is .None
+        rt_set_interrupt_flag(mut rt, .Some(flag))
+        let t1 = match std.sys.Thread.spawn<InterruptFlag, bool>(move flag, std.sys.Thread.Options {}, trt_trigger_after_delay) {
+            .Ok(th) => th,
+            .Err(_) => { assert false; return },
+        }
+        let o1: OutcomeData = rt_eval(mut rt, "try { while (true) {} } catch (e) { console.log('c'); } finally { console.log('f'); }")
+        assert std.sys.Thread.join<bool>(move t1)
+        assert !o1.ok && o1.error.message == "The run was interrupted."
+        assert o1.logs.len() == 0u64
+
+        // 2. Synchronous BigInt loop in a persistent REPL cell, followed by clean recovery.
+        assert flag.reset()
+        assert rt_repl_start(mut rt).ok
+        assert rt_repl_eval_resumable_batch(mut rt, "let base = 10;", "").ok
+        let t2 = match std.sys.Thread.spawn<InterruptFlag, bool>(move flag, std.sys.Thread.Options {}, trt_trigger_after_delay) {
+            .Ok(th) => th,
+            .Err(_) => { assert false; return },
+        }
+        let o2: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "let x = 1n; for (let i = 0n; ; i++) { x = (x * 3n) >> 1n; if (x > 1000000n) x = 1n; }", "")
+        assert std.sys.Thread.join<bool>(move t2)
+        assert !o2.ok && o2.error.message == "The run was interrupted."
+        assert flag.reset()
+        let o2_after: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "return base + 5;", "")
+        assert o2_after.ok && o2_after.value_json == "15"
+
+        // 3. Infinite microtask chain (prom_drain_jobs -> vm_check_limits).
+        let t3 = match std.sys.Thread.spawn<InterruptFlag, bool>(move flag, std.sys.Thread.Options {}, trt_trigger_after_delay) {
+            .Ok(th) => th,
+            .Err(_) => { assert false; return },
+        }
+        let o3: OutcomeData = rt_eval(mut rt, "function spin() { Promise.resolve().then(spin); } spin();")
+        assert std.sys.Thread.join<bool>(move t3)
+        assert !o3.ok && o3.error.message == "The run was interrupted."
+
+        // 4. ps.run_pure with RunSpec.interrupt.
+        assert flag.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.interrupt = .Some(flag)
+        let t4 = match std.sys.Thread.spawn<InterruptFlag, bool>(move flag, std.sys.Thread.Options {}, trt_trigger_after_delay) {
+            .Ok(th) => th,
+            .Err(_) => { assert false; return },
+        }
+        let o4: ps.Outcome = ps.run_pure(spec, ps.Script { name: "spin.js", code: "while (true) {}" })
+        assert std.sys.Thread.join<bool>(move t4)
+        match o4.result {
+            ps.RunResult.Failed { error } => assert error.message == "The run was interrupted.",
+            ps.RunResult.Done { value } => { let _ = value; assert false },
+        }
+
+        assert flag.close()
+    }
+}

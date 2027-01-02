@@ -315,6 +315,7 @@ pub struct ps.RunSpec {
     pub limits: ps.Limits
     pub std: Option<ps.Std>
     pub typescript: bool = false
+    pub interrupt: Option<InterruptFlag> = .None
 }
 
 pub struct ps.Script {
@@ -1100,6 +1101,11 @@ pub fn ps.run_with_os(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
         if vm.has_exception || vm.has_fatal {
             return api_finish_outcome(mut vm, lim)
         }
+    }
+
+    vm.interrupt_flag = match spec.interrupt {
+        .Some(f) => f.raw,
+        .None => 0u64,
     }
 
     match precompiled {
