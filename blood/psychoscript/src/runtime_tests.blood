@@ -1381,3 +1381,65 @@ test "runtime: Map.groupBy, arguments, JSON.parse reviver, and Object.groupBy st
         assert o7.ok && o7.value_json == "1"
     }
 }
+
+test "runtime: unbounded GC paces on charged bytes and bounded measure does not starve collect" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Unbounded heap: 32 x 1 MiB Uint8Array (32 objects << 131,072 slots, < 4,096 steps)
+        //    must trigger GC via GC_UNBOUNDED_SLACK (8 MiB) instead of waiting for 131k slots.
+        let rt1: Runtime = rt_new()
+        assert rt_repl_start(mut rt1).ok
+        let c0: u64 = rt1.active_vm.gc.collections
+        let o1: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let last = 0;
+for (let i = 0; i < 32; i++) {
+    const b = new Uint8Array(1048576);
+    b[0] = i;
+    last = b[0];
+}
+last
+""", "")
+        assert o1.ok && o1.value_json == "31"
+        assert rt1.active_vm.gc.collections >= c0 + 3u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // Same for 32 x 1 MiB strings built via String.prototype.repeat.
+        let c1: u64 = rt1.active_vm.gc.collections
+        let o2: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let n = 0;
+for (let i = 0; i < 32; i++) {
+    const s = "a".repeat(1048576);
+    n = s.length;
+}
+n
+""", "")
+        assert o2.ok && o2.value_json == "1048576"
+        assert rt1.active_vm.gc.collections >= c1 + 3u64
+
+        // 2. Bounded heap: non-collecting vm_check_heap_limit resets meas_spent, NOT spent,
+        //    so vm_gc_if_needed still collects instead of being starved by measurements.
+        let rt2: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 1_048_576u64
+        assert rt_set_limits(mut rt2, lim) is .None
+        assert rt_repl_start(mut rt2).ok
+        let slack: u64 = gc_meter_slack(rt2.active_vm.meter)
+        let _ = gc_meter_charge(mut rt2.active_vm.meter, slack + 16u64)
+        assert rt2.active_vm.meter.spent >= slack
+        assert rt2.active_vm.meter.meas_spent >= slack
+        assert vm_check_heap_limit(mut rt2.active_vm)
+        assert rt2.active_vm.meter.meas_spent == 0u64
+        assert rt2.active_vm.meter.spent >= slack
+        let cb: u64 = rt2.active_vm.gc.collections
+        vm_gc_if_needed(mut rt2.active_vm)
+        assert rt2.active_vm.gc.collections == cb + 1u64
+        assert rt2.active_vm.meter.spent == 0u64
+        assert rt2.active_vm.meter.meas_spent == 0u64
+
+        // Explicit rt_gc_collect (abi_gc_collect) also resets spent and meas_spent.
+        let _ = gc_meter_charge(mut rt2.active_vm.meter, 4096u64)
+        let _ = rt_gc_collect(mut rt2)
+        assert rt2.active_vm.meter.spent == 0u64
+        assert rt2.active_vm.meter.meas_spent == 0u64
+    }
+}

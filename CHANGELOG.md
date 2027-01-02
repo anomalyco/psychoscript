@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Blood: charged `vm.meter` on unbounded heaps for string, typed-array, array, and `JSON.parse` allocations (including
+  the ASCII fast path), raised `GC_UNBOUNDED_SLACK` from 512 KiB to 8 MiB (and clarified `GC_UNBOUNDED_GROWTH` counts
+  slots, not bytes), enabled `vm_gc_if_needed` in `vm_budget_point_slow` and on top-level native call/constructor
+  return when `meter.spent >= GC_UNBOUNDED_SLACK` (rooting `String.raw`'s `raw` slot across `vm_budget_point`), split
+  `HeapMeter.meas_spent` from `HeapMeter.spent` so non-collecting `vm_check_heap_limit` measurements no longer starve
+  `gc_collect` on bounded heaps, and recorded the post-collection baseline in `rt_gc_vm` (`abi_gc_collect`).
+
 - Blood: added mark-sweep reclamation and a lowest-index-first free list (`free_bigints` + `big_alive`) for
   `heap.bigints`, truncating trailing dead slots and releasing dead limb vectors; paced `vm_gc_if_needed` on live
   `BigInt` growth (both bounded and unbounded heaps, with `GC_UNBOUNDED_BIGINT_GROWTH = 16384`) and charged

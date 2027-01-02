@@ -3299,6 +3299,12 @@ priv fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Sl
         if vm.has_exception || vm.has_fatal {
             return .None
         }
+        if vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(out)
+            vm_gc_if_needed(mut vm)
+            vm.temp_roots.truncate(rmark)
+        }
         return .Some(out)
     }
     if kind == KIND_NAMESPACE {
@@ -3450,6 +3456,12 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
         vm.stack.truncate(nroot)
         if vm.has_exception || vm.has_fatal {
             return .None
+        }
+        if vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(out)
+            vm_gc_if_needed(mut vm)
+            vm.temp_roots.truncate(rmark)
         }
         return .Some(out)
     }
@@ -4099,9 +4111,7 @@ priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
         }
     }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
     .Some(str_intern(mut vm.strs, text))
 }
 
@@ -4109,9 +4119,7 @@ priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
 priv fn vm_str_alloc_checked(mut vm: Vm, text: str) -> Option<u32> {
     if text.len() == 0u64 { return .Some(ATOM_EMPTY) }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
     .Some(str_alloc(mut vm.strs, text))
 }
 
@@ -4120,9 +4128,7 @@ priv fn vm_str_utf16_checked(mut vm: Vm, move units: Vec<u16>) -> Option<u32> {
     let n: u64 = units.len()
     if n == 0u64 { return .Some(ATOM_EMPTY) }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + n * 2u64)
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + n * 2u64)
     .Some(str_alloc_utf16(mut vm.strs, move units))
 }
 
@@ -4156,9 +4162,7 @@ priv fn vm_str_slice_checked(mut vm: Vm, id: u32, lo: u64, hi: u64) -> Option<u3
         }
     }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + (end - lo) * 2u64)
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + (end - lo) * 2u64)
     .Some(str_slice_utf16(mut vm.strs, id, lo, end))
 }
 
@@ -4173,9 +4177,7 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     if la == 0u64 { return .Some(b) }
     if lb == 0u64 { return .Some(a) }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
     .Some(str_concat(mut vm.strs, a, b))
 }
 
@@ -4239,10 +4241,8 @@ priv fn vm_budget_point(mut vm: Vm, iter: u64) -> bool needs { std.sys.Clock } {
 
 priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
     if !vm_check_limits(mut vm, 0u64) { return false }
-    if vm.limits.has_max_heap_bytes {
-        vm_gc_if_needed(mut vm)
-        if vm.has_fatal { return false }
-    }
+    vm_gc_if_needed(mut vm)
+    if vm.has_fatal { return false }
     true
 }
 
