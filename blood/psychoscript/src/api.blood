@@ -596,9 +596,19 @@ priv fn api_slot_to_value_rec(
         let items: Vec<ps.Value> = []
         if (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) != 0u8 {
             let alen: u64 = ops_arr_len(vm, oid)
+            if strict && alen > 65536u64 {
+                let _ = visited.pop() ?? 0u32
+                return .Err("Sparse array exceeds maximum copy-out length of 65536.")
+            }
             let cap_n: u64 = if alen < 65536u64 { alen } else { 65536u64 }
             for i in 0..cap_n {
-                if budget < 24u64 { break }
+                if budget < 24u64 {
+                    if strict {
+                        let _ = visited.pop() ?? 0u32
+                        return .Err("Value exceeds maximum copy-out byte budget.")
+                    }
+                    break
+                }
                 let k_str: str = "${i}"
                 let found_val: Option<Slot> = .None
                 for pi in 0..vm.heap.objs[oid.to_u64()].props.len() {
@@ -623,7 +633,13 @@ priv fn api_slot_to_value_rec(
             if p < vm.heap.arrays.len() {
                 let n: u64 = vm.heap.arrays[p].len()
                 for i in 0..n {
-                    if budget < 24u64 { break }
+                    if budget < 24u64 {
+                        if strict {
+                            let _ = visited.pop() ?? 0u32
+                            return .Err("Value exceeds maximum copy-out byte budget.")
+                        }
+                        break
+                    }
                     let it: Slot = vm.heap.arrays[p][i]
                     if val_is_uninit(it) {
                         items.push(ps.Value.Hole)
@@ -643,7 +659,13 @@ priv fn api_slot_to_value_rec(
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
         if p < vm.heap.maps.len() {
             for i in 0..vm.heap.maps[p].entries.len() {
-                if budget < 24u64 { break }
+                if budget < 24u64 {
+                    if strict {
+                        let _ = visited.pop() ?? 0u32
+                        return .Err("Value exceeds maximum copy-out byte budget.")
+                    }
+                    break
+                }
                 let e: MapEntry = vm.heap.maps[p].entries[i]
                 if !e.alive { continue }
                 let kv: ps.Value = match api_slot_to_value_rec(vm, e.key, depth + 1u32, max_depth, strict, mut budget, mut visited) {
@@ -664,7 +686,13 @@ priv fn api_slot_to_value_rec(
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
         if p < vm.heap.maps.len() {
             for i in 0..vm.heap.maps[p].entries.len() {
-                if budget < 24u64 { break }
+                if budget < 24u64 {
+                    if strict {
+                        let _ = visited.pop() ?? 0u32
+                        return .Err("Value exceeds maximum copy-out byte budget.")
+                    }
+                    break
+                }
                 let e: MapEntry = vm.heap.maps[p].entries[i]
                 if !e.alive { continue }
                 let kv: ps.Value = match api_slot_to_value_rec(vm, e.key, depth + 1u32, max_depth, strict, mut budget, mut visited) {
@@ -680,13 +708,26 @@ priv fn api_slot_to_value_rec(
         let vals: Vec<ps.Value> = []
         let pn: u64 = vm.heap.objs[oid.to_u64()].props.len()
         for i in 0..pn {
-            if budget < 24u64 { break }
+            if budget < 24u64 {
+                if strict {
+                    let _ = visited.pop() ?? 0u32
+                    return .Err("Value exceeds maximum copy-out byte budget.")
+                }
+                break
+            }
             let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
             if (pr.flags & PROP_ENUM) == 0u8 || (pr.flags & PROP_ACCESSOR) != 0u8 || pr.is_sym {
                 continue
             }
             let ktxt: str = str_get_utf8(vm.strs, pr.key)
-            if ktxt.len() > budget { budget = 0u64; break }
+            if ktxt.len() > budget {
+                budget = 0u64
+                if strict {
+                    let _ = visited.pop() ?? 0u32
+                    return .Err("Value exceeds maximum copy-out byte budget.")
+                }
+                break
+            }
             budget -= ktxt.len()
             let vv: ps.Value = match api_slot_to_value_rec(vm, pr.val, depth + 1u32, max_depth, strict, mut budget, mut visited) {
                 .Ok(v) => v,
