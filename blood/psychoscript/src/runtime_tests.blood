@@ -1474,8 +1474,27 @@ for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
 const ag2 = (await ag2p).value;
 // Nested callback crossing BOTH 8 MiB and > 4,096 steps defers unbounded GC until outer loop
 const mp2 = new Map([{ get 0() { "a".repeat(5000000); let s = 0; for (let i = 0; i < 2000; i++) s += i; return "k" + (s > 0 ? "" : "x"); }, 1: "v2" }]);
+// Re-entrant prom_drain_jobs (Array.fromAsync) preserves outer running_job (finally value, then child, async gen)
+const rf = await Promise.resolve({ secret: 1 }).finally(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    const junk = { other: 2 };
+});
+const rt = await Promise.resolve(1).then(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    const junkP = new Promise(() => {});
+    return 99;
+});
+const ag3 = (await (async function*() {
+    await 1;
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    yield 44;
+})().next()).value;
 return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === "v" && addOk && relOk && litOk
-    && thErr === "then-boom" && ag1 === 42 && ag2 === 43 && mp2.get("k") === "v2";
+    && thErr === "then-boom" && ag1 === 42 && ag2 === 43 && mp2.get("k") === "v2"
+    && rf.secret === 1 && rt === 99 && ag3 === 44;
 """, "")
         assert o4.ok && o4.value_json == "true"
         assert rt1.active_vm.temp_roots.len() == 0u64

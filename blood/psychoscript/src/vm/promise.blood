@@ -1254,7 +1254,7 @@ priv fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.H
 /// Jobs enqueued by other jobs run in the same drain, which is what lets a chain of then calls
 /// complete without ever running inside the call that settled the previous promise.
 priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    // Re-entrant drains (e.g. `Array.fromAsync` inside `Promise.prototype.finally`) overwrite
+    // Re-entrant drains (e.g. `Array.fromAsync` inside a microtask callback) overwrite
     // `vm.running_job`, so keep any outer job's slots rooted in `vm.temp_roots` and restore it.
     let prev_has_job: bool = vm.has_running_job
     let prev_job: Job = vm.running_job
@@ -1264,6 +1264,10 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
         vm.temp_roots.push(prev_job.reaction.on_reject)
         if prev_job.reaction.child_promise >= 0i32 {
             vm.temp_roots.push(val_obj(prev_job.reaction.child_promise.to_u32()))
+        }
+        let prk: u8 = prev_job.reaction.kind
+        if prk == REACT_AWAIT_GEN || prk == REACT_GEN_RETURN {
+            vm.temp_roots.push(val_obj(prev_job.reaction.aux_id))
         }
         if prev_job.promise_id != VM_NO_PROMISE {
             vm.temp_roots.push(val_obj(prev_job.promise_id))

@@ -8,7 +8,8 @@
   `native_depth == 0`) after `OP_CALL` / cold opcodes when `meter.spent >= GC_UNBOUNDED_SLACK` (tracking `native_depth`
   in `vm_construct` and `ops_value_to_json`, gating unbounded `FUEL_CHECK_INTERVAL` GC on the same outermost boundary
   so nested callbacks defer collection until return, and rooting `new Promise`/`prom_run_thenable` resolvers,
-  generator/async-generator `aux_id` across frames/jobs/`running_job`/promise reactions/`iter_async_gen_pump`, and
+  generator/async-generator `aux_id` across frames/jobs/`running_job`/promise reactions/`iter_async_gen_pump`,
+  re-entrant `prom_drain_jobs` outer `running_job` (including `aux_id`), and
   `String.raw`'s `raw`), split
   `HeapMeter.meas_spent` from `HeapMeter.spent` so non-collecting `vm_check_heap_limit` measurements no longer starve
   `gc_collect` on bounded heaps, and recorded the post-collection baseline in `rt_gc_vm` (`abi_gc_collect`).
