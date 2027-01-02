@@ -230,7 +230,15 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn get_obj_with_receiver(&mut self, id: Id, key: Atom, receiver: Value) -> Value {
         let mut cur = id;
+        // A lookup is one instruction, but its cost is the chain's length: without a safe point a loop of reads up
+        // a long chain looks at the clock only once per fuel batch (opencode/psychoscript#534). Over the limit the
+        // run ends at its next check, as at any other; the read itself answers `undefined`.
+        let mut walked = 0usize;
         loop {
+            if (walked & 255) == 255 && self.check_time().is_err() {
+                return Value::Undef;
+            }
+            walked += 1;
             let o = &self.heap[cur as usize];
             match &o.kind {
                 Kind::Array(items) => {
@@ -1559,6 +1567,8 @@ impl Vm {
             && !self.is_opaque_operand(k)
         {
             let key = self.key_of(k)?;
+            // `has_key` walks the whole chain for one instruction (opencode/psychoscript#534).
+            self.check_time()?;
             return Ok(self.has_key(*id, key));
         }
         if let Value::Token(_) = o
@@ -1656,7 +1666,13 @@ impl Vm {
             Value::Obj(cur) if !self.is_namespace(*cur) => *cur,
             Value::Token(_) => {
                 let mut cur = self.realm.object_proto;
+                // The walk is as long as the chain, and is one instruction (opencode/psychoscript#534).
+                let mut walked = 0usize;
                 loop {
+                    if (walked & 255) == 255 {
+                        self.check_time()?;
+                    }
+                    walked += 1;
                     if cur == proto {
                         return Ok(true);
                     }
@@ -1668,13 +1684,20 @@ impl Vm {
             }
             _ => return Ok(false),
         };
-        while let Some(p) = self.heap[cur as usize].proto() {
+        let mut walked = 0usize;
+        loop {
+            if (walked & 255) == 255 {
+                self.check_time()?;
+            }
+            walked += 1;
+            let Some(p) = self.heap[cur as usize].proto() else {
+                return Ok(false);
+            };
             if p == proto {
                 return Ok(true);
             }
             cur = p;
         }
-        Ok(false)
     }
 
     /// An array's length; a sparse array keeps it as an own property.
@@ -2116,7 +2139,9 @@ impl Vm {
         }
         let before = self.heap[target as usize].props.len(&self.shapes);
         self.copy_props(target, v, &[])?;
+        // Copying the properties costs by their number, not as one instruction (opencode/psychoscript#534).
         self.charge_props(target, before);
+        self.check_time()?;
         Ok(())
     }
 

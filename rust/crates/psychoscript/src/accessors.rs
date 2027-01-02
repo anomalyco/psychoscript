@@ -945,6 +945,9 @@ impl Vm {
         key: Atom,
         v: Value,
     ) -> Result<Option<Value>, Value> {
+        // A write up a long chain, looking for a setter, is one instruction with the chain's cost
+        // (opencode/psychoscript#534).
+        self.check_time()?;
         self.op_access = true;
         let r = self.set(o, key, v);
         self.op_access = false;
