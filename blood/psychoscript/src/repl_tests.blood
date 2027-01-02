@@ -579,3 +579,119 @@ JSON.stringify([
         assert trp_ok(mut rt2_fork, "globalThis.saved.ok") == "99"
     }
 }
+
+test "repl: BigInt GC sweeps dead limbs, accounts live 0n, snapshots sparsely, and roots callbacks" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Unbounded BigInt churn loop stays bounded in heap.bigints and shrinks on GC.
+        let rt1: Runtime = trp_new()
+        let r1: str = trp_ok(mut rt1, """
+let seed = 123456789n, U64 = (1n << 64n) - 1n;
+for (let i = 0; i < 20000; i++) {
+    seed = (seed * 6364136223846793005n + 1442695040888963407n) & U64;
+    for (let d = 0; d <= 5; d++) { if (seed < (1n << 96n) * (10n ** BigInt(d))) break; }
+}
+seed.toString()
+""")
+        assert r1.len() > 2u64
+        assert rt1.active_vm.heap.bigints.len() <= 24576u64
+        let _ = rt_gc_collect(mut rt1)
+        let live1: u64 = vm_live_bigs(rt1.active_vm)
+        assert live1 <= 4u64
+        // Sparse snapshot stays compact and preserves exact BigInt values + free_bigints.
+        let snap1: Vec<u8> = match rt_snapshot_to_bytes_bounded(rt1, 65536u64) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert snap1.len() > SNAP_HEADER_BYTES
+        let rt1_fork: Runtime = trp_restore(snap1.view_of())
+        assert trp_ok(mut rt1_fork, "seed.toString()") == r1
+        assert trp_ok(mut rt1_fork, "U64.toString()") == "\"18446744073709551615\""
+        assert vm_live_bigs(rt1_fork.active_vm) == live1
+
+        // 2. Bounded max_heap_bytes: dead BigInt churn succeeds, while retaining 0n/small BigInts
+        //    is counted (32 B+ each) and trips DIAG_MEMORY_LIMIT_EXCEEDED.
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 524_288u64
+        let rt2: Runtime = rt_new()
+        assert rt_set_limits(mut rt2, lim) is .None
+        let o2: OutcomeData = rt_eval(mut rt2, """
+let s = 1n;
+for (let i = 0; i < 30000; i++) { s = (s * 3n + 1n) & ((1n << 64n) - 1n); }
+return s.toString();
+""")
+        assert o2.ok
+
+        let rt3: Runtime = rt_new()
+        assert rt_set_limits(mut rt3, lim) is .None
+        // 15,000 distinct 0n slots = 15,000 * (16 array elem + 32 bigint) = 720 KB > 512 KiB
+        // (previously 0n counted as 0 B, so 15,000 * 16 = 240 KB slipped under 512 KiB).
+        let o3: OutcomeData = rt_eval(mut rt3, "const a = []; for (let i = 0; i < 15000; i++) a.push(BigInt(0)); return a.length;")
+        assert !o3.ok && o3.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 3. Sparse snapshot with an interior dead hole rejects a crafted reference to the dead slot.
+        let rt4: Runtime = trp_new()
+        let gobj4: u32 = rt4.active_vm.global_obj
+        vm_define_global(mut rt4.active_vm, "globalThis", val_obj(gobj4))
+        assert trp_ok(mut rt4, "let dropMe = []; for (let i = 0; i < 20; i++) dropMe.push(BigInt(i + 100)); globalThis.keep = 98765432109876543210n; dropMe = null; globalThis.keep.toString()") == "\"98765432109876543210\""
+        let _ = rt_gc_collect(mut rt4)
+        assert rt4.active_vm.heap.free_bigints.len() > 0u64
+        let dead_id: u32 = rt4.active_vm.heap.free_bigints[0u64]
+        let snap4: Vec<u8> = trp_snap(rt4)
+        let p4: str = std.text.from_utf8_lossy(snap4.view_of()[SNAP_HEADER_BYTES..snap4.len()])
+        assert p4.contains("\"user_bigints\":[{\"id\":")
+        let dead_raw: u64 = val_big(dead_id).raw
+        let bad_p4: str = p4.replace("\"global_props\":[", "\"global_props\":[[1,false,7,${dead_raw}],")
+        assert bad_p4 != p4
+        let bad_b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SNAP_HEADER_BYTES + bad_p4.len())
+        let hi: u64 = 0u64
+        while hi < SNAP_HEADER_BYTES { bad_b4.push_byte(snap4[hi]); hi += 1u64 }
+        bad_b4.push_str(bad_p4)
+        let bad_v4: Vec<u8> = bad_b4.into_vec()
+        snap_put_u64_le(mut bad_v4, 8u64, snap_fnv_str(bad_p4))
+        let rt4_bad: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt4_bad, bad_v4.view_of()) is .Some(_)
+
+        // 4. BigInt GC-rooting across ToPrimitive pairs, BigInt64Array callbacks, Array sort/filter/find/reduce, Map/WeakMap.
+        let rt5: Runtime = rt_new()
+        assert rt_set_limits(mut rt5, lim) is .None
+        let o5: OutcomeData = rt_eval(mut rt5, """
+function churn() { let t = 1n; for (let i = 0; i < 6000; i++) t = t + 1n; return t; }
+const a = { valueOf() { return 123456789012345678901234567890n; } };
+const b = { valueOf() { churn(); return 5n; } };
+const sum = (a + b).toString();
+const eq = (123456789012345678901234567890n == { valueOf() { churn(); return 123456789012345678901234567890n; } });
+const ta = new BigInt64Array([30n, 10n, 20n]);
+ta.sort((x, y) => { churn(); return x < y ? -1 : x > y ? 1 : 0; });
+const tf = ta.filter(() => { churn(); return true; });
+const tfind = ta.find(() => { churn(); return true; });
+const tlast = ta.findLast(() => { churn(); return true; });
+const sArr = [99n, 11n];
+const sorted = sArr.toSorted((x, y) => { sArr.length = 0; churn(); return x < y ? -1 : 1; });
+const fArr = [99n, 11n];
+const filt = fArr.filter((_, i) => { fArr[i] = 0; churn(); return true; });
+const fnArr = [99n, 11n];
+const fnd = fnArr.find((_, i) => { fnArr[i] = 0; churn(); return true; });
+const rArr = [70n, , 7n];
+const red = rArr.reduce((acc, v) => { rArr[0] = 0; churn(); return acc + v; });
+const mp = new Map([[100000000000000000001n, 'ok']]);
+const wk = {};
+const wm = new WeakMap([[wk, 200000000000000000002n]]);
+churn();
+return [
+    sum,
+    eq,
+    Array.from(tf).map(String).join(','),
+    tfind.toString(),
+    tlast.toString(),
+    sorted.map(String).join(','),
+    filt.map(String).join(','),
+    fnd.toString(),
+    red.toString(),
+    mp.get(100000000000000000001n),
+    wm.get(wk).toString(),
+];
+""")
+        assert o5.ok && o5.value_json == "[\"123456789012345678901234567895\",true,\"10,20,30\",\"10\",\"30\",\"11,99\",\"99,11\",\"99\",\"77\",\"ok\",\"200000000000000000002\"]"
+    }
+}

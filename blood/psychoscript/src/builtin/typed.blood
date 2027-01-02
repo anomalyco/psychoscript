@@ -593,8 +593,8 @@ priv fn bi_typed_bits_to_slot_num(kind: u8, bits: u64) -> Slot {
 /// A number read through `kind` as a Slot, allocating a BigInt when the kind is one.
 @inline
 priv fn bi_typed_bits_to_slot(mut vm: Vm, kind: u8, bits: u64) -> Slot {
-    if kind == ELEM_BIG_I64 { return val_big(heap_alloc_bigint(mut vm.heap, big_from_i64(bits.to_i64()))) }
-    if kind == ELEM_BIG_U64 { return val_big(heap_alloc_bigint(mut vm.heap, big_from_u64(bits))) }
+    if kind == ELEM_BIG_I64 { return val_big(vm_alloc_bigint(mut vm, big_from_i64(bits.to_i64()))) }
+    if kind == ELEM_BIG_U64 { return val_big(vm_alloc_bigint(mut vm, big_from_u64(bits))) }
     bi_typed_bits_to_slot_num(kind, bits)
 }
 
@@ -855,8 +855,8 @@ priv fn bi_typed_dv_value(mut vm: Vm, t: u32, bits: u64) -> Slot {
     if t == 6u32 { return val_num(bi_typed_f16_to_f64(bits.to_u16())) }
     if t == 7u32 { return val_num(std.f32.from_bits(bits.to_u32()).to_f64()) }
     if t == 8u32 { return val_num(std.f64.from_bits(bits)) }
-    if t == 9u32 { return val_big(heap_alloc_bigint(mut vm.heap, big_from_i64(bits.to_i64()))) }
-    if t == 10u32 { return val_big(heap_alloc_bigint(mut vm.heap, big_from_u64(bits))) }
+    if t == 9u32 { return val_big(vm_alloc_bigint(mut vm, big_from_i64(bits.to_i64()))) }
+    if t == 10u32 { return val_big(vm_alloc_bigint(mut vm, big_from_u64(bits))) }
     if t == 4u32 { return val_num(bi_typed_sign(bits, 32u64)) }
     if t == 2u32 { return val_num(bi_typed_sign(bits, 16u64)) }
     if t == 0u32 { return val_num(bi_typed_sign(bits, 8u64)) }
@@ -1710,9 +1710,19 @@ priv fn bi_typed_reverse_view(mut vm: Vm, view: TypedViewObj) {
 /// `sort`/`toSorted` on a typed array in place. `.false` when the comparator threw.
 priv fn bi_typed_sort_view(mut vm: Vm, id: u32, view: TypedViewObj, cmp: Slot, has_cmp: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let items: Vec<Slot> = bi_typed_read_all(mut vm, id)
+    let is_big: bool = has_cmp && (view.elem_kind == ELEM_BIG_I64 || view.elem_kind == ELEM_BIG_U64)
+    let rmark: u64 = vm.temp_roots.len()
+    if is_big {
+        let ri: u64 = 0u64
+        while ri < items.len() {
+            vm.temp_roots.push(items[ri])
+            ri += 1u64
+        }
+    }
     let sorted: Option<Vec<Slot>> = bi_typed_merge_sort(mut vm, mut items, view.elem_kind, cmp, has_cmp)
-    if sorted is .Some(got) { return bi_typed_store_items(mut vm, id, got) }
-    false
+    let ok: bool = if sorted is .Some(got) { bi_typed_store_items(mut vm, id, got) } else { false }
+    if is_big { vm.temp_roots.truncate(rmark) }
+    ok
 }
 
 /// One `%TypedArray%.prototype` value method.
@@ -2024,7 +2034,10 @@ priv fn bi_typed_ta_callback(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
         if view_opt is .Some(view) {
-            return bi_typed_ta_callback_view(mut vm, op, this_val, id, view, args)
+            let rmark: u64 = vm.temp_roots.len()
+            let out: Slot = bi_typed_ta_callback_view(mut vm, op, this_val, id, view, args)
+            vm.temp_roots.truncate(rmark)
+            return out
         }
     }
     bi_typed_ta_bad_receiver(mut vm, bi_typed_callback_name(op), this_val)
@@ -2123,9 +2136,11 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         }
         return SLOT_UNDEF
     }
+    let is_big: bool = kind == ELEM_BIG_I64 || kind == ELEM_BIG_U64
     if op == 0u32 {
         let made: Option<u32> = bi_typed_new_like(mut vm, id, kind, n)
         if made is .Some(dest) {
+            vm.temp_roots.push(val_obj(dest))
             let i: u64 = 0
             while i < n {
                 let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
@@ -2154,11 +2169,17 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         while i < n {
             let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
             if e is .Some(v) {
+                let vmark: u64 = vm.temp_roots.len()
+                if is_big { vm.temp_roots.push(v) }
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
                 if res is .Some(rv) {
-                    if ops_truthy(vm, rv) { kept.push(v) }
+                    if ops_truthy(vm, rv) {
+                        kept.push(v)
+                    } else if is_big {
+                        vm.temp_roots.truncate(vmark)
+                    }
                 } else {
                     return SLOT_UNDEF
                 }
@@ -2217,10 +2238,13 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         return val_bool(true)
     }
     if op == 5u32 || op == 6u32 {
+        let vslot: u64 = vm.temp_roots.len()
+        if is_big && op == 5u32 { vm.temp_roots.push(SLOT_UNDEF) }
         let i: u64 = 0
         while i < n {
             let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
             if e is .Some(v) {
+                if is_big && op == 5u32 { vm.temp_roots[vslot] = v }
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2242,11 +2266,14 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         return val_num(-1.0f64)
     }
     if op == 7u32 || op == 8u32 {
+        let vslot: u64 = vm.temp_roots.len()
+        if is_big && op == 7u32 { vm.temp_roots.push(SLOT_UNDEF) }
         let i: u64 = n
         while i > 0u64 {
             i -= 1u64
             let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
             if e is .Some(v) {
+                if is_big && op == 7u32 { vm.temp_roots[vslot] = v }
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)

@@ -3835,6 +3835,30 @@ priv fn vm_live_strs(vm: Vm) -> u64 {
     if total > free { total - free } else { 0u64 }
 }
 
+/// Live BigInt count in `vm.heap.bigints`.
+@inline
+priv fn vm_live_bigs(vm: Vm) -> u64 {
+    let total: u64 = vm.heap.bigints.len()
+    let free: u64 = vm.heap.free_bigints.len()
+    if total > free { total - free } else { 0u64 }
+}
+
+/// Combined live non-object (string + BigInt) slot count for GC meter pacing.
+@inline
+priv fn vm_live_strs_and_bigs(vm: Vm) -> u64 {
+    gc_add_saturating(vm_live_strs(vm), vm_live_bigs(vm))
+}
+
+/// Allocates a BigInt in `vm.heap` and charges `vm.meter` when `max_heap_bytes` is configured.
+/// Never triggers GC inline so callers do not need to root transient operands across it.
+@inline
+priv fn vm_alloc_bigint(mut vm: Vm, move b: BigIntVal) -> u32 {
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, heap_bigint_bytes(b))
+    }
+    heap_alloc_bigint(mut vm.heap, move b)
+}
+
 /// Every `vm.cells` index reachable outside the heap: active frame locals (conservatively for
 /// exact `u32` slots, since `OP_NEW_CELL` stores `val_u32(cid)`), frame `this_cell` and closure
 /// upvalues, suspended (`!done`) coroutine saved locals/upvalues, and live REPL bindings/orphans.
@@ -4142,7 +4166,13 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
 
 /// Collects when the meter says the heap grew enough to be worth a walk.
 priv fn vm_gc_if_needed(mut vm: Vm) {
-    if !gc_meter_needs_measure(vm.meter, vm_live_objs(vm), vm_live_strs(vm)) {
+    let live_bigs: u64 = vm_live_bigs(vm)
+    let big_base: u64 = vm.heap.big_gc_base
+    let big_grew: u64 = if live_bigs > big_base { live_bigs - big_base } else { 0u64 }
+    let big_floor: u64 = if vm.limits.has_max_heap_bytes { GC_METER_MIN_GROWTH } else { GC_UNBOUNDED_BIGINT_GROWTH }
+    let big_half: u64 = big_base / 2u64
+    let big_step: u64 = if big_half > big_floor { big_half } else { big_floor }
+    if big_grew < big_step && !gc_meter_needs_measure(vm.meter, vm_live_objs(vm), vm_live_strs_and_bigs(vm)) {
         return
     }
     vm_gc_recycle_done_coros(mut vm)
@@ -4160,7 +4190,7 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     // the collection is recorded with no measured size and the walk the collector just did is the
     // last one. With a budget the full measurement stays exactly as it was.
     if !vm.limits.has_max_heap_bytes {
-        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm_live_objs(vm), vm_live_strs(vm))
+        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm_live_objs(vm), vm_live_strs_and_bigs(vm))
         return
     }
     let again: Vec<Slot> = vm_collect_roots(vm)
@@ -4168,7 +4198,7 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     let queued: u64 = vm_job_queue_bytes(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, cell_again, vm.log_bytes + queued + lbytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs(vm))
+    let over: bool = gc_meter_record(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs_and_bigs(vm))
     if over {
         vm_set_heap_fatal(mut vm)
     }
@@ -4206,7 +4236,7 @@ priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
 priv fn vm_heap_point_slot(mut vm: Vm, val: Slot) -> bool {
     if !vm.limits.has_max_heap_bytes { return true }
     if vm.has_fatal { return false }
-    if !gc_meter_needs_point_check(vm.meter, vm_live_objs(vm), vm_live_strs(vm)) {
+    if !gc_meter_needs_point_check(vm.meter, vm_live_objs(vm), vm_live_strs_and_bigs(vm)) {
         return true
     }
     let mark: u64 = vm.stack.len()
@@ -4227,7 +4257,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, cell_roots, log_bytes)
-    let over: bool = gc_meter_record_measure(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs(vm))
+    let over: bool = gc_meter_record_measure(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs_and_bigs(vm))
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false
@@ -9237,7 +9267,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let idx: u64 = a.to_u64()
         if idx < vm.program.const_bigints.len() {
             let big: BigIntVal = vm.program.const_bigints[idx].clone()
-            let bid: u32 = heap_alloc_bigint(mut vm.heap, big)
+            let bid: u32 = vm_alloc_bigint(mut vm, big)
             vm.stack.push(val_big(bid))
         } else {
             vm.stack.push(SLOT_UNDEF)
@@ -9902,7 +9932,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             let bi: u64 = val_as_id(pv).to_u64()
             if bi < vm.heap.bigints.len() {
                 let nb: BigIntVal = big_bitnot(vm.heap.bigints[bi].clone())
-                let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                let nid: u32 = vm_alloc_bigint(mut vm, nb)
                 res_slot = .Some(val_big(nid))
             }
         } else {
@@ -9911,7 +9941,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
                 if val_is_big(ns) {
                     let bi: u64 = val_as_id(ns).to_u64()
                     let nb: BigIntVal = big_bitnot(vm.heap.bigints[bi].clone())
-                    let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                    let nid: u32 = vm_alloc_bigint(mut vm, nb)
                     res_slot = .Some(val_big(nid))
                 } else {
                     res_slot = .Some(val_int(~val_to_int32(val_as_num(ns))))
@@ -10432,7 +10462,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             let bi: u64 = val_as_id(pv).to_u64()
             if bi < vm.heap.bigints.len() {
                 let nb: BigIntVal = big_neg(vm.heap.bigints[bi].clone())
-                let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                let nid: u32 = vm_alloc_bigint(mut vm, nb)
                 res_slot = .Some(val_big(nid))
             }
         } else {
@@ -10441,7 +10471,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
                 if val_is_big(ns) {
                     let bi: u64 = val_as_id(ns).to_u64()
                     let nb: BigIntVal = big_neg(vm.heap.bigints[bi].clone())
-                    let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                    let nid: u32 = vm_alloc_bigint(mut vm, nb)
                     res_slot = .Some(val_big(nid))
                 } else {
                     res_slot = .Some(val_num(-val_as_num(ns)))
