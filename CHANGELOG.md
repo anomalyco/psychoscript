@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Blood: `psychoscript.host` now also compiles on Blood 0.0.29: `os_io_errno` maps `std.sys.IoKind.NotPermitted`
+  (added in Blood 0.0.24) to `1` (`EPERM`). The pinned Blood version is unchanged.
+
 - Blood: rooted live slots across GC-triggering callbacks and default-parameter evaluation in `Map.groupBy`,
   `Object.groupBy` (and `bi_core_list_from_iterable`), `JSON.parse` revivers (`reviver`, input text, `holder`,
   snapshot `raw_val`/`source_sid`, and `bi_json_internalize` locals), and `vm_collect_roots` (`frames[i].args_obj` and

@@ -13,7 +13,13 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
         std.sys.IoKind.BrokenPipe => 32i64,
         std.sys.IoKind.UnexpectedEof => 5i64,
         std.sys.IoKind.WouldBlock => 11i64,
-        std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
+        // Blood 0.0.24 split `NotPermitted` (`EPERM`) out of `Denied`. The pinned 0.0.23 rejects an arm
+        // naming it, so this arm takes `Other` too and the only kind left is `NotPermitted`.
+        _ => if e.kind is std.sys.IoKind.Other { code } {
+            if code > 0i32 { code.to_i64() } else { 5i64 }
+        } else {
+            1i64
+        },
     }
 }
 

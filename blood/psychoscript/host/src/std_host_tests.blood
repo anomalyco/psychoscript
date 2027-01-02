@@ -17,6 +17,16 @@ priv fn tstd_cfg_basic() -> ps.StdConfig {
     c
 }
 
+test "os_io_errno: EPERM, EACCES, and unnamed codes on Blood with and without IoKind.NotPermitted" {
+    // Blood before 0.0.24 reports `EPERM` as `Denied`; later versions report `NotPermitted`.
+    let eperm: std.sys.IoError = std.sys.io_of(std.os.EPERM, "p")
+    let want: i64 = if eperm.kind is std.sys.IoKind.Denied { 13i64 } else { 1i64 }
+    assert os_io_errno(eperm) == want
+    assert os_io_errno(std.sys.io_of(std.os.EACCES, "p")) == 13i64
+    assert os_io_errno(std.sys.io(std.sys.IoKind.Other { code: 28i32 }, "p")) == 28i64
+    assert os_io_errno(std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "p")) == 5i64
+}
+
 // ---------------------------------------------------------------------------
 test "std JS crypto: digest contentType, HMAC seal:true/false, randomUUID, randomSecret, sealedBox" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
