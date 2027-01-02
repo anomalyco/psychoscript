@@ -439,12 +439,30 @@ priv struct Heap {
     host_items: Vec<Slot>,
     visit_stamp: u32,
     builtin_watermark: u32,
-    /// The object ids of every live `WeakMap` / `WeakSet`, so the collector can find the two weak
-    /// kinds without scanning the whole `objs` arena.
-    weak_objs: Vec<u32>,
-    /// Promise arena indices the collector reclaimed. `heap_alloc_promise` pops one instead of
-    /// growing `promises`, so a run that churns promises keeps a bounded promise arena.
+    /// Reclaimed side-arena indices for each 1:1 object-owned arena (plus `storages` once no live
+    /// `KIND_TYPED_VIEW` still references the slot). `heap_alloc_*` pops from these before pushing,
+    /// so long-running loops that churn temporary objects stay bounded at their live high-water mark.
+    free_arrays: Vec<u32>,
+    free_closures: Vec<u32>,
+    free_natives: Vec<u32>,
+    free_bounds: Vec<u32>,
+    free_maps: Vec<u32>,
     free_promises: Vec<u32>,
+    free_generators: Vec<u32>,
+    free_storages: Vec<u32>,
+    free_typed_views: Vec<u32>,
+    free_regexps: Vec<u32>,
+    free_dates: Vec<u32>,
+    free_errors: Vec<u32>,
+    free_iters: Vec<u32>,
+    free_urls: Vec<u32>,
+    free_search_params: Vec<u32>,
+    free_headers: Vec<u32>,
+    free_namespaces: Vec<u32>,
+    free_text_decoders: Vec<u32>,
+    free_boxed_prims: Vec<u32>,
+    free_labeled: Vec<u32>,
+    free_host_items: Vec<u32>,
     /// The single inline reaction of a promise, indexed by promise payload: a pending promise with
     /// zero or one reaction never allocates `PromiseObj.reactions`. `prom_r0_set[p]` says whether
     /// `prom_r0[p]` holds a reaction; the second reaction migrates the pair back into `reactions`.
@@ -494,8 +512,27 @@ priv fn heap_new() -> Heap {
         host_items: [],
         visit_stamp: 0u32,
         builtin_watermark: 0u32,
-        weak_objs: [],
+        free_arrays: [],
+        free_closures: [],
+        free_natives: [],
+        free_bounds: [],
+        free_maps: [],
         free_promises: [],
+        free_generators: [],
+        free_storages: [],
+        free_typed_views: [],
+        free_regexps: [],
+        free_dates: [],
+        free_errors: [],
+        free_iters: [],
+        free_urls: [],
+        free_search_params: [],
+        free_headers: [],
+        free_namespaces: [],
+        free_text_decoders: [],
+        free_boxed_prims: [],
+        free_labeled: [],
+        free_host_items: [],
         prom_r0: [],
         prom_r0_set: [],
         builtin_extra: [],
@@ -593,24 +630,43 @@ priv fn heap_free_obj(mut heap: Heap, id: u32) {
     heap.free_objs.push(id)
 }
 
-/// An array whose element list (in `heap.arrays`) is empty.
-priv fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
+/// Pops one in-bounds reclaimed side-arena index, or `.None` when the free list is empty.
+@inline
+priv fn heap_pop_free(mut free: Vec<u32>, len: u64) -> Option<u32> {
+    let n: u64 = free.len()
+    if n == 0u64 { return .None }
+    let idx: u32 = free[n - 1u64]
+    free.truncate(n - 1u64)
+    if idx.to_u64() < len { return .Some(idx) }
+    .None
+}
+
+@inline
+priv fn heap_take_array_slot(mut heap: Heap) -> u32 {
+    if heap_pop_free(mut heap.free_arrays, heap.arrays.len()) is .Some(idx) {
+        heap.arrays[idx.to_u64()] = Vec.new<Slot>()
+        return idx
+    }
     let idx: u32 = heap.arrays.len().to_u32()
     heap.arrays.push(Vec.new<Slot>())
+    idx
+}
+
+/// An array whose element list (in `heap.arrays`) is empty.
+priv fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap_take_array_slot(mut heap)
     heap_alloc_obj(mut heap, KIND_ARRAY, proto, idx)
 }
 
 /// An `arguments` object; it keeps its indexed elements in `heap.arrays`, like an array.
 priv fn heap_alloc_arguments(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.arrays.len().to_u32()
-    heap.arrays.push(Vec.new<Slot>())
+    let idx: u32 = heap_take_array_slot(mut heap)
     heap_alloc_obj(mut heap, KIND_ARGUMENTS, proto, idx)
 }
 
 /// A function object for `FuncProto` `proto_id`; the caller sets `upvals` / `bound_this` after.
 priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
-    let idx: u32 = heap.closures.len().to_u32()
-    heap.closures.push(ClosureObj {
+    let val: ClosureObj = ClosureObj {
         proto_id: proto_id,
         upvals: [],
         bound_this: SLOT_UNINIT,
@@ -618,14 +674,17 @@ priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
         home: SLOT_UNINIT,
         fields_proto: -1i32,
         class_parent: -1i32,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_closures, heap.closures.len()) {
+        .Some(i) => { heap.closures[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.closures.len().to_u32(); heap.closures.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_CLOSURE, proto, idx)
 }
 
 /// A builtin (`native_id` selects it) or host (`is_host`, `host_fn_idx`) function object.
 priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, length: u8, is_ctor: bool, is_host: bool, host_fn_idx: u32) -> u32 {
-    let idx: u32 = heap.natives.len().to_u32()
-    heap.natives.push(NativeObj {
+    let val: NativeObj = NativeObj {
         native_id: native_id,
         data: 0i64,
         name: name,
@@ -633,18 +692,25 @@ priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32,
         is_ctor: is_ctor,
         is_host: is_host,
         host_fn_idx: host_fn_idx,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_natives, heap.natives.len()) {
+        .Some(i) => { heap.natives[i.to_u64()] = val; i },
+        .None => { let i: u32 = heap.natives.len().to_u32(); heap.natives.push(val); i },
+    }
     heap_alloc_obj(mut heap, KIND_NATIVE, proto, idx)
 }
 
 /// A bound function: `target.bind(this_arg, ...args)`, owning its leading argument list.
 priv fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slot, move args: Vec<Slot>) -> u32 {
-    let idx: u32 = heap.bounds.len().to_u32()
-    heap.bounds.push(BoundObj {
+    let val: BoundObj = BoundObj {
         target: target,
         this_arg: this_arg,
         args: args,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_bounds, heap.bounds.len()) {
+        .Some(i) => { heap.bounds[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.bounds.len().to_u32(); heap.bounds.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_BOUND, proto, idx)
 }
 
@@ -659,16 +725,13 @@ priv fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
     idx
 }
 
-/// A Map, Set, WeakMap or WeakSet object over a fresh `OrderedMapObj`. A weak one is recorded in
-/// `heap.weak_objs`, the collector's index of the objects whose keys do not keep their values alive.
+/// A Map, Set, WeakMap or WeakSet object over a fresh `OrderedMapObj`.
 priv fn heap_alloc_omap(mut heap: Heap, kind: u8, proto: i32) -> u32 {
-    let idx: u32 = heap.maps.len().to_u32()
-    heap.maps.push(omap_new())
-    let id: u32 = heap_alloc_obj(mut heap, kind, proto, idx)
-    if kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
-        heap.weak_objs.push(id)
+    let idx: u32 = match heap_pop_free(mut heap.free_maps, heap.maps.len()) {
+        .Some(i) => { heap.maps[i.to_u64()] = omap_new(); i },
+        .None => { let i: u32 = heap.maps.len().to_u32(); heap.maps.push(omap_new()); i },
     }
-    id
+    heap_alloc_obj(mut heap, kind, proto, idx)
 }
 
 priv fn heap_alloc_map(mut heap: Heap, proto: i32) -> u32 {
@@ -849,41 +912,50 @@ priv fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 
 
 /// A generator whose frame is still at `GEN_SUSPENDED_START`; `is_async` picks the object kind.
 priv fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 {
-    let idx: u32 = heap.generators.len().to_u32()
-    heap.generators.push(GenObj {
+    let val: GenObj = GenObj {
         state: GEN_SUSPENDED_START,
         is_async: is_async,
         saved: heap_saved_frame_blank(),
         queue: [],
         delegate_iter: SLOT_UNDEF,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_generators, heap.generators.len()) {
+        .Some(i) => { heap.generators[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.generators.len().to_u32(); heap.generators.push(move val); i },
+    }
     let kind: u8 = if is_async { KIND_ASYNC_GENERATOR } else { KIND_GENERATOR }
     heap_alloc_obj(mut heap, kind, proto, idx)
 }
 
 /// Storage for the bytes an ArrayBuffer (or a Buffer) owns.
 priv fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u32 {
-    let idx: u32 = heap.storages.len().to_u32()
-    heap.storages.push(BytesStorage {
+    let val: BytesStorage = BytesStorage {
         data: data,
         detached: false,
         buffer_obj: -1i32,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_storages, heap.storages.len()) {
+        .Some(i) => { heap.storages[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.storages.len().to_u32(); heap.storages.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_STORAGE, proto, idx)
 }
 
 /// A TypedArray/Buffer/DataView object viewing
 /// `store_id[byte_offset .. byte_offset + byte_len]` as `elem_len` elements of `elem_kind`.
 priv fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u8, elem_len: u64, byte_offset: u64, byte_len: u64, buffer_obj: i32) -> u32 {
-    let idx: u32 = heap.typed_views.len().to_u32()
-    heap.typed_views.push(TypedViewObj {
+    let val: TypedViewObj = TypedViewObj {
         store_id: store_id,
         byte_offset: byte_offset,
         byte_len: byte_len,
         elem_len: elem_len,
         elem_kind: elem_kind,
         buffer_obj: buffer_obj,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_typed_views, heap.typed_views.len()) {
+        .Some(i) => { heap.typed_views[i.to_u64()] = val; i },
+        .None => { let i: u32 = heap.typed_views.len().to_u32(); heap.typed_views.push(val); i },
+    }
     heap_alloc_obj(mut heap, KIND_TYPED_VIEW, proto, idx)
 }
 
@@ -972,26 +1044,30 @@ priv fn heap_bigint_bytes(b: BigIntVal) -> u64 {
 }
 
 priv fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {
-    let idx: u32 = heap.regexps.len().to_u32()
-    heap.regexps.push(RegExpObj {
+    let val: RegExpObj = RegExpObj {
         pattern: pattern,
         flags: flags,
         last_index: SLOT_ZERO,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_regexps, heap.regexps.len()) {
+        .Some(i) => { heap.regexps[i.to_u64()] = val; i },
+        .None => { let i: u32 = heap.regexps.len().to_u32(); heap.regexps.push(val); i },
+    }
     heap_alloc_obj(mut heap, KIND_REGEXP, proto, idx)
 }
 
 /// A Date whose time value (ms since the epoch, `NaN` when invalid) is `time`.
 priv fn heap_alloc_date(mut heap: Heap, proto: i32, time: f64) -> u32 {
-    let idx: u32 = heap.dates.len().to_u32()
-    heap.dates.push(time)
+    let idx: u32 = match heap_pop_free(mut heap.free_dates, heap.dates.len()) {
+        .Some(i) => { heap.dates[i.to_u64()] = time; i },
+        .None => { let i: u32 = heap.dates.len().to_u32(); heap.dates.push(time); i },
+    }
     heap_alloc_obj(mut heap, KIND_DATE, proto, idx)
 }
 
 /// An Error with no stack yet and no host failure kind.
 priv fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) -> u32 {
-    let idx: u32 = heap.errors.len().to_u32()
-    heap.errors.push(ErrorObj {
+    let val: ErrorObj = ErrorObj {
         kind_name: kind_name,
         message: message,
         stack_str: ATOM_EMPTY,
@@ -1000,21 +1076,26 @@ priv fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u3
         has_offset: false,
         module_id: 0u32,
         suggestions: [],
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_errors, heap.errors.len()) {
+        .Some(i) => { heap.errors[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.errors.len().to_u32(); heap.errors.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_ERROR, proto, idx)
 }
 
 /// A host-items object with prototype `proto` and fallback property handler `handler`.
 priv fn heap_alloc_host_items(mut heap: Heap, proto: i32, handler: Slot) -> u32 {
-    let idx: u32 = heap.host_items.len().to_u32()
-    heap.host_items.push(handler)
+    let idx: u32 = match heap_pop_free(mut heap.free_host_items, heap.host_items.len()) {
+        .Some(i) => { heap.host_items[i.to_u64()] = handler; i },
+        .None => { let i: u32 = heap.host_items.len().to_u32(); heap.host_items.push(handler); i },
+    }
     heap_alloc_obj(mut heap, KIND_HOST_ITEMS, proto, idx)
 }
 
 /// An iterator cursor at index 0 over `target`, not yet done.
 priv fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u32 {
-    let idx: u32 = heap.iters.len().to_u32()
-    heap.iters.push(IterObj {
+    let val: IterObj = IterObj {
         kind: kind,
         target: target,
         index: 0u64,
@@ -1024,7 +1105,11 @@ priv fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u
         limit: 0u64,
         extra_keys: [],
         inner_iter: SLOT_UNDEF,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_iters, heap.iters.len()) {
+        .Some(i) => { heap.iters[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.iters.len().to_u32(); heap.iters.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_ITER, proto, idx)
 }
 
@@ -1052,8 +1137,7 @@ priv fn heap_alloc_iter_result(mut heap: Heap, proto: u32, key_value: u32, val: 
 
 /// A URL with every component empty and no coupled `URLSearchParams` object.
 priv fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.urls.len().to_u32()
-    heap.urls.push(UrlObj {
+    let val: UrlObj = UrlObj {
         href: "",
         protocol: "",
         username: "",
@@ -1064,54 +1148,72 @@ priv fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
         search: "",
         hash: "",
         params_obj: -1i32,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_urls, heap.urls.len()) {
+        .Some(i) => { heap.urls[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.urls.len().to_u32(); heap.urls.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_URL, proto, idx)
 }
 
 /// `URLSearchParams`; `url_obj` is the URL it stays in sync with, or `-1`.
 priv fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u32 {
-    let idx: u32 = heap.search_params.len().to_u32()
-    heap.search_params.push(SearchParamsObj {
+    let val: SearchParamsObj = SearchParamsObj {
         entries: [],
         url_obj: url_obj,
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_search_params, heap.search_params.len()) {
+        .Some(i) => { heap.search_params[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.search_params.len().to_u32(); heap.search_params.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_SEARCH_PARAMS, proto, idx)
 }
 
 priv fn heap_alloc_headers(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.headers.len().to_u32()
-    heap.headers.push(HeadersObj {
+    let val: HeadersObj = HeadersObj {
         entries: [],
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_headers, heap.headers.len()) {
+        .Some(i) => { heap.headers[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.headers.len().to_u32(); heap.headers.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_HEADERS, proto, idx)
 }
 
 /// An `import` namespace object for namespace index `ns_idx` with an empty resolution path.
 priv fn heap_alloc_namespace(mut heap: Heap, proto: i32, ns_idx: u32) -> u32 {
-    let idx: u32 = heap.namespaces.len().to_u32()
-    heap.namespaces.push(NamespaceObj {
+    let val: NamespaceObj = NamespaceObj {
         ns_idx: ns_idx,
         path: [],
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_namespaces, heap.namespaces.len()) {
+        .Some(i) => { heap.namespaces[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.namespaces.len().to_u32(); heap.namespaces.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_NAMESPACE, proto, idx)
 }
 
 priv fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, fatal: bool, ignore_bom: bool) -> u32 {
-    let idx: u32 = heap.text_decoders.len().to_u32()
-    heap.text_decoders.push(TextDecoderObj {
+    let val: TextDecoderObj = TextDecoderObj {
         encoding: encoding,
         fatal: fatal,
         ignore_bom: ignore_bom,
         bom_seen: false,
         pending: [],
-    })
+    }
+    let idx: u32 = match heap_pop_free(mut heap.free_text_decoders, heap.text_decoders.len()) {
+        .Some(i) => { heap.text_decoders[i.to_u64()] = move val; i },
+        .None => { let i: u32 = heap.text_decoders.len().to_u32(); heap.text_decoders.push(move val); i },
+    }
     heap_alloc_obj(mut heap, KIND_TEXT_DECODER, proto, idx)
 }
 
 /// A `new Number(...)`-style wrapper: `val` is the primitive it boxes.
 priv fn heap_alloc_boxed_prim(mut heap: Heap, proto: i32, val: Slot) -> u32 {
-    let idx: u32 = heap.boxed_prims.len().to_u32()
-    heap.boxed_prims.push(val)
+    let idx: u32 = match heap_pop_free(mut heap.free_boxed_prims, heap.boxed_prims.len()) {
+        .Some(i) => { heap.boxed_prims[i.to_u64()] = val; i },
+        .None => { let i: u32 = heap.boxed_prims.len().to_u32(); heap.boxed_prims.push(val); i },
+    }
     heap_alloc_obj(mut heap, KIND_BOXED_PRIM, proto, idx)
 }
 

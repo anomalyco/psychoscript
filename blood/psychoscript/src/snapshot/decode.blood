@@ -2146,6 +2146,18 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         }
         return
     }
+    if kind == KIND_HOST_ITEMS {
+        if !snap_r_key(mut r, "host_items") {
+            r.ok = false
+            return
+        }
+        let val: Slot = snap_r_slot(mut r)
+        if !snap_place_host_items(mut vm.heap, at, cap, val) {
+            r.ok = false
+            return
+        }
+        return
+    }
     if kind == KIND_LABELED {
         if !snap_r_key(mut r, "lbl") || !snap_r_obj_open(mut r) {
             r.ok = false
@@ -2873,7 +2885,19 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         }
         return snap_obj_ref_ok(vm, vm.heap.search_params[p].url_obj)
     }
-    true
+    if kind == KIND_HOST_ITEMS {
+        if p >= vm.heap.host_items.len() {
+            return false
+        }
+        return snap_slot_ok(vm, vm.heap.host_items[p])
+    }
+    if kind == KIND_NATIVE { return p < vm.heap.natives.len() }
+    if kind == KIND_STORAGE { return p < vm.heap.storages.len() }
+    if kind == KIND_DATE { return p < vm.heap.dates.len() }
+    if kind == KIND_ERROR { return p < vm.heap.errors.len() }
+    if kind == KIND_HEADERS { return p < vm.heap.headers.len() }
+    if kind == KIND_TEXT_DECODER { return p < vm.heap.text_decoders.len() }
+    kind == KIND_ORDINARY
 }
 
 /// Whether every live object's prototype chain ends at `-1` instead of looping.
@@ -3149,6 +3173,9 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         }
         oid += 1u64
     }
+    if !snap_payloads_unique(vm) {
+        return .Some(snap_bad_slot())
+    }
     if !snap_proto_acyclic(vm) {
         return .Some(snap_bad_slot())
     }
@@ -3156,6 +3183,36 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         return .Some(snap_bad_slot())
     }
     .None
+}
+
+/// Maps each 1:1 object-owned `KIND_*` to its side-arena tag (`0` when the kind owns no recycled
+/// side-arena slot), grouping kinds that share an arena.
+priv fn snap_payload_arena_tag(kind: u8) -> u8 {
+    if kind == KIND_ORDINARY || kind == KIND_COMBINATOR { return 0u8 }
+    if kind == KIND_ARGUMENTS { return KIND_ARRAY }
+    if kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET { return KIND_MAP }
+    if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
+    kind
+}
+
+/// Rejects snapshots where two live objects (including a user object and a built-in) claim the same
+/// 1:1 side-arena payload slot, which would otherwise alias or double-free on GC recycling.
+priv fn snap_payloads_unique(vm: Vm) -> bool {
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let n: u64 = vm.heap.objs.len()
+    let oid: u64 = 0u64
+    while oid < n {
+        if vm.heap.objs[oid].alive {
+            let tag: u8 = snap_payload_arena_tag(vm.heap.objs[oid].kind)
+            if tag != 0u8 {
+                let key: u64 = (tag.to_u64() << 32u64) | vm.heap.objs[oid].payload.to_u64()
+                if seen.lookup(key) is .Some(_) { return false }
+                seen.insert(key, true)
+            }
+        }
+        oid += 1u64
+    }
+    true
 }
 
 /// Rebuilds the object free list from the restored arena: every dead slot above the built-in
@@ -3644,6 +3701,22 @@ priv fn snap_place_boxed(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
         return true
     }
     heap.boxed_prims.push(v)
+    true
+}
+
+priv fn snap_place_host_items(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.host_items.reserve(if idx > heap.host_items.len() { idx - heap.host_items.len() } else { 0u64 })
+    while heap.host_items.len() < idx {
+        heap.host_items.push(SLOT_UNDEF)
+    }
+    if idx < heap.host_items.len() {
+        heap.host_items[idx] = v
+        return true
+    }
+    heap.host_items.push(v)
     true
 }
 

@@ -3643,6 +3643,14 @@ priv fn ops_json_push_key(mut out: std.bytes.Bytes, key: u32, is_sym: bool, vm: 
 /// dropped function, or an accessor with no value), which the caller turns into a dropped key or a
 /// null array item.
 priv fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(s)
+    let r: Result<bool, Diagnostic> = ops_json_walk_inner(mut vm, s, key, depth, max_depth, mut path, mut out)
+    vm.temp_roots.truncate(rmark)
+    r
+}
+
+priv fn ops_json_walk_inner(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if depth > max_depth {
         return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Value exceeds the maximum depth of ${max_depth}."))
     }
@@ -3660,7 +3668,10 @@ priv fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32,
             if ops_is_callable(vm, f) {
                 let r: Option<Slot> = vm_call(mut vm, f, mut_val, [val_str(key)])
                 if r is .None { return .Err(ops_json_thrown(vm)) }
-                if r is .Some(x) { mut_val = x }
+                if r is .Some(x) {
+                    mut_val = x
+                    vm.temp_roots.push(x)
+                }
             }
         }
     }
@@ -3848,6 +3859,7 @@ priv fn ops_json_set(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: 
     let first: bool = true
     let i: u64 = 0u64
     while i < n {
+        if i >= vm.heap.maps[p].entries.len() { break }
         let e: MapEntry = vm.heap.maps[p].entries[i]
         if e.alive {
             if !first { out.push_byte(',') }

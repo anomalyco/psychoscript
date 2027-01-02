@@ -985,6 +985,14 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm, kin
         b.push_u64(vm.heap.boxed_prims[at].raw)
         return
     }
+    if kind == KIND_HOST_ITEMS {
+        if at >= vm.heap.host_items.len() {
+            return
+        }
+        b.push_str(",\"host_items\":")
+        b.push_u64(vm.heap.host_items[at].raw)
+        return
+    }
     if kind == KIND_LABELED {
         if at >= vm.heap.labeled.len() {
             return
