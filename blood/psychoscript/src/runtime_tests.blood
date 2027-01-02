@@ -1456,7 +1456,26 @@ const addOk = (["hello", "world"] + [eAcute, bigTail]).startsWith("hello,world" 
 const relOk = (["z", "z"] < ["a", bigTail, eAcute]) === false;
 const lit = { [[eAcute, bigTail]]: { live: 1 } };
 const litOk = Object.values(lit)[0].live === 1;
-return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === "v" && addOk && relOk && litOk;
+// Thenable 0-arg throw after crossing 8 MiB (prom_run_thenable roots resolve_fn/reject_fn)
+let thErr = "";
+try {
+    await { then() { "a".repeat(5000000); throw new Error("then-boom"); } };
+} catch (e) {
+    thErr = e.message;
+}
+// Unreferenced async generator surviving GC both while resumed and while queued
+const ag1 = (await (async function*() {
+    await 1;
+    for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+    yield 42;
+})().next()).value;
+const ag2p = (async function*() { await 1; yield 43; })().next();
+for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+const ag2 = (await ag2p).value;
+// Nested callback crossing BOTH 8 MiB and > 4,096 steps defers unbounded GC until outer loop
+const mp2 = new Map([{ get 0() { "a".repeat(5000000); let s = 0; for (let i = 0; i < 2000; i++) s += i; return "k" + (s > 0 ? "" : "x"); }, 1: "v2" }]);
+return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === "v" && addOk && relOk && litOk
+    && thErr === "then-boom" && ag1 === 42 && ag2 === 43 && mp2.get("k") === "v2";
 """, "")
         assert o4.ok && o4.value_json == "true"
         assert rt1.active_vm.temp_roots.len() == 0u64

@@ -1317,6 +1317,7 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
             // blank, so a `REACT_AWAIT` kind here is always a `JOB_REACTION` one.
             let aux: u32 = vm.jobs[head].reaction.aux_id
             prom_drop_head(mut vm)
+            vm.running_job.reaction.kind = REACT_AWAIT
             vm.running_job.value = value
             vm.has_running_job = true
             prom_run_await(mut vm, aux, is_reject, value)
@@ -1336,6 +1337,7 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
             // Adopting a thenable calls program code, so the thenable, its then and the promise
             // being adopted stay reachable through the published job for a collection running
             // inside that call; the call itself then works from registers.
+            vm.running_job.reaction.kind = REACT_AWAIT
             vm.running_job.thenable = thenable
             vm.running_job.then_fn = then_fn
             vm.running_job.promise_id = promise_id
@@ -1401,7 +1403,11 @@ priv fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) n
     let call_args: Vec<Slot> = []
     call_args.push(resolve_fn)
     call_args.push(reject_fn)
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(resolve_fn)
+    vm.temp_roots.push(reject_fn)
     let out: Option<Slot> = vm_call(mut vm, then_fn, thenable, call_args)
+    vm.temp_roots.truncate(rmark)
     if vm.has_fatal { return }
     if out is .Some(_) { return }
     let err: Slot = vm.exception
