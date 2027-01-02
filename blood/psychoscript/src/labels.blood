@@ -649,8 +649,10 @@ priv fn lbl_alloc_wrapper(mut vm: Vm, move lv: LabeledVal) -> Slot {
         + lv.parts.len() * HEAP_ELEMENT_BYTES
         + lv.inputs.len() * HEAP_ELEMENT_BYTES
         + lv.op.len()
-    let pid: u32 = vm.heap.labeled.len().to_u32()
-    vm.heap.labeled.push(move lv)
+    let pid: u32 = match heap_pop_free(mut vm.heap.free_labeled, vm.heap.labeled.len()) {
+        .Some(i) => { vm.heap.labeled[i.to_u64()] = move lv; i },
+        .None => { let i: u32 = vm.heap.labeled.len().to_u32(); vm.heap.labeled.push(move lv); i },
+    }
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_LABELED, -1i32, pid)
     let _ = gc_meter_charge(mut vm.meter, charge)
     val_lbl(oid)

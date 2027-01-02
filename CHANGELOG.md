@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Blood: recycled reclaimed slots for all 20 remaining 1:1 object-owned `Heap` side arenas (`iters`, `arrays`,
+  `closures`, `natives`, `bounds`, `maps`, `generators`, `storages` when unreferenced by any live/pinned
+  `KIND_TYPED_VIEW`, `typed_views`, `regexps`, `dates`, `errors`, `urls`, `search_params`, `headers`, `namespaces`,
+  `text_decoders`, `boxed_prims`, `labeled`, and `host_items`, matching `free_promises`), released owned strings/vecs
+  on swept `Error`/`URL`/`URLSearchParams`/`Headers`/`Namespace`/`TextDecoder` entries, removed the unused write-only
+  `heap.weak_objs` vector, reset `vm.gen_resumer_*` on generator slot reuse, switched `gc_live_stores` from `O(S^2)`
+  `Vec.contains` to an `O(1)` byte-mark table (also treating built-in/pinned views as live), and rejected duplicate
+  live `(arena, payload)` indices in `snap_validate_restored`.
+
 - Blood: added an optional, cross-thread cooperative `ps.InterruptFlag` (`new`, `trigger`, `reset`, `is_set`, `close`,
   backed by a generation-tagged `std.hot` shared box so `Runtime` and `Vm` stay `Portable` and discardable with
   `caps: []`), `ps.rt_set_interrupt_flag`, and defaulted `ps.RunSpec.interrupt: Option<InterruptFlag> = .None`. Polled

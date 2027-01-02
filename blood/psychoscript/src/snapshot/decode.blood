@@ -3149,6 +3149,9 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         }
         oid += 1u64
     }
+    if !snap_payloads_unique(vm) {
+        return .Some(snap_bad_slot())
+    }
     if !snap_proto_acyclic(vm) {
         return .Some(snap_bad_slot())
     }
@@ -3156,6 +3159,36 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         return .Some(snap_bad_slot())
     }
     .None
+}
+
+/// Maps each 1:1 object-owned `KIND_*` to its side-arena tag (`0` when the kind owns no recycled
+/// side-arena slot), grouping kinds that share an arena.
+priv fn snap_payload_arena_tag(kind: u8) -> u8 {
+    if kind == KIND_ORDINARY || kind == KIND_COMBINATOR { return 0u8 }
+    if kind == KIND_ARGUMENTS { return KIND_ARRAY }
+    if kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET { return KIND_MAP }
+    if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
+    kind
+}
+
+/// Rejects snapshots where two live objects (including a user object and a built-in) claim the same
+/// 1:1 side-arena payload slot, which would otherwise alias or double-free on GC recycling.
+priv fn snap_payloads_unique(vm: Vm) -> bool {
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let n: u64 = vm.heap.objs.len()
+    let oid: u64 = 0u64
+    while oid < n {
+        if vm.heap.objs[oid].alive {
+            let tag: u8 = snap_payload_arena_tag(vm.heap.objs[oid].kind)
+            if tag != 0u8 {
+                let key: u64 = (tag.to_u64() << 32u64) | vm.heap.objs[oid].payload.to_u64()
+                if seen.lookup(key) is .Some(_) { return false }
+                seen.insert(key, true)
+            }
+        }
+        oid += 1u64
+    }
+    true
 }
 
 /// Rebuilds the object free list from the restored arena: every dead slot above the built-in

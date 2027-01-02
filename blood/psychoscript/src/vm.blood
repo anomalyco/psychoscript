@@ -10212,6 +10212,11 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             }
             let gen_id: u32 = heap_alloc_generator(mut vm.heap, gen_proto, is_async)
             let gpay: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+            if gpay < vm.gen_resumer_exit.len() {
+                vm.gen_resumer_exit[gpay] = 0u32
+                vm.gen_resumer_dst[gpay] = 0xffff_ffffu32
+                vm.gen_resumer_iter_slot[gpay] = 0xffff_ffffu32
+            }
             let cur_pc: u32 = vm.frames[fi].pc
             if cur_pc > 0u32 {
                 vm.frames[fi].pc = cur_pc - 1u32

@@ -1764,3 +1764,90 @@ test "runtime: InterruptFlag stops runaway loops across threads" {
         assert flag.close()
     }
 }
+
+test "runtime: GC recycles side-arena slots for iterators and other 1:1 object kinds" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Unbounded heap: 300k `for..of` iterations over an empty string stay bounded at one
+        //    GC_UNBOUNDED_GROWTH window instead of growing `heap.iters` linearly.
+        let rt1: Runtime = rt_new()
+        assert rt_repl_start(mut rt1).ok
+        let o1: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let b = [];
+for (let i = 0; i < 300000; i++) {
+    for (const c of "") { b.push(c); }
+}
+return b.length;
+""", "")
+        assert o1.ok && o1.value_json == "0"
+        assert rt1.active_vm.gc.collections >= 2u64
+        assert rt1.active_vm.heap.iters.len() < 200_000u64
+
+        // 2. Bounded heap (tight GC_METER_MIN_GROWTH = 4096): churn across all major side arenas
+        //    while keeping one live survivor of each kind, then verify snapshot round-trip.
+        let rt2: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 8_388_608u64
+        assert rt_set_limits(mut rt2, lim) is .None
+        assert rt_repl_start(mut rt2).ok
+        let o2: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, """
+function baseFn(x) { return x + 1; }
+function* genFn(v) { yield v; yield v + 1; }
+const keepArr = [10, 20];
+const keepFn = () => 30;
+const keepBound = baseFn.bind(null, 40);
+const keepMap = new Map([["k", 50]]);
+const keepGen = genFn(60);
+const keepGenFirst = keepGen.next().value;
+const keepU8 = new Uint8Array([7, 8, 9]);
+const keepRe = /ab+/i;
+const keepDate = new Date(12345);
+const keepErr = new Error("alive");
+const keepIter = [1, 2, 3][Symbol.iterator]();
+const keepIterFirst = keepIter.next().value;
+const keepUrl = new URL("https://example.com/p?a=1");
+const keepHdr = new Headers([["x-k", "v"]]);
+for (let i = 0; i < 20000; i++) {
+    for (const c of "") {}
+    const a = [i];
+    const f = () => i;
+    const g = baseFn.bind(null, i);
+    const m = new Map();
+    const wm = new WeakMap();
+    const gn = genFn(i);
+    gn.next();
+    const u = new Uint8Array(4);
+    const r = /x/;
+    const d = new Date(i);
+    const e = new Error("t");
+    const p = new Promise((res) => res(i));
+    if (a.length === 0 || !f || !g || !m || !wm || !u || !r || !d || !e || !p) throw new Error("bad");
+}
+return keepArr[1] === 20 && keepFn() === 30 && keepBound() === 41 && keepMap.get("k") === 50
+    && keepGenFirst === 60 && keepGen.next().value === 61 && keepU8[2] === 9
+    && keepRe.test("ABBB") && keepDate.getTime() === 12345 && keepErr.message === "alive"
+    && keepIterFirst === 1 && keepIter.next().value === 2
+    && keepUrl.pathname === "/p" && keepHdr.get("x-k") === "v";
+""", "")
+        assert o2.ok && o2.value_json == "true"
+        assert rt2.active_vm.heap.iters.len() < 12_000u64
+        assert rt2.active_vm.heap.arrays.len() < 12_000u64
+        assert rt2.active_vm.heap.closures.len() < 12_000u64
+        assert rt2.active_vm.heap.bounds.len() < 12_000u64
+        assert rt2.active_vm.heap.maps.len() < 12_000u64
+        assert rt2.active_vm.heap.generators.len() < 12_000u64
+        assert rt2.active_vm.heap.typed_views.len() < 12_000u64
+        assert rt2.active_vm.heap.storages.len() < 12_000u64
+        assert rt2.active_vm.heap.regexps.len() < 12_000u64
+        assert rt2.active_vm.heap.dates.len() < 12_000u64
+        assert rt2.active_vm.heap.errors.len() < 12_000u64
+        assert rt2.active_vm.heap.natives.len() < 12_000u64
+
+        // Snapshot round-trip after side-arena recycling (also exercises snap_payloads_unique).
+        let snap: Vec<u8> = trt_snapshot(rt2)
+        let rt3: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt3, snap.view_of()) is .None
+        let o3: OutcomeData = rt_repl_eval_resumable_batch(mut rt3, "return keepArr[0] + '|' + keepMap.get('k') + '|' + keepIter.next().value + '|' + keepU8[0];", "")
+        assert o3.ok && o3.value_json == "\"10|50|3|7\""
+    }
+}

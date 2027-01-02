@@ -176,7 +176,7 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, mut cell
         gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cid)
     }
     gc_ephemerons(mut gc, heap, mut grey, cells, big_count, mut big_marks)
-    let stores: Vec<u32> = gc_live_stores(gc, heap)
+    let stores: Vec<u8> = gc_live_stores(gc, heap)
     gc_weak_sweep(mut heap, gc)
     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
     gc_sweep_strs(mut gc, mut strs)
@@ -998,20 +998,22 @@ priv fn gc_weak_sweep(mut heap: Heap, gc: GcState) {
 /// clear bytes that an aliasing view can still read, and a storage shared by several views must not
 /// be counted twice. With no view in the heap the answer is empty, which skips the object scan for
 /// every program that never touched a typed array.
-priv fn gc_live_stores(gc: GcState, heap: Heap) -> Vec<u32> {
-    let out: Vec<u32> = []
+priv fn gc_live_stores(gc: GcState, heap: Heap) -> Vec<u8> {
     // Without a typed-array view arena there is no buffer a swept storage could still feed, so the
     // object scan would find nothing.
-    if heap.typed_views.len() == 0u64 { return out }
+    if heap.typed_views.len() == 0u64 || heap.storages.len() == 0u64 { return [] }
+    let out: Vec<u8> = gc_zeroes(heap.storages.len())
+    let wm: u64 = heap.builtin_watermark.to_u64()
     for oid in 0..heap.objs.len() {
         if !heap.objs[oid].alive { continue }
         if heap.objs[oid].kind != KIND_TYPED_VIEW { continue }
         let color: u8 = gc.colors[oid]
-        if color != GC_GREY && color != GC_BLACK { continue }
+        let pinned: bool = oid < wm || (heap.objs[oid].flags & OBJ_BUILTIN) != 0u8
+        if !pinned && color != GC_GREY && color != GC_BLACK { continue }
         let p: u64 = heap.objs[oid].payload.to_u64()
         if p >= heap.typed_views.len() { continue }
-        let store: u32 = heap.typed_views[p].store_id
-        if !out.contains(store) { out.push(store) }
+        let store: u64 = heap.typed_views[p].store_id.to_u64()
+        if store < out.len() { out[store] = 1u8 }
     }
     out
 }
@@ -1022,7 +1024,7 @@ priv fn gc_live_stores(gc: GcState, heap: Heap) -> Vec<u32> {
 ///
 /// The survivors are counted here rather than in a second pass, because this loop already visits
 /// every id: a collection that freed nothing would otherwise walk the whole arena twice.
-priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 {
+priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u8>) -> u64 {
     let freed: u64 = 0
     let alive: u64 = 0
     let n: u64 = heap.objs.len()
@@ -1052,9 +1054,12 @@ priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 
 
 /// Hand a dead object's side arena back. A fresh owner (rather than `.clear()`) is what actually
 /// returns the buffer; `.clear()` would keep the capacity reserved for a value nobody can reach.
-priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
+priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u8>) {
     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-        if p < heap.arrays.len() { heap.arrays[p] = Vec.new<Slot>() }
+        if p < heap.arrays.len() {
+            heap.arrays[p] = Vec.new<Slot>()
+            heap.free_arrays.push(p.to_u32())
+        }
         return
     }
     if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
@@ -1062,6 +1067,7 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
             heap.maps[p].entries = Vec.new<MapEntry>()
             heap.maps[p].buckets = Vec.new<i32>()
             heap.maps[p].live_count = 0u64
+            heap.free_maps.push(p.to_u32())
         }
         return
     }
@@ -1069,9 +1075,17 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         if p < heap.closures.len() {
             heap.closures[p].upvals = Vec.new<u32>()
             heap.closures[p].bound_this = SLOT_UNINIT
+            heap.closures[p].bound_this_cell = -1i32
             heap.closures[p].home = SLOT_UNINIT
             heap.closures[p].fields_proto = -1i32
             heap.closures[p].class_parent = -1i32
+            heap.free_closures.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_NATIVE {
+        if p < heap.natives.len() {
+            heap.free_natives.push(p.to_u32())
         }
         return
     }
@@ -1080,6 +1094,7 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
             heap.bounds[p].args = Vec.new<Slot>()
             heap.bounds[p].target = SLOT_UNDEF
             heap.bounds[p].this_arg = SLOT_UNDEF
+            heap.free_bounds.push(p.to_u32())
         }
         return
     }
@@ -1087,9 +1102,8 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         if p < heap.promises.len() {
             heap.promises[p].reactions = Vec.new<Reaction>()
             heap.promises[p].result = SLOT_UNDEF
-            // Drop the inline reaction and publish the arena slot: a promise is the one side arena
-            // the allocator recycles by index, and a stale `prom_r0_set` bit would resurrect the
-            // dead promise's handlers on the next trace.
+            // Drop the inline reaction before publishing the slot so a stale `prom_r0_set` bit
+            // cannot resurrect the dead promise's handlers on the next trace.
             heap_prom_clear_r0(mut heap, p)
             heap.free_promises.push(p.to_u32())
         }
@@ -1101,20 +1115,29 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
     }
     if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
         if p < heap.generators.len() {
-            heap.generators[p].saved.locals = Vec.new<Slot>()
-            heap.generators[p].saved.stack = Vec.new<Slot>()
-            heap.generators[p].saved.upvals = Vec.new<u32>()
+            heap.generators[p].state = GEN_COMPLETED
+            heap.generators[p].saved = heap_saved_frame_blank()
             heap.generators[p].queue = Vec.new<AsyncGenReq>()
             heap.generators[p].delegate_iter = SLOT_UNDEF
+            heap.free_generators.push(p.to_u32())
         }
         return
     }
     if kind == KIND_STORAGE {
         if p < heap.storages.len() {
-            if !stores.contains(p.to_u32()) {
+            let kept: bool = p < stores.len() && stores[p] != 0u8
+            if !kept {
                 heap.storages[p].data = Vec.new<u8>()
                 heap.storages[p].detached = true
+                heap.storages[p].buffer_obj = -1i32
+                heap.free_storages.push(p.to_u32())
             }
+        }
+        return
+    }
+    if kind == KIND_TYPED_VIEW {
+        if p < heap.typed_views.len() {
+            heap.free_typed_views.push(p.to_u32())
         }
         return
     }
@@ -1124,15 +1147,82 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
             heap.iters[p].target = SLOT_UNDEF
             heap.iters[p].callback = SLOT_UNDEF
             heap.iters[p].inner_iter = SLOT_UNDEF
+            heap.free_iters.push(p.to_u32())
         }
         return
     }
     if kind == KIND_REGEXP {
-        if p < heap.regexps.len() { heap.regexps[p].last_index = SLOT_UNDEF }
+        if p < heap.regexps.len() {
+            heap.regexps[p].last_index = SLOT_UNDEF
+            heap.free_regexps.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_DATE {
+        if p < heap.dates.len() {
+            heap.free_dates.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_ERROR {
+        if p < heap.errors.len() {
+            heap.errors[p].host_kind = ""
+            heap.errors[p].suggestions = []
+            heap.free_errors.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_URL {
+        if p < heap.urls.len() {
+            heap.urls[p].href = ""
+            heap.urls[p].protocol = ""
+            heap.urls[p].username = ""
+            heap.urls[p].password = ""
+            heap.urls[p].hostname = ""
+            heap.urls[p].port = ""
+            heap.urls[p].pathname = ""
+            heap.urls[p].search = ""
+            heap.urls[p].hash = ""
+            heap.urls[p].params_obj = -1i32
+            heap.free_urls.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_SEARCH_PARAMS {
+        if p < heap.search_params.len() {
+            heap.search_params[p].entries = []
+            heap.search_params[p].url_obj = -1i32
+            heap.free_search_params.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_HEADERS {
+        if p < heap.headers.len() {
+            heap.headers[p].entries = []
+            heap.free_headers.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_NAMESPACE {
+        if p < heap.namespaces.len() {
+            heap.namespaces[p].path = []
+            heap.free_namespaces.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_TEXT_DECODER {
+        if p < heap.text_decoders.len() {
+            heap.text_decoders[p].encoding = ""
+            heap.text_decoders[p].pending = []
+            heap.free_text_decoders.push(p.to_u32())
+        }
         return
     }
     if kind == KIND_BOXED_PRIM {
-        if p < heap.boxed_prims.len() { heap.boxed_prims[p] = SLOT_UNDEF }
+        if p < heap.boxed_prims.len() {
+            heap.boxed_prims[p] = SLOT_UNDEF
+            heap.free_boxed_prims.push(p.to_u32())
+        }
         return
     }
     if kind == KIND_LABELED {
@@ -1141,12 +1231,14 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
             heap.labeled[p].parts = []
             heap.labeled[p].op = ""
             heap.labeled[p].inputs = []
+            heap.free_labeled.push(p.to_u32())
         }
         return
     }
     if kind == KIND_HOST_ITEMS {
         if p < heap.host_items.len() {
             heap.host_items[p] = SLOT_UNDEF
+            heap.free_host_items.push(p.to_u32())
         }
         return
     }
