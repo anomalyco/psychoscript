@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use psychoscript::{DiagnosticKind, HostFunction, HostValue, Limits, Runtime};
+use psychoscript::{DiagnosticKind, HostFunction, HostValue, Limits, ProgramOptions, Runtime};
 use serde_json::json;
 
 mod support;
@@ -122,6 +122,43 @@ fn garbage_is_collected_and_does_not_count() {
         "let kept = []; for (let round = 0; round < 50; round++) { kept = []; for (let i = 0; i < 5000; i++) kept.push({ round, i }) } return kept.length",
     );
     assert_eq!(o.result.unwrap(), json!(5000));
+}
+
+/// Garbage a run makes in a few big pieces is collected once it reaches what the limit leaves, though it fills too few
+/// slots to start a cycle, and also where the run takes no back-edge.
+#[test]
+fn garbage_in_big_pieces_stays_within_the_limit() {
+    for made in [
+        "text.toUpperCase()",
+        "text + i",
+        "JSON.stringify([text])",
+        "[...items]",
+        "new Array(100_000)",
+        "new Uint8Array(1_000_000)",
+    ] {
+        for run in [
+            "for (let i = 0; i < 400; i++) make(i)",
+            "new Array(400).fill(0).forEach((_, i) => make(i))",
+            "const down = i => { make(i); if (i > 0) down(i - 1) }; down(400)",
+        ] {
+            let code = format!(
+                r#"
+                const text = "x".repeat(1_000_000)
+                const items = new Array(100_000).fill(1)
+                const make = i => {{ {made} }}
+                {run}
+                "#
+            );
+            let (session, outcome) = capped(64 << 20).session(&*code, &ProgramOptions::new());
+            assert!(
+                outcome.result.is_ok(),
+                "{made}, {run}: {:?}",
+                outcome.result
+            );
+            let held = session.allocated_bytes().total();
+            assert!(held < 100 << 20, "{made}, {run} left {held} bytes");
+        }
+    }
 }
 
 #[test]
