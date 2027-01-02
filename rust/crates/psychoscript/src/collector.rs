@@ -4219,6 +4219,15 @@ impl Vm {
             self.atoms.base_bufs as usize + self.atoms.gc.color.len(),
         );
         self.atoms.gc.atom_sweep = (atom_floor, self.atoms.atoms_len());
+        // `Vm::thrown` is a weak cache for rethrow source locations; clear it if the thrown value
+        // was not marked so a later allocation reusing the same slot cannot inherit its site.
+        if self
+            .thrown
+            .as_deref()
+            .is_some_and(|(e, _)| self.gc_is_doomed(*e))
+        {
+            self.thrown = None;
+        }
     }
 
     /// Incrementally indexes newly appended tails of `vm.protos`, `vm.consts`, and `vm.templates`

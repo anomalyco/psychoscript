@@ -785,3 +785,47 @@ fn inline1_shaped_and_dict_props_survive_gc_and_snapshot_roundtrip() {
     assert_eq!(after["wideLen"], serde_json::json!(80));
     assert_eq!(after["wide79"], serde_json::json!(79));
 }
+
+#[test]
+fn a_collected_error_leaves_its_line_to_the_next() {
+    use psychoscript::{ProgramOptions, Val};
+
+    let mut session = Runtime::make()
+        .live_session("0", &ProgramOptions::new())
+        .unwrap();
+    session
+        .enter(|ctx| {
+            let fail = ctx.local_fn("fail", |ctx, _| Err(ctx.error("no"))).unwrap();
+            ctx.set_global("fail", fail).unwrap();
+        })
+        .unwrap();
+    let (first, second) = session
+        .enter(|ctx| {
+            let first = ctx
+                .eval_module("\n\nreturn () => { try { fail() } catch {} }", "first.js")
+                .unwrap();
+            let second = ctx
+                .eval_module(
+                    "\n\n\n\nreturn () => { try { fail() } catch (e) { return e.stack } }",
+                    "second.js",
+                )
+                .unwrap();
+            (ctx.root(first).unwrap(), ctx.root(second).unwrap())
+        })
+        .unwrap();
+    session
+        .enter(|ctx| {
+            let first = ctx.get_root(first).unwrap();
+            ctx.call(first, Val::undefined(), &[]).unwrap();
+        })
+        .unwrap();
+    session.collect_garbage();
+    let stack = session
+        .enter(|ctx| {
+            let second = ctx.get_root(second).unwrap();
+            let stack = ctx.call(second, Val::undefined(), &[]).unwrap();
+            ctx.text(stack).unwrap().into_owned()
+        })
+        .unwrap();
+    assert!(stack.contains("second.js:5"), "{stack}");
+}
