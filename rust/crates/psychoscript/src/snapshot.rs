@@ -3500,10 +3500,10 @@ impl Dec<'_> {
                 let compiled =
                     crate::builtins::regexp::compile_cached_restored(vm, &source, &flags)
                         .map_err(|_| invalid("a regular expression does not compile."))?;
-                Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData {
+                Kind::RegExp(Box::new(crate::builtins::regexp::RegExpData::new(
                     compiled,
-                    last_index: unnum(f(3)?)?,
-                }))
+                    unnum(f(3)?)?,
+                )))
             }
             "d" => Kind::Date(unnum(f(1)?)?),
             // A view past its storage reads as empty: the element accessors check every range.
