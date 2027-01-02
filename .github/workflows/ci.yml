@@ -47,8 +47,8 @@ jobs:
       contents: read
     env:
       BLOOD_RELEASE_REPO: anomalyco/blood
-      BLOOD_VERSION: "0.0.23"
-      BLOOD_SHA256_WINDOWS_X86_64: "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256_WINDOWS_X86_64: "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
       BLOOD_TOOLCHAIN: local
       SOURCE_DATE_EPOCH: "1700000000"
     steps:

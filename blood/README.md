@@ -6,8 +6,8 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, workspace package spl
 
 ## Prerequisites
 
-- **Blood compiler**: `blood 0.0.23` (self-hosted) in `PATH` with its bundled `std-store` (Linux, macOS, and Windows x64).
-- **Blood `regex` dependency**: a sibling `blood` checkout (or set `BLOOD_REPO`) containing the `v0.0.23` commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise the script fetches tag `v0.0.23` anonymously from `https://github.com/anomalyco/blood.git` and verifies its commit SHA. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
+- **Blood compiler**: `blood 0.0.25` (self-hosted) in `PATH` with its bundled `std-store` (Linux, macOS, and Windows x64).
+- **Blood `regex` dependency**: a sibling `blood` checkout (or set `BLOOD_REPO`) containing the `v0.0.25` commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise the script fetches tag `v0.0.25` anonymously from `https://github.com/anomalyco/blood.git` and verifies its commit SHA. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
 - **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads on Linux/macOS; LLVM `clang` + `lld-link` with MSVC C++ Build Tools and the Windows SDK on Windows x64 (set `BLOOD_CC` to `clang.exe`, and run `./build.sh` from Git Bash).
 - **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`, matching `crates/psychoscript-blood/Cargo.toml`).
 
