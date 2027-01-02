@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: counted every string the intern table keeps alive in `gc_measure_bytes`, so computed property keys on discarded
+  objects now count toward `max_heap_bytes`. `rt_heap_bytes` and `rt_gc_collect` also include interned source constants
+  and global names, so they report slightly more than before.
+
 - Blood: rooted live slots across GC-triggering callbacks and default-parameter evaluation in `Map.groupBy`,
   `Object.groupBy` (and `bi_core_list_from_iterable`), `JSON.parse` revivers (`reviver`, input text, `holder`,
   snapshot `raw_val`/`source_sid`, and `bi_json_internalize` locals), and `vm_collect_roots` (`frames[i].args_obj` and

@@ -476,6 +476,37 @@ for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
     }
 }
 
+test "vm: interned keys of discarded objects count toward max_heap_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // The intern table keeps every distinct key after its object dies, so the measure keeps it too.
+        let rt: Runtime = tvm_session("""
+({ run: function (n, distinct) {
+    for (let i = 0; i < n; i++) { ({ ['k' + (i % distinct) + '_' + 'x'.repeat(500)]: 1 }) }
+    return 'done'
+} })
+""")
+        let before: u64 = rt_gc_collect(mut rt)
+        assert rt_session_call(mut rt, "run", "[4000, 4000]").ok
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after >= before + 4000u64 * 500u64
+
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 262_144u64
+        let rt_distinct: Runtime = rt_new()
+        assert rt_set_limits(mut rt_distinct, lim) is .None
+        let over: OutcomeData = rt_eval(mut rt_distinct, "for (let i = 0; i < 4000; i++) { ({ ['k' + i + '_' + 'x'.repeat(500)]: 1 }) } 'survived'")
+        assert !over.ok
+        assert over.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // Reusing a few keys retains only those few, so the same loop stays under the same limit.
+        let rt_reused: Runtime = rt_new()
+        assert rt_set_limits(mut rt_reused, lim) is .None
+        let reused: OutcomeData = rt_eval(mut rt_reused, "for (let i = 0; i < 4000; i++) { ({ ['k' + (i % 10) + '_' + 'x'.repeat(500)]: 1 }) } 'survived'")
+        assert reused.ok
+    }
+}
+
 test "vm: gc ephemerons free values whose weak keys died and keep a live chain" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = tvm_session("""

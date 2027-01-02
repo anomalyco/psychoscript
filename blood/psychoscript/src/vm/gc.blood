@@ -205,6 +205,11 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, mut cell
 ///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
 ///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
 ///
+/// A non-base string is live here when `gc_sweep_strs` would keep it: reachable from a root, or still
+/// named by `strs.intern`. An interned property key outlives every object that used it, so it must
+/// count even when unreachable, or discarded objects with computed keys would never respect
+/// `max_heap_bytes`.
+///
 /// Built-in objects (below `heap.builtin_watermark`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
 /// `log_bytes` is added unchanged, because the console log is heap the program caused.
@@ -221,6 +226,7 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Ve
         gc_mark_cell(mut marks, mut grey, mut big_marks, big_count, cells, cid)
     }
     gc_ephemerons(mut marks, heap, mut grey, cells, big_count, mut big_marks)
+    gc_mark_interned(mut marks, strs)
     let total: u64 = log_bytes
     let counted: Vec<u32> = []
     // Permanent built-ins are all sealed below `builtin_watermark` and count zero. Objects above
