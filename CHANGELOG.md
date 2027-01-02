@@ -9,8 +9,14 @@
   `BigInt`, including `0n`, and skipping dead ones in `gc_measure_bytes`); emitted sparse live-only `user_bigints`
   entries (optional `"id"`) in `PSB1` snapshots when the arena has reclaimed holes and fits under 65,536 (rejecting
   references to dead slots and rebuilding `free_bigints` on restore); and rooted transient `BigInt`s across
-  `ToPrimitive` pairs, `==`, `ops_add` string-concat GC, `BigInt64Array`/`BigUint64Array` `sort`/`filter`/`find`/`findLast`
-  (plus `map`'s destination), and `Array.prototype.{sort,toSorted,filter,find,reduce}`.
+  `ToPrimitive` pairs, `==`, `ops_add` string-concat GC, fused element-store slow paths, `ops_get_elem`/`ops_set_elem`,
+  `ops_set_prop` (`global_obj` sync), `OP_SET_SUPER`, `vm_push_closure_frame` (under `max_objects`),
+  `Iterator.prototype.{filter,find,reduce}`, saved exceptions across iterator close, `TypedArray` collection/ctor/`from`/`of`/`set`/`toSorted`
+  and `BigInt64Array`/`BigUint64Array` `sort`/`filter`/`find`/`findLast` (plus `map`'s destination),
+  `Array.prototype.{sort,toSorted,filter,find,reduce}` and sparse `shift`/`unshift`/`splice`/`reverse`,
+  `Object.fromEntries`, `Object.defineProperty`, `Function.prototype.apply`/`Reflect.{apply,construct}`,
+  `AggregateError`, `new Map(iterable)`, `Set.prototype` composition methods, `JSON.stringify` `toJSON` lookup,
+  and re-entrant `prom_drain_jobs` (preserving the outer `running_job`).
 
 - Blood: bounded the cached decimal-suffix check in `str_concat_str_i64` (`cl - an <= 4`, `is_ascii`, and `acc <= nu`
   for `nu < 8192`) so a GC-recycled grow-buffer string ID holding 20+ trailing ASCII digits cannot overflow `u64` and

@@ -1716,11 +1716,24 @@ priv fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Ve
         vm.stack.push(v)
         i += 1u64
     }
+    let root_extra: bool = vm.limits.has_max_objects && (rest_slot >= 0i32 || has_arguments)
+    let rmark: u64 = vm.temp_roots.len()
+    if root_extra {
+        vm.temp_roots.push(callee)
+        vm.temp_roots.push(this_val)
+        vm.temp_roots.push(ctor_obj)
+        let ri: u64 = nparams
+        while ri < argc {
+            vm.temp_roots.push(args[ri])
+            ri += 1u64
+        }
+    }
     if rest_slot >= 0i32 {
         let rs: u64 = rest_slot.to_u32().to_u64()
         if rs < nlocals {
             let rpos: u32 = vm.program.protos[at].rest_pos
             if !vm_check_obj_limit_at(mut vm, proto_id, rpos) {
+                if root_extra { vm.temp_roots.truncate(rmark) }
                 vm.stack.truncate(base)
                 return false
             }
@@ -1741,11 +1754,13 @@ priv fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Ve
     if has_arguments {
         let apos: u32 = vm.program.protos[at].source_start
         if !vm_check_obj_limit_at(mut vm, proto_id, apos) {
+            if root_extra { vm.temp_roots.truncate(rmark) }
             vm.stack.truncate(base)
             return false
         }
         args_obj = vm_make_arguments(mut vm, args)
     }
+    if root_extra { vm.temp_roots.truncate(rmark) }
     // Allocate the derived constructor's `this` cell only after `vm_check_obj_limit_at` so a GC
     // triggered by `arguments` cannot reclaim `tcell` before the frame is pushed.
     if !is_arrow && vm.program.protos[at].class_kind == CLASS_DERIVED {
@@ -6677,10 +6692,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let rmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(arr)
+                vm.temp_roots.push(value)
                 let key: Option<Slot> = if b == 0u32 { .Some(iv) } else { vm_elem_key_add(mut vm, iv, b.to_f64()) }
                 if key is .Some(k) {
                     let _: bool = ops_set_elem(mut vm, arr, k, value)
                 }
+                vm.temp_roots.truncate(rmark)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
                 }
@@ -6745,10 +6764,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let rmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(arr)
+                vm.temp_roots.push(value)
                 let key: Option<Slot> = vm_elem_key_scale(mut vm, iv, scale, off)
                 if key is .Some(k) {
                     let _: bool = ops_set_elem(mut vm, arr, k, value)
                 }
+                vm.temp_roots.truncate(rmark)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
                 }
@@ -6821,10 +6844,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let rmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(arr)
+                vm.temp_roots.push(value)
                 let key: Option<Slot> = vm_elem_key_stride(mut vm, iv, stride, jv)
                 if key is .Some(k) {
                     let _: bool = ops_set_elem(mut vm, arr, k, value)
                 }
+                vm.temp_roots.truncate(rmark)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
                 }
@@ -8753,7 +8780,10 @@ priv fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { 
 /// `obj[key]` through the general property path, pushing the receiver first when the site asked for
 /// it (`OP_GET_ELEM` with `b == 1`).
 priv fn vm_slow_elem_get(mut vm: Vm, obj: Slot, key: Slot, keep: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rmark: u64 = vm.temp_roots.len()
+    if keep { vm.temp_roots.push(obj) }
     let out: Option<Slot> = ops_get_elem(mut vm, obj, key)
+    if keep { vm.temp_roots.truncate(rmark) }
     if out is .Some(r) {
         if keep {
             vm.stack.push(obj)
@@ -9778,7 +9808,12 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         if val_is_uninit(home) {
             vm_throw_type(mut vm, "'super' keyword unexpected here")
         } else {
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(value)
+            vm.temp_roots.push(recv)
+            vm.temp_roots.push(home)
             ops_set_super(mut vm, home, recv, key, value)
+            vm.temp_roots.truncate(rmark)
         }
         vm.stack.push(value)
     } else if op == OP_CTOR_RETURN {

@@ -674,7 +674,10 @@ priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { p
             return .None
         }
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(obj)
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    vm.temp_roots.truncate(rmark)
     if pk is .None { return .None }
     let k: PropKey = if pk is .Some(x) { x } else { return .None }
     if k.is_sym { return ops_get_prop(mut vm, obj, k.key, true) }
@@ -930,9 +933,6 @@ priv fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs
     .Some(OpsCall { ok: true, val: v })
 }
 
-/// ToPrimitive: a program's Symbol.toPrimitive first, then toString / valueOf in the order the
-/// hint names. An opaque value converts to itself; a data object that fails both methods is a
-/// TypeError, as is a Symbol.toPrimitive that returns an object.
 /// Converts both operands of a binary operator with `ops_to_primitive`, keeping `b` rooted while
 /// converting `a` and keeping `a`'s primitive result (e.g. a freshly allocated BigInt or string)
 /// rooted while converting `b`. Zero overhead when neither operand is an object.
@@ -955,6 +955,9 @@ priv fn ops_to_primitive_pair(mut vm: Vm, a: Slot, b: Slot, hint: u8) -> Option<
     .Some((x, y))
 }
 
+/// ToPrimitive: a program's Symbol.toPrimitive first, then toString / valueOf in the order the
+/// hint names. An opaque value converts to itself; a data object that fails both methods is a
+/// TypeError, as is a Symbol.toPrimitive that returns an object.
 priv fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(s) { return .Some(s) }
     let id: u32 = val_as_id(s)
@@ -2149,8 +2152,12 @@ priv fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -
             return false
         }
     }
+    let sync_glob: bool = id == vm.global_obj && !is_sym
+    let rmark: u64 = vm.temp_roots.len()
+    if sync_glob { vm.temp_roots.push(val) }
     let ok: bool = ops_set_on(mut vm, id, kind, obj, key, is_sym, val)
-    if ok && id == vm.global_obj && !is_sym {
+    if sync_glob { vm.temp_roots.truncate(rmark) }
+    if ok && sync_glob {
         vm.globals.insert(key, val)
         vm.glob_cache_idx = 0xffff_ffffu32
     }
@@ -2236,7 +2243,11 @@ priv fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs 
             return false
         }
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(obj)
+    vm.temp_roots.push(val)
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    vm.temp_roots.truncate(rmark)
     if pk is .None { return false }
     let k: PropKey = if pk is .Some(x) { x } else { return false }
     ops_set_prop(mut vm, obj, k.key, k.is_sym, val)

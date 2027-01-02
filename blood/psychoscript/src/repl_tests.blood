@@ -669,9 +669,9 @@ const tlast = ta.findLast(() => { churn(); return true; });
 const sArr = [99n, 11n];
 const sorted = sArr.toSorted((x, y) => { sArr.length = 0; churn(); return x < y ? -1 : 1; });
 const fArr = [99n, 11n];
-const filt = fArr.filter((_, i) => { fArr[i] = 0; churn(); return true; });
+const filt = fArr.filter((_, i) => { _ = 0; fArr[i] = 0; churn(); return true; });
 const fnArr = [99n, 11n];
-const fnd = fnArr.find((_, i) => { fnArr[i] = 0; churn(); return true; });
+const fnd = fnArr.find((_, i) => { _ = 0; fnArr[i] = 0; churn(); return true; });
 const rArr = [70n, , 7n];
 const red = rArr.reduce((acc, v) => { rArr[0] = 0; churn(); return acc + v; });
 const mp = new Map([[100000000000000000001n, 'ok']]);
@@ -693,5 +693,180 @@ return [
 ];
 """)
         assert o5.ok && o5.value_json == "[\"123456789012345678901234567895\",true,\"10,20,30\",\"10\",\"30\",\"11,99\",\"99,11\",\"99\",\"77\",\"ok\",\"200000000000000000002\"]"
+    }
+}
+
+test "repl: BigInt GC roots across opcodes, iterators, builtins, promises, and limits" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 524_288u64
+
+        // #1-#13 (with 6000-iter churn > GC_METER_MIN_GROWTH).
+        let rt: Runtime = trp_new()
+        assert rt_set_limits(mut rt, lim) is .None
+        let gobj: u32 = rt.active_vm.global_obj
+        vm_define_global(mut rt.active_vm, "globalThis", val_obj(gobj))
+        let res: str = trp_ok(mut rt, """
+function churn() { let t = 1n; for (let i = 0; i < 6000; i++) t = t + 1n; return t; }
+
+// #1 fused element store & ops_set_elem
+function f1() {
+    const o = {}, k = { toString() { churn(); return "x"; } };
+    o[k] = 123456789012345678901234567890n;
+    return o.x.toString();
+}
+const r1 = f1();
+
+// #2 OP_GET_ELEM (keep receiver) / ops_get_elem
+const r2 = (123456789012345678901234567890n)[{ toString() { churn(); return "toString"; } }]();
+
+// #3 OP_SET_SUPER
+class A { set x(v) { v = 0; churn(); } }
+class B extends A { m() { return (super.x = 12345678901234567890n).toString(); } }
+const r3 = new B().m();
+
+// #4 Iterator.prototype.{filter, find, reduce}
+const r4a = new BigInt64Array([987654321012345n]).values().filter(() => { churn(); return true; }).next().value.toString();
+const r4b = new BigInt64Array([987654321012345n]).values().find(() => { churn(); return true; }).toString();
+const r4c = (function*() { try { yield 12345678901234567890n; } finally { churn(); } })().find(() => true).toString();
+const r4d = (function*() { yield 12345678901234567890n; churn(); yield 5n; })().reduce((a, b) => a + b).toString();
+
+// #5 TypedArray collect, ctor, from, set, toSorted
+const r5a = new BigInt64Array({ length: 2, get 0() { return 123456789012345n; }, get 1() { churn(); return 5n; } })[0].toString();
+const r5b = Array.from(BigInt64Array.from(new BigInt64Array([11n, 22n]), x => { churn(); return x; })).map(String).join(",");
+const ta5 = new BigInt64Array(2);
+const a5 = [{ valueOf() { a5[1] = 0; churn(); return 1n; } }, 123456789012345n];
+ta5.set(a5);
+const r5c = ta5[1].toString();
+const r5d = Array.from(new BigInt64Array([30n, 10n]).toSorted((x, y) => { churn(); return x < y ? -1 : 1; })).map(String).join(",");
+
+// #6 Object.fromEntries
+const r6a = Object.keys(Object.fromEntries([{ get 0() { return 12345678901234567890n; }, get 1() { churn(); return 1; } }]))[0];
+const r6b = Object.fromEntries([{ 0: { toString() { churn(); return "k"; } }, get 1() { return 12345678901234567890n; } }]).k.toString();
+
+// #7 Object.defineProperty (value + existing ex_prop.val)
+const o7 = {};
+Object.defineProperty(o7, "x", {
+    get value() { return 12345678901234567890n; },
+    get writable() { churn(); return true; },
+    configurable: true,
+});
+const r7a = o7.x.toString();
+Object.defineProperty(o7, "x", {
+    get enumerable() { o7.x = 0; churn(); return true; },
+});
+const r7b = o7.x.toString();
+
+// #8 Function.prototype.apply
+const r8 = ((a) => a.toString()).apply(null, { length: 2, get 0() { return 12345678901234567890n; }, get 1() { churn(); return 1; } });
+
+// #9 AggregateError
+const r9 = new AggregateError(new BigInt64Array([123456789012345n]), { toString() { churn(); return "m"; } }).errors[0].toString();
+
+// #10 new Map(iterable) & Set.prototype.{intersection, difference}
+const r10a = new Map([{ get 0() { return 12345678901234567890n; }, get 1() { churn(); return "ok"; } }]).has(12345678901234567890n);
+const s10 = new Set([12345678901234567890n]);
+const r10b = [...s10.intersection({ size: 1, has() { s10.clear(); churn(); return true; }, keys() { return [][Symbol.iterator](); } })][0].toString();
+
+// #11 Saved pending exception across iterator close
+let r11 = "";
+try {
+    Array.from((function*() { try { yield 1; } finally { churn(); } })(), () => { throw 12345678901234567890n; });
+} catch (e) {
+    r11 = e.toString();
+}
+
+// #12 JSON.stringify across BigInt.prototype.toJSON arrow getter
+Object.defineProperty(BigInt.prototype, "toJSON", {
+    configurable: true,
+    get: () => { churn(); return function() { return this.toString(); }; },
+});
+const r12 = JSON.stringify({ get a() { return 12345678901234567890n; } });
+delete BigInt.prototype.toJSON;
+
+// #13 Re-entrant prom_drain_jobs during Promise.prototype.finally
+const r13 = (await Promise.resolve(12345678901234567890n).finally(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => {})]);
+    churn();
+})).toString();
+
+// ops_set_prop on globalThis with setter that clears v and churns
+Object.defineProperty(globalThis, "gBig", {
+    configurable: true,
+    set(v) { v = 0; churn(); },
+});
+Object.assign(globalThis, { get gBig() { return 12345678901234567890n; } });
+const rGlob = gBig.toString();
+
+return [
+    r1 === "123456789012345678901234567890",
+    r2 === "123456789012345678901234567890",
+    r3 === "12345678901234567890",
+    r4a === "987654321012345",
+    r4b === "987654321012345",
+    r4c === "12345678901234567890",
+    r4d === "12345678901234567895",
+    r5a === "123456789012345",
+    r5b === "11,22",
+    r5c === "123456789012345",
+    r5d === "10,30",
+    r6a === "12345678901234567890",
+    r6b === "12345678901234567890",
+    r7a === "12345678901234567890",
+    r7b === "12345678901234567890",
+    r8 === "12345678901234567890",
+    r9 === "123456789012345",
+    r10a === true,
+    r10b === "12345678901234567890",
+    r11 === "12345678901234567890",
+    r12 === '{"a":"12345678901234567890"}',
+    r13 === "12345678901234567890",
+    rGlob === "12345678901234567890",
+].every(Boolean);
+""")
+        assert res == "true"
+        assert rt.active_vm.temp_roots.len() == 0u64
+
+        // #14 vm_push_closure_frame rest/arguments & this_val under max_objects
+        let rto: Runtime = trp_new()
+        let olim: VmLimits = diag_limits_default()
+        olim.has_max_objects = true
+        olim.max_objects = vm_live_objs(rto.active_vm) + 40u64
+        assert rt_set_limits(mut rto, olim) is .None
+        assert trp_ok(mut rto, """
+const f = (...xs) => xs[0].toString();
+function g() { return arguments[0].toString(); }
+for (let i = 0; i < 200; i++) {
+    const junk = {};
+    if (f(12345678901234567890n) !== "12345678901234567890") return false;
+    if (g(98765432109876543210n) !== "98765432109876543210") return false;
+}
+return true;
+""") == "true"
+        assert rto.active_vm.temp_roots.len() == 0u64
+
+        // #15 OP_SET_ELEM_K and sparse-array shift/unshift/splice/reverse under max_strings
+        let rts: Runtime = trp_new()
+        let slim: VmLimits = diag_limits_default()
+        slim.has_max_strings = true
+        slim.max_strings = vm_live_strs(rts.active_vm) + 140u64
+        assert rt_set_limits(mut rts, slim) is .None
+        assert trp_ok(mut rts, """
+const a = new Array(65537);
+a.length = 60;
+a[0] = 12345678901234567890n;
+a[5] = 99999999999999999999n;
+for (let i = 0; i < 110; i++) { const s = "junk_" + i; }
+const sh = a.shift().toString();
+for (let i = 0; i < 110; i++) { const s = "junk2_" + i; }
+a.unshift(11111111111111111111n);
+for (let i = 0; i < 110; i++) { const s = "junk3_" + i; }
+a.splice(2, 0, 22222222222222222222n);
+for (let i = 0; i < 110; i++) { const s = "junk4_" + i; }
+a.reverse();
+return sh === "12345678901234567890" && a[a.length - 1].toString() === "11111111111111111111" && a[a.length - 3].toString() === "22222222222222222222";
+""") == "true"
+        assert rts.active_vm.temp_roots.len() == 0u64
     }
 }
