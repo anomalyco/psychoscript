@@ -944,6 +944,8 @@ pub struct Namespace {
     /// general callback leaves it false and still sees the typed array as a [`HostValue::TypedBytes`]
     /// copy.
     skip_lend_copy: bool,
+    /// The paths whose calls are synchronous; every other member is async.
+    sync_paths: &'static [&'static str],
 }
 
 impl Namespace {
@@ -961,6 +963,7 @@ impl Namespace {
             call: Box::new(call),
             call_borrowed: None,
             skip_lend_copy: false,
+            sync_paths: &[],
         }
     }
 
@@ -986,6 +989,13 @@ impl Namespace {
     /// call then skips copying the bytes into `args[0]`.
     fn lend_only(mut self) -> Self {
         self.skip_lend_copy = true;
+        self
+    }
+
+    /// Makes the calls at `paths` synchronous: each is also registered as a synchronous host function
+    /// under its full dotted name, which Blood looks up before it asks the namespace.
+    fn sync_paths(mut self, paths: &'static [&'static str]) -> Self {
+        self.sync_paths = paths;
         self
     }
 }
@@ -1511,7 +1521,24 @@ impl Runtime {
             )
         };
         abi_result(code as i64)?;
+        let sync_paths = binding.namespace.sync_paths;
+        // Kept before anything else can fail: Blood already holds this binding's address.
         self.handle.namespaces.borrow_mut().push(binding);
+        for path in sync_paths {
+            let full = format!("{name}.{path}");
+            let code = unsafe {
+                ffi::ps_runtime_register_host_fn(
+                    self.raw(),
+                    full.as_ptr(),
+                    full.len(),
+                    1,
+                    ffi::HOST_FLAG_SYNC,
+                    call,
+                    user_data,
+                )
+            };
+            abi_result(code as i64)?;
+        }
         Ok(())
     }
 
@@ -2054,6 +2081,7 @@ pub fn reference_tools_namespace() -> Namespace {
     // `upload` reads a lent typed array in place and never looks at `args[0]`, so a call of this
     // namespace skips copying the borrowed bytes into the arguments.
     .lend_only()
+    .sync_paths(&["upload"])
 }
 
 /// Safe SWAR byte sum: processes 32 bytes per iteration into 16-bit lane accumulators (drained

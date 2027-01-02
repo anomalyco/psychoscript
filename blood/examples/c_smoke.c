@@ -744,6 +744,9 @@ static int64_t cb_ns_call(uint64_t user_data, uint64_t call_id,
         g_ns.echo_seen = 1;
         return write_out("\"echoed\"", 8, out_ptr, out_len);
     }
+    if (bytes_end_with(path_ptr, path_len, "upload")) {
+        return write_out("\"uploaded\"", 10, out_ptr, out_len);
+    }
     if (bytes_end_with(path_ptr, path_len, "fail")) {
         g_ns.fail_seen = 1;
         write_err_msg("boom", out_ptr, out_len);
@@ -942,6 +945,14 @@ static void test_4_namespace(void) {
     check(g_ns.echo_seen, "tools.echo dispatched through call_cb");
     check(g_ns.status_seen, "nested tools.git.status dispatched through call_cb");
     check(g_ns.fail_seen, "tools.fail rejected as a host failure");
+    free(o);
+
+    /* No member name is special: `upload` answers with a promise like every other member. */
+    o = eval_source(rt,
+                    "const p = tools.upload();\n"
+                    "return (p instanceof Promise && (await p) === \"uploaded\") ? 1 : 0;\n");
+    check_ok("[4] tools.upload program", o);
+    check_value("[4] tools.upload is async", o, 1.0);
     free(o);
 
     ps_runtime_free(rt);

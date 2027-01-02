@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: a namespace registered through `ps_runtime_register_namespace` no longer runs a direct member named `upload`
+  synchronously. It is async like every other member, so `ns.upload(...)` gives a promise. A host that wants a
+  synchronous member registers a `HOST_FLAG_SYNC` function under its full dotted name (`tools.upload`).
+
 - Blood: rooted live slots across GC-triggering callbacks and default-parameter evaluation in `Map.groupBy`,
   `Object.groupBy` (and `bi_core_list_from_iterable`), `JSON.parse` revivers (`reviver`, input text, `holder`,
   snapshot `raw_val`/`source_sid`, and `bi_json_internalize` locals), and `vm_collect_roots` (`frames[i].args_obj` and

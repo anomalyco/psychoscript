@@ -313,7 +313,9 @@ priv fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> {
 }
 
 /// Calls a host namespace reference `ns_obj_id`: calling a root namespace throws `<root> is not a
-/// function.`; calling any child path resolves and invokes that dotted path through the host.
+/// function.`; calling any child path resolves and invokes that dotted path through the host. Every
+/// member is async unless the host registered a function under its full dotted path, whose own flags
+/// then apply.
 priv fn host_ns_call(mut vm: Vm, ns_obj_id: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
     if payload_opt is .None {
@@ -333,7 +335,6 @@ priv fn host_ns_call(mut vm: Vm, ns_obj_id: u32, args: Vec<Slot>) -> Option<Slot
         return .None
     }
     let full: str = host_ns_path_text(vm, payload)
-    let leaf: str = vm.heap.namespaces[payload].path[plen - 1u64].clone()
     let fn_idx: u32 = 0u32
     let found: Option<u32> = host_find_fn(vm, full)
     if found is .Some(idx) {
@@ -343,12 +344,11 @@ priv fn host_ns_call(mut vm: Vm, ns_obj_id: u32, args: Vec<Slot>) -> Option<Slot
     } else {
         let call_cb: u64 = vm.host_nss[ns_idx.to_u64()].call_cb
         let user_data: u64 = vm.host_nss[ns_idx.to_u64()].user_data
-        let fn_flags: u32 = if plen == 2u64 && leaf == "upload" { HOST_FLAG_SYNC } else { HOST_FLAG_ASYNC }
         fn_idx = vm.host_fns.len().to_u32()
         vm.host_fns.push(HostFnEntry {
             name: full.clone(),
             arity: 1u32,
-            flags: fn_flags,
+            flags: HOST_FLAG_ASYNC,
             cb_fn: call_cb,
             user_data: user_data,
         })

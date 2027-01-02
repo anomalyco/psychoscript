@@ -733,6 +733,32 @@ test "host: the native bench tools answer echo, status, upload and fail in pure 
     }
 }
 
+/// Calls `tools.<member>` on a host-callback namespace in `vm` and returns the flags it ran with.
+priv fn trt_ns_call_flags(mut vm: Vm, member: str) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let ns_idx: u32 = host_register_ns(mut vm, "tools", 0u64, 0u64, HOST_MIN_INDIRECT_FP, 0u64)
+    let root: Slot = host_make_ns(mut vm, ns_idx, -1i64, "tools")
+    let got: Option<Slot> = host_ns_get(mut vm, val_as_id(root), member)
+    assert got is .Some(_)
+    if got is .Some(m) { let _ = host_ns_call(mut vm, val_as_id(m), Vec.new<Slot>()) }
+    let idx: Option<u32> = host_find_fn(vm, "tools.${member}")
+    assert idx is .Some(_)
+    if idx is .Some(at) { vm.host_fns[at.to_u64()].flags } else { HOST_FLAG_SYNC }
+}
+
+test "host: a namespace member named upload is async like any other unless its path is registered as sync" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        assert trt_ns_call_flags(mut vm, "echo") == HOST_FLAG_ASYNC
+        assert trt_ns_call_flags(mut vm, "upload") == HOST_FLAG_ASYNC
+
+        let explicit: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut explicit)
+        let _ = host_register_fn(mut explicit, "tools.upload", 1u32, HOST_FLAG_SYNC, HOST_MIN_INDIRECT_FP, 0u64)
+        assert trt_ns_call_flags(mut explicit, "upload") == HOST_FLAG_SYNC
+    }
+}
+
 test "host: host_install_native_bench_tools registers four tools and one namespace" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
