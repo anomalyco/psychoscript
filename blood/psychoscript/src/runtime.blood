@@ -40,6 +40,7 @@ pub struct Runtime {
     priv module_cb: u64
     priv module_user_data: u64
     priv typescript: bool
+    priv interrupt_flag: u64
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
@@ -70,7 +71,129 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         module_cb: 0u64
         module_user_data: 0u64
         typescript: false
+        interrupt_flag: 0u64
     }
+}
+
+/// Backing cell stored inside a generation-tagged `std.hot` shared box for `InterruptFlag`.
+/// A distinct private type ensures its `std.hot` type tag never collides with a caller's box.
+@derive(Copy)
+priv struct InterruptCell {
+    tripped: bool
+}
+
+/// Cross-thread cooperative interrupt handle for a `Runtime` or `ps.RunSpec`.
+///
+/// `InterruptFlag` is a `Copy`, `Portable`, `Shareable`, and `Storable` generation-tagged handle,
+/// so `Runtime` and `Vm` remain `Portable` and discardable and `PSB1` snapshots never embed it.
+/// Attach a flag with `rt_set_interrupt_flag` (or `ps.RunSpec.interrupt`), trip it from any thread
+/// with `InterruptFlag.trigger`, optionally reuse it across runs with `InterruptFlag.reset`, and
+/// release its backing slot with `InterruptFlag.close` once no longer needed.
+@derive(Copy, Eq)
+pub struct InterruptFlag {
+    priv raw: u64
+}
+
+/// Allocates a new, untripped `InterruptFlag` backed by a shared `std.hot` slot.
+pub fn InterruptFlag.new() -> InterruptFlag {
+    InterruptFlag { raw: std.hot.box_new_shared<InterruptCell>(InterruptCell { tripped: false }) }
+}
+
+priv fn vm_interrupt_flag_store(raw: u64, tripped: bool) -> bool {
+    if raw == 0u64 { return false }
+    let key: std.hot.BoxKey<InterruptCell> = std.hot.box_key<InterruptCell>()
+    while true {
+        match std.hot.try_box_lease<InterruptCell>(raw, key) {
+            .Claimed { value } => {
+                let (lease, _) = move value
+                std.hot.box_restore<InterruptCell>(move lease, InterruptCell { tripped: tripped })
+                return true
+            }
+            .Invalid => return false,
+            .Busy => {}
+        }
+    }
+    false
+}
+
+/// Wait-free poll used by the VM at `vm_exec_loop` entry and `vm_check_limits`. Returns `false`
+/// on a closed/stale handle or a transient `.Busy` (the next check observes the update).
+@inline
+priv fn vm_interrupt_flag_poll(raw: u64) -> bool {
+    if raw == 0u64 { return false }
+    let key: std.hot.BoxKey<InterruptCell> = std.hot.box_key<InterruptCell>()
+    match std.hot.try_box_lease<InterruptCell>(raw, key) {
+        .Claimed { value } => {
+            let (lease, cell) = move value
+            let hit: bool = cell.tripped
+            std.hot.box_restore<InterruptCell>(move lease, cell)
+            hit
+        }
+        .Invalid => false,
+        .Busy => false,
+    }
+}
+
+/// Trips `f` from any thread so any VM running with it terminates uncatchably at its next limit
+/// check. Returns `false` if `f` has already been closed.
+pub fn InterruptFlag.trigger(f: InterruptFlag) -> bool {
+    vm_interrupt_flag_store(f.raw, true)
+}
+
+/// Clears `f` back to untripped so a handle can be reused across runs. Returns `false` if `f` has
+/// already been closed.
+pub fn InterruptFlag.reset(f: InterruptFlag) -> bool {
+    vm_interrupt_flag_store(f.raw, false)
+}
+
+/// Returns `true` if `f` is live and currently tripped. Returns `false` if untripped or closed.
+pub fn InterruptFlag.is_set(f: InterruptFlag) -> bool {
+    if f.raw == 0u64 { return false }
+    let key: std.hot.BoxKey<InterruptCell> = std.hot.box_key<InterruptCell>()
+    while true {
+        match std.hot.try_box_lease<InterruptCell>(f.raw, key) {
+            .Claimed { value } => {
+                let (lease, cell) = move value
+                let hit: bool = cell.tripped
+                std.hot.box_restore<InterruptCell>(move lease, cell)
+                return hit
+            }
+            .Invalid => return false,
+            .Busy => {}
+        }
+    }
+    false
+}
+
+/// Releases `f`'s backing slot. Safe to call more than once or concurrently with VM polls; stale
+/// copies observe a closed handle and return `false` without trapping.
+pub fn InterruptFlag.close(f: InterruptFlag) -> bool {
+    if f.raw == 0u64 { return false }
+    let key: std.hot.BoxKey<InterruptCell> = std.hot.box_key<InterruptCell>()
+    while true {
+        match std.hot.try_box_lease<InterruptCell>(f.raw, key) {
+            .Claimed { value } => {
+                let (lease, _) = move value
+                std.hot.box_retire<InterruptCell>(move lease)
+                return true
+            }
+            .Invalid => return false,
+            .Busy => {}
+        }
+    }
+    false
+}
+
+/// Attaches or clears the optional cooperative interrupt flag for `rt` and any currently active VM
+/// (including live REPL, session, and suspended runs). Not serialized into `PSB1` snapshots;
+/// `rt_snapshot_from_bytes` applies the destination runtime's currently attached flag.
+pub fn rt_set_interrupt_flag(mut rt: Runtime, flag: Option<InterruptFlag>) {
+    let raw: u64 = match flag {
+        .Some(f) => f.raw,
+        .None => 0u64,
+    }
+    rt.interrupt_flag = raw
+    rt.active_vm.interrupt_flag = raw
 }
 
 /// Enables or disables opt-in erasable TypeScript stripping for subsequent compilations.
@@ -382,6 +505,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
     // program time, and carrying it would charge a restore for time nobody ran.
     rt_stamp_clocks(mut vm)
+    vm.interrupt_flag = rt.interrupt_flag
     rt.active_vm = vm
     rt.has_active_vm = true
     rt.heap_bytes_dirty = true
@@ -595,6 +719,7 @@ priv fn rt_boot_vm(mut rt: Runtime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi,
         vm.has_fatal = true
         vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg)
     }
+    vm.interrupt_flag = rt.interrupt_flag
     vm
 }
 

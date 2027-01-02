@@ -342,6 +342,8 @@ priv struct Vm {
     re_cache_bytes: u64
     /// Persistent REPL session state (inactive unless started with `rt_repl_start`).
     repl: ReplState
+    /// Optional generation-tagged `InterruptFlag` handle (`0` when unset; never serialized).
+    interrupt_flag: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +609,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         re_cache: []
         re_cache_bytes: 0u64
         repl: repl_state_new()
+        interrupt_flag: 0u64
     }
 }
 
@@ -4305,6 +4308,10 @@ priv fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Cloc
     // The watermark a nested loop's exit compares against: every check that sees the counter also
     // records how far the limits have been enforced, so a catch-up never re-checks the same steps.
     vm.last_limit_steps = vm.steps
+    if vm.interrupt_flag != 0u64 && vm_interrupt_flag_poll(vm.interrupt_flag) {
+        vm_interrupt(mut vm)
+        return false
+    }
     if vm.limits.has_max_steps {
         if vm.steps > vm.limits.max_steps {
             vm.has_fatal = true
@@ -5309,6 +5316,10 @@ priv fn vm_typed_elem_set(mut vm: Vm, tid: u64, idx: u64, val: Slot) -> bool {
 /// instruction, or a call that ran program code reaches the exception/fatal/frame-dirty tail.
 @overflow(wrap)
 priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.interrupt_flag != 0u64 && !vm.has_fatal && vm_interrupt_flag_poll(vm.interrupt_flag) {
+        vm_interrupt(mut vm)
+        return
+    }
     let fi: u64 = 0u64
     let at: u64 = 0u64
     let cbase: u64 = 0u64

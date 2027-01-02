@@ -9,5 +9,5 @@ Package {
     src: "src"
     deps: [Dep { name: "regex", caps: [] }]
     caps: []
-    test_caps: [.Clock]
+    test_caps: [.Clock, .Scheduler]
 }
