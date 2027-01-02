@@ -850,7 +850,7 @@ priv fn rt_measure(vm: Vm) -> u64 {
 priv fn rt_gc_vm(mut vm: Vm) -> u64 {
     vm_gc_force(mut vm)
     let measured: u64 = rt_measure(vm)
-    let _: bool = gc_meter_record(mut vm.meter, measured, vm_live_objs(vm), vm_live_strs(vm))
+    let _: bool = gc_meter_record(mut vm.meter, gc_add_saturating(measured, vm_job_queue_bytes(vm)), vm_live_objs(vm), vm_live_strs(vm))
     measured
 }
 

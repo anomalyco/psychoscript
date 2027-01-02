@@ -332,8 +332,9 @@ priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
     }
 }
 
-/// Charge `bytes` of allocation and report whether a collection is now due. The charge cumulates
-/// until `gc_meter_record` resets it, so many small allocations pace like one large one.
+/// Charge `bytes` of allocation and report whether a measurement is now due (`meas_spent >= slack`).
+/// `spent` cumulates until `gc_meter_record` resets it after a real collection; `meas_spent` resets
+/// on both `gc_meter_record_measure` and `gc_meter_record`.
 @inline
 priv fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
     m.spent = gc_add_saturating(m.spent, bytes)

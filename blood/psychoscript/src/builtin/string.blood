@@ -455,6 +455,7 @@ priv fn bi_str_m_from_code_point(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
 }
 
 /// String.raw(template, ...subs): the raw text of each literal joined with its substitution.
+/// Pushes `raw` onto `vm.temp_roots`; the caller truncates back to its saved mark.
 priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 || !val_is_obj(args[0]) {
         vm_throw_type(mut vm, "String.raw expects a template object with a raw array.")

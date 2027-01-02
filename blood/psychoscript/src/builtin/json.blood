@@ -1419,6 +1419,7 @@ priv fn bi_json_a_parse_array(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Slo
 
 /// Parses a whole ASCII document; raise selects whether an invalid document throws a SyntaxError.
 priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise: bool) -> Option<Slot> {
+    let _: bool = gc_meter_charge(mut vm.meter, bytes.len())
     let st: BiJsonAsciiState = BiJsonAsciiState {
         bytes: bytes,
         pos: 0u64,
@@ -1464,7 +1465,6 @@ priv fn bi_json_parse_id(mut vm: Vm, id: u32, raise: bool) -> Option<Slot> {
 priv fn bi_json_parse_str(mut vm: Vm, text: str) -> Option<Slot> {
     let d: [u8] = text
     if !vm.limits.has_max_objects && !vm.limits.has_max_strings && !vm.limits.has_max_heap_bytes && !vm.limits.has_timeout_ms && !vm.limits.has_slice_ms && std.bytes.is_ascii(d) {
-        let _: bool = gc_meter_charge(mut vm.meter, text.len())
         let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
         src.push_str(text)
         return bi_json_a_parse_document(mut vm, src, false)

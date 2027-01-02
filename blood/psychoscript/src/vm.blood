@@ -3299,12 +3299,6 @@ priv fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Sl
         if vm.has_exception || vm.has_fatal {
             return .None
         }
-        if vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
-            let rmark: u64 = vm.temp_roots.len()
-            vm.temp_roots.push(out)
-            vm_gc_if_needed(mut vm)
-            vm.temp_roots.truncate(rmark)
-        }
         return .Some(out)
     }
     if kind == KIND_NAMESPACE {
@@ -3440,6 +3434,11 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
             }
             return .None
         }
+        if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+            vm_throw_range(mut vm, "Maximum call stack size exceeded")
+            return .None
+        }
+        vm.native_depth += 1u32
         let nroot: u64 = vm.stack.len()
         vm.stack.push(target)
         let nargc: u64 = call_args.len()
@@ -3454,14 +3453,9 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
             vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
         }
         vm.stack.truncate(nroot)
+        vm.native_depth -= 1u32
         if vm.has_exception || vm.has_fatal {
             return .None
-        }
-        if vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
-            let rmark: u64 = vm.temp_roots.len()
-            vm.temp_roots.push(out)
-            vm_gc_if_needed(mut vm)
-            vm.temp_roots.truncate(rmark)
         }
         return .Some(out)
     }
@@ -4241,8 +4235,10 @@ priv fn vm_budget_point(mut vm: Vm, iter: u64) -> bool needs { std.sys.Clock } {
 
 priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
     if !vm_check_limits(mut vm, 0u64) { return false }
-    vm_gc_if_needed(mut vm)
-    if vm.has_fatal { return false }
+    if vm.limits.has_max_heap_bytes {
+        vm_gc_if_needed(mut vm)
+        if vm.has_fatal { return false }
+    }
     true
 }
 
@@ -7477,6 +7473,12 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 }
                 frame_dirty = true
                 if !vm.has_exception && !vm.has_fatal {
+                    // Outermost instruction boundary: return value is on `vm.stack`, caches were
+                    // flushed above, and no native/opcode helper holds unrooted locals.
+                    if stop == 0u64 && vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
+                        vm_gc_if_needed(mut vm)
+                        if vm.has_fatal { break }
+                    }
                     continue
                 }
             }
@@ -8535,6 +8537,13 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
         }
         if vm.has_fatal {
             break
+        }
+        // Outermost instruction boundary (covers `OP_NEW`, `OP_NEW_SPREAD`, `OP_CALL_SPREAD`, etc.).
+        if stop == 0u64 && vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
+            vm_gc_if_needed(mut vm)
+            if vm.has_fatal {
+                break
+            }
         }
         if vm.frames.len() != fi + 1u64 {
             frame_dirty = true

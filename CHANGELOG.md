@@ -4,8 +4,9 @@
 
 - Blood: charged `vm.meter` on unbounded heaps for string, typed-array, array, and `JSON.parse` allocations (including
   the ASCII fast path), raised `GC_UNBOUNDED_SLACK` from 512 KiB to 8 MiB (and clarified `GC_UNBOUNDED_GROWTH` counts
-  slots, not bytes), enabled `vm_gc_if_needed` in `vm_budget_point_slow` and on top-level native call/constructor
-  return when `meter.spent >= GC_UNBOUNDED_SLACK` (rooting `String.raw`'s `raw` slot across `vm_budget_point`), split
+  slots, not bytes), triggered `vm_gc_if_needed` at the outermost `vm_exec_loop` instruction boundary (`stop == 0` and
+  `native_depth == 0`) after `OP_CALL` / cold opcodes when `meter.spent >= GC_UNBOUNDED_SLACK` (tracking `native_depth`
+  in `vm_construct` and `ops_value_to_json`, and rooting `new Promise`'s `pid`/resolvers and `String.raw`'s `raw`), split
   `HeapMeter.meas_spent` from `HeapMeter.spent` so non-collecting `vm_check_heap_limit` measurements no longer starve
   `gc_collect` on bounded heaps, and recorded the post-collection baseline in `rt_gc_vm` (`abi_gc_collect`).
 

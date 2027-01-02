@@ -1414,6 +1414,52 @@ n
 """, "")
         assert o2.ok && o2.value_json == "1048576"
         assert rt1.active_vm.gc.collections >= c1 + 3u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // Same for JS JSON.parse ASCII fast path (bi_json_parse_id -> bi_json_a_parse_document).
+        let c2: u64 = rt1.active_vm.gc.collections
+        let o3: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+const bigJson = '"' + "b".repeat(1048576) + '"';
+let jn = 0;
+for (let i = 0; i < 24; i++) {
+    jn = JSON.parse(bigJson).length;
+}
+jn
+""", "")
+        assert o3.ok && o3.value_json == "1048576"
+        assert rt1.active_vm.gc.collections >= c2 + 2u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // GC-safety regressions: unbounded slack must NOT collect mid-opcode or inside native ctors.
+        let o4: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+// new Promise with bound native executor, resolved closure, and 0-arg throwing closure
+const p1 = new Promise(String.prototype.repeat.bind("a", 5000000));
+const p2 = await new Promise((resolve) => {
+    resolve(42);
+    for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+});
+let p3 = "";
+try {
+    await new Promise(() => {
+        for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+        throw new Error("boom");
+    });
+} catch (e) {
+    p3 = e.message;
+}
+// new Map with entry getter crossing 8 MiB
+const mp = new Map([{ get 0() { for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); } return "k"; }, 1: "v" }]);
+// Pure-native ops_add, ops_relational, and OP_DEFINE_ELEM crossing 8 MiB mid-opcode
+const bigTail = "x".repeat(4500000);
+const eAcute = String.fromCharCode(0xe9);
+const addOk = (["hello", "world"] + [eAcute, bigTail]).startsWith("hello,world" + eAcute + ",");
+const relOk = (["z", "z"] < ["a", bigTail, eAcute]) === false;
+const lit = { [[eAcute, bigTail]]: { live: 1 } };
+const litOk = Object.values(lit)[0].live === 1;
+return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === "v" && addOk && relOk && litOk;
+""", "")
+        assert o4.ok && o4.value_json == "true"
+        assert rt1.active_vm.temp_roots.len() == 0u64
 
         // 2. Bounded heap: non-collecting vm_check_heap_limit resets meas_spent, NOT spent,
         //    so vm_gc_if_needed still collects instead of being starved by measurements.
@@ -1430,6 +1476,8 @@ n
         assert vm_check_heap_limit(mut rt2.active_vm)
         assert rt2.active_vm.meter.meas_spent == 0u64
         assert rt2.active_vm.meter.spent >= slack
+        assert !gc_meter_needs_point_check(rt2.active_vm.meter, vm_live_objs(rt2.active_vm), vm_live_strs(rt2.active_vm))
+        assert !gc_meter_charge(mut rt2.active_vm.meter, 16u64)
         let cb: u64 = rt2.active_vm.gc.collections
         vm_gc_if_needed(mut rt2.active_vm)
         assert rt2.active_vm.gc.collections == cb + 1u64
